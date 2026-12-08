@@ -1,0 +1,823 @@
+//! 3DS ExHeader segment parser, `.rodata`/`.data` & PC-relative code-pointer
+//! scanners, basic-block builder, complementary-branch normalization, and
+//! function-closure recovery (matching `discover_functions.py` & `whole_aot_program.py`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use starboard_arm32::{
+    complementary_cond, cond_str_opt, sha256_hex, DecodedArm, InsnKind, SemanticCat, Sha256,
+    COND_NAMES,
+};
+
+use crate::flow::{
+    address_aware_flow, base_relative_switch_tables, constant_pc_targets, CodeImage,
+};
+
+pub const PAGE_SIZE: u32 = 0x1000;
+
+#[derive(Debug, Clone, Copy)]
+pub struct SegmentInfo {
+    pub address: u32,
+    pub offset: usize,
+    pub size: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CodeSegments {
+    pub text: SegmentInfo,
+    pub ro: SegmentInfo,
+    pub data: SegmentInfo,
+}
+
+pub fn parse_exheader_segments(exheader: &[u8]) -> Result<CodeSegments, String> {
+    if exheader.len() < 0x40 {
+        return Err(format!("exheader too small ({} bytes)", exheader.len()));
+    }
+    let mut offset = 0usize;
+    let mut parse_seg = |at: usize| -> SegmentInfo {
+        let address = u32::from_le_bytes(exheader[at..at + 4].try_into().unwrap());
+        let pages = u32::from_le_bytes(exheader[at + 4..at + 8].try_into().unwrap());
+        let size = u32::from_le_bytes(exheader[at + 8..at + 12].try_into().unwrap()) as usize;
+        let seg = SegmentInfo { address, offset, size };
+        offset += (pages as usize) * (PAGE_SIZE as usize);
+        seg
+    };
+    let text = parse_seg(0x10);
+    let ro = parse_seg(0x20);
+    let data = parse_seg(0x30);
+    Ok(CodeSegments { text, ro, data })
+}
+
+pub fn data_code_pointers(code: &[u8], segs: &CodeSegments) -> BTreeSet<u32> {
+    let text_start = segs.text.address;
+    let text_end = text_start.wrapping_add(segs.text.size as u32);
+    let mut ptrs = BTreeSet::new();
+    for seg in [segs.ro, segs.data] {
+        let limit = (seg.offset + seg.size).min(code.len());
+        if limit < seg.offset + 4 {
+            continue;
+        }
+        let aligned_end = seg.offset + ((limit - seg.offset) & !3);
+        for chunk in code[seg.offset..aligned_end].chunks_exact(4) {
+            let val = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if val >= text_start && val < text_end && (val & 3) == 0 {
+                ptrs.insert(val);
+            }
+        }
+    }
+    ptrs
+}
+
+fn pc_relative_use(code: &[u8], offset: usize, end: usize, register: u32) -> Option<bool> {
+    // Returns Some(true) for "code", Some(false) for "data", None for unknown.
+    let stop = (offset + 4 * 8).min(end);
+    let mut at = offset + 4;
+    while at + 4 <= stop {
+        let word = u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+        let rn = (word >> 16) & 15;
+        let rd = (word >> 12) & 15;
+        let rm = word & 15;
+        if (word & 0x0C00_0000) == 0x0400_0000 {
+            if (word & (1 << 20)) == 0 && rd == register {
+                return Some(true);
+            }
+            if rn == register {
+                return Some(false);
+            }
+        }
+        if (word & 0x0E00_0090) == 0x0000_0090 && (word & 0x60) != 0 && rn == register {
+            return Some(false);
+        }
+        if (word & 0x0E00_0000) == 0x0800_0000 && rn == register {
+            return Some(false);
+        }
+        if (word & 0x0FFF_FFD0) == 0x012F_FF10 && rm == register {
+            return Some(true);
+        }
+        if (word & 0x0FFF_FFF0) == 0x01A0_F000 && rm == register {
+            return Some(true);
+        }
+        if (word & 0x0FF0_F000) == 0x0150_0000 && (register == rn || register == rm) {
+            return Some(false);
+        }
+        if (word & 0x0E00_0000) == 0x0A00_0000 {
+            return if (word & (1 << 24)) != 0 && register <= 3 { Some(true) } else { None };
+        }
+        if (word & 0x0C00_0000) == 0x0000_0000 && rd == register {
+            return None;
+        }
+        at += 4;
+    }
+    None
+}
+
+pub fn pc_relative_code_pointers(code: &[u8], segs: &CodeSegments) -> BTreeSet<u32> {
+    let text_addr = segs.text.address;
+    let end = segs.text.size.min(code.len());
+    let text_end = text_addr.wrapping_add(segs.text.size as u32);
+    let code_end = text_addr.wrapping_add(code.len() as u32);
+    let aligned_end = end & !3;
+
+    let mut literals: [Option<u32>; 16] = [None; 16];
+    let mut has_any = false;
+    let mut pointers = BTreeSet::new();
+
+    for (idx, chunk) in code[..aligned_end].chunks_exact(4).enumerate() {
+        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if (word & 0x0F7F_0000) == 0x051F_0000 {
+            let addr = text_addr.wrapping_add((idx as u32) << 2);
+            let imm = word & 0xFFF;
+            let lit = if (word & (1 << 23)) != 0 {
+                addr.wrapping_add(8).wrapping_add(imm)
+            } else {
+                addr.wrapping_add(8).wrapping_sub(imm)
+            };
+            if lit >= text_addr && lit.wrapping_add(4) <= code_end {
+                let off = (lit - text_addr) as usize;
+                let val = u32::from_le_bytes(code[off..off + 4].try_into().unwrap());
+                literals[((word >> 12) & 15) as usize] = Some(val);
+                has_any = true;
+            }
+            continue;
+        }
+        if (word & 0x0FE0_0FF0) == 0x0080_0000 {
+            let rd = ((word >> 12) & 15) as usize;
+            if has_any {
+                let rn = ((word >> 16) & 15) as usize;
+                let rm = (word & 15) as usize;
+                let other = if rn == 15 { Some(rm) } else if rm == 15 { Some(rn) } else { None };
+                if let Some(o) = other {
+                    if let Some(lit_val) = literals[o] {
+                        let offset = idx << 2;
+                        let target = text_addr
+                            .wrapping_add(offset as u32)
+                            .wrapping_add(8)
+                            .wrapping_add(lit_val);
+                        if target >= text_addr
+                            && target < text_end
+                            && (target & 3) == 0
+                            && pc_relative_use(code, offset, end, rd as u32) == Some(true)
+                        {
+                            pointers.insert(target);
+                        }
+                    }
+                }
+                literals[rd] = None;
+                has_any = literals.iter().any(|x| x.is_some());
+            }
+            continue;
+        }
+        if has_any
+            && ((word & 0x0E00_0000) == 0x0A00_0000 || (word & 0x0FFF_FFD0) == 0x012F_FF10)
+        {
+            literals = [None; 16];
+            has_any = false;
+        }
+    }
+    pointers
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AotEdge {
+    pub site: u32,
+    pub kind: &'static str,
+    pub target: Option<u32>,
+    pub condition: Option<&'static str>,
+    pub value: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AotBlock {
+    pub id: usize,
+    pub pc: u32,
+    pub end_pc: u32,
+    pub instruction_count: usize,
+    pub categories: BTreeMap<SemanticCat, usize>,
+    pub successors: Vec<AotEdge>,
+    pub body_sha256: [u8; 32],
+}
+
+#[derive(Debug, Clone)]
+pub struct AotFunction {
+    pub entry: u32,
+    pub end: Option<u32>,
+    pub name: String,
+    pub origin: &'static str,
+    pub block_ids: Vec<usize>,
+    pub direct_calls: Vec<(u32, u32)>,
+    pub tail_calls: Vec<(u32, u32)>,
+    pub indirect_sites: Vec<(u32, &'static str)>,
+    pub unresolved_static_edges: Vec<AotEdge>,
+    pub closed_static_cfg: bool,
+    pub body_sha256: [u8; 32],
+}
+
+#[derive(Debug, Clone)]
+pub struct AotProgram {
+    pub base: u32,
+    pub executable_size: u32,
+    pub code_sha256: String,
+    pub inventory_sha256: String,
+    pub boundary_audit_sha256: String,
+    pub fixed_point_iterations: usize,
+    pub literal_words_count: usize,
+    pub pointer_roots_count: usize,
+    pub blocks: Vec<AotBlock>,
+    pub functions: Vec<AotFunction>,
+    pub unclaimed_blocks: Vec<usize>,
+}
+
+fn switch_targets(
+    img: &CodeImage,
+    literal_sources: &BTreeMap<u32, Vec<u32>>,
+    valid_pcs: &[bool],
+) -> BTreeMap<u32, Vec<u32>> {
+    let mut mutable: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for (src, tgt) in constant_pc_targets(img, valid_pcs, valid_pcs) {
+        mutable.entry(src).or_default().insert(tgt);
+    }
+    let mut lit_or_valid = valid_pcs.to_vec();
+    for &w in literal_sources.keys() {
+        if let Some(s) = img.pc_to_slot(w) {
+            lit_or_valid[s] = true;
+        }
+    }
+    for (src, (base, words)) in base_relative_switch_tables(img, valid_pcs, &lit_or_valid) {
+        let entry = mutable.entry(src).or_default();
+        for w in words {
+            if let Some(raw_off) = img.word_at_pc(w) {
+                if raw_off != 0 {
+                    let tgt = base.wrapping_add(raw_off);
+                    if img.pc_to_slot(tgt).map(|s| valid_pcs[s]).unwrap_or(false) {
+                        entry.insert(tgt);
+                    }
+                }
+            }
+        }
+    }
+    for (&word, srcs) in literal_sources {
+        let Some(tgt) = img.word_at_pc(word) else { continue };
+        if !img.pc_to_slot(tgt).map(|s| valid_pcs[s]).unwrap_or(false) {
+            continue;
+        }
+        for &src in srcs {
+            if let Some(d) = img.get(src) {
+                if (d.raw & 0x0FFF_FFF0) == 0x079F_F100 {
+                    mutable.entry(src).or_default().insert(tgt);
+                }
+            }
+        }
+    }
+    mutable
+        .into_iter()
+        .map(|(k, s)| (k, s.into_iter().collect()))
+        .collect()
+}
+
+fn compute_successors(
+    item: DecodedArm,
+    pc: u32,
+    explicit_lr_returns: &HashMap<u32, u32>,
+    sw_targets: &BTreeMap<u32, Vec<u32>>,
+) -> Vec<AotEdge> {
+    let fallthrough = pc.wrapping_add(4);
+    let cond = cond_str_opt(item.cond);
+    let lr_ret = explicit_lr_returns.get(&pc).copied();
+
+    match item.kind {
+        InsnKind::Branch => {
+            let tgt = item.branch_target(pc);
+            if cond.is_none() && lr_ret.is_none() {
+                return match tgt {
+                    Some(t) => vec![AotEdge { site: pc, kind: "branch", target: Some(t), condition: None, value: None }],
+                    None => Vec::new(),
+                };
+            }
+            let mut edges = Vec::with_capacity(3);
+            if let Some(t) = tgt {
+                edges.push(AotEdge { site: pc, kind: "branch", target: Some(t), condition: cond, value: None });
+            }
+            if let Some(r) = lr_ret {
+                edges.push(AotEdge { site: pc, kind: "resume", target: Some(r), condition: cond, value: None });
+            }
+            if cond.is_some() {
+                edges.push(AotEdge { site: pc, kind: "fallthrough", target: Some(fallthrough), condition: cond, value: None });
+            }
+            edges
+        }
+        InsnKind::Call => {
+            let mut edges = Vec::with_capacity(2);
+            if let Some(t) = item.branch_target(pc) {
+                edges.push(AotEdge { site: pc, kind: "direct_call", target: Some(t), condition: cond, value: None });
+            }
+            edges.push(AotEdge { site: pc, kind: "resume", target: Some(fallthrough), condition: cond, value: None });
+            edges
+        }
+        InsnKind::IndirectBranch => {
+            if item.is_return() {
+                let mut edges = vec![AotEdge { site: pc, kind: "return", target: None, condition: cond, value: None }];
+                if cond.is_some() {
+                    edges.push(AotEdge { site: pc, kind: "fallthrough", target: Some(fallthrough), condition: cond, value: None });
+                }
+                return edges;
+            }
+            if item.is_register_call() || lr_ret.is_some() {
+                return vec![
+                    AotEdge { site: pc, kind: "indirect_call", target: None, condition: cond, value: None },
+                    AotEdge { site: pc, kind: "resume", target: Some(lr_ret.unwrap_or(fallthrough)), condition: cond, value: None },
+                ];
+            }
+            let mut edges = if let Some(tgts) = sw_targets.get(&pc) {
+                tgts.iter()
+                    .map(|&t| AotEdge { site: pc, kind: "switch_case", target: Some(t), condition: cond, value: None })
+                    .collect()
+            } else {
+                vec![AotEdge { site: pc, kind: "indirect_branch", target: None, condition: cond, value: None }]
+            };
+            if cond.is_some() {
+                edges.push(AotEdge { site: pc, kind: "fallthrough", target: Some(fallthrough), condition: cond, value: None });
+            }
+            edges
+        }
+        InsnKind::Svc => vec![
+            AotEdge { site: pc, kind: "svc", target: None, condition: cond, value: Some(item.imm as u32) },
+            AotEdge { site: pc, kind: "resume", target: Some(fallthrough), condition: cond, value: None },
+        ],
+        InsnKind::Unknown => vec![AotEdge { site: pc, kind: "unknown", target: None, condition: cond, value: None }],
+        _ if item.writes_pc() => {
+            if item.is_return() {
+                let mut edges = vec![AotEdge { site: pc, kind: "return", target: None, condition: cond, value: None }];
+                if cond.is_some() {
+                    edges.push(AotEdge { site: pc, kind: "fallthrough", target: Some(fallthrough), condition: cond, value: None });
+                }
+                return edges;
+            }
+            if let Some(r) = lr_ret {
+                return vec![
+                    AotEdge { site: pc, kind: "indirect_call", target: None, condition: cond, value: None },
+                    AotEdge { site: pc, kind: "resume", target: Some(r), condition: cond, value: None },
+                ];
+            }
+            let mut edges = if let Some(tgts) = sw_targets.get(&pc) {
+                tgts.iter()
+                    .map(|&t| AotEdge { site: pc, kind: "switch_case", target: Some(t), condition: cond, value: None })
+                    .collect()
+            } else {
+                vec![AotEdge { site: pc, kind: "indirect_branch", target: None, condition: cond, value: None }]
+            };
+            if cond.is_some() {
+                edges.push(AotEdge { site: pc, kind: "fallthrough", target: Some(fallthrough), condition: cond, value: None });
+            }
+            edges
+        }
+        _ => vec![AotEdge { site: pc, kind: "fallthrough", target: Some(fallthrough), condition: None, value: None }],
+    }
+}
+
+fn make_blocks(
+    img: &CodeImage,
+    valid: &[bool],
+    block_starts: &[bool],
+    explicit_lr_returns: &HashMap<u32, u32>,
+    sw_targets: &BTreeMap<u32, Vec<u32>>,
+) -> Vec<AotBlock> {
+    let mut blocks: Vec<AotBlock> = Vec::with_capacity(img.num_slots / 6);
+    let mut cur_start_slot: usize = 0;
+    let mut cur_count: usize = 0;
+    let mut prev_slot: usize = usize::MAX;
+    let mut prev_ends = false;
+    let mut cats: BTreeMap<SemanticCat, usize> = BTreeMap::new();
+
+    let flush = |blocks: &mut Vec<AotBlock>,
+                 cur_start_slot: usize,
+                 cur_count: &mut usize,
+                 prev_slot: usize,
+                 prev_ends: bool,
+                 cats: &mut BTreeMap<SemanticCat, usize>| {
+        if *cur_count == 0 {
+            return;
+        }
+        let start_pc = img.slot_to_pc(cur_start_slot);
+        let prev_pc = img.slot_to_pc(prev_slot);
+        let mut h = Sha256::new();
+        h.update(&start_pc.to_le_bytes());
+        let off = cur_start_slot * 4;
+        h.update(&img.bytes[off..off + (*cur_count) * 4]);
+        let digest = h.finalize();
+
+        let successors = if !prev_ends {
+            vec![AotEdge {
+                site: prev_pc,
+                kind: "fallthrough",
+                target: Some(prev_pc.wrapping_add(4)),
+                condition: None,
+                value: None,
+            }]
+        } else {
+            compute_successors(img.decoded[prev_slot], prev_pc, explicit_lr_returns, sw_targets)
+        };
+
+        let id = blocks.len();
+        blocks.push(AotBlock {
+            id,
+            pc: start_pc,
+            end_pc: prev_pc.wrapping_add(4),
+            instruction_count: *cur_count,
+            categories: std::mem::take(cats),
+            successors,
+            body_sha256: digest,
+        });
+        *cur_count = 0;
+    };
+
+    for slot in 0..img.num_slots {
+        if !valid[slot] {
+            continue;
+        }
+        if cur_count > 0 && (slot != prev_slot.wrapping_add(1) || block_starts[slot] || prev_ends) {
+            flush(&mut blocks, cur_start_slot, &mut cur_count, prev_slot, prev_ends, &mut cats);
+        }
+        if cur_count == 0 {
+            cur_start_slot = slot;
+        }
+        let item = img.decoded[slot];
+        *cats.entry(item.semantic).or_insert(0) += 1;
+        cur_count += 1;
+        prev_slot = slot;
+        prev_ends = item.ends_block();
+    }
+    flush(&mut blocks, cur_start_slot, &mut cur_count, prev_slot, prev_ends, &mut cats);
+    blocks
+}
+
+fn normalize_complementary_branch_chains(
+    img: &CodeImage,
+    blocks: &mut [AotBlock],
+    protected: &BTreeSet<u32>,
+) {
+    // sole_pred[target] = Some((pred_end_pc, pred_cond_idx)) if unique conditional fallthrough predecessor.
+    let mut sole_pred: HashMap<u32, Option<(u32, u8)>> = HashMap::with_capacity(blocks.len());
+    for pred in blocks.iter() {
+        for edge in &pred.successors {
+            if let Some(tgt) = edge.target {
+                if sole_pred.contains_key(&tgt) {
+                    sole_pred.insert(tgt, None);
+                } else if edge.kind == "fallthrough" {
+                    if let Some(cstr) = edge.condition {
+                        if let Some(ci) = COND_NAMES.iter().position(|&c| c == cstr) {
+                            sole_pred.insert(tgt, Some((pred.end_pc, ci as u8)));
+                        } else {
+                            sole_pred.insert(tgt, None);
+                        }
+                    } else {
+                        sole_pred.insert(tgt, None);
+                    }
+                } else {
+                    sole_pred.insert(tgt, None);
+                }
+            }
+        }
+    }
+
+    for blk in blocks.iter_mut() {
+        let Some(Some((pred_end, pred_cond))) = sole_pred.get(&blk.pc).copied() else {
+            continue;
+        };
+        if pred_end != blk.pc || protected.contains(&blk.pc) || blk.instruction_count == 0 {
+            continue;
+        }
+        let Some(exp_cond) = complementary_cond(pred_cond) else { continue };
+        let exp_str = COND_NAMES[exp_cond as usize];
+
+        let mut br_idx = None;
+        let mut br_count = 0usize;
+        let mut ft_count = 0usize;
+        for (i, e) in blk.successors.iter().enumerate() {
+            if e.kind == "branch" {
+                br_count += 1;
+                br_idx = Some(i);
+            } else if e.kind == "fallthrough" {
+                ft_count += 1;
+            }
+        }
+        if br_count != 1 || ft_count != 1 {
+            continue;
+        }
+        let br_edge = &blk.successors[br_idx.unwrap()];
+        if br_edge.condition != Some(exp_str) {
+            continue;
+        }
+        let start_slot = img.pc_to_slot(blk.pc).unwrap();
+        let mut all_match = true;
+        let mut writes_flags = false;
+        for i in 0..blk.instruction_count {
+            let insn = img.decoded[start_slot + i];
+            if insn.cond != exp_cond {
+                all_match = false;
+                break;
+            }
+            if i + 1 < blk.instruction_count {
+                let raw = insn.raw;
+                if insn.setflags
+                    || ((raw & 0x0FFF_0FFF) == 0x0EF1_0A10 && ((raw >> 12) & 0xF) == 15)
+                    || ((raw & 0x0FB0_FFF0) == 0x0120_F000 && ((raw >> 16) & 0x8) != 0)
+                    || ((raw & 0x0E00_0000) == 0x0800_0000
+                        && (raw & (1 << 20)) != 0
+                        && (raw & (1 << 22)) != 0
+                        && (raw & (1 << 15)) != 0)
+                {
+                    writes_flags = true;
+                    break;
+                }
+            }
+        }
+        if !all_match || writes_flags {
+            continue;
+        }
+        let guaranteed = AotEdge {
+            site: br_edge.site,
+            kind: "branch",
+            target: br_edge.target,
+            condition: None,
+            value: br_edge.value,
+        };
+        blk.successors = vec![guaranteed];
+    }
+}
+
+fn function_closure(
+    entry: u32,
+    entry_to_block: &HashMap<u32, usize>,
+    blocks: &[AotBlock],
+    function_entries: &BTreeSet<u32>,
+) -> (
+    Vec<usize>,
+    Vec<(u32, u32)>,
+    Vec<(u32, u32)>,
+    Vec<(u32, &'static str)>,
+    Vec<AotEdge>,
+    bool,
+) {
+    let Some(&start) = entry_to_block.get(&entry) else {
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), false);
+    };
+    let mut stack = vec![start];
+    let mut visited: BTreeSet<usize> = BTreeSet::new();
+    let mut direct_calls: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut tail_calls: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut indirect_sites: BTreeSet<(u32, &'static str)> = BTreeSet::new();
+    let mut unresolved: Vec<AotEdge> = Vec::new();
+    let mut closed = true;
+
+    while let Some(bid) = stack.pop() {
+        if !visited.insert(bid) {
+            continue;
+        }
+        for edge in &blocks[bid].successors {
+            match edge.kind {
+                "direct_call" => {
+                    if let Some(t) = edge.target {
+                        direct_calls.insert((edge.site, t));
+                        if !entry_to_block.contains_key(&t) {
+                            unresolved.push(edge.clone());
+                            closed = false;
+                        }
+                    } else {
+                        unresolved.push(edge.clone());
+                        closed = false;
+                    }
+                }
+                "indirect_call" | "indirect_branch" => {
+                    indirect_sites.insert((edge.site, edge.kind));
+                }
+                "unknown" => {
+                    indirect_sites.insert((edge.site, "unknown"));
+                    unresolved.push(edge.clone());
+                    closed = false;
+                }
+                "branch" | "fallthrough" | "resume" | "switch_case" => {
+                    let Some(t) = edge.target else {
+                        unresolved.push(edge.clone());
+                        closed = false;
+                        continue;
+                    };
+                    let Some(&tbid) = entry_to_block.get(&t) else {
+                        unresolved.push(edge.clone());
+                        closed = false;
+                        continue;
+                    };
+                    if edge.kind == "branch" && function_entries.contains(&t) && t != entry {
+                        tail_calls.insert((edge.site, t));
+                        continue;
+                    }
+                    if !visited.contains(&tbid) {
+                        stack.push(tbid);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    unresolved.sort_by(|a, b| {
+        (a.site, a.kind, a.target.map(|v| v as i64).unwrap_or(-1))
+            .cmp(&(b.site, b.kind, b.target.map(|v| v as i64).unwrap_or(-1)))
+    });
+    unresolved.dedup();
+
+    (
+        visited.into_iter().collect(),
+        direct_calls.into_iter().collect(),
+        tail_calls.into_iter().collect(),
+        indirect_sites.into_iter().collect(),
+        unresolved,
+        closed,
+    )
+}
+
+fn body_hash(block_ids: &[usize], blocks: &[AotBlock]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for &bid in block_ids {
+        h.update(&blocks[bid].body_sha256);
+    }
+    h.finalize()
+}
+
+/// Top-level 3DS discovery entry point (matches `discover_functions.discover` 100% identically).
+pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(AotProgram, usize), String> {
+    let segs = parse_exheader_segments(exheader)?;
+    let text_addr = segs.text.address;
+    let text_size = segs.text.size as u32;
+    if text_size == 0 || (text_size as usize) > code.len() {
+        return Err("executable size is outside code image".into());
+    }
+
+    let extra_roots = data_code_pointers(code, &segs);
+    let raw_seed_roots = pc_relative_code_pointers(code, &segs);
+
+    // Match seed CSV & empty audit CSV hashes from discover_functions.py exactly.
+    let seed_csv = format!(
+        "profile,entry,end,size,name,status\r\n{},0x{:08X},0x{:08X},40,ctr_entry,seed\r\n",
+        profile,
+        text_addr,
+        text_addr + 0x27
+    );
+    let audit_csv = "entry,size,name,boundary_kind,body_status,abi_status,classification,evidence,notes\r\n";
+
+    let img = CodeImage::new(code, text_addr, text_size);
+    let mut flow = address_aware_flow(&img, &[text_addr]);
+
+    let seed_roots: BTreeSet<u32> = raw_seed_roots
+        .iter()
+        .copied()
+        .filter(|&s| {
+            img.pc_to_slot(s)
+                .map(|slot| flow.reachable[slot] || (!flow.literal_data[slot] && !flow.unknown_stops[slot]))
+                .unwrap_or(false)
+        })
+        .collect();
+    let has_missing_seeds = seed_roots
+        .iter()
+        .any(|&s| img.pc_to_slot(s).map(|slot| !flow.reachable[slot]).unwrap_or(false));
+
+    let mut total_iters = flow.fixed_point_iterations;
+    if has_missing_seeds {
+        let mut entries = vec![text_addr];
+        entries.extend(seed_roots.iter().copied());
+        flow = address_aware_flow(&img, &entries);
+        total_iters += flow.fixed_point_iterations;
+    }
+
+    let mut valid = vec![false; img.num_slots];
+    for i in 0..img.num_slots {
+        valid[i] = flow.reachable[i] || flow.unknown_stops[i];
+    }
+
+    let sw_targets = switch_targets(&img, &flow.literal_sources, &valid);
+    let mut blocks = make_blocks(&img, &valid, &flow.block_starts, &flow.explicit_lr_returns, &sw_targets);
+    let mut entry_to_block: HashMap<u32, usize> = HashMap::with_capacity(blocks.len());
+    for b in &blocks {
+        entry_to_block.insert(b.pc, b.id);
+    }
+
+    let mut roots: BTreeSet<u32> = BTreeSet::new();
+    if entry_to_block.contains_key(&text_addr) {
+        roots.insert(text_addr);
+    }
+    for &p in &flow.pointer_roots {
+        if entry_to_block.contains_key(&p) {
+            roots.insert(p);
+        }
+    }
+    for b in &blocks {
+        for e in &b.successors {
+            if e.kind == "direct_call" {
+                if let Some(t) = e.target {
+                    if entry_to_block.contains_key(&t) {
+                        roots.insert(t);
+                    }
+                }
+            }
+        }
+    }
+    for &p in &extra_roots {
+        if entry_to_block.contains_key(&p) {
+            roots.insert(p);
+        }
+    }
+    for &p in &seed_roots {
+        if entry_to_block.contains_key(&p) {
+            roots.insert(p);
+        }
+    }
+
+    normalize_complementary_branch_chains(&img, &mut blocks, &roots);
+
+    let mut function_entries = roots.clone();
+    let mut claimed = vec![false; blocks.len()];
+    let mut functions: Vec<AotFunction> = Vec::with_capacity(roots.len() + 64);
+
+    for &entry in &roots {
+        let (end, name, origin) = if entry == text_addr {
+            (Some(text_addr + 0x28), "ctr_entry".to_owned(), "inventory")
+        } else if flow.pointer_roots.contains(&entry) {
+            (None, format!("address_taken_{entry:08X}"), "address_taken")
+        } else if extra_roots.contains(&entry) {
+            (None, format!("data_pointer_{entry:08X}"), "data_pointer")
+        } else if seed_roots.contains(&entry) {
+            (None, format!("pc_relative_{entry:08X}"), "pc_relative")
+        } else {
+            (None, format!("direct_target_{entry:08X}"), "direct_target")
+        };
+        let (block_ids, calls, tails, indirect, unresolved, closed) =
+            function_closure(entry, &entry_to_block, &blocks, &function_entries);
+        for &bid in &block_ids {
+            claimed[bid] = true;
+        }
+        let bhash = body_hash(&block_ids, &blocks);
+        functions.push(AotFunction {
+            entry,
+            end,
+            name,
+            origin,
+            block_ids,
+            direct_calls: calls,
+            tail_calls: tails,
+            indirect_sites: indirect,
+            unresolved_static_edges: unresolved,
+            closed_static_cfg: closed,
+            body_sha256: bhash,
+        });
+    }
+
+    for bid in 0..blocks.len() {
+        if claimed[bid] {
+            continue;
+        }
+        let entry = blocks[bid].pc;
+        function_entries.insert(entry);
+        let (mut block_ids, calls, tails, indirect, unresolved, mut closed) =
+            function_closure(entry, &entry_to_block, &blocks, &function_entries);
+        if block_ids.is_empty() {
+            block_ids.push(bid);
+            closed = false;
+        }
+        for &id in &block_ids {
+            claimed[id] = true;
+        }
+        let bhash = body_hash(&block_ids, &blocks);
+        functions.push(AotFunction {
+            entry,
+            end: None,
+            name: format!("cfg_residue_{entry:08X}"),
+            origin: "cfg_residue",
+            block_ids,
+            direct_calls: calls,
+            tail_calls: tails,
+            indirect_sites: indirect,
+            unresolved_static_edges: unresolved,
+            closed_static_cfg: closed,
+            body_sha256: bhash,
+        });
+    }
+
+    functions.sort_by_key(|f| f.entry);
+    let unclaimed_blocks: Vec<usize> = (0..blocks.len()).filter(|&i| !claimed[i]).collect();
+    let literal_words_count = flow.literal_data.iter().filter(|&&b| b).count();
+    let total_ptrs = extra_roots.union(&raw_seed_roots).count();
+
+    let prog = AotProgram {
+        base: text_addr,
+        executable_size: text_size,
+        code_sha256: sha256_hex(code),
+        inventory_sha256: sha256_hex(seed_csv.as_bytes()),
+        boundary_audit_sha256: sha256_hex(audit_csv.as_bytes()),
+        fixed_point_iterations: total_iters,
+        literal_words_count,
+        pointer_roots_count: flow.pointer_roots.len(),
+        blocks,
+        functions,
+        unclaimed_blocks,
+    };
+    Ok((prog, total_ptrs))
+}

@@ -1,0 +1,290 @@
+//! Exact ABI constants, struct offsets, symbol mangling, and register pools
+//! matching `sm3dl_whole_aot_asm_helpers.cpp` `static_assert`s and
+//! `whole_aot_aarch64_asm.py`.
+
+use std::collections::HashMap;
+
+// Mangled C++ symbols in sm3dl_whole_aot_generated.cpp (shared by static & plugin builds).
+pub const MANGLED_INDIRECT: &str =
+    "_ZN15Sm3dlNativeGame17GeneratedWholeAot28ExecuteSm3dlWholeAotIndirect\
+EjRNS_18Sm3dlWholeAotFrameERNS_20Sm3dlWholeAotContextERNS_26Sm3dlAotArchitecturalStateE";
+
+pub const MANGLED_TAIL_INDIRECT: &str =
+    "_ZN15Sm3dlNativeGame17GeneratedWholeAot32ExecuteSm3dlWholeAotTailIndirect\
+EjRNS_18Sm3dlWholeAotFrameERNS_20Sm3dlWholeAotContextERNS_26Sm3dlAotArchitecturalStateE";
+
+// Exact byte offsets verified at compile time by static_assert in
+// tools/sm3dl/native_game_runtime/sm3dl_whole_aot_asm_helpers.cpp.
+pub const OFF_STATE_R: u32 = 0;
+pub const OFF_STATE_FLAG_N: u32 = 60;
+pub const OFF_STATE_FLAG_Z: u32 = 61;
+pub const OFF_STATE_FLAG_C: u32 = 62;
+pub const OFF_STATE_FLAG_V: u32 = 63;
+pub const OFF_STATE_PRESERVED_CPSR: u32 = 72;
+
+pub const OFF_CTX_MEMORY: u32 = 0;
+pub const OFF_CTX_STATS: u32 = 16;
+pub const OFF_STATS_DIRECT_CALLS: u32 = 8;
+pub const OFF_STATS_SVC_EXITS: u32 = 40;
+pub const OFF_STATS_BLOCK_LIMIT_EXITS: u32 = 48;
+pub const OFF_STATS_MEMORY_FAULTS: u32 = 56;
+pub const OFF_CTX_BLOCKS_REM: u32 = 76;
+pub const OFF_CTX_BLOCK_GATE: u32 = 88;
+
+pub const OFF_GUEST_FPSCR: u32 = 68;
+pub const OFF_GUEST_TPIDR: u32 = 72;
+pub const OFF_GUEST_VFP: u32 = 76;
+pub const OFF_GUEST_EXCL_ADDR: u32 = 204;
+pub const OFF_GUEST_EXCL_TOKEN: u32 = 208;
+pub const OFF_GUEST_EXCL_SIZE: u32 = 216;
+pub const OFF_GUEST_EXCL_VALID: u32 = 217;
+
+// NativeA32Memory fast-path layout (WriteObservationAbiVersion == 3, sizeof == 33248).
+pub const OFF_MEM_RANGE_GEN: i32 = 56;
+pub const OFF_MEM_RANGE_GEN_BIAS: i32 = 64;
+pub const OFF_MEM_VERSIONS_VALID: i32 = 72;
+pub const OFF_MEM_FLAT_READ: i32 = 80;
+pub const OFF_MEM_FAST_GROUPS: i32 = 88;
+
+// Signed unscaled offsets from x22 = &context.Memory.mFastPageGroups[0] (in [-256, 255]).
+pub const OFF_MEM_REL_RANGE_GEN: i32 = OFF_MEM_RANGE_GEN - OFF_MEM_FAST_GROUPS; // -32
+pub const OFF_MEM_REL_RANGE_GEN_BIAS: i32 = OFF_MEM_RANGE_GEN_BIAS - OFF_MEM_FAST_GROUPS; // -24
+pub const OFF_MEM_REL_VERSIONS_VALID: i32 = OFF_MEM_VERSIONS_VALID - OFF_MEM_FAST_GROUPS; // -16
+pub const OFF_MEM_REL_FLAT_READ: i32 = OFF_MEM_FLAT_READ - OFF_MEM_FAST_GROUPS; // -8
+
+/// Callee-saved VFP promotion pool (`s8..s15`).
+pub const VFP_PROMO_POOL: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
+
+/// Caller-saved VFP promotion pool (`s16..s31`, `s5..s7`).
+pub const VFP_CALLER_SAVED_POOL: [u8; 19] = [
+    16, 17, 18, 19, 20, 21, 22, 23,
+    24, 25, 26, 27, 28, 29, 30, 31,
+    5, 6, 7,
+];
+
+#[inline]
+pub const fn is_callee_saved_vfp(reg: u8) -> bool {
+    reg >= 8 && reg <= 15
+}
+
+#[inline]
+pub const fn is_callee_saved_gpr(reg: u8) -> bool {
+    reg >= 19 && reg <= 28
+}
+
+/// Itanium C++ ABI mangled name for
+/// `Sm3dlWholeAotFlow Sm3dlNativeGame::GeneratedWholeAot::Execute_<symbol>(...)`.
+pub fn mangle_execute_symbol(symbol: &str) -> String {
+    let fn_name = format!("Execute_{symbol}");
+    format!(
+        "_ZN15Sm3dlNativeGame17GeneratedWholeAot{}{}\
+ERNS_18Sm3dlWholeAotFrameERNS_20Sm3dlWholeAotContextERNS_26Sm3dlAotArchitecturalStateEj",
+        fn_name.len(),
+        fn_name
+    )
+}
+
+/// Internal hidden fast-ABI entry point symbol (`sm3dl_afast_XXXXXXXX`).
+pub fn fast_execute_symbol(entry_pc: u32) -> String {
+    format!("sm3dl_afast_{entry_pc:08x}")
+}
+
+/// Matches `Sm3dlAotBlockEntryFilter::BitIndex(pc)` exactly.
+#[inline]
+pub const fn bit_index_for_pc(pc: u32) -> (u32, u8) {
+    let insn_idx = pc >> 2;
+    let hashed = insn_idx.wrapping_mul(2654435761);
+    let bit = hashed >> 20;
+    ((bit >> 6) * 8, (bit & 63) as u8)
+}
+
+#[inline]
+pub const fn ror32(val: u32, amt: u32) -> u32 {
+    val.rotate_right(amt & 31)
+}
+
+#[inline]
+pub const fn branch_target(pc: u32, raw: u32) -> u32 {
+    let disp = ((raw & 0x00FF_FFFF) as i32) << 8 >> 8;
+    pc.wrapping_add(8).wrapping_add((disp << 2) as u32)
+}
+
+#[inline]
+pub const fn is_prefetch(raw: u32) -> bool {
+    (raw & 0xFF30_F000) == 0xF510_F000
+        || (raw & 0xFF30_F010) == 0xF710_F000
+        || (raw & 0xFF70_F000) == 0xF450_F000
+        || (raw & 0xFF70_F010) == 0xF650_F000
+}
+
+/// Known native-override external function ABI access summary.
+/// Passed in by the game-specific CLI so `starboard_arm32_to_a64` remains
+/// 100% game-agnostic and reusable across all 3DS ports.
+#[derive(Debug, Clone, Copy)]
+pub struct ExternalAccess {
+    pub in_gpr_mask: u16,
+    pub out_gpr_mask: u16,
+    pub in_flags: bool,
+    pub out_flags: bool,
+    pub touches_vfp: bool,
+}
+
+/// Default SM3DL native override access table (matches `Sm3dlAotExternalStateAccessFor`).
+pub fn sm3dl_default_external_access() -> HashMap<u32, ExternalAccess> {
+    let mut m = HashMap::new();
+    // PicaCommandWriterWriteRegisterRange
+    m.insert(0x0030_7BD8, ExternalAccess {
+        in_gpr_mask: 0x600F, out_gpr_mask: 0x0000,
+        in_flags: false, out_flags: false, touches_vfp: false,
+    });
+    // Mtx3x4Multiply
+    m.insert(0x0036_C174, ExternalAccess {
+        in_gpr_mask: 0x4007, out_gpr_mask: 0x0006,
+        in_flags: false, out_flags: false, touches_vfp: false,
+    });
+    // Mtx3x4CopyIfDistinct
+    m.insert(0x0037_2224, ExternalAccess {
+        in_gpr_mask: 0x4003, out_gpr_mask: 0x0000,
+        in_flags: false, out_flags: false, touches_vfp: false,
+    });
+    m
+}
+
+/// True if `raw` is a guarded binary32 VFP arithmetic/compare/convert instruction.
+#[inline]
+pub const fn is_guarded_vfp_op(raw: u32, vfp_mode: u8) -> bool {
+    if (raw & 0x0C00_0000) != 0x0C00_0000 || (raw & 0x0F00_0F10) != 0x0E00_0A00 {
+        return false;
+    }
+    let unary = raw & 0x0FBF_0FD0;
+    if unary == 0x0EB0_0AC0 || unary == 0x0EB1_0A40 {
+        return true;
+    }
+    if vfp_mode == 0 {
+        return false;
+    }
+    if matches!(
+        unary,
+        0x0EB8_0AC0
+            | 0x0EB8_0A40
+            | 0x0EBC_0AC0
+            | 0x0EBD_0AC0
+            | 0x0EB4_0A40
+            | 0x0EB4_0AC0
+            | 0x0EB1_0AC0
+    ) {
+        return true;
+    }
+    let ternary = raw & 0x0FB0_0F50;
+    matches!(
+        ternary,
+        0x0E00_0A00
+            | 0x0E00_0A40
+            | 0x0E10_0A40
+            | 0x0E10_0A00
+            | 0x0E20_0A00
+            | 0x0E20_0A40
+            | 0x0E30_0A00
+            | 0x0E30_0A40
+            | 0x0E80_0A00
+    )
+}
+
+/// True when lowering `raw` as a non-control body emits zero instructions that
+/// clobber hardware NZCV, touch w24, or branch to cold stubs.
+pub const fn cond_body_preserves_nzcv(raw: u32) -> bool {
+    if (raw & 0x0FF0_0000) == 0x0300_0000 || (raw & 0x0FF0_0000) == 0x0340_0000 {
+        return true; // MOVW / MOVT
+    }
+    if (raw & 0x0FFF_0FFF) == 0x0E1D_0F70 {
+        return true; // MRC TPIDRURW
+    }
+    // Media / Extensions handled inline without helpers or flags.
+    if (raw & 0x0F00_0010) == 0x0600_0010 {
+        let rev = raw & 0x0FFF_0FF0;
+        if rev == 0x06BF_0F30 || rev == 0x06BF_0FB0 || rev == 0x06FF_0FB0 {
+            return true;
+        }
+        let xt = raw & 0x0FF0_00F0;
+        if xt == 0x06A0_0070 || xt == 0x06B0_0070 || xt == 0x06E0_0070 || xt == 0x06F0_0070 {
+            return true;
+        }
+        let pkh = raw & 0x0FF0_0070;
+        if pkh == 0x0680_0010 || pkh == 0x0680_0050 {
+            return true;
+        }
+        return false;
+    }
+    // Zero-flag VFP register moves.
+    let cp = (raw >> 8) & 0xF;
+    if (raw & 0x0C00_0000) == 0x0C00_0000 && (cp == 10 || cp == 11) {
+        let m = raw & 0x0FF0_0F7F;
+        if m == 0x0E00_0A10 || m == 0x0E10_0A10 {
+            return true;
+        }
+        if (raw & 0x0FBF_0ED0) == 0x0EB0_0A40 {
+            return (raw & (1 << 8)) == 0 || (raw & ((1 << 22) | (1 << 5))) == 0;
+        }
+        let m2 = raw & 0x0FF0_0FD0;
+        if m2 == 0x0C40_0B10 || m2 == 0x0C50_0B10 {
+            let first_core = (raw >> 12) & 0xF;
+            let second_core = (raw >> 16) & 0xF;
+            let dbl_reg = (raw & 0xF) + (((raw >> 5) & 1) * 16);
+            return first_core != 15 && second_core != 15 && dbl_reg < 16;
+        }
+        return false;
+    }
+    if (raw & 0x0C00_0000) == 0 {
+        let op8 = (raw >> 20) & 0xFF;
+        if ((raw >> 28) & 0xF) != 0xF && op8 >= 0x18 && op8 <= 0x1F && (raw & 0x0000_0FF0) == 0x0000_0F90 {
+            return false;
+        }
+        if (raw & 0x0FBF_0FFF) == 0x010F_0000
+            || (raw & 0x0FB0_FFF0) == 0x0120_F000
+            || matches!(raw & 0x0FF0_00F0, 0x0100_0050 | 0x0120_0050 | 0x0140_0050 | 0x0160_0050)
+        {
+            return false;
+        }
+        if (raw & 0x0FFF_0FF0) == 0x016F_0F10 {
+            return true; // CLZ
+        }
+        if matches!(raw & 0x0FF0_00F0, 0x0060_0090 | 0x0040_0090) {
+            return true; // MLS / UMAAL
+        }
+        if matches!(raw & 0x0FE0_00F0, 0x0080_0090 | 0x00A0_0090 | 0x00C0_0090 | 0x00E0_0090) {
+            return (raw & (1 << 20)) == 0;
+        }
+        if (raw & 0x0FC0_00F0) == 0x0000_0090 {
+            return (raw & (1 << 20)) == 0;
+        }
+        if (raw & 0x0FF0_0090) == 0x0160_0080 {
+            return true; // SMULxy
+        }
+        if matches!(raw & 0x0FF0_0090, 0x0100_0080 | 0x0140_0080) {
+            return false;
+        }
+        if (raw & 0x0E00_0090) == 0x0000_0090 {
+            return false;
+        }
+        if (raw & (1 << 20)) != 0 {
+            return false;
+        }
+        let opcode = (raw >> 21) & 0xF;
+        if opcode >= 0x5 && opcode <= 0xB {
+            return false;
+        }
+        if (raw & (1 << 25)) != 0 {
+            return true;
+        }
+        if (raw & (1 << 4)) != 0 {
+            return false;
+        }
+        let shift_type = (raw >> 5) & 3;
+        let amount = (raw >> 7) & 0x1F;
+        if shift_type == 3 && amount == 0 {
+            return false; // RRX
+        }
+        return true;
+    }
+    false
+}

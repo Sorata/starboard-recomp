@@ -1,0 +1,931 @@
+//! Whole-program interprocedural summaries for AArch64 direct codegen:
+//! - Tiny inlineable leaf classification (`InlineLeafInfo`)
+//! - Transitive callee GPR / VFP / FPSCR-mode / may_throw summaries (`CalleeSummary`)
+//!
+//! Exact port of `compute_asm_program_info` in `whole_aot_aarch64_asm.py`.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::abi::{branch_target, is_prefetch};
+use crate::ir::{EdgeKind, IrBlock, IrFunction};
+use crate::liveness::instruction_effects_raw;
+
+#[derive(Debug, Clone)]
+pub struct InlineLeafInfo {
+    pub entry: u32,
+    pub blocks: Vec<IrBlock>,
+    pub body_insns: usize,
+    pub mem_ops: usize,
+    pub reads_mem: bool,
+    pub writes_mem: bool,
+    pub uses_vfp: bool,
+    pub reads_flags: bool,
+    pub writes_flags: bool,
+    pub gpr_writes: u16,
+    pub vfp_writes: u32,
+    pub gpr_counts: [u32; 15],
+    pub vfp_counts: [u32; 32],
+    pub write_rns: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CalleeSummary {
+    pub gpr_reads: u16,
+    pub gpr_writes: u16,
+    pub vfp_reads: u32,
+    pub vfp_writes: u32,
+    pub may_throw: bool,
+    pub writes_fpscr_mode: bool,
+}
+
+pub struct AsmProgramInfo {
+    pub inline_leaves: HashMap<u32, InlineLeafInfo>,
+    pub callee_summaries: HashMap<u32, CalleeSummary>,
+    pub asm_entries: HashSet<u32>,
+}
+
+/// Conservative `(vfp_reads_mask, vfp_writes_mask)` over `s0..s31` for a `top == 3` insn.
+pub const fn vfp_insn_rw_masks(raw: u32) -> (u32, u32) {
+    if (raw & 0x0FE0_0F7F) == 0x0E00_0A10 {
+        let lane = (((raw >> 16) & 0xF) * 2) + ((raw >> 7) & 1);
+        let bit = 1u32 << lane;
+        return if (raw & (1 << 20)) != 0 { (bit, 0) } else { (0, bit) };
+    }
+    if matches!(raw & 0x0F30_0E00, 0x0D00_0A00 | 0x0D10_0A00) {
+        let is_dbl = (raw & (1 << 8)) != 0;
+        let bits = if is_dbl {
+            if (raw & (1 << 22)) != 0 {
+                return (0, 0);
+            }
+            let lane = ((raw >> 12) & 0xF) * 2;
+            3u32 << lane
+        } else {
+            let lane = (((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1);
+            1u32 << lane
+        };
+        return if (raw & (1 << 20)) != 0 { (0, bits) } else { (bits, 0) };
+    }
+    if (raw & 0x0FBF_0FD0) == 0x0EB0_0A40 {
+        let dst = (((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1);
+        let src = ((raw & 0xF) * 2) + ((raw >> 5) & 1);
+        return (1u32 << src, 1u32 << dst);
+    }
+    if matches!(raw & 0x0FFF_0FFF, 0x0EF1_0A10 | 0x0EE1_0A10) {
+        return (0, 0);
+    }
+    if (raw & 0x0F00_0F10) == 0x0E00_0A00 {
+        let dst = (((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1);
+        let right = ((raw & 0xF) * 2) + ((raw >> 5) & 1);
+        let unary = raw & 0x0FBF_0FD0;
+        if unary == 0x0EB4_0A40 || unary == 0x0EB4_0AC0 {
+            return if (raw & (1 << 16)) != 0 {
+                (1u32 << dst, 0)
+            } else {
+                ((1u32 << dst) | (1u32 << right), 0)
+            };
+        }
+        if matches!(
+            unary,
+            0x0EB0_0AC0 | 0x0EB1_0A40 | 0x0EB8_0AC0 | 0x0EB8_0A40 | 0x0EBC_0AC0 | 0x0EBD_0AC0 | 0x0EB1_0AC0
+        ) {
+            return (1u32 << right, 1u32 << dst);
+        }
+        let ternary = raw & 0x0FB0_0F50;
+        if matches!(ternary, 0x0E00_0A00 | 0x0E00_0A40 | 0x0E10_0A40 | 0x0E10_0A00) {
+            let left = (((raw >> 16) & 0xF) * 2) + ((raw >> 7) & 1);
+            return ((1u32 << dst) | (1u32 << left) | (1u32 << right), 1u32 << dst);
+        }
+        if matches!(ternary, 0x0E20_0A00 | 0x0E20_0A40 | 0x0E30_0A00 | 0x0E30_0A40 | 0x0E80_0A00) {
+            let left = (((raw >> 16) & 0xF) * 2) + ((raw >> 7) & 1);
+            return ((1u32 << left) | (1u32 << right), 1u32 << dst);
+        }
+    }
+    (0xFFFF_FFFF, 0xFFFF_FFFF)
+}
+
+#[inline]
+const fn gbit(r: u32) -> u16 {
+    if r < 15 { 1u16 << r } else { 0 }
+}
+
+/// Exact/conservative `(gpr_reads, gpr_writes, vfp_reads, vfp_writes, may_throw)`
+/// over `r0..r14` and `s0..s31` for a single A32 instruction word.
+pub const fn insn_gpr_vfp_rw(raw: u32) -> (u16, u16, u32, u32, bool) {
+    let cond = (raw >> 28) & 0xF;
+    if cond == 0xF {
+        if raw == 0xF57F_F01F
+            || is_prefetch(raw)
+            || matches!(raw & 0xFFFF_FFF0, 0xF57F_F040 | 0xF57F_F050 | 0xF57F_F060)
+        {
+            return (0, 0, 0, 0, false);
+        }
+        return (0x7FFF, 0x7FFF, 0xFFFF_FFFF, 0xFFFF_FFFF, true);
+    }
+
+    let top = (raw >> 26) & 3;
+    if top == 0 {
+        if (raw & 0x0FFF_FFFF) == 0x0320_F000 {
+            return (0, 0, 0, 0, false);
+        }
+        if matches!(raw & 0x0FF0_0000, 0x0300_0000 | 0x0340_0000) {
+            let b = gbit((raw >> 12) & 0xF);
+            return (if (raw & 0x0040_0000) != 0 { b } else { 0 }, b, 0, 0, false);
+        }
+        if (raw & 0x0FFF_FFF0) == 0x012F_FF10 {
+            return (gbit(raw & 0xF), 0, 0, 0, false);
+        }
+        if (raw & 0x0FFF_FFF0) == 0x012F_FF30 {
+            return (gbit(raw & 0xF), 1 << 14, 0, 0, true);
+        }
+        if (raw & 0x0FBF_0FFF) == 0x010F_0000 {
+            return (0, gbit((raw >> 12) & 0xF), 0, 0, false);
+        }
+        if (raw & 0x0FB0_FFF0) == 0x0120_F000 {
+            return (gbit(raw & 0xF), 0, 0, 0, false);
+        }
+        if (raw & 0x0FFF_0FF0) == 0x016F_0F10 {
+            return (gbit(raw & 0xF), gbit((raw >> 12) & 0xF), 0, 0, false);
+        }
+        if (raw & 0x0200_0000) != 0 {
+            if (raw & 0x0190_0000) == 0x0100_0000 {
+                if (raw & 0x0FB0_F000) == 0x0320_F000 {
+                    return (0, 0, 0, 0, false);
+                }
+                return (0x7FFF, 0x7FFF, 0, 0, false);
+            }
+            let op = (raw >> 21) & 0xF;
+            let rn = (raw >> 16) & 0xF;
+            let rd = (raw >> 12) & 0xF;
+            let gr = if op == 0xD || op == 0xF { 0 } else { gbit(rn) };
+            let gw = if op >= 0x8 && op <= 0xB { 0 } else { gbit(rd) };
+            return (gr, gw, 0, 0, false);
+        }
+        if (raw & 0x90) != 0x90 {
+            if (raw & 0x0190_0000) == 0x0100_0000 {
+                return (0x7FFF, 0x7FFF, 0, 0, false);
+            }
+            let op = (raw >> 21) & 0xF;
+            let rn = (raw >> 16) & 0xF;
+            let rd = (raw >> 12) & 0xF;
+            let rm = raw & 0xF;
+            let mut gr = gbit(rm) | if op == 0xD || op == 0xF { 0 } else { gbit(rn) };
+            if (raw & 0x10) != 0 {
+                gr |= gbit((raw >> 8) & 0xF);
+            }
+            let gw = if op >= 0x8 && op <= 0xB { 0 } else { gbit(rd) };
+            return (gr, gw, 0, 0, false);
+        }
+        if (raw & 0x0FC0_00F0) == 0x0000_0090 {
+            let rd = (raw >> 16) & 0xF;
+            let rn = (raw >> 12) & 0xF;
+            let rs = (raw >> 8) & 0xF;
+            let rm = raw & 0xF;
+            let gr = gbit(rm) | gbit(rs) | if (raw & (1 << 21)) != 0 { gbit(rn) } else { 0 };
+            return (gr, gbit(rd), 0, 0, false);
+        }
+        if (raw & 0x0F80_00F0) == 0x0080_0090 {
+            let rdhi = (raw >> 16) & 0xF;
+            let rdlo = (raw >> 12) & 0xF;
+            let rs = (raw >> 8) & 0xF;
+            let rm = raw & 0xF;
+            let mut gr = gbit(rm) | gbit(rs);
+            if (raw & (1 << 21)) != 0 {
+                gr |= gbit(rdhi) | gbit(rdlo);
+            }
+            let gw = gbit(rdhi) | gbit(rdlo);
+            return (gr, gw, 0, 0, false);
+        }
+        if (raw & 0x0E00_0090) == 0x0000_0090
+            && (raw & 0x60) != 0
+            && (raw & 0x0180_00F0) != 0x0180_0090
+        {
+            let op = (raw >> 5) & 3;
+            let load = (raw & (1 << 20)) != 0;
+            let rn = (raw >> 16) & 0xF;
+            let rt = (raw >> 12) & 0xF;
+            let wb = (raw & (1 << 21)) != 0 || (raw & (1 << 24)) == 0;
+            let mut gr = gbit(rn);
+            if (raw & (1 << 22)) == 0 {
+                gr |= gbit(raw & 0xF);
+            }
+            let mut gw = if wb { gbit(rn) } else { 0 };
+            if (op == 2 || op == 3) && !load {
+                let pair = gbit(rt) | gbit((rt + 1) & 0xF);
+                if op == 2 { gw |= pair; } else { gr |= pair; }
+            } else if load {
+                gw |= gbit(rt);
+            } else {
+                gr |= gbit(rt);
+            }
+            return (gr, gw, 0, 0, false);
+        }
+        let op8 = (raw >> 20) & 0xFF;
+        if op8 >= 0x18 && op8 <= 0x1F && (raw & 0x0000_0FF0) == 0x0000_0F90 {
+            let rn = (raw >> 16) & 0xF;
+            let rd = (raw >> 12) & 0xF;
+            if matches!(op8, 0x19 | 0x1D | 0x1F) {
+                return (gbit(rn), gbit(rd), 0, 0, false);
+            }
+            if matches!(op8, 0x18 | 0x1C | 0x1E) {
+                return (gbit(rn) | gbit(raw & 0xF), gbit(rd), 0, 0, false);
+            }
+            if op8 == 0x1B {
+                let rt = rd & 0xE;
+                return (gbit(rn), gbit(rt) | gbit(rt + 1), 0, 0, false);
+            }
+            let rt = raw & 0xE;
+            return (gbit(rn) | gbit(rt) | gbit(rt + 1), gbit(rd), 0, 0, false);
+        }
+        return (0x7FFF, 0x7FFF, 0, 0, false);
+    }
+
+    if top == 1 {
+        if (raw & 0x0200_0010) == 0x0200_0010 {
+            if matches!(raw & 0x0FF0_00D0, 0x0700_0010 | 0x0700_0050) {
+                let rd = (raw >> 16) & 0xF;
+                let ra = (raw >> 12) & 0xF;
+                let rm = (raw >> 8) & 0xF;
+                let rn = raw & 0xF;
+                let gr = gbit(rn) | gbit(rm) | if ra == 15 { 0 } else { gbit(ra) };
+                return (gr, gbit(rd), 0, 0, false);
+            }
+            if matches!(raw & 0x0FF0_00D0, 0x0740_0010 | 0x0740_0050) {
+                let rd_hi = (raw >> 16) & 0xF;
+                let rd_lo = (raw >> 12) & 0xF;
+                let rs = (raw >> 8) & 0xF;
+                let rm = raw & 0xF;
+                let gr = gbit(rm) | gbit(rs) | gbit(rd_lo) | gbit(rd_hi);
+                let gw = gbit(rd_lo) | gbit(rd_hi);
+                return (gr, gw, 0, 0, false);
+            }
+            if (raw & 0x0F80_0070) == 0x0680_0070 {
+                let rn = (raw >> 16) & 0xF;
+                let rd = (raw >> 12) & 0xF;
+                let rm = raw & 0xF;
+                let gr = gbit(rm) | if rn == 15 { 0 } else { gbit(rn) };
+                return (gr, gbit(rd), 0, 0, false);
+            }
+            if (raw & 0x0FA0_0070) == 0x07A0_0050 {
+                return (gbit(raw & 0xF), gbit((raw >> 12) & 0xF), 0, 0, false);
+            }
+            if (raw & 0x0FE0_0070) == 0x07C0_0010 {
+                let rd = (raw >> 12) & 0xF;
+                let rn = raw & 0xF;
+                let gr = gbit(rd) | if rn == 15 { 0 } else { gbit(rn) };
+                return (gr, gbit(rd), 0, 0, false);
+            }
+            if (raw & 0x0FBF_0F30) == 0x06BF_0F30 {
+                return (gbit(raw & 0xF), gbit((raw >> 12) & 0xF), 0, 0, false);
+            }
+            if matches!(raw & 0x0FE0_0030, 0x06A0_0010 | 0x06E0_0010)
+                || matches!(raw & 0x0FF0_0FF0, 0x06A0_0F30 | 0x06E0_0F30)
+            {
+                return (gbit(raw & 0xF), gbit((raw >> 12) & 0xF), 0, 0, false);
+            }
+            if (raw & 0x0F80_0010) == 0x0600_0010 {
+                return (gbit((raw >> 16) & 0xF) | gbit(raw & 0xF), gbit((raw >> 12) & 0xF), 0, 0, false);
+            }
+            if matches!(raw & 0x0FF0_0070, 0x0680_0010 | 0x0680_0050) {
+                return (gbit((raw >> 16) & 0xF) | gbit(raw & 0xF), gbit((raw >> 12) & 0xF), 0, 0, false);
+            }
+            return (0x7FFF, 0x7FFF, 0, 0, false);
+        }
+        let rn = (raw >> 16) & 0xF;
+        let rt = (raw >> 12) & 0xF;
+        let wb = (raw & (1 << 21)) != 0 || (raw & (1 << 24)) == 0;
+        let mut gr = gbit(rn) | if (raw & (1 << 25)) != 0 { gbit(raw & 0xF) } else { 0 };
+        let mut gw = if wb { gbit(rn) } else { 0 };
+        if (raw & (1 << 20)) != 0 { gw |= gbit(rt); } else { gr |= gbit(rt); }
+        return (gr, gw, 0, 0, false);
+    }
+
+    if top == 2 {
+        if (raw & 0x0200_0000) == 0 {
+            let rn = (raw >> 16) & 0xF;
+            let regs = (raw & 0x7FFF) as u16;
+            let mut gr = gbit(rn);
+            let mut gw = if (raw & (1 << 21)) != 0 { gbit(rn) } else { 0 };
+            if (raw & (1 << 20)) != 0 { gw |= regs; } else { gr |= regs; }
+            return (gr, gw, 0, 0, false);
+        }
+        return (0, if (raw & (1 << 24)) != 0 { 1 << 14 } else { 0 }, 0, 0, false);
+    }
+
+    // top == 3
+    if (raw & 0x0F00_0000) == 0x0F00_0000 {
+        return (0x7FFF, 0x7FFF, 0xFFFF_FFFF, 0xFFFF_FFFF, true);
+    }
+    if (raw & 0x0FFF_0FFF) == 0x0E1D_0F70 {
+        return (0, gbit((raw >> 12) & 0xF), 0, 0, false);
+    }
+    if matches!(raw & 0x0FFF_0FFF, 0x0E07_0F9A | 0x0E07_0FBA) {
+        return (gbit((raw >> 12) & 0xF), 0, 0, 0, false);
+    }
+    if (raw & 0x0FFF_0FFF) == 0x0EF1_0A10 {
+        let rt = (raw >> 12) & 0xF;
+        return (0, if rt == 15 { 0 } else { gbit(rt) }, 0, 0, false);
+    }
+    if (raw & 0x0FFF_0FFF) == 0x0EE1_0A10 {
+        return (gbit((raw >> 12) & 0xF), 0, 0, 0, false);
+    }
+    if matches!(raw & 0x0FF0_0FD0, 0x0C40_0B10 | 0x0C50_0B10) {
+        let rt = (raw >> 12) & 0xF;
+        let rt2 = (raw >> 16) & 0xF;
+        let m = (raw & 0xF) + (((raw >> 5) & 1) * 16);
+        let vbits = if m < 16 { 3u32 << (m * 2) } else { 0 };
+        let gpair = gbit(rt) | gbit(rt2);
+        return if (raw & (1 << 20)) != 0 { (0, gpair, vbits, 0, false) } else { (gpair, 0, 0, vbits, false) };
+    }
+    let is_vp = matches!(raw & 0x0FBF_0E00, 0x0D2D_0A00 | 0x0CBD_0A00);
+    if is_vp || (raw & 0x0E00_0E00) == 0x0C00_0A00 {
+        let rn = if is_vp { 13 } else { (raw >> 16) & 0xF };
+        let wb = is_vp || (raw & (1 << 21)) != 0;
+        let load = (raw & (1 << 20)) != 0;
+        let words = raw & 0xFF;
+        let is_dbl = (raw & (1 << 8)) != 0;
+        let hb = (raw & (1 << 22)) != 0;
+        let first = ((raw >> 12) & 0xF) * 2 + if is_dbl { 0 } else if hb { 1 } else { 0 };
+        let vbits = if is_dbl && hb {
+            0
+        } else if words > 0 && first + words <= 32 {
+            if words == 32 { 0xFFFF_FFFF } else { ((1u32 << words) - 1) << first }
+        } else {
+            0xFFFF_FFFF
+        };
+        let gr = gbit(rn);
+        let gw = if wb { gr } else { 0 };
+        return (gr, gw, if load { 0 } else { vbits }, if load { vbits } else { 0 }, false);
+    }
+    if matches!(raw & 0x0F30_0E00, 0x0D00_0A00 | 0x0D10_0A00) {
+        let (vr, vw) = vfp_insn_rw_masks(raw);
+        return (gbit((raw >> 16) & 0xF), 0, vr, vw, false);
+    }
+    if (raw & 0x0FE0_0F7F) == 0x0E00_0A10 {
+        let rt = (raw >> 12) & 0xF;
+        let (vr, vw) = vfp_insn_rw_masks(raw);
+        let gb = gbit(rt);
+        return if (raw & (1 << 20)) != 0 { (0, gb, vr, vw, false) } else { (gb, 0, vr, vw, false) };
+    }
+    if (raw & 0x0F00_0F10) == 0x0E00_0A00 {
+        let (vr, vw) = vfp_insn_rw_masks(raw);
+        return (0, 0, vr, vw, false);
+    }
+    (0x7FFF, 0x7FFF, 0xFFFF_FFFF, 0xFFFF_FFFF, false)
+}
+
+#[inline]
+pub const fn insn_writes_fpscr_mode(raw: u32) -> bool {
+    if ((raw >> 26) & 3) != 3 {
+        return false;
+    }
+    if (raw & 0x0F00_0000) == 0x0F00_0000 {
+        return true;
+    }
+    if (raw & 0x0FFF_0FFF) == 0x0EE1_0A10 {
+        return true;
+    }
+    if matches!(raw & 0x0FFF_0FFF, 0x0E1D_0F70 | 0x0E07_0F9A | 0x0E07_0FBA | 0x0EF1_0A10) {
+        return false;
+    }
+    if matches!(raw & 0x0FF0_0FD0, 0x0C40_0B10 | 0x0C50_0B10) {
+        return false;
+    }
+    if matches!(raw & 0x0FBF_0E00, 0x0D2D_0A00 | 0x0CBD_0A00)
+        || (raw & 0x0E00_0E00) == 0x0C00_0A00
+    {
+        return false;
+    }
+    if matches!(raw & 0x0F30_0E00, 0x0D00_0A00 | 0x0D10_0A00) {
+        return false;
+    }
+    if (raw & 0x0FE0_0F7F) == 0x0E00_0A10 {
+        return false;
+    }
+    if (raw & 0x0F00_0F10) == 0x0E00_0A00 {
+        return false;
+    }
+    true
+}
+
+fn classify_inline_leaf(func: &IrFunction, external_entries: &HashSet<u32>) -> Option<InlineLeafInfo> {
+    let n_blocks = func.blocks.len();
+    if n_blocks == 0 || n_blocks > 4 || external_entries.contains(&func.entry) || !func.direct_calls.is_empty() {
+        return None;
+    }
+    let mut leaf_blocks = func.blocks.clone();
+    leaf_blocks.sort_by_key(|b| b.pc);
+    if leaf_blocks[0].pc != func.entry {
+        return None;
+    }
+    let block_pcs: HashSet<u32> = leaf_blocks.iter().map(|b| b.pc).collect();
+
+    let mut reads_mem = false;
+    let mut writes_mem = false;
+    let mut uses_vfp = false;
+    let mut reads_flags = false;
+    let mut writes_flags = false;
+    let mut gpr_writes = 0u16;
+    let mut vfp_writes = 0u32;
+    let mut body_insns = 0usize;
+    let mut mem_ops = 0usize;
+    let mut gpr_counts = [0u32; 16];
+    let mut vfp_counts = [0u32; 32];
+    let mut write_rns: Vec<u8> = Vec::new();
+
+    for blk in &leaf_blocks {
+        if blk.insns.is_empty() || blk.successors.is_empty() {
+            return None;
+        }
+        let bpc = blk.pc;
+        let term = *blk.insns.last().unwrap();
+        let term_raw = term.raw;
+        let term_cond = (term_raw >> 28) & 0xF;
+        if term_cond == 0xF {
+            return None;
+        }
+        let non_term_len: usize;
+        if term_raw == 0xE12F_FF1E || term_raw == 0xE1A0_F00E {
+            if blk.successors.len() != 1 || blk.successors[0].kind != EdgeKind::Return {
+                return None;
+            }
+            non_term_len = blk.insns.len() - 1;
+        } else if matches!(term_raw & 0x0FFF_FFFF, 0x012F_FF1E | 0x01A0_F00E) {
+            reads_flags = true;
+            let ft_pc = term.pc.wrapping_add(4);
+            if !block_pcs.contains(&ft_pc) || ft_pc <= bpc {
+                return None;
+            }
+            let (mut has_ret, mut has_ft) = (false, false);
+            for e in &blk.successors {
+                match e.kind {
+                    EdgeKind::Return => has_ret = true,
+                    EdgeKind::Fallthrough if e.target == Some(ft_pc) => has_ft = true,
+                    _ => return None,
+                }
+            }
+            if !has_ret || !has_ft {
+                return None;
+            }
+            non_term_len = blk.insns.len() - 1;
+            body_insns += 1;
+        } else if (term_raw & 0x0F00_0000) == 0x0A00_0000 {
+            let btarg = branch_target(term.pc, term_raw);
+            if !block_pcs.contains(&btarg) || btarg <= bpc {
+                return None;
+            }
+            if term_cond < 0xE {
+                reads_flags = true;
+                let ft_pc = term.pc.wrapping_add(4);
+                if !block_pcs.contains(&ft_pc) || ft_pc <= bpc {
+                    return None;
+                }
+            }
+            for e in &blk.successors {
+                if !matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough) {
+                    return None;
+                }
+                let t = e.target?;
+                if !block_pcs.contains(&t) || t <= bpc {
+                    return None;
+                }
+            }
+            non_term_len = blk.insns.len() - 1;
+            body_insns += 1;
+        } else if blk.successors.len() == 1 && blk.successors[0].kind == EdgeKind::Fallthrough {
+            let ft_pc = blk.successors[0].target?;
+            if !block_pcs.contains(&ft_pc) || ft_pc <= bpc {
+                return None;
+            }
+            non_term_len = blk.insns.len();
+        } else {
+            return None;
+        }
+
+        body_insns += non_term_len;
+        if body_insns > 12 {
+            return None;
+        }
+
+        // Mem kind tags: 0=srd, 1=swr, 2=xrd, 3=xwr, 4=post_ldr, 5=post_str, 6=ldr, 7=str, 8=vldr, 9=vstr
+        let mut mem_entries: Vec<(u8, u8)> = Vec::new();
+        for insn in &blk.insns[..non_term_len] {
+            let raw = insn.raw;
+            let cond = (raw >> 28) & 0xF;
+            if cond == 0xF {
+                return None;
+            }
+            if cond < 0xE {
+                reads_flags = true;
+            }
+            let eff = instruction_effects_raw(raw);
+            if eff.barrier {
+                return None;
+            }
+            if eff.flag_reads != 0 {
+                reads_flags = true;
+            }
+            if eff.flag_writes != 0 {
+                writes_flags = true;
+            }
+            let (_, igw, _, ivw, imt) = insn_gpr_vfp_rw(raw);
+            if imt || (igw & (1 << 14)) != 0 {
+                return None;
+            }
+            gpr_writes |= igw;
+            vfp_writes |= ivw;
+
+            let top = (raw >> 26) & 3;
+            match top {
+                0 => {
+                    if (raw & 0x0FFF_FFFF) == 0x0320_F000 {
+                        continue;
+                    }
+                    if (raw & 0x0200_0000) != 0 {
+                        if (raw & 0x0FB0_0000) == 0x0300_0000 {
+                            let rd = ((raw >> 12) & 0xF) as usize;
+                            if rd == 15 { return None; }
+                            gpr_counts[rd] += 1;
+                            continue;
+                        }
+                        if (raw & 0x0190_0000) == 0x0100_0000 { return None; }
+                        let op = (raw >> 21) & 0xF;
+                        let rd = ((raw >> 12) & 0xF) as usize;
+                        let rn = ((raw >> 16) & 0xF) as usize;
+                        let is_cmp = op >= 0x8 && op <= 0xB;
+                        if !is_cmp && rd == 15 { return None; }
+                        if (raw & (1 << 20)) != 0 { writes_flags = true; }
+                        if op >= 0x5 && op <= 0x7 { reads_flags = true; }
+                        if op != 0xD && op != 0xF { gpr_counts[rn] += 1; }
+                        if !is_cmp { gpr_counts[rd] += 1; }
+                        continue;
+                    }
+                    if (raw & 0x0FFF_0FF0) == 0x016F_0F10 {
+                        let rd = ((raw >> 12) & 0xF) as usize;
+                        let rm = (raw & 0xF) as usize;
+                        if rd == 15 || rm == 15 { return None; }
+                        gpr_counts[rd] += 1;
+                        gpr_counts[rm] += 1;
+                        continue;
+                    }
+                    if (raw & 0x90) != 0x90 {
+                        if (raw & 0x0190_0000) == 0x0100_0000 { return None; }
+                        let op = (raw >> 21) & 0xF;
+                        let rd = ((raw >> 12) & 0xF) as usize;
+                        let rn = ((raw >> 16) & 0xF) as usize;
+                        let rm = (raw & 0xF) as usize;
+                        let is_cmp = op >= 0x8 && op <= 0xB;
+                        if (!is_cmp && rd == 15) || rm == 15 { return None; }
+                        if (raw & (1 << 4)) != 0 {
+                            let rs = ((raw >> 8) & 0xF) as usize;
+                            if rs == 15 { return None; }
+                            gpr_counts[rs] += 1;
+                        } else if ((raw >> 5) & 3) == 3 && ((raw >> 7) & 0x1F) == 0 {
+                            reads_flags = true;
+                        }
+                        if (raw & (1 << 20)) != 0 { writes_flags = true; }
+                        if op >= 0x5 && op <= 0x7 { reads_flags = true; }
+                        if op != 0xD && op != 0xF { gpr_counts[rn] += 1; }
+                        if !is_cmp { gpr_counts[rd] += 1; }
+                        gpr_counts[rm] += 1;
+                        continue;
+                    }
+                    if (raw & 0x0FC0_00F0) == 0x0000_0090 {
+                        let rd = ((raw >> 16) & 0xF) as usize;
+                        if rd == 15 { return None; }
+                        if (raw & (1 << 20)) != 0 { writes_flags = true; }
+                        gpr_counts[rd] += 1;
+                        gpr_counts[((raw >> 8) & 0xF) as usize] += 1;
+                        gpr_counts[(raw & 0xF) as usize] += 1;
+                        if (raw & (1 << 21)) != 0 {
+                            gpr_counts[((raw >> 12) & 0xF) as usize] += 1;
+                        }
+                        continue;
+                    }
+                    if (raw & 0x0E00_0090) == 0x0000_0090
+                        && (raw & 0x60) != 0
+                        && !matches!(raw & 0x0FF0_0090, 0x0100_0080 | 0x0140_0080 | 0x0160_0080)
+                    {
+                        let op = (raw >> 5) & 3;
+                        let enc_load = (raw & (1 << 20)) != 0;
+                        if (op == 2 || op == 3) && !enc_load { return None; }
+                        let rd = ((raw >> 12) & 0xF) as usize;
+                        let rn = ((raw >> 16) & 0xF) as usize;
+                        let wb = (raw & (1 << 21)) != 0 || (raw & (1 << 24)) == 0;
+                        if rd == 15 || (rn == 15 && (!enc_load || wb)) { return None; }
+                        if enc_load {
+                            reads_mem = true;
+                            mem_entries.push((2, rn as u8));
+                        } else {
+                            writes_mem = true;
+                            write_rns.push(rn as u8);
+                            mem_entries.push((3, rn as u8));
+                        }
+                        gpr_counts[rn] += if wb { 2 } else { 1 };
+                        gpr_counts[rd] += 1;
+                        if (raw & (1 << 22)) == 0 {
+                            gpr_counts[(raw & 0xF) as usize] += 1;
+                        }
+                        continue;
+                    }
+                    return None;
+                }
+                1 => {
+                    if (raw & 0x0200_0010) == 0x0200_0010 {
+                        let rd = ((raw >> 12) & 0xF) as usize;
+                        if rd == 15 { return None; }
+                        if (raw & 0x0F80_0070) == 0x0680_0070 {
+                            let rn = ((raw >> 16) & 0xF) as usize;
+                            if rn != 15 { gpr_counts[rn] += 1; }
+                            gpr_counts[rd] += 1;
+                            gpr_counts[(raw & 0xF) as usize] += 1;
+                            continue;
+                        }
+                        if (raw & 0x0FA0_0070) == 0x07A0_0050 {
+                            gpr_counts[rd] += 1;
+                            gpr_counts[(raw & 0xF) as usize] += 1;
+                            continue;
+                        }
+                        if (raw & 0x0FE0_0070) == 0x07C0_0010 {
+                            let rn = (raw & 0xF) as usize;
+                            gpr_counts[rd] += 1;
+                            if rn != 15 { gpr_counts[rn] += 1; }
+                            continue;
+                        }
+                        if (raw & 0x0FBF_0F30) == 0x06BF_0F30 {
+                            gpr_counts[rd] += 1;
+                            gpr_counts[(raw & 0xF) as usize] += 1;
+                            continue;
+                        }
+                        return None;
+                    }
+                    if (raw & 0x0120_0000) == 0x0020_0000 { return None; }
+                    let rd = ((raw >> 12) & 0xF) as usize;
+                    let rn = ((raw >> 16) & 0xF) as usize;
+                    let wb = (raw & (1 << 21)) != 0 || (raw & (1 << 24)) == 0;
+                    let is_ld = (raw & (1 << 20)) != 0;
+                    if rd == 15 || (rn == 15 && (!is_ld || wb)) { return None; }
+                    if is_ld {
+                        reads_mem = true;
+                        let mk = if cond == 0xE && (raw & 0xFFF0_0FFF) == 0xE490_0004 && rd != rn {
+                            4
+                        } else if cond == 0xE && (raw & 0xFF70_0000) == 0xE510_0000 && rn != 15 {
+                            6
+                        } else {
+                            0
+                        };
+                        mem_entries.push((mk, rn as u8));
+                    } else {
+                        writes_mem = true;
+                        write_rns.push(rn as u8);
+                        let mk = if cond == 0xE && (raw & 0xFFF0_0FFF) == 0xE480_0004 && rd != rn {
+                            5
+                        } else if cond == 0xE && (raw & 0xFF70_0000) == 0xE500_0000 && rn != 15 {
+                            7
+                        } else {
+                            1
+                        };
+                        mem_entries.push((mk, rn as u8));
+                    }
+                    gpr_counts[rn] += if wb { 2 } else { 1 };
+                    gpr_counts[rd] += 1;
+                    if (raw & 0x0200_0000) != 0 {
+                        gpr_counts[(raw & 0xF) as usize] += 1;
+                    }
+                }
+                3 => {
+                    if matches!(raw & 0x0F30_0F00, 0x0D00_0A00 | 0x0D10_0A00) {
+                        let rn = ((raw >> 16) & 0xF) as usize;
+                        let is_ld = (raw & (1 << 20)) != 0;
+                        if rn == 15 && !is_ld { return None; }
+                        uses_vfp = true;
+                        let lane = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
+                        vfp_counts[lane] += 1;
+                        gpr_counts[rn] += 1;
+                        if is_ld {
+                            reads_mem = true;
+                            mem_entries.push((if cond == 0xE && rn != 15 { 8 } else { 0 }, rn as u8));
+                        } else {
+                            writes_mem = true;
+                            write_rns.push(rn as u8);
+                            mem_entries.push((if cond == 0xE { 9 } else { 1 }, rn as u8));
+                        }
+                        continue;
+                    }
+                    if (raw & 0x0FE0_0F7F) == 0x0E00_0A10 {
+                        let rt = ((raw >> 12) & 0xF) as usize;
+                        if rt == 15 { return None; }
+                        uses_vfp = true;
+                        let lane = ((((raw >> 16) & 0xF) * 2) + ((raw >> 7) & 1)) as usize;
+                        vfp_counts[lane] += 1;
+                        gpr_counts[rt] += 1;
+                        continue;
+                    }
+                    if (raw & 0x0FBF_0FD0) == 0x0EB0_0A40 {
+                        uses_vfp = true;
+                        let dst = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
+                        let src = (((raw & 0xF) * 2) + ((raw >> 5) & 1)) as usize;
+                        vfp_counts[dst] += 1;
+                        vfp_counts[src] += 1;
+                        continue;
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+
+        let mut prev_coal: Option<(u8, u8)> = None;
+        for (kind, rn) in mem_entries {
+            let is_coal = kind >= 4;
+            if is_coal && prev_coal == Some((kind, rn)) {
+                continue;
+            }
+            mem_ops += 1;
+            prev_coal = if is_coal { Some((kind, rn)) } else { None };
+        }
+    }
+
+    let mut gc15 = [0u32; 15];
+    gc15.copy_from_slice(&gpr_counts[..15]);
+    Some(InlineLeafInfo {
+        entry: func.entry,
+        blocks: leaf_blocks,
+        body_insns,
+        mem_ops,
+        reads_mem,
+        writes_mem,
+        uses_vfp,
+        reads_flags,
+        writes_flags,
+        gpr_writes,
+        vfp_writes,
+        gpr_counts: gc15,
+        vfp_counts,
+        write_rns,
+    })
+}
+
+pub fn compute_asm_program_info(
+    functions: &[IrFunction],
+    external_entries: &HashSet<u32>,
+    asm_entries: HashSet<u32>,
+) -> AsmProgramInfo {
+    let n = functions.len();
+    let mut entry_to_idx: HashMap<u32, usize> = HashMap::with_capacity(n);
+    for (i, f) in functions.iter().enumerate() {
+        entry_to_idx.insert(f.entry, i);
+    }
+
+    let mut inline_leaves: HashMap<u32, InlineLeafInfo> = HashMap::new();
+    let mut gpr_r = vec![0u16; n];
+    let mut gpr_w = vec![0u16; n];
+    let mut vfp_r = vec![0u32; n];
+    let mut vfp_w = vec![0u32; n];
+    let mut may_throw = vec![false; n];
+    let mut writes_fpscr = vec![false; n];
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    for (fi, func) in functions.iter().enumerate() {
+        if let Some(leaf) = classify_inline_leaf(func, external_entries) {
+            inline_leaves.insert(func.entry, leaf);
+        }
+        let mut gr = 0u16;
+        let mut gw = 0u16;
+        let mut vr = 0u32;
+        let mut vw = 0u32;
+        let mut mt = external_entries.contains(&func.entry);
+        let mut wf = mt;
+        let block_pcs: HashSet<u32> = func.blocks.iter().map(|b| b.pc).collect();
+        let mut cset: Vec<usize> = Vec::new();
+
+        for blk in &func.blocks {
+            if blk.successors.is_empty() {
+                mt = true;
+            }
+            for e in &blk.successors {
+                match e.kind {
+                    EdgeKind::Branch | EdgeKind::Fallthrough | EdgeKind::Resume => {
+                        match e.target {
+                            None => mt = true,
+                            Some(t) if !block_pcs.contains(&t) => {
+                                if !external_entries.contains(&t) {
+                                    if let Some(&ti) = entry_to_idx.get(&t) {
+                                        if !cset.contains(&ti) {
+                                            cset.push(ti);
+                                        }
+                                    } else {
+                                        mt = true;
+                                    }
+                                } else {
+                                    mt = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    EdgeKind::DirectCall => {
+                        if let Some(t) = e.target {
+                            if !external_entries.contains(&t) {
+                                if let Some(&ti) = entry_to_idx.get(&t) {
+                                    if !cset.contains(&ti) {
+                                        cset.push(ti);
+                                    }
+                                } else {
+                                    mt = true;
+                                }
+                            } else {
+                                mt = true;
+                            }
+                        } else {
+                            mt = true;
+                        }
+                    }
+                    EdgeKind::Return => {}
+                    _ => mt = true,
+                }
+            }
+            for insn in &blk.insns {
+                let (igr, igw, ivr, ivw, imt) = insn_gpr_vfp_rw(insn.raw);
+                gr |= igr;
+                gw |= igw;
+                vr |= ivr;
+                vw |= ivw;
+                if imt { mt = true; }
+                if !wf && insn_writes_fpscr_mode(insn.raw) { wf = true; }
+            }
+        }
+
+        if mt {
+            gr = 0x7FFF;
+            gw = 0x7FFF;
+            vr = 0xFFFF_FFFF;
+            vw = 0xFFFF_FFFF;
+            wf = true;
+        }
+        gpr_r[fi] = gr;
+        gpr_w[fi] = gw;
+        vfp_r[fi] = vr;
+        vfp_w[fi] = vw;
+        may_throw[fi] = mt;
+        writes_fpscr[fi] = wf;
+        for ti in cset {
+            callers[ti].push(fi);
+        }
+    }
+
+    let mut worklist: Vec<usize> = (0..n).collect();
+    let mut in_work = vec![true; n];
+    while let Some(cur) = worklist.pop() {
+        in_work[cur] = false;
+        let (c_gr, c_gw, c_vr, c_vw, c_mt, c_wf) =
+            (gpr_r[cur], gpr_w[cur], vfp_r[cur], vfp_w[cur], may_throw[cur], writes_fpscr[cur]);
+        for &caller in &callers[cur] {
+            let new_mt = may_throw[caller] || c_mt;
+            let new_wf = writes_fpscr[caller] || c_wf || new_mt;
+            let (new_gr, new_gw, new_vr, new_vw) = if new_mt {
+                (0x7FFF, 0x7FFF, 0xFFFF_FFFF, 0xFFFF_FFFF)
+            } else {
+                (gpr_r[caller] | c_gr, gpr_w[caller] | c_gw, vfp_r[caller] | c_vr, vfp_w[caller] | c_vw)
+            };
+            if new_mt != may_throw[caller]
+                || new_wf != writes_fpscr[caller]
+                || new_gr != gpr_r[caller]
+                || new_gw != gpr_w[caller]
+                || new_vr != vfp_r[caller]
+                || new_vw != vfp_w[caller]
+            {
+                may_throw[caller] = new_mt;
+                writes_fpscr[caller] = new_wf;
+                gpr_r[caller] = new_gr;
+                gpr_w[caller] = new_gw;
+                vfp_r[caller] = new_vr;
+                vfp_w[caller] = new_vw;
+                if !in_work[caller] {
+                    in_work[caller] = true;
+                    worklist.push(caller);
+                }
+            }
+        }
+    }
+
+    let mut callee_summaries = HashMap::with_capacity(n);
+    for (fi, f) in functions.iter().enumerate() {
+        callee_summaries.insert(
+            f.entry,
+            CalleeSummary {
+                gpr_reads: gpr_r[fi],
+                gpr_writes: gpr_w[fi],
+                vfp_reads: vfp_r[fi],
+                vfp_writes: vfp_w[fi],
+                may_throw: may_throw[fi],
+                writes_fpscr_mode: writes_fpscr[fi],
+            },
+        );
+    }
+
+    AsmProgramInfo {
+        inline_leaves,
+        callee_summaries,
+        asm_entries,
+    }
+}

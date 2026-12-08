@@ -1,0 +1,12 @@
+[package]
+name = "starboard_ctr_discover"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency 3DS ExHeader + code.bin CFG recovery, literal/switch analysis, and function discovery for starboard-nx."
+
+[dependencies]
+starboard_arm32 = { path = "../starboard_arm32" }
+
+[[bin]]
+name = "starboard-ctr-discover"
+path = "src/bin/starboard-ctr-discover.rs"

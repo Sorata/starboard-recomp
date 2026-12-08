@@ -1,0 +1,5 @@
+[package]
+name = "starboard_arm32"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency ARMv6/ARMv7/VFPv2/VFPv3 32-bit decoder, classifier, and SHA-256 for 3DS Switch ports."

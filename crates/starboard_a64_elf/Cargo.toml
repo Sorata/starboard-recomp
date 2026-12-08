@@ -1,0 +1,13 @@
+[package]
+name = "starboard_a64_elf"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency AArch64 machine-code encoder, ELF64 relocatable object writer, and fast .S assembler for starboard-nx Switch ports."
+
+[lib]
+name = "starboard_a64_elf"
+path = "src/lib.rs"
+
+[[bin]]
+name = "starboard-a64-as"
+path = "src/bin/starboard-a64-as.rs"

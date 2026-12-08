@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/starboard_a64_elf",
+    "crates/starboard_arm32",
+    "crates/starboard_ctr_discover",
+    "crates/starboard_arm32_to_a64",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

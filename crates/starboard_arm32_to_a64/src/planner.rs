@@ -1,0 +1,681 @@
+//! Per-function register promotion, memory/guest/FPSCR cache planning, and
+//! inline-leaf BL selection.
+//!
+//! Exact port of `_plan_function_resources` in `whole_aot_aarch64_asm.py` (Batch AE).
+
+use std::collections::{HashMap, HashSet};
+
+use crate::abi::{
+    branch_target, is_callee_saved_vfp, is_guarded_vfp_op, is_prefetch, ExternalAccess,
+    VFP_CALLER_SAVED_POOL, VFP_PROMO_POOL,
+};
+use crate::ir::{EdgeKind, IrFunction};
+use crate::program_info::{insn_gpr_vfp_rw, AsmProgramInfo, InlineLeafInfo};
+
+pub struct FunctionPlan {
+    pub needs_guest: bool,
+    pub needs_mem_reads: bool,
+    pub needs_mem_writes: bool,
+    pub rtab_reg: Option<u8>,       // AArch64 x-reg index (e.g. 22, 19, 25..28)
+    pub use_fpscr_cache: bool,
+    pub fpscr_bad_reg: Option<u8>,  // AArch64 w-reg index (callee-saved pool)
+    pub loop_pcs: HashSet<u32>,
+    /// guest r0..r14 -> AArch64 w-reg number (callee-saved 19/22..28 or caller-saved 5..8,15..17)
+    pub reg_map: [Option<u8>; 15],
+    /// guest s0..s31 -> AArch64 s-reg number (callee-saved 8..15 or caller-saved 16..31, 5..7)
+    pub vfp_map: [Option<u8>; 32],
+    /// block_pc -> target entry PC of inlined leaf
+    pub inlined_bl_targets: HashMap<u32, u32>,
+    pub fn_written_gprs: u16,
+    pub fn_written_vfp: u32,
+}
+
+pub fn should_inline_bl(
+    caller_entry: u32,
+    caller_total_insns: usize,
+    caller_uses_flags: bool,
+    in_loop: bool,
+    target: u32,
+    leaf: Option<&InlineLeafInfo>,
+    block_entry_hooks: bool,
+    inlined_budget_used: usize,
+) -> bool {
+    if block_entry_hooks || target == caller_entry {
+        return false;
+    }
+    let Some(lf) = leaf else { return false };
+    if (lf.reads_flags || lf.writes_flags) && !caller_uses_flags {
+        return false;
+    }
+    if inlined_budget_used + lf.body_insns > 160 {
+        return false;
+    }
+    let n_blks = lf.blocks.len();
+    if in_loop {
+        return n_blks <= 4 && lf.mem_ops <= 4 && lf.body_insns <= 16;
+    }
+    if n_blks == 1 && lf.mem_ops <= 1 && lf.body_insns <= 3 {
+        return caller_total_insns <= 2500;
+    }
+    caller_total_insns <= 400 && n_blks <= 2 && lf.mem_ops <= 2 && lf.body_insns <= 6
+}
+
+pub fn plan_function_resources(
+    func: &IrFunction,
+    uses_flags: bool,
+    vfp_mode: u8,
+    program_info: Option<&AsmProgramInfo>,
+    block_entry_hooks: bool,
+    function_entries: &HashSet<u32>,
+    external_access: &HashMap<u32, ExternalAccess>,
+) -> FunctionPlan {
+    let mut needs_guest = false;
+    let mut needs_mem_reads = false;
+    let mut needs_mem_writes = false;
+    let mut read_weight = 0u32;
+    let mut guarded_vfp_count = 0u32;
+    let mut loop_guarded_vfp_count = 0u32;
+    let mut reg_call_weight = [0u32; 16];
+    let mut vfp_call_weight = [0u32; 32];
+    let mut total_call_sites = 0u32;
+    let mut total_call_weight = 0u32;
+    let mut loop_call_sites = 0u32;
+
+    let blocks = &func.blocks;
+    let fn_block_pcs: HashSet<u32> = blocks.iter().map(|b| b.pc).collect();
+    let fn_total_insns: usize = blocks.iter().map(|b| b.insns.len()).sum();
+
+    let mut loop_ranges: Vec<(u32, u32)> = Vec::new();
+    for blk in blocks {
+        let bpc = blk.pc;
+        for e in &blk.successors {
+            if e.kind == EdgeKind::DirectCall {
+                continue;
+            }
+            if let Some(ti) = e.target {
+                if ti <= bpc && fn_block_pcs.contains(&ti) {
+                    loop_ranges.push((ti, bpc));
+                }
+            }
+        }
+    }
+    let mut loop_pcs: HashSet<u32> = HashSet::new();
+    if !loop_ranges.is_empty() {
+        for blk in blocks {
+            if loop_ranges.iter().any(|&(lo, hi)| lo <= blk.pc && blk.pc <= hi) {
+                loop_pcs.insert(blk.pc);
+            }
+        }
+    }
+
+    let mut counts = [0u32; 16];
+    let mut loop_counts = [0u32; 16];
+    let mut vfp_counts = [0u32; 32];
+    let mut vfp_aliased = [false; 32];
+    let mut fn_written_gprs = 0u16;
+    let mut fn_written_vfp = 0u32;
+    let mut reg_block_count = [0u32; 15];
+    let mut reg_call_temp = [false; 15];
+    let mut inlined_bl_targets: HashMap<u32, u32> = HashMap::new();
+    let mut inlined_budget_used = 0usize;
+    let has_loops = !loop_pcs.is_empty();
+
+    for blk in blocks {
+        let in_loop = has_loops && loop_pcs.contains(&blk.pc);
+        let w = if in_loop { 4u32 } else { 1u32 };
+        let vw = if in_loop { 8u32 } else { 1u32 };
+        let mut blk_has_non_inlined_call = blk.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall);
+        if blk_has_non_inlined_call {
+            for r in 0..15 { reg_call_weight[r] += w; }
+            for s in 0..32 { vfp_call_weight[s] += w; }
+            total_call_sites += 1;
+            total_call_weight += w;
+            if in_loop { loop_call_sites += 1; }
+        }
+        let n_ins = blk.insns.len();
+        let mut blk_seen_gprs = 0u16;
+        let mut blk_read_first_gprs = 0u16;
+
+        for (ii, insn) in blk.insns.iter().enumerate() {
+            let raw = insn.raw;
+            let (igr, igw, _, ivw, _) = insn_gpr_vfp_rw(raw);
+            fn_written_gprs |= igw;
+            fn_written_vfp |= ivw;
+            let unseen = (!blk_seen_gprs) & 0x7FFF;
+            blk_read_first_gprs |= igr & unseen;
+            if (raw >> 28) != 0xE {
+                blk_read_first_gprs |= igw & unseen;
+            }
+            blk_seen_gprs |= (igr | igw) & 0x7FFF;
+
+            let top = (raw >> 26) & 3;
+            match top {
+                0 => {
+                    if (raw & 0x0200_0000) != 0 {
+                        if matches!(raw & 0x0FF0_0000, 0x0300_0000 | 0x0340_0000) {
+                            let rd = ((raw >> 12) & 0xF) as usize;
+                            counts[rd] += w;
+                            if in_loop { loop_counts[rd] += w; }
+                        } else {
+                            let op = (raw >> 21) & 0xF;
+                            if op != 0xD && op != 0xF {
+                                let rn = ((raw >> 16) & 0xF) as usize;
+                                counts[rn] += w;
+                                if in_loop { loop_counts[rn] += w; }
+                            }
+                            if !(op >= 0x8 && op <= 0xB) {
+                                let rd = ((raw >> 12) & 0xF) as usize;
+                                counts[rd] += w;
+                                if in_loop { loop_counts[rd] += w; }
+                            }
+                        }
+                    } else if (raw & 0x0FFF_FFF0) == 0x012F_FF30 {
+                        let rm = (raw & 0xF) as usize;
+                        counts[rm] += w;
+                        if in_loop { loop_counts[rm] += w; }
+                    } else if (raw & 0x90) != 0x90 {
+                        let op = (raw >> 21) & 0xF;
+                        if op != 0xD && op != 0xF {
+                            let rn = ((raw >> 16) & 0xF) as usize;
+                            counts[rn] += w;
+                            if in_loop { loop_counts[rn] += w; }
+                        }
+                        if !(op >= 0x8 && op <= 0xB) {
+                            let rd = ((raw >> 12) & 0xF) as usize;
+                            counts[rd] += w;
+                            if in_loop { loop_counts[rd] += w; }
+                        }
+                        let rm = (raw & 0xF) as usize;
+                        counts[rm] += w;
+                        if in_loop { loop_counts[rm] += w; }
+                        if (raw & 0x10) != 0 {
+                            let rs = ((raw >> 8) & 0xF) as usize;
+                            counts[rs] += w;
+                            if in_loop { loop_counts[rs] += w; }
+                        }
+                    } else if (raw & 0x0FC0_00F0) == 0x0000_0090 {
+                        for r in [((raw >> 16) & 0xF) as usize, ((raw >> 8) & 0xF) as usize, (raw & 0xF) as usize] {
+                            counts[r] += w;
+                            if in_loop { loop_counts[r] += w; }
+                        }
+                    } else {
+                        let op8 = (raw >> 20) & 0xFF;
+                        if (raw >> 28) != 0xF && op8 >= 0x18 && op8 <= 0x1F && (raw & 0x0000_0FF0) == 0x0000_0F90 {
+                            let rn_w = ((raw >> 16) & 0xF) as usize;
+                            let rd = ((raw >> 12) & 0xF) as usize;
+                            if matches!(op8, 0x19 | 0x1D | 0x1F) {
+                                needs_guest = true;
+                                needs_mem_reads = true;
+                                read_weight += w;
+                            } else if matches!(op8, 0x18 | 0x1C | 0x1E) {
+                                needs_guest = true;
+                                needs_mem_writes = true;
+                                let rt = (raw & 0xF) as usize;
+                                counts[rt] += w;
+                                if in_loop { loop_counts[rt] += w; }
+                            }
+                            counts[rn_w] += w;
+                            counts[rd] += w;
+                            if in_loop {
+                                loop_counts[rn_w] += w;
+                                loop_counts[rd] += w;
+                            }
+                        } else {
+                            let rn_w = ((raw >> 16) & 0xF) as usize;
+                            let wb_ex = (raw & (1 << 21)) != 0 || (raw & (1 << 24)) == 0;
+                            if (raw & 0x60) != 0
+                                && !matches!(raw & 0x0FF0_0090, 0x0100_0080 | 0x0140_0080 | 0x0160_0080)
+                            {
+                                if (raw & (1 << 20)) != 0 || (raw & 0x60) == 0x40 {
+                                    needs_mem_reads = true;
+                                    read_weight += w;
+                                } else {
+                                    needs_mem_writes = true;
+                                }
+                            }
+                            let rn_add = if wb_ex { w + w } else { w };
+                            counts[rn_w] += rn_add;
+                            let rd = ((raw >> 12) & 0xF) as usize;
+                            counts[rd] += w;
+                            if in_loop {
+                                loop_counts[rn_w] += rn_add;
+                                loop_counts[rd] += w;
+                            }
+                        }
+                    }
+                }
+                1 => {
+                    if raw == 0xF57F_F01F {
+                        needs_guest = true;
+                        continue;
+                    }
+                    if raw >= 0xF000_0000
+                        && (is_prefetch(raw)
+                            || matches!(raw & 0xFFFF_FFF0, 0xF57F_F040 | 0xF57F_F050 | 0xF57F_F060))
+                    {
+                        continue;
+                    }
+                    let is_media_or_dual_mul = (raw & 0x0200_0010) == 0x0200_0010
+                        && ((raw & 0x0F00_0010) == 0x0600_0010
+                            || matches!(raw & 0x0FF0_00D0, 0x0740_0010 | 0x0740_0050 | 0x0700_0010 | 0x0700_0050));
+                    let rn_w = ((raw >> 16) & 0xF) as usize;
+                    let mut wb_s = false;
+                    if !is_media_or_dual_mul {
+                        wb_s = (raw & (1 << 21)) != 0 || (raw & (1 << 24)) == 0;
+                        if (raw & (1 << 20)) != 0 {
+                            needs_mem_reads = true;
+                            read_weight += w;
+                        } else {
+                            needs_mem_writes = true;
+                        }
+                    }
+                    let rn_add = if wb_s { w + w } else { w };
+                    counts[rn_w] += rn_add;
+                    let rd = ((raw >> 12) & 0xF) as usize;
+                    counts[rd] += w;
+                    if in_loop {
+                        loop_counts[rn_w] += rn_add;
+                        loop_counts[rd] += w;
+                    }
+                    if (raw & 0x0200_0000) != 0 {
+                        let rm = (raw & 0xF) as usize;
+                        counts[rm] += w;
+                        if in_loop { loop_counts[rm] += w; }
+                    }
+                }
+                3 => {
+                    needs_guest = true;
+                    if vfp_mode != 0 && is_guarded_vfp_op(raw, vfp_mode) {
+                        guarded_vfp_count += 1;
+                        if in_loop { loop_guarded_vfp_count += 1; }
+                    }
+                    if (raw & 0x0FE0_0F7F) == 0x0E00_0A10 {
+                        let rt = ((raw >> 12) & 0xF) as usize;
+                        counts[rt] += w;
+                        if in_loop { loop_counts[rt] += w; }
+                        let lane = ((((raw >> 16) & 0xF) * 2) + ((raw >> 7) & 1)) as usize;
+                        vfp_counts[lane] += vw;
+                    } else if matches!(raw & 0x0F30_0E00, 0x0D00_0A00 | 0x0D10_0A00) {
+                        let rn_w = ((raw >> 16) & 0xF) as usize;
+                        if (raw & (1 << 20)) != 0 {
+                            needs_mem_reads = true;
+                            read_weight += w;
+                        } else {
+                            needs_mem_writes = true;
+                        }
+                        counts[rn_w] += w;
+                        if in_loop { loop_counts[rn_w] += w; }
+                        if (raw & (1 << 8)) != 0 {
+                            if (raw & (1 << 22)) == 0 {
+                                let lane = (((raw >> 12) & 0xF) * 2) as usize;
+                                vfp_aliased[lane] = true;
+                                vfp_aliased[lane + 1] = true;
+                            }
+                        } else {
+                            let lane = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
+                            vfp_counts[lane] += vw;
+                        }
+                    } else if (raw & 0x0E00_0E00) == 0x0C00_0A00 {
+                        let rn_w = ((raw >> 16) & 0xF) as usize;
+                        if matches!(raw & 0x0FF0_0FD0, 0x0C40_0B10 | 0x0C50_0B10) {
+                            let dbl_reg = ((raw & 0xF) + (((raw >> 5) & 1) * 16)) as usize;
+                            if dbl_reg < 16 {
+                                vfp_aliased[dbl_reg * 2] = true;
+                                vfp_aliased[dbl_reg * 2 + 1] = true;
+                            }
+                        } else if (raw & (1 << 20)) != 0 {
+                            needs_mem_reads = true;
+                            read_weight += w;
+                        } else {
+                            needs_mem_writes = true;
+                        }
+                        counts[rn_w] += w;
+                        if in_loop { loop_counts[rn_w] += w; }
+                    } else if (raw & 0x0FBF_0ED0) == 0x0EB0_0A40 {
+                        if (raw & (1 << 8)) != 0 {
+                            if (raw & ((1 << 22) | (1 << 5))) == 0 {
+                                let dl = (((raw >> 12) & 0xF) * 2) as usize;
+                                let sl = ((raw & 0xF) * 2) as usize;
+                                vfp_aliased[dl] = true;
+                                vfp_aliased[dl + 1] = true;
+                                vfp_aliased[sl] = true;
+                                vfp_aliased[sl + 1] = true;
+                            }
+                        } else {
+                            let d = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
+                            let s = (((raw & 0xF) * 2) + ((raw >> 5) & 1)) as usize;
+                            vfp_counts[d] += vw;
+                            vfp_counts[s] += vw;
+                        }
+                    } else if (raw & 0x0F00_0F10) == 0x0E00_0A00 {
+                        let dst = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
+                        let right = (((raw & 0xF) * 2) + ((raw >> 5) & 1)) as usize;
+                        let unary = raw & 0x0FBF_0FD0;
+                        if unary == 0x0EB0_0AC0 || unary == 0x0EB1_0A40 {
+                            vfp_counts[dst] += vw;
+                            vfp_counts[right] += vw;
+                        } else if vfp_mode != 0 {
+                            if matches!(
+                                unary,
+                                0x0EB8_0AC0 | 0x0EB8_0A40 | 0x0EBC_0AC0 | 0x0EBD_0AC0
+                                    | 0x0EB1_0AC0 | 0x0EB4_0A40 | 0x0EB4_0AC0
+                            ) {
+                                vfp_counts[dst] += vw;
+                                vfp_counts[right] += vw;
+                            } else {
+                                let ternary = raw & 0x0FB0_0F50;
+                                if matches!(ternary, 0x0E00_0A00 | 0x0E00_0A40 | 0x0E10_0A40 | 0x0E10_0A00) {
+                                    let left = ((((raw >> 16) & 0xF) * 2) + ((raw >> 7) & 1)) as usize;
+                                    vfp_counts[dst] += vw + vw;
+                                    vfp_counts[left] += vw;
+                                    vfp_counts[right] += vw;
+                                } else if matches!(
+                                    ternary,
+                                    0x0E20_0A00 | 0x0E20_0A40 | 0x0E30_0A00 | 0x0E30_0A40 | 0x0E80_0A00
+                                ) {
+                                    let left = ((((raw >> 16) & 0xF) * 2) + ((raw >> 7) & 1)) as usize;
+                                    vfp_counts[dst] += vw;
+                                    vfp_counts[left] += vw;
+                                    vfp_counts[right] += vw;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    // top == 2
+                    if (raw & 0x0200_0000) == 0 {
+                        if (raw & (1 << 20)) != 0 {
+                            needs_mem_reads = true;
+                            read_weight += w;
+                        } else {
+                            needs_mem_writes = true;
+                        }
+                    } else if (raw & 0x0F00_0000) == 0x0B00_0000 && (raw >> 28) != 0xF {
+                        let cond_bl = (raw >> 28) & 0xF;
+                        let target = branch_target(insn.pc, raw);
+                        let leaf = if ii + 1 == n_ins
+                            && cond_bl == 0xE
+                            && function_entries.contains(&target)
+                        {
+                            program_info.and_then(|pi| pi.inline_leaves.get(&target))
+                        } else {
+                            None
+                        };
+                        if should_inline_bl(
+                            func.entry,
+                            fn_total_insns,
+                            uses_flags,
+                            in_loop,
+                            target,
+                            leaf,
+                            block_entry_hooks,
+                            inlined_budget_used,
+                        ) {
+                            let lf = leaf.unwrap();
+                            inlined_bl_targets.insert(blk.pc, target);
+                            inlined_budget_used += lf.body_insns;
+                            fn_written_gprs |= lf.gpr_writes;
+                            fn_written_vfp |= lf.vfp_writes;
+                            if lf.uses_vfp { needs_guest = true; }
+                            if lf.reads_mem {
+                                needs_mem_reads = true;
+                                read_weight += w;
+                            }
+                            if lf.writes_mem { needs_mem_writes = true; }
+                            for (r, &c) in lf.gpr_counts.iter().enumerate() {
+                                if c != 0 {
+                                    counts[r] += c * w;
+                                    if in_loop { loop_counts[r] += c * w; }
+                                    blk_seen_gprs |= 1u16 << r;
+                                    blk_read_first_gprs |= 1u16 << r;
+                                }
+                            }
+                            for (s, &c) in lf.vfp_counts.iter().enumerate() {
+                                if c != 0 {
+                                    vfp_counts[s] += c * vw;
+                                }
+                            }
+                            continue;
+                        }
+                        blk_has_non_inlined_call = true;
+                        total_call_sites += 1;
+                        total_call_weight += w;
+                        if in_loop { loop_call_sites += 1; }
+                        let mut gpr_touch = 0x7FFFu16;
+                        let mut vfp_touch = 0xFFFF_FFFFu32;
+                        if cond_bl == 0xE && !block_entry_hooks {
+                            if let Some(sm) = program_info.and_then(|pi| pi.callee_summaries.get(&target)) {
+                                if !sm.may_throw {
+                                    gpr_touch = sm.gpr_reads | sm.gpr_writes;
+                                    vfp_touch = sm.vfp_reads | sm.vfp_writes;
+                                }
+                            } else if let Some(ext) = external_access.get(&target) {
+                                gpr_touch = ext.in_gpr_mask | ext.out_gpr_mask;
+                                vfp_touch = if ext.touches_vfp { 0xFFFF_FFFF } else { 0 };
+                            }
+                        }
+                        for r in 0..15 {
+                            if (gpr_touch & (1 << r)) != 0 {
+                                reg_call_weight[r] += w;
+                            }
+                        }
+                        for s in 0..32 {
+                            if (vfp_touch & (1 << s)) != 0 {
+                                vfp_call_weight[s] += w;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if blk_seen_gprs != 0 {
+            for r in 0..15 {
+                let bit = 1u16 << r;
+                if (blk_seen_gprs & bit) != 0 {
+                    reg_block_count[r] += 1;
+                    if blk_has_non_inlined_call && (blk_read_first_gprs & bit) == 0 {
+                        reg_call_temp[r] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let needs_memory = needs_mem_reads || needs_mem_writes;
+    let mut pool: Vec<u8> = Vec::with_capacity(8);
+    pool.push(19);
+    if !needs_guest { pool.push(23); }
+    if !uses_flags { pool.push(24); }
+    pool.extend_from_slice(&[25, 26, 27, 28]);
+    if !needs_memory { pool.push(22); }
+
+    let use_fpscr_cache = needs_guest
+        && ((loop_guarded_vfp_count >= 1 && loop_call_sites == 0)
+            || (loop_guarded_vfp_count >= 2 && loop_guarded_vfp_count > loop_call_sites)
+            || (!has_loops && guarded_vfp_count >= 2 + total_call_sites));
+
+    let mut csgpr_pool: Vec<u8> = Vec::with_capacity(7);
+    if !block_entry_hooks {
+        if !use_fpscr_cache { csgpr_pool.push(8); }
+        csgpr_pool.extend_from_slice(&[6, 7, 5, 17]);
+        if !needs_mem_reads {
+            csgpr_pool.extend_from_slice(&[15, 16]);
+        }
+    }
+
+    let gpr_min_count = |r: usize, caller_saved: bool| -> u32 {
+        if caller_saved {
+            let cw = total_call_weight;
+            if cw == 0 { return 2; }
+            let is_ro = (fn_written_gprs & (1 << r)) == 0;
+            return if is_ro { (1 + cw).max(3) } else { 3 + 2 * cw };
+        }
+        let cw = reg_call_weight[r];
+        if cw == 0 { return 3; }
+        let is_ro = (fn_written_gprs & (1 << r)) == 0;
+        if loop_counts[r] > 0 {
+            if is_ro { (1 + cw).max(3) } else { 3 + 2 * cw }
+        } else {
+            if is_ro { (2 + cw).max(3) } else { 3 + 2 * cw }
+        }
+    };
+    let is_call_temp_gpr = |r: usize| -> bool {
+        reg_call_weight[r] > 0 && reg_block_count[r] == 1 && reg_call_temp[r]
+    };
+
+    let mut reg_map = [None; 15];
+    let mut rtab_reg: Option<u8> = if needs_mem_reads && !needs_mem_writes { Some(22) } else { None };
+
+    if total_call_sites == 0 && !csgpr_pool.is_empty() {
+        let mut cs_cands: Vec<(u32, usize)> = (0..15)
+            .filter(|&r| counts[r] >= 2)
+            .map(|r| (counts[r], r))
+            .collect();
+        cs_cands.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        for (&(_, r), &h) in cs_cands.iter().zip(csgpr_pool.iter()) {
+            reg_map[r] = Some(h);
+        }
+        let mut ranked: Vec<(u32, u8, i8)> = (0..15)
+            .filter(|&r| reg_map[r].is_none() && counts[r] >= 3)
+            .map(|r| (counts[r], 0u8, r as i8))
+            .collect();
+        if needs_mem_reads && needs_mem_writes && read_weight >= 2 {
+            ranked.push((read_weight, 1u8, -1));
+        }
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        for (&(_, _, slot), &h) in ranked.iter().zip(pool.iter()) {
+            if slot == -1 { rtab_reg = Some(h); } else { reg_map[slot as usize] = Some(h); }
+        }
+    } else {
+        let mut ranked: Vec<(u32, u8, i8)> = (0..15)
+            .filter(|&r| counts[r] >= gpr_min_count(r, false) && !is_call_temp_gpr(r))
+            .map(|r| (counts[r], 0u8, r as i8))
+            .collect();
+        if needs_mem_reads && needs_mem_writes && read_weight >= 2 {
+            ranked.push((read_weight, 1u8, -1));
+        }
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        for (&(_, _, slot), &h) in ranked.iter().zip(pool.iter()) {
+            if slot == -1 { rtab_reg = Some(h); } else { reg_map[slot as usize] = Some(h); }
+        }
+        if !csgpr_pool.is_empty() {
+            let mut cs_extra: Vec<(u32, usize)> = (0..15)
+                .filter(|&r| {
+                    if reg_map[r].is_some() || is_call_temp_gpr(r) {
+                        return false;
+                    }
+                    let thresh = if loop_counts[r] > 0 {
+                        gpr_min_count(r, true)
+                    } else if (fn_written_gprs & (1 << r)) == 0 {
+                        (2 + total_call_weight).max(3)
+                    } else {
+                        3 + 2 * total_call_weight
+                    };
+                    counts[r] >= thresh
+                })
+                .map(|r| (counts[r], r))
+                .collect();
+            cs_extra.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            for (&(_, r), &h) in cs_extra.iter().zip(csgpr_pool.iter()) {
+                reg_map[r] = Some(h);
+            }
+        }
+    }
+
+    let mut fpscr_bad_reg: Option<u8> = None;
+    if use_fpscr_cache {
+        let mut used_mask = 0u32;
+        for h in reg_map.iter().flatten() {
+            used_mask |= 1u32 << *h;
+        }
+        if let Some(rt) = rtab_reg {
+            if rt != 22 {
+                used_mask |= 1u32 << rt;
+            }
+        }
+        for &cand in &pool {
+            if (used_mask & (1u32 << cand)) == 0 {
+                fpscr_bad_reg = Some(cand);
+                break;
+            }
+        }
+    }
+
+    let mut vfp_map = [None; 32];
+    if needs_guest {
+        let use_csvfp = !block_entry_hooks;
+        if total_call_sites == 0 && use_csvfp {
+            let mut vfp_pool = Vec::with_capacity(VFP_CALLER_SAVED_POOL.len() + VFP_PROMO_POOL.len());
+            vfp_pool.extend_from_slice(&VFP_CALLER_SAVED_POOL);
+            vfp_pool.extend_from_slice(&VFP_PROMO_POOL);
+            let mut vfp_ranked: Vec<(u32, usize)> = (0..32)
+                .filter(|&s| !vfp_aliased[s] && vfp_counts[s] >= 2)
+                .map(|s| (vfp_counts[s], s))
+                .collect();
+            vfp_ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            for (idx_v, &(cnt, lane)) in vfp_ranked.iter().enumerate() {
+                if idx_v >= vfp_pool.len() { break; }
+                let h = vfp_pool[idx_v];
+                if is_callee_saved_vfp(h) && cnt < 3 { continue; }
+                vfp_map[lane] = Some(h);
+            }
+        } else {
+            let mut vfp_ranked: Vec<(u32, usize)> = (0..32)
+                .filter(|&s| {
+                    if vfp_aliased[s] { return false; }
+                    let cw = vfp_call_weight[s];
+                    let thresh = if cw == 0 {
+                        3
+                    } else if (fn_written_vfp & (1u32 << s)) == 0 {
+                        (1 + cw).max(3)
+                    } else {
+                        3 + 2 * cw
+                    };
+                    vfp_counts[s] >= thresh
+                })
+                .map(|s| (vfp_counts[s], s))
+                .collect();
+            vfp_ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            for (&(_, lane), &h) in vfp_ranked.iter().zip(VFP_PROMO_POOL.iter()) {
+                vfp_map[lane] = Some(h);
+            }
+            if use_csvfp {
+                let mut cs_vfp_extra: Vec<(u32, usize)> = (0..32)
+                    .filter(|&s| {
+                        if vfp_aliased[s] || vfp_map[s].is_some() { return false; }
+                        let is_ro = (fn_written_vfp & (1u32 << s)) == 0;
+                        let thresh = if has_loops {
+                            if is_ro { (1 + total_call_weight).max(3) } else { 3 + 2 * total_call_weight }
+                        } else if is_ro {
+                            (2 + total_call_weight).max(3)
+                        } else {
+                            3 + 2 * total_call_weight
+                        };
+                        vfp_counts[s] >= thresh
+                    })
+                    .map(|s| (vfp_counts[s], s))
+                    .collect();
+                cs_vfp_extra.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                for (&(_, lane), &h) in cs_vfp_extra.iter().zip(VFP_CALLER_SAVED_POOL.iter()) {
+                    vfp_map[lane] = Some(h);
+                }
+            }
+        }
+    }
+
+    FunctionPlan {
+        needs_guest,
+        needs_mem_reads,
+        needs_mem_writes,
+        rtab_reg,
+        use_fpscr_cache,
+        fpscr_bad_reg,
+        loop_pcs,
+        reg_map,
+        vfp_map,
+        inlined_bl_targets,
+        fn_written_gprs,
+        fn_written_vfp,
+    }
+}
