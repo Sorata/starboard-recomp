@@ -706,6 +706,7 @@ pub struct FnEmitter<'a, 'b> {
     pub fast_indirect: bool,
     pub omit_cpp_wrapper: bool,
     pub small_function: bool,
+    pub tiny_function: bool,
     pub has_pc_switches: bool,
     pub uses_flags: bool,
     pub return_flags_dead: bool,
@@ -1208,6 +1209,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let small_function = (total_insns + inlined_extra_insns) <= 3000
             && (blocks.len() + inlined_extra_blocks) <= 600
             && pc_switches <= 16;
+        let tiny_function = small_function
+            && (total_insns + inlined_extra_insns) <= 300
+            && (blocks.len() + inlined_extra_blocks) <= 80;
 
         // Pre-allocate block labels
         let mut blk_labels = HashMap::with_capacity(blocks.len());
@@ -1245,6 +1249,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             fast_indirect,
             omit_cpp_wrapper,
             small_function,
+            tiny_function,
             has_pc_switches,
             uses_flags,
             return_flags_dead,
@@ -2725,6 +2730,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         continue;
                     }
                 }
+                // AF3: Dead-flag compare/test + conditional branch fusion (CBZ/CBNZ & TBZ/TBNZ)
+                if bi + 1 == n_body
+                    && !self.ctx.cfg.block_entry_hooks
+                    && self.small_function
+                    && self.try_emit_fused_cmp_branch(block, insn, insns[n_body])
+                {
+                    bi = n_insns + 1;
+                    break;
+                }
                 self.emit_non_control(raw, insn.pc);
                 if self.uses_flags && !self.flags_dirty_in_block && instruction_effects_raw(raw).flag_writes != 0 {
                     self.flags_dirty_in_block = true;
@@ -2732,7 +2746,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 bi += 1;
             }
 
-            if bi == n_insns {
+            if bi == n_insns + 1 {
+                // Terminal already emitted by AF3 compare-and-branch fusion.
+            } else if bi == n_insns {
                 let ft = fallthrough_target.unwrap();
                 if self.nzcv_in_hw_only && !self.ctx.cfg.block_entry_hooks && live_out_flags == 0 {
                     self.nzcv_in_hw_only = false;

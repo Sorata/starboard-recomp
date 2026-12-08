@@ -844,6 +844,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let rn = ((raw >> 16) & 0xF) as u8;
             let indirect_call = block.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall);
             let skip = self.begin_cond(raw, false);
+            if !indirect_call && self.try_emit_direct_add_pc_switch(raw, pc) {
+                self.end_cond(skip);
+                if cond != 0xE {
+                    self.emit_goto_or_branch(pc.wrapping_add(4));
+                }
+                return;
+            }
             self.emit_operand2(raw, pc, 10, None);
             self.emit_load_guest_reg(9, rn, pc);
             self.hot().add_w(14, 9, 10);
@@ -948,7 +955,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // LDR pc, ...
         if (raw & 0x0C00_0000) == 0x0400_0000 && ((raw >> 12) & 0xF) == 15 {
             let skip = self.begin_cond(raw, false);
-            self.emit_single_memory(raw, pc, true);
+            if !self.try_emit_direct_ldr_pc_switch(raw, pc) {
+                self.emit_single_memory(raw, pc, true);
+            }
             self.end_cond(skip);
             if cond != 0xE {
                 self.emit_goto_or_branch(pc.wrapping_add(4));
@@ -1167,5 +1176,223 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else {
             self.emit_branch_w24_cond(tcond, tgt_lbl, false, true);
         }
+    }
+
+    /// AF2: Direct O(1) jump table for `LDR{cond} pc, [pc, Rm, lsl #2]` when the
+    /// ROM table at `pc + 8` is immutable (`fold_literals && literal_image`).
+    fn try_emit_direct_ldr_pc_switch(&mut self, raw: u32, pc: u32) -> bool {
+        if !self.small_function || !self.ctx.cfg.fold_literals || (raw & 0x0FFF_FFF0) != 0x079F_F100 {
+            return false;
+        }
+        let Some(img) = self.ctx.literal_image else {
+            return false;
+        };
+        let rm = (raw & 0xF) as u8;
+        if rm == 15 {
+            return false;
+        }
+        let table_base = pc.wrapping_add(8);
+        let mut entries: Vec<u32> = Vec::new();
+        for k in 0..512u32 {
+            let Some(addr) = table_base.checked_add(k * 4) else {
+                break;
+            };
+            let Some(target) = img.read_u32(addr) else {
+                break;
+            };
+            if !self.block_pcs.contains(&target) {
+                break;
+            }
+            entries.push(target);
+        }
+        if entries.len() < 2 {
+            return false;
+        }
+        self.emit_materialize_nzcv();
+        self.hw_nzcv_valid = false;
+        self.hw_nz_valid = false;
+        self.x3_gen_valid = false;
+        let mut rm_w = self.reg_or_load(9, rm, pc);
+        if rm_w == 12 {
+            self.hot().mov_w(9, 12);
+            rm_w = 9;
+        }
+        let fallback_lbl = self.new_label();
+        let jtab_lbl = self.new_label();
+        self.hot().cmp_w_imm(rm_w, entries.len() as u32);
+        self.hot().b_cond_lbl(CC_HS, fallback_lbl);
+        self.hot().adr_lbl(12, jtab_lbl);
+        self.hot().add_x_uxtw(13, 12, rm_w, 2);
+        self.hot().ldr_w(13, 13, 0);
+        self.hot().add_x_sxtw(12, 12, 13, 0);
+        self.hot().br(12);
+        self.hot().bind(fallback_lbl);
+        self.clear_recent();
+        self.rcache = None;
+        self.emit_single_memory(raw, pc, true);
+
+        self.scratch.cold.align(4);
+        self.scratch.cold.bind(jtab_lbl);
+        for &t in &entries {
+            let blbl = self.blk_label(t);
+            self.scratch.cold.word_label_diff(blbl, jtab_lbl);
+        }
+        true
+    }
+
+    /// AF2: Direct O(1) in-function jump table for `ADD{cond} pc, pc, Rm, lsl #2`
+    /// branch-table switches (avoids exiting to `sm3dl_afast_run_loop` and re-entering).
+    fn try_emit_direct_add_pc_switch(&mut self, raw: u32, pc: u32) -> bool {
+        if !self.small_function || self.ctx.cfg.block_entry_hooks || (raw & 0x0FFF_FFF0) != 0x008F_F100 {
+            return false;
+        }
+        let rm = (raw & 0xF) as u8;
+        if rm == 15 {
+            return false;
+        }
+        let base_pc = pc.wrapping_add(8);
+        let mut entries: Vec<u32> = Vec::new();
+        for k in 0..512u32 {
+            let Some(target) = base_pc.checked_add(k * 4) else {
+                break;
+            };
+            if !self.block_pcs.contains(&target) {
+                break;
+            }
+            entries.push(target);
+        }
+        if entries.len() < 2 {
+            return false;
+        }
+        self.emit_materialize_nzcv();
+        self.hw_nzcv_valid = false;
+        self.hw_nz_valid = false;
+        self.x3_gen_valid = false;
+        let mut rm_w = self.reg_or_load(9, rm, pc);
+        if rm_w == 12 {
+            self.hot().mov_w(9, 12);
+            rm_w = 9;
+        }
+        let fallback_lbl = self.new_label();
+        let jtab_lbl = self.new_label();
+        self.hot().cmp_w_imm(rm_w, entries.len() as u32);
+        self.hot().b_cond_lbl(CC_HS, fallback_lbl);
+        self.hot().adr_lbl(12, jtab_lbl);
+        self.hot().add_x_uxtw(13, 12, rm_w, 2);
+        self.hot().ldr_w(13, 13, 0);
+        self.hot().add_x_sxtw(12, 12, 13, 0);
+        self.hot().br(12);
+        self.hot().bind(fallback_lbl);
+        self.clear_recent();
+        self.rcache = None;
+        self.emit_operand2(raw, pc, 10, None);
+        self.emit_load_guest_reg(9, 15, pc);
+        self.hot().add_w(14, 9, 10);
+        self.emit_return_flow_reg(1, 14);
+
+        self.scratch.cold.align(4);
+        self.scratch.cold.bind(jtab_lbl);
+        for &t in &entries {
+            let blbl = self.blk_label(t);
+            self.scratch.cold.word_label_diff(blbl, jtab_lbl);
+        }
+        true
+    }
+
+    /// AF3: Fuse penultimate unconditional zero/single-bit test (`CMP/CMN/TEQ Rn, #0`,
+    /// `TST Rn, Rn`, `MOVS Rn, Rn`, or `TST Rn, #(1<<k)`) with terminal `B.EQ`/`B.NE`
+    /// into a single `CBZ`/`CBNZ` or `TBZ`/`TBNZ` when flags are dead at both successors.
+    pub fn try_emit_fused_cmp_branch(
+        &mut self,
+        block: &IrBlock,
+        insn: crate::ir::IrInsn,
+        term: crate::ir::IrInsn,
+    ) -> bool {
+        let tcond = (term.raw >> 28) & 0xF;
+        if (tcond != 0 && tcond != 1) || (term.raw & 0x0F00_0000) != 0x0A00_0000 {
+            return false;
+        }
+        if !block.successors.iter().any(|e| e.kind == EdgeKind::Fallthrough) {
+            return false;
+        }
+        let target = branch_target(term.pc, term.raw);
+        let ft_pc = term.pc.wrapping_add(4);
+        if !self.block_pcs.contains(&target) {
+            return false;
+        }
+        if self.block_live_in.get(&target).copied().unwrap_or(0xF) != 0
+            || self.block_live_in.get(&ft_pc).copied().unwrap_or(0xF) != 0
+        {
+            return false;
+        }
+
+        let raw = insn.raw;
+        if (raw >> 28) != 0xE {
+            return false;
+        }
+
+        // Case 1: Zero test -> CBZ / CBNZ (safe for all small_function <= 3000 insns, ±1 MB range)
+        let zero_rn: Option<u8> = if (raw & 0xFFF0_F0FF) == 0xE350_0000
+            || (raw & 0xFFF0_F0FF) == 0xE370_0000
+            || (raw & 0xFFF0_F0FF) == 0xE330_0000
+        {
+            // CMP/CMN/TEQ Rn, #0
+            Some(((raw >> 16) & 0xF) as u8)
+        } else if (raw & 0xFFF0_FFF0) == 0xE110_0000 && ((raw >> 16) & 0xF) == (raw & 0xF) {
+            // TST Rn, Rn (unshifted)
+            Some((raw & 0xF) as u8)
+        } else if (raw & 0xFFFF_0FF0) == 0xE1B0_0000 && ((raw >> 12) & 0xF) == (raw & 0xF) {
+            // MOVS Rn, Rn (unshifted)
+            Some((raw & 0xF) as u8)
+        } else {
+            None
+        };
+
+        if let Some(rn) = zero_rn {
+            if rn >= 15 {
+                return false;
+            }
+            self.nzcv_in_hw_only = false;
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+            let src_w = self.reg_or_load(9, rn, insn.pc);
+            let tgt_lbl = self.blk_label(target);
+            if tcond == 0 {
+                self.hot().cbz_lbl(0, src_w, tgt_lbl);
+            } else {
+                self.hot().cbnz_lbl(0, src_w, tgt_lbl);
+            }
+            self.clear_recent();
+            self.emit_goto_or_branch(ft_pc);
+            return true;
+        }
+
+        // Case 2: Single-bit test `TST Rn, #(1 << k)` -> TBZ / TBNZ
+        // Guarded by tiny_function (<= 300 insns) so ±32 KB TBZ range can never overflow.
+        if self.tiny_function && (raw & 0xFFF0_F000) == 0xE310_0000 {
+            let rn = ((raw >> 16) & 0xF) as u8;
+            if rn >= 15 {
+                return false;
+            }
+            let imm_val = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2);
+            if imm_val.is_power_of_two() {
+                let bit = imm_val.trailing_zeros();
+                self.nzcv_in_hw_only = false;
+                self.hw_nzcv_valid = false;
+                self.hw_nz_valid = false;
+                let src_w = self.reg_or_load(9, rn, insn.pc);
+                let tgt_lbl = self.blk_label(target);
+                if tcond == 0 {
+                    self.hot().tbz_lbl(src_w, bit, tgt_lbl);
+                } else {
+                    self.hot().tbnz_lbl(src_w, bit, tgt_lbl);
+                }
+                self.clear_recent();
+                self.emit_goto_or_branch(ft_pc);
+                return true;
+            }
+        }
+
+        false
     }
 }

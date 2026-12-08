@@ -232,7 +232,7 @@ pub fn render_registry_source(
     out.push_str("#include \"sm3dl_whole_aot_generated.h\"\n");
     out.push_str("#include \"sm3dl_whole_aot_generated_internal.h\"\n");
     out.push_str("#include \"sm3dl_native_a32_memory.h\"\n\n");
-    out.push_str("#include <algorithm>\n#include <atomic>\n#include <cstddef>\n\n");
+    out.push_str("#include <algorithm>\n#include <atomic>\n#include <cstddef>\n#include <cstdint>\n\n");
 
     if fast_dispatch {
         out.push_str(
@@ -362,8 +362,41 @@ const DispatchEntry* FindDispatchEntry(uint32_t pc) noexcept {{
     if fast_dispatch {
         out.push_str(
             r#"extern "C" __attribute__((visibility("hidden")))
+DispatchCacheSet gSm3dlAotFastEntryCache[size_t{1} << kDispatchCacheSetBits]{};
+
+extern "C" __attribute__((visibility("hidden")))
 const DispatchEntry* sm3dl_afast_find_entry(uint32_t pc) noexcept {
-    return FindDispatchEntry(pc);
+    const DispatchEntry* const entry = FindDispatchEntry(pc);
+    if (pc != 0U) {
+        uint32_t lo = 0U;
+        bool ok = true;
+        if (entry != nullptr) {
+            const intptr_t delta =
+                reinterpret_cast<intptr_t>(entry->Execute) -
+                reinterpret_cast<intptr_t>(gSm3dlAotFastEntryCache);
+            if (delta == 0 || (delta & 3) != 0 ||
+                delta < static_cast<intptr_t>(INT32_MIN) ||
+                delta > static_cast<intptr_t>(INT32_MAX)) {
+                ok = false;
+            } else {
+                lo = static_cast<uint32_t>(static_cast<int32_t>(delta));
+                if (entry->OwnerEntry != pc) {
+                    lo |= 1U;
+                }
+            }
+        }
+        if (ok) {
+            DispatchCacheSet& fset = gSm3dlAotFastEntryCache[
+                ((pc ^ (pc >> 11U)) >> 2U) & ((1U << kDispatchCacheSetBits) - 1U)];
+            const uint64_t f0 = fset.Way[0].load(std::memory_order_relaxed);
+            const uint64_t packed = (static_cast<uint64_t>(pc) << 32U) | lo;
+            if (f0 != packed) {
+                fset.Way[1].store(f0, std::memory_order_relaxed);
+                fset.Way[0].store(packed, std::memory_order_relaxed);
+            }
+        }
+    }
+    return entry;
 }
 
 Sm3dlWholeAotFlow ExecuteSm3dlWholeAotIndirect(

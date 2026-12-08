@@ -234,22 +234,17 @@ pub fn compile_program_to_dir(
     let mut folded_literals = 0usize;
     let mut total_instructions = 0usize;
 
+    let width = shard_count.saturating_sub(1).to_string().len().max(2);
+    let mut written_names: HashSet<String> = HashSet::with_capacity(shard_count);
+
     for sidx in 0..shard_count {
         let (elf_bytes, folded) = shard_results[sidx]
             .take()
             .unwrap()?;
-        let fname = format!("sm3dl_whole_aot_shard_{sidx:02}.o");
+        let fname = format!("sm3dl_whole_aot_shard_{sidx:0width$}.o");
         let fpath = out_dir.join(&fname);
         write_if_changed(&fpath, &elf_bytes)?;
-        // Clean up any stale `.S` or `.cpp` for this shard slot to avoid dual compilation in CMake.
-        let stale_s = out_dir.join(format!("sm3dl_whole_aot_shard_{sidx:02}.S"));
-        if stale_s.exists() {
-            let _ = fs::remove_file(&stale_s);
-        }
-        let stale_cpp = out_dir.join(format!("sm3dl_whole_aot_shard_{sidx:02}.cpp"));
-        if stale_cpp.exists() {
-            let _ = fs::remove_file(&stale_cpp);
-        }
+        written_names.insert(fname.clone());
 
         file_hashes.insert(fname.clone(), sha256_hex(&elf_bytes));
         total_elf_bytes += elf_bytes.len();
@@ -266,23 +261,13 @@ pub fn compile_program_to_dir(
         shard_files.push(fpath);
     }
 
-    // Remove any higher-numbered stale shards from previous runs with larger shard_count.
+    // Remove any stale .o/.S/.cpp shards (including different shard-count widths) from previous runs.
     if let Ok(rd) = fs::read_dir(out_dir) {
         for ent in rd.flatten() {
             let name = ent.file_name();
             let Some(ns) = name.to_str() else { continue };
-            if let Some(rest) = ns.strip_prefix("sm3dl_whole_aot_shard_") {
-                if let Some(num_str) = rest
-                    .strip_suffix(".o")
-                    .or_else(|| rest.strip_suffix(".S"))
-                    .or_else(|| rest.strip_suffix(".cpp"))
-                {
-                    if let Ok(idx) = num_str.parse::<usize>() {
-                        if idx >= shard_count {
-                            let _ = fs::remove_file(ent.path());
-                        }
-                    }
-                }
+            if ns.starts_with("sm3dl_whole_aot_shard_") && !written_names.contains(ns) {
+                let _ = fs::remove_file(ent.path());
             }
         }
     }
@@ -504,5 +489,202 @@ mod tests {
             !scan_block_nz_only_hw_pcs(&blk, &pcs, &live_v, false, false).contains(&0x0010_0000),
             "Live V flag must block nz_only_hw"
         );
+    }
+
+    #[test]
+    fn test_batch_af_fast_cache_switch_cbz_csel() {
+        // Function exercising AF2 (LDR pc, [pc, r0, lsl #2]), AF3 (TST r1, #8; B.NE),
+        // and AF4 (back-to-back ADDNE/ADDEQ on unpromoted r4).
+        let base = 0x0010_0000u32;
+        let mut code = vec![0u8; 0x80];
+        let mut put = |off: usize, w: u32| {
+            code[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        };
+        // 0x100000: tst r1, #8; bne 0x100018 (AF3 -> TBNZ)
+        put(0x00, 0xE311_0008);
+        put(0x04, 0x1A00_0003);
+        // 0x100008: ldr pc, [pc, r0, lsl #2] (AF2 -> direct jump table at 0x100010)
+        put(0x08, 0xE79F_F100);
+        put(0x0C, 0xE1A0_0000); // nop
+        put(0x10, 0x0010_0018); // case 0
+        put(0x14, 0x0010_0028); // case 1
+        // 0x100018: cmp r0, #0; addne r4, r0, #3; addeq r4, r0, #5; bx lr (AF4)
+        put(0x18, 0xE350_0000);
+        put(0x1C, 0x1280_4003);
+        put(0x20, 0x0280_4005);
+        put(0x24, 0xE12F_FF1E);
+        // 0x100028: mov r0, r4; bx lr
+        put(0x28, 0xE1A0_0004);
+        put(0x2C, 0xE12F_FF1E);
+
+        let func = IrFunction {
+            name: "fn_00100000".into(),
+            symbol: "ExecuteFunction_00100000".into(),
+            entry: base,
+            blocks: vec![
+                IrBlock {
+                    pc: base,
+                    end_pc: base + 0x08,
+                    insns: vec![
+                        IrInsn { pc: base, raw: 0xE311_0008 },
+                        IrInsn { pc: base + 0x04, raw: 0x1A00_0003 },
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: base + 0x04, target: Some(base + 0x18), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: base + 0x04, target: Some(base + 0x08), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: base + 0x08,
+                    end_pc: base + 0x0C,
+                    insns: vec![IrInsn { pc: base + 0x08, raw: 0xE79F_F100 }],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: base + 0x08, target: Some(base + 0x18), has_cond: false },
+                        IrEdge { kind: EdgeKind::Branch, site: base + 0x08, target: Some(base + 0x28), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: base + 0x18,
+                    end_pc: base + 0x28,
+                    insns: vec![
+                        IrInsn { pc: base + 0x18, raw: 0xE350_0000 },
+                        IrInsn { pc: base + 0x1C, raw: 0x1280_4003 },
+                        IrInsn { pc: base + 0x20, raw: 0x0280_4005 },
+                        IrInsn { pc: base + 0x24, raw: 0xE12F_FF1E },
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: base + 0x24, target: None, has_cond: false }],
+                },
+                IrBlock {
+                    pc: base + 0x28,
+                    end_pc: base + 0x30,
+                    insns: vec![
+                        IrInsn { pc: base + 0x28, raw: 0xE1A0_0004 },
+                        IrInsn { pc: base + 0x2C, raw: 0xE12F_FF1E },
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: base + 0x2C, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![base],
+            dispatch_entries: vec![base],
+            direct_calls: vec![],
+        };
+        let funcs = vec![func];
+        let ext_access = HashMap::new();
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+        let lit = LiteralImage { base, bytes: &code, excluded: Vec::new() };
+        let ctx = ShardContext {
+            cfg: EmitConfig::default(),
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: Some(&lit),
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let dt = build_dispatch_table_data(&funcs);
+        let (elf, _) = compile_shard_to_elf(0, &funcs, &[0], &ctx, true, Some(&dt)).unwrap();
+        assert_eq!(&elf[0..4], b"\x7fELF");
+        // AF1: shard 0 references gSm3dlAotFastEntryCache in .text.sm3dl_afast_dispatch
+        assert!(elf.windows(23).any(|w| w == b"gSm3dlAotFastEntryCache"));
+        let reg_fast = render_registry_source(&dt, true, true);
+        assert!(reg_fast.contains("gSm3dlAotFastEntryCache"));
+        assert!(reg_fast.contains("sm3dl_afast_find_entry"));
+    }
+
+    #[test]
+    fn test_end_to_end_elf_and_cpp_corpus_and_shard_cleanup() {
+        use crate::cpp_emitter::{compile_program_to_cpp_dir, CppCompileOptions};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let base = 0x0010_0000u32;
+        let mut code = vec![0u8; 0x100];
+        let mut put = |off: usize, w: u32| {
+            code[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        };
+        // Diverse instruction corpus: PUSH/POP, VFP, media, saturating, LDM/STM, BLX, SVC
+        put(0x00, 0xE92D_4030); // push {r4, r5, lr}
+        put(0x04, 0xEE30_0A81); // vadd.f32 s0, s1, s2
+        put(0x08, 0xEE20_0A81); // vmul.f32 s0, s1, s2
+        put(0x0C, 0xEEB4_0A41); // vcmp.f32 s0, s2
+        put(0x10, 0xEEF1_FA10); // vmrs APSR_nzcv, fpscr
+        put(0x14, 0xE6BF_4F30); // rev r4, r0
+        put(0x18, 0xE7E7_5254); // ubfx r5, r4, #4, #8
+        put(0x1C, 0xE12F_FF35); // blx r5
+        put(0x20, 0xE8BD_8030); // pop {r4, r5, pc}
+
+        let func = IrFunction {
+            name: "fn_00100000".into(),
+            symbol: "ExecuteFunction_00100000".into(),
+            entry: base,
+            blocks: vec![
+                IrBlock {
+                    pc: base,
+                    end_pc: base + 0x20,
+                    insns: vec![
+                        IrInsn { pc: base, raw: 0xE92D_4030 },
+                        IrInsn { pc: base + 0x04, raw: 0xEE30_0A81 },
+                        IrInsn { pc: base + 0x08, raw: 0xEE20_0A81 },
+                        IrInsn { pc: base + 0x0C, raw: 0xEEB4_0A41 },
+                        IrInsn { pc: base + 0x10, raw: 0xEEF1_FA10 },
+                        IrInsn { pc: base + 0x14, raw: 0xE6BF_4F30 },
+                        IrInsn { pc: base + 0x18, raw: 0xE7E7_5254 },
+                        IrInsn { pc: base + 0x1C, raw: 0xE12F_FF35 },
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::IndirectCall, site: base + 0x1C, target: None, has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: base + 0x1C, target: Some(base + 0x20), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: base + 0x20,
+                    end_pc: base + 0x24,
+                    insns: vec![IrInsn { pc: base + 0x20, raw: 0xE8BD_8030 }],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: base + 0x20, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![base, base + 0x20],
+            dispatch_entries: vec![base, base + 0x20],
+            direct_calls: vec![],
+        };
+        let funcs = vec![func];
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("starboard_aot_corpus_{nanos}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Direct ELF64 .o (hooks OFF, 4 shards)
+        let mut opts = CompileOptions::default();
+        opts.shard_count = 4;
+        opts.jobs = 2;
+        let out_elf = compile_program_to_dir(&funcs, &[], &code, "p", "s", &dir, &opts).unwrap();
+        assert_eq!(out_elf.shard_files.len(), 4);
+        assert!(dir.join("sm3dl_whole_aot_shard_00.o").is_file());
+
+        // 2. Switch to --emit-cpp with 104 shards (verifies 3-digit 000..103 width + cleans stale 00..03 .o!)
+        let mut cpp_opts = CppCompileOptions::default();
+        cpp_opts.shard_count = 104;
+        cpp_opts.jobs = 2;
+        cpp_opts.block_entry_hooks = true;
+        let out_cpp = compile_program_to_cpp_dir(&funcs, &[], &code, "p", "s", &dir, &cpp_opts).unwrap();
+        assert_eq!(out_cpp.shard_files.len(), 104);
+        assert!(dir.join("sm3dl_whole_aot_shard_000.cpp").is_file());
+        assert!(dir.join("sm3dl_whole_aot_shard_103.cpp").is_file());
+        assert!(!dir.join("sm3dl_whole_aot_shard_00.o").exists(), "stale .o must be cleaned");
+        assert!(!dir.join("sm3dl_whole_aot_shard_00.cpp").exists(), "mismatched width must not exist");
+
+        // 3. Switch back to ELF64 .o with hooks ON (verifies stale 000..103 .cpp all cleaned!)
+        opts.emit.block_entry_hooks = true;
+        opts.shard_count = 2;
+        let out_hooks = compile_program_to_dir(&funcs, &[], &code, "p", "s", &dir, &opts).unwrap();
+        assert!(!out_hooks.fast_dispatch);
+        assert!(dir.join("sm3dl_whole_aot_shard_00.o").is_file());
+        assert!(!dir.join("sm3dl_whole_aot_shard_000.cpp").exists(), "stale .cpp must be cleaned");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

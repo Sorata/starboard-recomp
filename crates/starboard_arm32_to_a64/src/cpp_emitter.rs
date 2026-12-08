@@ -2687,18 +2687,15 @@ pub fn compile_program_to_cpp_dir(
     let mut folded_literals = 0usize;
     let mut total_instructions = 0usize;
 
+    let width = shard_count.saturating_sub(1).to_string().len().max(2);
+    let mut written_names: HashSet<String> = HashSet::with_capacity(shard_count);
+
     for sidx in 0..shard_count {
         let (cpp_text, folded) = shard_results[sidx].take().unwrap()?;
-        let fname = format!("sm3dl_whole_aot_shard_{sidx:02}.cpp");
+        let fname = format!("sm3dl_whole_aot_shard_{sidx:0width$}.cpp");
         let fpath = out_dir.join(&fname);
         write_if_changed(&fpath, cpp_text.as_bytes())?;
-        // Remove stale .o or .S shard for this slot so CMake compiles only .cpp.
-        for ext in [".o", ".S"] {
-            let stale = out_dir.join(format!("sm3dl_whole_aot_shard_{sidx:02}{ext}"));
-            if stale.exists() {
-                let _ = fs::remove_file(&stale);
-            }
-        }
+        written_names.insert(fname.clone());
         file_hashes.insert(fname.clone(), sha256_hex(cpp_text.as_bytes()));
         total_cpp_bytes += cpp_text.len();
         folded_literals += folded;
@@ -2714,23 +2711,13 @@ pub fn compile_program_to_cpp_dir(
         shard_files.push(fpath);
     }
 
-    // Remove higher-numbered stale shards from previous runs.
+    // Remove any stale .o/.S/.cpp shards (including different shard-count widths) from previous runs.
     if let Ok(rd) = fs::read_dir(out_dir) {
         for ent in rd.flatten() {
             let name = ent.file_name();
             let Some(ns) = name.to_str() else { continue };
-            if let Some(rest) = ns.strip_prefix("sm3dl_whole_aot_shard_") {
-                if let Some(num_str) = rest
-                    .strip_suffix(".o")
-                    .or_else(|| rest.strip_suffix(".S"))
-                    .or_else(|| rest.strip_suffix(".cpp"))
-                {
-                    if let Ok(idx) = num_str.parse::<usize>() {
-                        if idx >= shard_count {
-                            let _ = fs::remove_file(ent.path());
-                        }
-                    }
-                }
+            if ns.starts_with("sm3dl_whole_aot_shard_") && !written_names.contains(ns) {
+                let _ = fs::remove_file(ent.path());
             }
         }
     }

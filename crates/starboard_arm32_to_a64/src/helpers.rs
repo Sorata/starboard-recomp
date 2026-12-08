@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use starboard_a64_elf::builder::{A64ObjectBuilder, LabelId, SymId};
 use starboard_a64_elf::elf64::{SHF_ALLOC, SHF_EXECINSTR};
+use starboard_a64_elf::encode::ShiftKind;
 
 use crate::abi::*;
 use crate::emit_ops::*;
@@ -601,8 +602,7 @@ fn emit_za_vmla_vmls(b: &mut A64ObjectBuilder, lbl: LabelId, is_vmla: bool) {
 /// Emit shard-0 fast-ABI indirect dispatch & outer-loop helpers:
 /// `sm3dl_afast_indirect`, `sm3dl_afast_tail_indirect`, `sm3dl_afast_run_loop`, `sm3dl_afast_call_one`.
 pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder) {
-    let sym_cache = b.intern_sym("gSm3dlAotDispatchCache");
-    let sym_entries = b.intern_sym("gSm3dlAotDispatchEntries");
+    let sym_fcache = b.intern_sym("gSm3dlAotFastEntryCache");
     let sym_find = b.intern_sym("sm3dl_afast_find_entry");
     let sym_ext = b.intern_sym("sm3dl_asm_call_external");
 
@@ -618,14 +618,12 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder) {
         let sym = b.define_func_sym("sm3dl_afast_indirect", true);
         b.cfi_startproc();
         b.cbz_lbl(0, 3, miss);
-        b.movz_w(9, 0x79B1, 0);
-        b.movk_w(9, 0x9E37, 16);
-        b.mul_w(9, 3, 9);
-        b.lsr_w_imm(9, 9, 21);
-        b.adrp_sym(10, sym_cache);
-        b.add_lo12_sym(10, 10, sym_cache);
-        b.add_x_lsl(10, 10, 9, 4);
-        b.ldp_x(11, 12, 10, 0);
+        b.eor_w_sh(9, 3, 3, ShiftKind::Lsr, 11);
+        b.ubfx_w(9, 9, 2, 11);
+        b.adrp_sym(10, sym_fcache);
+        b.add_lo12_sym(10, 10, sym_fcache);
+        b.add_x_lsl(13, 10, 9, 4);
+        b.ldp_x(11, 12, 13, 0);
         b.lsr_x_imm(9, 11, 32);
         b.cmp_w(9, 3);
         b.b_cond_lbl(CC_EQ, hit);
@@ -635,10 +633,11 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder) {
         b.mov_w(11, 12);
         b.bind(hit);
         b.cbz_lbl(0, 11, ext);
-        b.sub_w_imm(11, 11, 1);
-        b.adrp_sym(10, sym_entries);
-        b.add_lo12_sym(10, 10, sym_entries);
-        b.add_x_lsl(11, 10, 11, 4);
+        b.and_w_imm(12, 11, 1);
+        b.orr_x(0, 0, 12);
+        b.and_w_imm(11, 11, 0xFFFF_FFFE);
+        b.add_x_sxtw(16, 10, 11, 0);
+        b.br(16);
         b.bind(dispatch);
         b.ldr_w(12, 11, 4);
         b.ldr_x(16, 11, 8);
@@ -696,14 +695,12 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder) {
         let sym = b.define_func_sym("sm3dl_afast_tail_indirect", true);
         b.cfi_startproc();
         b.cbz_lbl(0, 3, miss);
-        b.movz_w(9, 0x79B1, 0);
-        b.movk_w(9, 0x9E37, 16);
-        b.mul_w(9, 3, 9);
-        b.lsr_w_imm(9, 9, 21);
-        b.adrp_sym(10, sym_cache);
-        b.add_lo12_sym(10, 10, sym_cache);
-        b.add_x_lsl(10, 10, 9, 4);
-        b.ldp_x(11, 12, 10, 0);
+        b.eor_w_sh(9, 3, 3, ShiftKind::Lsr, 11);
+        b.ubfx_w(9, 9, 2, 11);
+        b.adrp_sym(10, sym_fcache);
+        b.add_lo12_sym(10, 10, sym_fcache);
+        b.add_x_lsl(13, 10, 9, 4);
+        b.ldp_x(11, 12, 13, 0);
         b.lsr_x_imm(9, 11, 32);
         b.cmp_w(9, 3);
         b.b_cond_lbl(CC_EQ, hit);
@@ -713,10 +710,9 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder) {
         b.mov_w(11, 12);
         b.bind(hit);
         b.cbz_lbl(0, 11, branch_ret);
-        b.sub_w_imm(11, 11, 1);
-        b.adrp_sym(10, sym_entries);
-        b.add_lo12_sym(10, 10, sym_entries);
-        b.add_x_lsl(11, 10, 11, 4);
+        b.tbnz_lbl(11, 0, branch_ret);
+        b.add_x_sxtw(16, 10, 11, 0);
+        b.br(16);
         b.bind(dispatch);
         b.ldr_w(12, 11, 4);
         b.cmp_w(12, 3);
@@ -753,7 +749,8 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder) {
 
     // 3. sm3dl_afast_run_loop
     {
-        let run_call = b.new_label();
+        let run_call_entry = b.new_label();
+        let do_blr = b.new_label();
         let hit = b.new_label();
         let miss = b.new_label();
         let done = b.new_label();
@@ -777,12 +774,13 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder) {
         b.mov_w(22, 4);
         b.mov_x(11, 5);
         b.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
-        b.bind(run_call);
+        b.bind(run_call_entry);
         b.ldr_w(12, 11, 4);
         b.ldr_x(16, 11, 8);
         b.cmp_w(12, 3);
         b.orr_x_imm(13, 19, 1);
         b.csel_x(0, 19, 13, CC_EQ);
+        b.bind(do_blr);
         b.blr(16);
         b.and_w_imm(9, 0, 0xFF);
         b.cmp_w_imm(9, 1);
@@ -793,14 +791,12 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder) {
         b.b_cond_lbl(CC_EQ, done);
         b.mov_w(3, 9);
         b.cbz_lbl(0, 3, miss);
-        b.movz_w(9, 0x79B1, 0);
-        b.movk_w(9, 0x9E37, 16);
-        b.mul_w(9, 3, 9);
-        b.lsr_w_imm(9, 9, 21);
-        b.adrp_sym(10, sym_cache);
-        b.add_lo12_sym(10, 10, sym_cache);
-        b.add_x_lsl(10, 10, 9, 4);
-        b.ldp_x(11, 12, 10, 0);
+        b.eor_w_sh(9, 3, 3, ShiftKind::Lsr, 11);
+        b.ubfx_w(9, 9, 2, 11);
+        b.adrp_sym(10, sym_fcache);
+        b.add_lo12_sym(10, 10, sym_fcache);
+        b.add_x_lsl(13, 10, 9, 4);
+        b.ldp_x(11, 12, 13, 0);
         b.lsr_x_imm(9, 11, 32);
         b.cmp_w(9, 3);
         b.b_cond_lbl(CC_EQ, hit);
@@ -810,11 +806,11 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder) {
         b.mov_w(11, 12);
         b.bind(hit);
         b.cbz_lbl(0, 11, done);
-        b.sub_w_imm(11, 11, 1);
-        b.adrp_sym(10, sym_entries);
-        b.add_lo12_sym(10, 10, sym_entries);
-        b.add_x_lsl(11, 10, 11, 4);
-        b.b_lbl(run_call);
+        b.and_w_imm(12, 11, 1);
+        b.orr_x(0, 19, 12);
+        b.and_w_imm(11, 11, 0xFFFF_FFFE);
+        b.add_x_sxtw(16, 10, 11, 0);
+        b.b_lbl(do_blr);
         b.bind(miss);
         b.stp_x(0, 1, SP, 48);
         b.stp_w(3, 4, SP, 64);
@@ -823,7 +819,7 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder) {
         b.mov_x(11, 0);
         b.ldp_x(0, 1, SP, 48);
         b.ldp_w(3, 4, SP, 64);
-        b.cbnz_lbl(1, 11, run_call);
+        b.cbnz_lbl(1, 11, run_call_entry);
         b.bind(done);
         b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
         b.ldp_x(21, 22, SP, 32);

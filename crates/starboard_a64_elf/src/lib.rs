@@ -84,4 +84,63 @@ sample_fn:
         // No .rela.text should be needed because `bl callee` was resolved internally!
         assert!(!elf.windows(b".rela.text".len()).any(|w| w == b".rela.text"));
     }
+
+    #[test]
+    fn encode_extended_a64_instructions_and_relocs() {
+        use encode::{ExtendKind, ShiftKind};
+        // Exact ARM64 encodings for Batch AF & core runtime sequences:
+        assert_eq!(
+            encode::enc_logical_shifted(0, 2, 0, 9, 3, 3, ShiftKind::Lsr, 11).unwrap(),
+            0x4A43_2C69 // eor w9, w3, w3, lsr #11
+        );
+        assert_eq!(
+            encode::enc_bitfield(0, 2, 9, 9, 2, 12),
+            0x5302_3129 // ubfx w9, w9, #2, #11
+        );
+        assert_eq!(
+            encode::enc_logical_imm(0, 0, 11, 11, 0xFFFF_FFFE).unwrap(),
+            0x121F_796B // and w11, w11, #0xfffffffe
+        );
+        assert_eq!(
+            encode::enc_add_sub_extended(1, 0, 0, 16, 10, 11, ExtendKind::Sxtw, 0).unwrap(),
+            0x8B2B_C150 // add x16, x10, w11, sxtw
+        );
+        assert_eq!(
+            encode::enc_add_sub_extended(1, 0, 0, 13, 12, 6, ExtendKind::Uxtw, 2).unwrap(),
+            0x8B26_498D // add x13, x12, w6, uxtw #2
+        );
+        assert_eq!(
+            encode::enc_logical_imm(0, 0, 11, 11, 0x0101_0101).unwrap(),
+            0x1200_C16B // and w11, w11, #0x01010101
+        );
+        assert_eq!(
+            encode::enc_logical_imm(0, 0, 24, 24, 0xF000_0000).unwrap(),
+            0x1204_0F18 // and w24, w24, #0xf0000000
+        );
+
+        // Verify .data.rel.ro + ABS64 relocation + ADRP/ADD_LO12 relocations emit valid ELF64
+        let mut b = A64ObjectBuilder::new();
+        b.switch_data_rel_ro();
+        b.align(8);
+        let tab = b.define_object_sym("test_table", true);
+        let fn_sym = b.intern_sym("test_target");
+        b.emit_abs64_sym(fn_sym, 0);
+        b.end_sym_size(tab);
+
+        b.switch_text();
+        b.align(4);
+        let f = b.define_func_sym("test_target", true);
+        b.cfi_startproc();
+        b.adrp_sym(10, tab);
+        b.add_lo12_sym(10, 10, tab);
+        b.emit_u32(encode::enc_br_blr_ret(2, 30));
+        b.cfi_endproc();
+        b.end_sym_size(f);
+
+        let elf = b.finish_elf64().expect("finish");
+        assert_eq!(&elf[0..4], b"\x7fELF");
+        assert!(elf.windows(b".data.rel.ro".len()).any(|w| w == b".data.rel.ro"));
+        assert!(elf.windows(b".rela.data.rel.ro".len()).any(|w| w == b".rela.data.rel.ro"));
+        assert!(elf.windows(b".eh_frame".len()).any(|w| w == b".eh_frame"));
+    }
 }

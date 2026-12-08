@@ -114,7 +114,7 @@ fn run() -> Result<(), String> {
             "--selection" => selection_path = Some(PathBuf::from(next(&mut i, a)?)),
             "--code" => code_path = Some(PathBuf::from(next(&mut i, a)?)),
             "--exheader" => exheader_path = Some(PathBuf::from(next(&mut i, a)?)),
-            "--out-dir" => out_dir = Some(PathBuf::from(next(&mut i, a)?)),
+            "--out-dir" | "--output" => out_dir = Some(PathBuf::from(next(&mut i, a)?)),
             "--write-program-dir" => write_program_dir = Some(PathBuf::from(next(&mut i, a)?)),
             "--profile" => profile = next(&mut i, a)?,
             "--emit-cpp" => emit_cpp = true,

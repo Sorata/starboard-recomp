@@ -430,14 +430,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().csel_w(wp, 12, wp, a64_cond);
                 }
             } else {
-                self.hot().ldr_w(11, 21, OFF_STATE_R + (rd as u32) * 4);
-                if imm16 == 0 {
-                    self.hot().csel_w(12, WZR, 11, a64_cond);
-                } else if imm16 == 1 {
-                    self.hot().csinc_w(12, 11, WZR, inv_cond);
+                let (old_rd, cand) = if self.recent_gpr[rd as usize] == 12 {
+                    (12u32, 11u32)
                 } else {
-                    self.hot().movz_w(12, imm16, 0);
-                    self.hot().csel_w(12, 12, 11, a64_cond);
+                    (self.reg_or_load(11, rd, pc), 12u32)
+                };
+                if imm16 == 0 {
+                    self.hot().csel_w(12, WZR, old_rd, a64_cond);
+                } else if imm16 == 1 {
+                    self.hot().csinc_w(12, old_rd, WZR, inv_cond);
+                } else {
+                    self.hot().movz_w(cand, imm16, 0);
+                    self.hot().csel_w(12, cand, old_rd, a64_cond);
                 }
                 self.hot().str_w(12, 21, OFF_STATE_R + (rd as u32) * 4);
             }
@@ -498,37 +502,62 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     return true;
                 }
             }
+            let (old_rd_unprom, cand_dst) = if self.plan.reg_map[rd as usize].is_none() {
+                if self.recent_gpr[rd as usize] == 12 {
+                    (12u32, 11u32)
+                } else {
+                    (self.reg_or_load(11, rd, pc), 12u32)
+                }
+            } else {
+                (0u32, 12u32)
+            };
+            if self.plan.reg_map[rd as usize].is_none() {
+                if opcode == 0xD && imm_val == 0 {
+                    self.hot().csel_w(12, WZR, old_rd_unprom, a64_cond);
+                    self.hot().str_w(12, 21, OFF_STATE_R + (rd as u32) * 4);
+                    return true;
+                }
+                if opcode == 0xD && imm_val == 1 {
+                    self.hot().csinc_w(12, old_rd_unprom, WZR, inv_cond);
+                    self.hot().str_w(12, 21, OFF_STATE_R + (rd as u32) * 4);
+                    return true;
+                }
+                if opcode == 0xF && imm_val == 0 {
+                    self.hot().csinv_w(12, old_rd_unprom, WZR, inv_cond);
+                    self.hot().str_w(12, 21, OFF_STATE_R + (rd as u32) * 4);
+                    return true;
+                }
+            }
             if opcode == 0xD {
-                self.hot().load_u32(12, imm_val);
+                self.hot().load_u32(cand_dst, imm_val);
             } else if opcode == 0xF {
-                self.hot().load_u32(12, !imm_val);
+                self.hot().load_u32(cand_dst, !imm_val);
             } else {
                 let src_rn = self.reg_or_load(9, rn, pc);
                 if opcode == 0x2 && imm_val <= 4095 {
-                    self.hot().sub_w_imm(12, src_rn, imm_val);
+                    self.hot().sub_w_imm(cand_dst, src_rn, imm_val);
                 } else if opcode == 0x4 && imm_val <= 4095 {
-                    self.hot().add_w_imm(12, src_rn, imm_val);
+                    self.hot().add_w_imm(cand_dst, src_rn, imm_val);
                 } else if opcode == 0x3 && imm_val == 0 {
-                    self.hot().sub_w(12, WZR, src_rn);
+                    self.hot().sub_w(cand_dst, WZR, src_rn);
                 } else {
                     self.hot().load_u32(10, imm_val);
                     match opcode {
-                        0x0 => self.hot().and_w(12, src_rn, 10),
-                        0x1 => self.hot().eor_w(12, src_rn, 10),
-                        0x2 => self.hot().sub_w(12, src_rn, 10),
-                        0x3 => self.hot().sub_w(12, 10, src_rn),
-                        0x4 => self.hot().add_w(12, src_rn, 10),
-                        0xC => self.hot().orr_w(12, src_rn, 10),
-                        _ => self.hot().bic_w(12, src_rn, 10),
+                        0x0 => self.hot().and_w(cand_dst, src_rn, 10),
+                        0x1 => self.hot().eor_w(cand_dst, src_rn, 10),
+                        0x2 => self.hot().sub_w(cand_dst, src_rn, 10),
+                        0x3 => self.hot().sub_w(cand_dst, 10, src_rn),
+                        0x4 => self.hot().add_w(cand_dst, src_rn, 10),
+                        0xC => self.hot().orr_w(cand_dst, src_rn, 10),
+                        _ => self.hot().bic_w(cand_dst, src_rn, 10),
                     }
                 }
             }
             if let Some(wp) = self.plan.reg_map[rd as usize] {
                 let wp = wp as u32;
-                self.hot().csel_w(wp, 12, wp, a64_cond);
+                self.hot().csel_w(wp, cand_dst, wp, a64_cond);
             } else {
-                self.hot().ldr_w(11, 21, OFF_STATE_R + (rd as u32) * 4);
-                self.hot().csel_w(12, 12, 11, a64_cond);
+                self.hot().csel_w(12, cand_dst, old_rd_unprom, a64_cond);
                 self.hot().str_w(12, 21, OFF_STATE_R + (rd as u32) * 4);
             }
             return true;
@@ -549,6 +578,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
         }
+        let (old_rd_unprom, cand_dst) = if self.plan.reg_map[rd as usize].is_none() {
+            if self.recent_gpr[rd as usize] == 12 {
+                (12u32, 11u32)
+            } else {
+                (self.reg_or_load(11, rd, pc), 12u32)
+            }
+        } else {
+            (0u32, 12u32)
+        };
         let src_rm = self.reg_or_load(10, rm, pc);
         let sh = shift_from_u32(shift_type);
         let cand = if opcode == 0xD {
@@ -556,25 +594,25 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 src_rm
             } else {
                 match shift_type {
-                    0 => self.hot().lsl_w_imm(12, src_rm, amount),
-                    1 => self.hot().lsr_w_imm(12, src_rm, amount),
-                    2 => self.hot().asr_w_imm(12, src_rm, amount),
-                    _ => self.hot().ror_w_imm(12, src_rm, amount),
+                    0 => self.hot().lsl_w_imm(cand_dst, src_rm, amount),
+                    1 => self.hot().lsr_w_imm(cand_dst, src_rm, amount),
+                    2 => self.hot().asr_w_imm(cand_dst, src_rm, amount),
+                    _ => self.hot().ror_w_imm(cand_dst, src_rm, amount),
                 }
-                12
+                cand_dst
             }
         } else if opcode == 0xF {
-            self.hot().mvn_w_sh(12, src_rm, sh, amount);
-            12
+            self.hot().mvn_w_sh(cand_dst, src_rm, sh, amount);
+            cand_dst
         } else {
             let src_rn = self.reg_or_load(9, rn, pc);
             match opcode {
-                0x0 => self.hot().and_w_sh(12, src_rn, src_rm, sh, amount),
-                0x1 => self.hot().eor_w_sh(12, src_rn, src_rm, sh, amount),
-                0x2 => self.hot().sub_w_sh(12, src_rn, src_rm, sh, amount),
+                0x0 => self.hot().and_w_sh(cand_dst, src_rn, src_rm, sh, amount),
+                0x1 => self.hot().eor_w_sh(cand_dst, src_rn, src_rm, sh, amount),
+                0x2 => self.hot().sub_w_sh(cand_dst, src_rn, src_rm, sh, amount),
                 0x3 => {
                     if unshifted {
-                        self.hot().sub_w(12, src_rm, src_rn);
+                        self.hot().sub_w(cand_dst, src_rm, src_rn);
                     } else {
                         match shift_type {
                             0 => self.hot().lsl_w_imm(10, src_rm, amount),
@@ -582,22 +620,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             2 => self.hot().asr_w_imm(10, src_rm, amount),
                             _ => self.hot().ror_w_imm(10, src_rm, amount),
                         }
-                        self.hot().sub_w(12, 10, src_rn);
+                        self.hot().sub_w(cand_dst, 10, src_rn);
                     }
                 }
-                0x4 => self.hot().add_w_sh(12, src_rn, src_rm, sh, amount),
-                0xC => self.hot().orr_w_sh(12, src_rn, src_rm, sh, amount),
-                _ => self.hot().bic_w_sh(12, src_rn, src_rm, sh, amount),
+                0x4 => self.hot().add_w_sh(cand_dst, src_rn, src_rm, sh, amount),
+                0xC => self.hot().orr_w_sh(cand_dst, src_rn, src_rm, sh, amount),
+                _ => self.hot().bic_w_sh(cand_dst, src_rn, src_rm, sh, amount),
             }
-            12
+            cand_dst
         };
 
         if let Some(wp) = self.plan.reg_map[rd as usize] {
             let wp = wp as u32;
             self.hot().csel_w(wp, cand, wp, a64_cond);
         } else {
-            self.hot().ldr_w(11, 21, OFF_STATE_R + (rd as u32) * 4);
-            self.hot().csel_w(12, cand, 11, a64_cond);
+            self.hot().csel_w(12, cand, old_rd_unprom, a64_cond);
             self.hot().str_w(12, 21, OFF_STATE_R + (rd as u32) * 4);
         }
         true

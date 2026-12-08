@@ -48,4 +48,51 @@ mod tests {
         let (sel, _, _) = render_closed_selection_json(&prog);
         assert!(sel.contains("sm3dl_whole_aot_function_selection_v1"));
     }
+
+    #[test]
+    fn discovers_switch_table_tail_call_literal_pool_and_cdp() {
+        let base = 0x0010_0000u32;
+        let mut code = vec![0u8; 0x1000];
+        let mut put = |off: usize, w: u32| {
+            code[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        };
+        // Entry 0x100000: calls helper 0x100040 (which contains 0x3EFFFFED cp15 CDP),
+        // loads a PC-rel literal, runs a 2-arm LDR pc switch table, and tail-calls 0x100060.
+        put(0x00, 0xE92D_4010); // push {r4, lr}
+        put(0x04, 0xEB00_000D); // bl 0x100040
+        put(0x08, 0xE59F_1028); // ldr r1, [pc, #0x28] -> 0x100038 (literal pool)
+        put(0x0C, 0xE350_0001); // cmp r0, #1
+        put(0x10, 0x979F_F100); // ldrls pc, [pc, r0, lsl #2] -> table at 0x100018
+        put(0x14, 0xEA00_0004); // b 0x10002C (default)
+        put(0x18, 0x0010_0020); // case 0
+        put(0x1C, 0x0010_0028); // case 1
+        put(0x20, 0xE280_000A); // case 0: add r0, r0, #10
+        put(0x24, 0xE8BD_8010); // pop {r4, pc}
+        put(0x28, 0xE280_0014); // case 1: add r0, r0, #20
+        put(0x2C, 0xE8BD_4010); // default: pop {r4, lr}
+        put(0x30, 0xEA00_000A); // b 0x100060 (tail call)
+        put(0x34, 0xE1A0_0000); // nop padding
+        put(0x38, 0x1234_5678); // literal data word
+        // 0x100040: RVCT-style helper with conditional cp15 CDP (0x3EFFFFED) + BL to 0x100060
+        put(0x40, 0xE92D_4010); // push {r4, lr}
+        put(0x44, 0x3EFF_FFED); // cdplo p15, #0xf, c15, c15, c13, #7
+        put(0x48, 0xEB00_0004); // bl 0x100060
+        put(0x4C, 0xE8BD_8010); // pop {r4, pc}
+        // 0x100060: tail-called leaf
+        put(0x60, 0xE080_0001); // add r0, r0, r1
+        put(0x64, 0xE12F_FF1E); // bx lr
+
+        let ex = make_exheader(base, 0x68, base + 0x1000, 0);
+        let (prog, _) = discover_program(&code, &ex, "ctr_synth").unwrap();
+        let entries: Vec<u32> = prog.functions.iter().map(|f| f.entry).collect();
+        assert!(entries.contains(&0x0010_0000), "missing entry: {entries:x?}");
+        assert!(entries.contains(&0x0010_0040), "missing cdp helper: {entries:x?}");
+        assert!(entries.contains(&0x0010_0060), "missing tail callee: {entries:x?}");
+        let cdp_fn = prog.functions.iter().find(|f| f.entry == 0x0010_0040).unwrap();
+        assert!(cdp_fn.closed_static_cfg, "0x3EFFFFED must keep closed_static_cfg=true");
+        let pjson = render_program_manifest_json(&prog);
+        assert!(pjson.contains("\"functions\""));
+        let csv = render_inventory_csv(&prog, "ctr_synth");
+        assert!(csv.contains("0x00100040"));
+    }
 }
