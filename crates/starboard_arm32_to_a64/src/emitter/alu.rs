@@ -336,7 +336,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if cond == 0xE {
             return None;
         }
-        self.rcache = None;
+        self.clear_mem_caches();
         self.w8_has_fpscr_bad = false;
         if !self.hoist_x3_gen {
             self.x3_gen_valid = false;
@@ -677,16 +677,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let src_rn = self.reg_or_load(9, rn, pc);
                 match opcode {
                     0x2 => {
-                        let shifted_rc = if uncond_ow && rd == rn && imm_val <= 512 {
-                            match self.rcache {
+                        let (shifted_rc, shifted_wc) = if uncond_ow && rd == rn && imm_val <= 512 {
+                            let rc = match self.rcache {
                                 Some((rc_rn, rc_off)) if rc_rn == rn => {
                                     let noff = rc_off + imm_val as i32;
                                     if (-512..=512).contains(&noff) { Some((rn, noff)) } else { None }
                                 }
                                 _ => None,
-                            }
+                            };
+                            let wc = match self.wcache {
+                                Some((wc_rn, wc_off)) if wc_rn == rn => {
+                                    let noff = wc_off + imm_val as i32;
+                                    if (-512..=512).contains(&noff) { Some((rn, noff)) } else { None }
+                                }
+                                _ => None,
+                            };
+                            (rc, wc)
                         } else {
-                            None
+                            (None, None)
                         };
                         let dst = self.dst_reg(12, rd);
                         if setflags {
@@ -703,18 +711,29 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         if let Some(rc) = shifted_rc {
                             self.rcache = Some(rc);
                         }
+                        if let Some(wc) = shifted_wc {
+                            self.wcache = Some(wc);
+                        }
                     }
                     0x4 => {
-                        let shifted_rc = if uncond_ow && rd == rn && imm_val <= 512 {
-                            match self.rcache {
+                        let (shifted_rc, shifted_wc) = if uncond_ow && rd == rn && imm_val <= 512 {
+                            let rc = match self.rcache {
                                 Some((rc_rn, rc_off)) if rc_rn == rn => {
                                     let noff = rc_off - imm_val as i32;
                                     if (-512..=512).contains(&noff) { Some((rn, noff)) } else { None }
                                 }
                                 _ => None,
-                            }
+                            };
+                            let wc = match self.wcache {
+                                Some((wc_rn, wc_off)) if wc_rn == rn => {
+                                    let noff = wc_off - imm_val as i32;
+                                    if (-512..=512).contains(&noff) { Some((rn, noff)) } else { None }
+                                }
+                                _ => None,
+                            };
+                            (rc, wc)
                         } else {
-                            None
+                            (None, None)
                         };
                         let dst = self.dst_reg(12, rd);
                         if setflags {
@@ -730,6 +749,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.commit_dst(dst, rd);
                         if let Some(rc) = shifted_rc {
                             self.rcache = Some(rc);
+                        }
+                        if let Some(wc) = shifted_wc {
+                            self.wcache = Some(wc);
                         }
                     }
                     0xA => {
@@ -1231,7 +1253,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else if ex_load {
                     let rn = ((raw >> 16) & 0xF) as u8;
                     let rt = ((raw >> 12) & 0xF) as u8;
-                    self.rcache = None;
+                    self.clear_mem_caches();
                     self.emit_load_guest_reg(14, rn, pc);
                     self.emit_fast_read(ex_size, pc, 14, 0, None, None);
                     self.emit_store_guest_reg(0, rt);
@@ -1250,7 +1272,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let rn = ((raw >> 16) & 0xF) as u8;
                     let rd = ((raw >> 12) & 0xF) as u8;
                     let rt = (raw & 0xF) as u8;
-                    self.rcache = None;
+                    self.clear_mem_caches();
                     if !self.hoist_x3_gen {
                         self.x3_gen_valid = false;
                     }
@@ -1267,7 +1289,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let fail_lbl = self.new_label();
                     let done_lbl = self.new_label();
                     self.hot().b_cond_lbl(CC_NE, fail_lbl);
-                    self.emit_fast_write(ex_size, pc, 13, 2, None, -1);
+                    self.emit_fast_write(ex_size, pc, 13, 2, None, None);
                     self.hot().mov_w(9, WZR);
                     self.hot().b_lbl(done_lbl);
                     self.hot().bind(fail_lbl);

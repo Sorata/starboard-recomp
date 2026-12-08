@@ -28,6 +28,13 @@ pub struct FunctionPlan {
     pub inlined_bl_targets: HashMap<u32, u32>,
     pub fn_written_gprs: u16,
     pub fn_written_vfp: u32,
+    /// AK: Zero-register-pressure write-page cache registers chosen strictly from unused
+    /// caller-saved GPRs in `{5, 7, 6, 8}` (when `w17` is also unused in `reg_map`).
+    /// `w17` holds `base_addr & 0xFFF` (poisoned to `0x2000` by all C++ slow helpers),
+    /// `wcache_fp_reg` holds `FastPageEntry*`, and optional `wcache_ptr_reg` holds
+    /// `host_write_ptr + (base_addr & 0xFFF)`.
+    pub wcache_fp_reg: Option<u8>,
+    pub wcache_ptr_reg: Option<u8>,
 }
 
 pub fn should_inline_bl(
@@ -664,6 +671,34 @@ pub fn plan_function_resources(
         }
     }
 
+    // AK: Zero-register-pressure write-page cache register selection.
+    // Only uses caller-saved GPRs NOT assigned in `reg_map` (and not `w8` when FPSCR cache
+    // spills to `w8`; when `fpscr_bad_reg.is_some()`, `w8` is automatically reclaimed here!).
+    // `w17` is fixed as `wcache_off` (auto-poisoned to `0x2000` by all C++ slow helpers).
+    let mut wcache_fp_reg: Option<u8> = None;
+    let mut wcache_ptr_reg: Option<u8> = None;
+    if !block_entry_hooks && needs_mem_writes {
+        let mut used_cs_mask = 0u32;
+        for h in reg_map.iter().flatten() {
+            used_cs_mask |= 1u32 << *h;
+        }
+        if use_fpscr_cache && fpscr_bad_reg.is_none() {
+            used_cs_mask |= 1u32 << 8;
+        }
+        if (used_cs_mask & (1u32 << 17)) == 0 {
+            for &cand in &[5u8, 7, 6, 8] {
+                if (used_cs_mask & (1u32 << cand)) == 0 {
+                    if wcache_fp_reg.is_none() {
+                        wcache_fp_reg = Some(cand);
+                    } else if wcache_ptr_reg.is_none() {
+                        wcache_ptr_reg = Some(cand);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     FunctionPlan {
         needs_guest,
         needs_mem_reads,
@@ -677,5 +712,7 @@ pub fn plan_function_resources(
         inlined_bl_targets,
         fn_written_gprs,
         fn_written_vfp,
+        wcache_fp_reg,
+        wcache_ptr_reg,
     }
 }

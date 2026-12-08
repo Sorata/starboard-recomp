@@ -32,7 +32,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if flush_flags && (self.ctx.cfg.block_entry_hooks || self.flags_dirty_in_block) {
             self.emit_flush_flags(false);
         }
-        self.rcache = None;
+        self.clear_mem_caches();
         self.w8_has_fpscr_bad = false;
         let restore_x3 = self.hoist_x3_gen && self.x3_gen_valid;
         if !restore_x3 {
@@ -209,6 +209,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         if self.plan.needs_mem_reads {
             self.scratch.cold.movz_w(16, 0x2000, 0);
+        }
+        if self.plan.wcache_fp_reg.is_some() {
+            self.scratch.cold.movz_w(17, 0x2000, 0);
         }
         if load_entry {
             self.scratch.cold.load_u32(9, fn_entry);
@@ -453,7 +456,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     self.hw_nzcv_valid = false;
                     self.hw_nz_valid = false;
-                    self.rcache = None;
+                    self.clear_mem_caches();
                 } else {
                     self.emit_flush_flags(false);
                 }
@@ -562,7 +565,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hw_nzcv_valid = false;
                     self.hw_nz_valid = false;
                     self.nzcv_in_hw_only = false;
-                    self.rcache = None;
+                    self.clear_mem_caches();
                 } else {
                     self.emit_reload_flags(false);
                 }
@@ -815,7 +818,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.nzcv_in_hw_only = false;
                 self.hw_nzcv_valid = false;
                 self.hw_nz_valid = false;
-                self.rcache = None;
+                self.clear_mem_caches();
             } else {
                 self.emit_flush_flags(false);
             }
@@ -857,7 +860,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hw_nzcv_valid = false;
                 self.hw_nz_valid = false;
                 self.nzcv_in_hw_only = false;
-                self.rcache = None;
+                self.clear_mem_caches();
             } else {
                 self.emit_reload_flags(false);
             }
@@ -902,7 +905,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.nzcv_in_hw_only = false;
                     self.hw_nzcv_valid = false;
                     self.hw_nz_valid = false;
-                    self.rcache = None;
+                    self.clear_mem_caches();
                 } else {
                     self.emit_flush_flags(false);
                 }
@@ -945,7 +948,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hw_nzcv_valid = false;
                     self.hw_nz_valid = false;
                     self.nzcv_in_hw_only = false;
-                    self.rcache = None;
+                    self.clear_mem_caches();
                 } else {
                     self.emit_reload_flags(false);
                 }
@@ -1041,7 +1044,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.emit_materialize_nzcv();
         self.hw_nzcv_valid = false;
         self.hw_nz_valid = false;
-        self.rcache = None;
+        self.clear_mem_caches();
 
         let l_blocks = &leaf.blocks;
         let n_lb = l_blocks.len();
@@ -1086,7 +1089,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hw_nzcv_valid = false;
             self.hw_nz_valid = false;
             self.nzcv_in_hw_only = false;
-            self.rcache = None;
+            self.clear_mem_caches();
             self.w8_has_fpscr_bad = false;
             if !self.hoist_x3_gen {
                 self.x3_gen_valid = false;
@@ -1196,7 +1199,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hw_nzcv_valid = false;
         self.hw_nz_valid = false;
         self.nzcv_in_hw_only = false;
-        self.rcache = None;
+        self.clear_mem_caches();
         self.w8_has_fpscr_bad = false;
         if !self.hoist_x3_gen {
             self.x3_gen_valid = false;
@@ -1267,7 +1270,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hot().br(12);
         self.hot().bind(fallback_lbl);
         self.clear_recent();
-        self.rcache = None;
+        self.clear_mem_caches();
         self.emit_single_memory(raw, pc, true);
 
         self.scratch.cold.align(4);
@@ -1324,7 +1327,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hot().br(12);
         self.hot().bind(fallback_lbl);
         self.clear_recent();
-        self.rcache = None;
+        self.clear_mem_caches();
         self.emit_operand2(raw, pc, 10, None);
         self.emit_load_guest_reg(9, 15, pc);
         self.hot().add_w(14, 9, 10);

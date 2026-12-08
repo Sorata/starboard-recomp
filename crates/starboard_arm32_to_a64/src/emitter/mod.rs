@@ -466,6 +466,57 @@ pub fn emit_a64_ldr_imm<E: EmitA64 + ?Sized>(
     }
 }
 
+pub fn emit_a64_str_imm<E: EmitA64 + ?Sized>(
+    out: &mut E,
+    rt: u32,
+    base: u32,
+    size: u32,
+    delta: i32,
+    is_fp: bool,
+) -> bool {
+    if delta < -256 || delta + size as i32 > 0xFFF {
+        return false;
+    }
+    if is_fp {
+        if delta < 0 {
+            match size {
+                4 => { out.stur_s(rt, base, delta); true }
+                8 => { out.stur_d(rt, base, delta); true }
+                _ => false,
+            }
+        } else {
+            let u = delta as u32;
+            match size {
+                4 if (u & 3) == 0 => { out.str_s(rt, base, u); true }
+                4 if delta <= 255 => { out.stur_s(rt, base, delta); true }
+                8 if (u & 7) == 0 => { out.str_d(rt, base, u); true }
+                8 if delta <= 255 => { out.stur_d(rt, base, delta); true }
+                _ => false,
+            }
+        }
+    } else if delta < 0 {
+        match size {
+            1 => { out.stur_b(rt, base, delta); true }
+            2 => { out.sturh(rt, base, delta); true }
+            4 => { out.stur_w(rt, base, delta); true }
+            8 => { out.stur_x(rt, base, delta); true }
+            _ => false,
+        }
+    } else {
+        let u = delta as u32;
+        match size {
+            1 => { out.strb(rt, base, u); true }
+            2 if (u & 1) == 0 => { out.strh(rt, base, u); true }
+            2 if delta <= 255 => { out.sturh(rt, base, delta); true }
+            4 if (u & 3) == 0 => { out.str_w(rt, base, u); true }
+            4 if delta <= 255 => { out.stur_w(rt, base, delta); true }
+            8 if (u & 7) == 0 => { out.str_x(rt, base, u); true }
+            8 if delta <= 255 => { out.stur_x(rt, base, delta); true }
+            _ => false,
+        }
+    }
+}
+
 pub fn scan_rcache_insns(
     insns: &[IrInsn],
     active: &mut HashMap<u8, (i32, u32)>,
@@ -633,8 +684,15 @@ pub fn scan_rcache_insns(
                     active.remove(&rd);
                 }
             } else if (raw & 0x90) == 0x90 {
-                active.remove(&(((raw >> 16) & 0xF) as u8));
-                active.remove(&(((raw >> 12) & 0xF) as u8));
+                let rd_hi = ((raw >> 16) & 0xF) as u8;
+                let rd_lo = ((raw >> 12) & 0xF) as u8;
+                if (raw & 0x0FC0_00F0) == 0x0000_0090 {
+                    // MUL / MLA: writes Rd in bits [19:16] only; bits [15:12] is SBZ/Ra (not written).
+                    active.remove(&rd_hi);
+                } else {
+                    active.remove(&rd_hi);
+                    active.remove(&rd_lo);
+                }
             } else {
                 let op = (raw >> 21) & 0xF;
                 if !matches!(op, 0x8..=0xB) || (raw & (1 << 20)) == 0 {
@@ -692,6 +750,221 @@ pub fn scan_fn_rcache_seeds(
             .cloned()
             .unwrap_or_default();
         scan_rcache_insns(&blk.insns, &mut active, &mut seeds);
+        if !active.is_empty() && rcache_terminal_preserves_cache(blk) {
+            out_active.insert(blk.pc, active);
+        }
+    }
+    seeds
+}
+
+pub fn scan_wcache_insns(
+    insns: &[IrInsn],
+    active: &mut HashMap<u8, (i32, u32)>,
+    seeds: &mut HashSet<u32>,
+) {
+    for insn in insns {
+        let raw = insn.raw;
+        if (raw & 0x0F00_0000) == 0x0A00_0000 && (raw >> 28) != 0xF {
+            continue;
+        }
+        if (raw & 0xF000_0000) != 0xE000_0000 {
+            active.clear();
+            continue;
+        }
+        let top = (raw >> 26) & 3;
+        if top == 1 && (raw & 0x0330_0000) == 0x0100_0000 {
+            // STR / STRB pre-index no-writeback
+            let rn = ((raw >> 16) & 0xF) as u8;
+            let rd = ((raw >> 12) & 0xF) as u8;
+            if rn != 15 && rd != 15 {
+                let imm = (raw & 0xFFF) as i32;
+                let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
+                if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
+                    if rcache_delta_ok(sz, off - cur_off) {
+                        seeds.insert(cur_pc);
+                    } else {
+                        active.insert(rn, (off, insn.pc));
+                    }
+                } else {
+                    active.insert(rn, (off, insn.pc));
+                }
+                continue;
+            }
+        } else if top == 1 && (raw & 0x0330_0000) == 0x0000_0000 {
+            // STR / STRB post-increment `[rn], #±imm`
+            let rn = ((raw >> 16) & 0xF) as u8;
+            let rd = ((raw >> 12) & 0xF) as u8;
+            let imm = (raw & 0xFFF) as i32;
+            if rn != 15 && rd != 15 && imm <= 512 {
+                let signed_imm = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
+                if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
+                    if rcache_delta_ok(sz, -cur_off) {
+                        seeds.insert(cur_pc);
+                        let new_off = cur_off - signed_imm;
+                        if (-512..=512).contains(&new_off) {
+                            active.insert(rn, (new_off, cur_pc));
+                        } else {
+                            active.remove(&rn);
+                        }
+                    } else {
+                        active.insert(rn, (-signed_imm, insn.pc));
+                    }
+                } else {
+                    active.insert(rn, (-signed_imm, insn.pc));
+                }
+                continue;
+            }
+        } else if top == 0 && (raw & 0x0F70_00F0) == 0x0140_00B0 {
+            // STRH imm pre-index no-writeback
+            let rn = ((raw >> 16) & 0xF) as u8;
+            let rd = ((raw >> 12) & 0xF) as u8;
+            if rn != 15 && rd != 15 {
+                let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
+                let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
+                    if rcache_delta_ok(2, off - cur_off) {
+                        seeds.insert(cur_pc);
+                    } else {
+                        active.insert(rn, (off, insn.pc));
+                    }
+                } else {
+                    active.insert(rn, (off, insn.pc));
+                }
+                continue;
+            }
+        } else if top == 0 && (raw & 0x0F70_00F0) == 0x0140_00F0 {
+            // STRD imm pre-index no-writeback
+            let rn = ((raw >> 16) & 0xF) as u8;
+            let rd = ((raw >> 12) & 0xF) as u8;
+            if rn != 15 && rd < 14 && (rd & 1) == 0 {
+                let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
+                let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
+                    if rcache_delta_ok(8, off - cur_off) {
+                        seeds.insert(cur_pc);
+                    } else {
+                        active.insert(rn, (off, insn.pc));
+                    }
+                } else {
+                    active.insert(rn, (off, insn.pc));
+                }
+                continue;
+            }
+        } else if top == 3 && (raw & 0x0F30_0E00) == 0x0D00_0A00 {
+            // VSTR.32 / VSTR.64
+            let is_double = (raw & 0x100) != 0;
+            let rn = ((raw >> 16) & 0xF) as u8;
+            if rn != 15 && (!is_double || (raw & (1 << 22)) == 0) {
+                let imm = ((raw & 0xFF) << 2) as i32;
+                let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                let sz = if is_double { 8 } else { 4 };
+                if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
+                    if rcache_delta_ok(sz, off - cur_off) {
+                        seeds.insert(cur_pc);
+                    } else {
+                        active.insert(rn, (off, insn.pc));
+                    }
+                } else {
+                    active.insert(rn, (off, insn.pc));
+                }
+                continue;
+            }
+        }
+        if active.is_empty() {
+            continue;
+        }
+        if top == 2
+            || (raw & 0x0F00_0000) == 0x0F00_0000
+            || (raw & 0x0FFF_FFF0) == 0x012F_FF30
+            || (top == 3 && (raw & 0x0E00_0E00) == 0x0C00_0A00)
+        {
+            active.clear();
+        } else if top == 0 {
+            if (raw & 0x0200_0000) != 0 {
+                let op = (raw >> 21) & 0xF;
+                let rn = ((raw >> 16) & 0xF) as u8;
+                let rd = ((raw >> 12) & 0xF) as u8;
+                if matches!(op, 0x2 | 0x4) && rd == rn && rn != 15 {
+                    let imm_val = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2);
+                    if imm_val <= 512 {
+                        if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
+                            let new_off = if op == 0x4 {
+                                cur_off - imm_val as i32
+                            } else {
+                                cur_off + imm_val as i32
+                            };
+                            if (-512..=512).contains(&new_off) {
+                                active.insert(rn, (new_off, cur_pc));
+                            } else {
+                                active.remove(&rn);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if !matches!(op, 0x8..=0xB) || (raw & (1 << 20)) == 0 {
+                    active.remove(&rd);
+                }
+            } else if (raw & 0x90) == 0x90 {
+                let rd_hi = ((raw >> 16) & 0xF) as u8;
+                let rd_lo = ((raw >> 12) & 0xF) as u8;
+                if (raw & 0x0FC0_00F0) == 0x0000_0090 {
+                    // MUL / MLA: writes Rd in bits [19:16] only; bits [15:12] is SBZ/Ra (not written).
+                    active.remove(&rd_hi);
+                } else {
+                    active.remove(&rd_hi);
+                    active.remove(&rd_lo);
+                }
+                if (raw & 0x0110_00F0) == 0x0100_00D0 {
+                    let rd = ((raw >> 12) & 0xF) as u8;
+                    if rd < 15 {
+                        active.remove(&(rd + 1));
+                    }
+                }
+            } else {
+                let op = (raw >> 21) & 0xF;
+                if !matches!(op, 0x8..=0xB) || (raw & (1 << 20)) == 0 {
+                    active.remove(&(((raw >> 12) & 0xF) as u8));
+                }
+            }
+        } else if top == 1 {
+            if (raw & 0x0010_0000) != 0 {
+                active.remove(&(((raw >> 12) & 0xF) as u8));
+            }
+            if (raw & 0x0020_0000) != 0 || (raw & 0x0100_0000) == 0 {
+                active.remove(&(((raw >> 16) & 0xF) as u8));
+            }
+        } else if top == 3 && (raw & 0x0FF0_0F7F) == 0x0E10_0A10 {
+            active.remove(&(((raw >> 12) & 0xF) as u8));
+        }
+    }
+}
+
+pub fn scan_block_wcache_seeds(insns: &[IrInsn]) -> HashSet<u32> {
+    let mut seeds = HashSet::new();
+    if insns.len() < 2 {
+        return seeds;
+    }
+    let mut active = HashMap::new();
+    scan_wcache_insns(insns, &mut active, &mut seeds);
+    seeds
+}
+
+pub fn scan_fn_wcache_seeds(
+    blocks: &[IrBlock],
+    rcache_single_pred: &HashMap<u32, u32>,
+) -> HashSet<u32> {
+    let mut seeds = HashSet::new();
+    let mut out_active: HashMap<u32, HashMap<u8, (i32, u32)>> = HashMap::new();
+    for blk in blocks {
+        let mut active = rcache_single_pred
+            .get(&blk.pc)
+            .and_then(|p| out_active.get(p))
+            .cloned()
+            .unwrap_or_default();
+        scan_wcache_insns(&blk.insns, &mut active, &mut seeds);
         if !active.is_empty() && rcache_terminal_preserves_cache(blk) {
             out_active.insert(blk.pc, active);
         }
@@ -894,6 +1167,8 @@ pub struct FnEmitter<'a, 'b> {
     pub next_block_pc: Option<u32>,
     pub rcache: Option<(u8, i32)>,
     pub rcache_seed_pcs: HashSet<u32>,
+    pub wcache: Option<(u8, i32)>,
+    pub wcache_seed_pcs: HashSet<u32>,
     pub nz_only_hw_pcs: HashSet<u32>,
     pub w8_has_fpscr_bad: bool,
     pub cur_in_loop: bool,
@@ -1506,6 +1781,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             next_block_pc: None,
             rcache: None,
             rcache_seed_pcs: HashSet::new(),
+            wcache: None,
+            wcache_seed_pcs: HashSet::new(),
             nz_only_hw_pcs: HashSet::new(),
             w8_has_fpscr_bad: false,
             cur_in_loop: false,
@@ -1907,6 +2184,33 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if let Some((rn, _)) = self.rcache {
             if rn == index {
                 self.rcache = None;
+            }
+        }
+        if let Some((rn, _)) = self.wcache {
+            if rn == index {
+                self.wcache = None;
+            }
+        }
+    }
+
+    pub fn clear_mem_caches(&mut self) {
+        self.rcache = None;
+        self.wcache = None;
+    }
+
+    /// Shift both `rcache` and `wcache` across an unconditional `rn += signed_imm`
+    /// (`signed_imm` in `-512..=512`), invalidating any cache whose new offset leaves `-512..=512`.
+    pub fn shift_caches_on_rn_delta(&mut self, rn: u8, signed_imm: i32) {
+        if let Some((rc_rn, rc_off)) = self.rcache {
+            if rc_rn == rn {
+                let noff = rc_off - signed_imm;
+                self.rcache = if (-512..=512).contains(&noff) { Some((rn, noff)) } else { None };
+            }
+        }
+        if let Some((wc_rn, wc_off)) = self.wcache {
+            if wc_rn == rn {
+                let noff = wc_off - signed_imm;
+                self.wcache = if (-512..=512).contains(&noff) { Some((rn, noff)) } else { None };
             }
         }
     }
@@ -2319,7 +2623,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             Self::emit_flush_flags_raw(&mut self.scratch.cold);
         } else {
             self.emit_materialize_nzcv();
-            self.rcache = None;
+            self.clear_mem_caches();
             Self::emit_flush_flags_raw(&mut self.scratch.body);
             inv_gpr(&mut self.recent_gpr, 11);
             inv_gpr(&mut self.recent_gpr, 13);
@@ -2337,7 +2641,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hw_nzcv_valid = false;
             self.hw_nz_valid = false;
             self.nzcv_in_hw_only = false;
-            self.rcache = None;
+            self.clear_mem_caches();
             Self::emit_reload_flags_raw(&mut self.scratch.body);
             inv_gpr(&mut self.recent_gpr, 11);
             inv_gpr(&mut self.recent_gpr, 13);
@@ -2690,6 +2994,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if self.plan.needs_mem_reads {
                 self.scratch.body.movz_w(16, 0x2000, 0);
             }
+            if self.plan.wcache_fp_reg.is_some() {
+                self.scratch.body.movz_w(17, 0x2000, 0);
+            }
             self.emit_pc_switch(3, &extra_entries, false);
         }
 
@@ -2712,12 +3019,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             HashSet::new()
         };
         let mut in_rcache: HashMap<u32, (u8, i32)> = HashMap::new();
+        let use_fn_wcache = self.plan.wcache_fp_reg.is_some() && !self.has_pc_switches;
+        let fn_wcache_seeds = if use_fn_wcache {
+            scan_fn_wcache_seeds(blocks, &self.rcache_single_pred)
+        } else {
+            HashSet::new()
+        };
+        let mut in_wcache: HashMap<u32, (u8, i32)> = HashMap::new();
 
         for idx in 0..n_blocks {
             let block = &blocks[idx];
             let bpc = block.pc;
             self.next_block_pc = blocks.get(idx + 1).map(|b| b.pc);
             self.rcache = if use_fn_rcache { in_rcache.get(&bpc).copied() } else { None };
+            self.wcache = if use_fn_wcache { in_wcache.get(&bpc).copied() } else { None };
             self.w8_has_fpscr_bad = false;
             self.x3_gen_valid = self.hoist_x3_gen && self.x3_need.contains(&bpc);
             self.cur_in_loop = self.plan.loop_pcs.contains(&bpc);
@@ -2730,6 +3045,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 fn_rcache_seeds.clone()
             } else if self.plan.needs_mem_reads {
                 scan_block_rcache_seeds(&block.insns)
+            } else {
+                HashSet::new()
+            };
+            self.wcache_seed_pcs = if use_fn_wcache {
+                fn_wcache_seeds.clone()
+            } else if self.plan.wcache_fp_reg.is_some() {
+                scan_block_wcache_seeds(&block.insns)
             } else {
                 HashSet::new()
             };
@@ -3141,6 +3463,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         if let Some(ti) = e.target {
                             if self.rcache_single_pred.get(&ti) == Some(&bpc) {
                                 in_rcache.insert(ti, rc);
+                            }
+                        }
+                    }
+                }
+            }
+            if use_fn_wcache && self.wcache.is_some() && (bi == n_insns || rcache_terminal_preserves_cache(block)) {
+                let wc = self.wcache.unwrap();
+                for e in &block.successors {
+                    if matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough) {
+                        if let Some(ti) = e.target {
+                            if self.rcache_single_pred.get(&ti) == Some(&bpc) {
+                                in_wcache.insert(ti, wc);
                             }
                         }
                     }

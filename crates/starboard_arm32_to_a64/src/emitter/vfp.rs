@@ -354,19 +354,38 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().load_u32(13, addr);
                     13
                 } else {
-                    if load && self.in_cond_depth == 0 {
+                    if self.in_cond_depth == 0 {
                         let signed_off = if add_offset { offset as i32 } else { -(offset as i32) };
-                        if is_double {
-                            if self.try_emit_cached_read(8, pc, rn, signed_off, 0, None, false) {
-                                self.hot().stur_x(0, 23, lane_off as i32);
-                                return;
-                            }
-                        } else {
-                            let dst_s = self.plan.vfp_map[lane].map_or(0u32, |s| s as u32);
-                            if self.try_emit_cached_read(4, pc, rn, signed_off, 0, Some(dst_s), false) {
-                                if self.plan.vfp_map[lane].is_none() {
-                                    self.hot().str_s(0, 23, lane_off);
+                        if load {
+                            if is_double {
+                                if self.try_emit_cached_read(8, pc, rn, signed_off, 0, None, false) {
+                                    self.hot().stur_x(0, 23, lane_off as i32);
+                                    return;
                                 }
+                            } else {
+                                let dst_s = self.plan.vfp_map[lane].map_or(0u32, |s| s as u32);
+                                if self.try_emit_cached_read(4, pc, rn, signed_off, 0, Some(dst_s), false) {
+                                    if self.plan.vfp_map[lane].is_none() {
+                                        self.hot().str_s(0, 23, lane_off);
+                                    }
+                                    return;
+                                }
+                            }
+                        } else if is_double {
+                            if self.can_hit_wcache(8, rn, signed_off) {
+                                self.hot().ldur_x(2, 23, lane_off as i32);
+                                if self.try_emit_cached_write(8, pc, rn, signed_off, 2, None) {
+                                    return;
+                                }
+                            }
+                        } else if self.can_hit_wcache(4, rn, signed_off) {
+                            let src_s = if let Some(sr) = self.plan.vfp_map[lane] {
+                                sr as u32
+                            } else {
+                                self.hot().ldr_s(0, 23, lane_off);
+                                0
+                            };
+                            if self.try_emit_cached_write(4, pc, rn, signed_off, 2, Some(src_s)) {
                                 return;
                             }
                         }
@@ -393,13 +412,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else {
                     None
                 };
+                let seed_wcache = if !load
+                    && rn != 15
+                    && self.in_cond_depth == 0
+                    && self.plan.wcache_fp_reg.is_some()
+                    && self.wcache_seed_pcs.contains(&pc)
+                {
+                    let signed_off = if add_offset { offset as i32 } else { -(offset as i32) };
+                    Some((rn, signed_off))
+                } else {
+                    None
+                };
                 if is_double {
                     if load {
                         self.emit_fast_read64(pc, addr_w, seed_rcache);
                         self.hot().stur_x(0, 23, lane_off as i32);
                     } else {
                         self.hot().ldur_x(2, 23, lane_off as i32);
-                        self.emit_fast_write64(pc, addr_w, rn as i32);
+                        self.emit_fast_write64(pc, addr_w, seed_wcache);
                     }
                 } else if load {
                     let dst_s = self.plan.vfp_map[lane].map_or(0u32, |s| s as u32);
@@ -408,10 +438,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.hot().str_s(0, 23, lane_off);
                     }
                 } else if let Some(sr) = self.plan.vfp_map[lane] {
-                    self.emit_fast_write(4, pc, addr_w, 2, Some(sr as u32), rn as i32);
+                    self.emit_fast_write(4, pc, addr_w, 2, Some(sr as u32), seed_wcache);
                 } else {
                     self.hot().ldr_s(0, 23, lane_off);
-                    self.emit_fast_write(4, pc, addr_w, 2, Some(0), rn as i32);
+                    self.emit_fast_write(4, pc, addr_w, 2, Some(0), seed_wcache);
                 }
                 return;
             }
@@ -439,7 +469,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 && first + words <= 32;
             if valid {
                 debug_assert!(self.needs_memory_reg);
-                self.rcache = None;
+                self.clear_mem_caches();
                 self.w8_has_fpscr_bad = false;
                 let load = is_vpop || is_vldm;
                 let writeback = is_vpush || is_vpop || (raw & (1 << 21)) != 0;

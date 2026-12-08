@@ -342,12 +342,10 @@ fn emit_try_wr(b: &mut A64ObjectBuilder, lbl: LabelId, size: u32, fallback_lbl: 
     b.str_x(3, 0, 16);
     b.cbz_lbl(1, 3, wrap);
     b.mov_w(12, WZR);
-    b.movz_w(16, 0x2000, 0);
     b.ret();
     b.bind(wrap);
     b.stur_b(WZR, 22, OFF_MEM_REL_VERSIONS_VALID);
     b.mov_w(12, WZR);
-    b.movz_w(16, 0x2000, 0);
     b.ret();
     b.cfi_endproc();
 }
@@ -430,6 +428,7 @@ fn emit_rd_n(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<Sa
     b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
+    b.movz_w(17, 0x2000, 0);
     b.bind(done);
     emit_sp_leave(b, sp, 32);
     b.ldp_x_post(FP, LR, SP, sh_fs);
@@ -467,6 +466,7 @@ fn emit_rd64(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<Sa
     b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
+    b.movz_w(17, 0x2000, 0);
     b.bind(done);
     emit_sp_leave(b, sp, 32);
     b.ldp_x_post(FP, LR, SP, sh_fs);
@@ -502,6 +502,7 @@ fn emit_wr_n(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<Sa
     b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
+    b.movz_w(17, 0x2000, 0);
     b.bind(done);
     emit_sp_leave(b, sp, 32);
     b.ldp_x_post(FP, LR, SP, sh_fs);
@@ -539,6 +540,7 @@ fn emit_wr64(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<Sa
     b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
+    b.movz_w(17, 0x2000, 0);
     b.bind(done);
     emit_sp_leave(b, sp, 32);
     b.ldp_x_post(FP, LR, SP, sh_fs);
@@ -624,6 +626,7 @@ fn emit_ldm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<Sam
     b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
+    b.movz_w(17, 0x2000, 0);
     b.bind(done);
     emit_sp_leave(b, sp, 32);
     b.ldp_x_post(FP, LR, SP, sh_fs);
@@ -749,6 +752,7 @@ fn emit_stm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<Sam
     b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
+    b.movz_w(17, 0x2000, 0);
     b.bind(done);
     emit_sp_leave(b, sp, 32);
     b.ldp_x_post(FP, LR, SP, sh_fs);
@@ -784,6 +788,8 @@ fn emit_vfp_helper(
     b.bl_sym(c_sym);
     b.ldr_x(9, 20, OFF_CTX_MEMORY);
     b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
+    b.movz_w(16, 0x2000, 0);
+    b.movz_w(17, 0x2000, 0);
     emit_sp_leave(b, sp, 16);
     b.ldp_x_post(FP, LR, SP, vfp_fs);
     b.cfi_def_cfa_offset(0);

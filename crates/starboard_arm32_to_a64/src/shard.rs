@@ -1197,4 +1197,142 @@ mod tests {
             "AJ3: missing fused cbz from MOVS Rd, Rm + B.EQ"
         );
     }
+
+    #[test]
+    fn test_batch_ak_wcache_seed_hit_neg_shift_postinc_strd_vstr_poison() {
+        let base = 0x0010_0000u32;
+        let mk = |start_pc: u32, raws: &[u32]| -> Vec<IrInsn> {
+            raws.iter()
+                .enumerate()
+                .map(|(i, &raw)| IrInsn { pc: start_pc + (i as u32) * 4, raw })
+                .collect()
+        };
+        // Function 1 (3-reg wcache: only r0,r1 used -> x5=fp, x7=ptr, w17=off -> emits `stur [x7,#-4]`)
+        let b3_insns = [
+            0xE580_1000u32, // str r1, [r0, #0]        (seed wcache)
+            0xE001_0191u32, // mul r1, r1, r1          (prevent init_stores coalescing)
+            0xE580_1004u32, // str r1, [r0, #4]        (wcache +4 hit)
+            0xE001_0191u32, // mul r1, r1, r1
+            0xE500_1004u32, // str r1, [r0, #-4]       (wcache -4 neg hit -> stur [x_ptr, #-4])
+            0xE001_0191u32, // mul r1, r1, r1
+            0xE1C0_10B8u32, // strh r1, [r0, #8]       (wcache STRH hit)
+            0xE001_0191u32, // mul r1, r1, r1
+            0xED80_0A06u32, // vstr s0, [r0, #24]      (wcache VSTR.32 hit)
+            0xE280_000Cu32, // add r0, r0, #12         (wcache shift: off=-12)
+            0xE480_1004u32, // str r1, [r0], #4        (wcache post-inc hit + shift)
+            0xE001_0191u32, // mul r1, r1, r1
+            0xE4C0_1001u32, // strb r1, [r0], #1       (wcache post-inc STRB hit)
+            0xE12F_FF1Eu32, // bx lr
+        ];
+        // Function 2 (2-reg wcache: r0,r1,r2 used -> x5=fp, ptr=None, w17=off; also tests STRD)
+        let base2 = 0x0010_0100u32;
+        let b2_insns = [
+            0xE580_1000u32, // str r1, [r0, #0]
+            0xE001_0291u32, // mul r1, r1, r2
+            0xE1C0_21F0u32, // strd r2, r3, [r0, #16]
+            0xE001_0291u32, // mul r1, r1, r2
+            0xE500_1004u32, // str r1, [r0, #-4]
+            0xE12F_FF1Eu32, // bx lr
+        ];
+        let f1 = IrFunction {
+            name: "fn_ak_3reg".into(),
+            symbol: "ExecuteFnAk3Reg_00100000".into(),
+            entry: base,
+            blocks: vec![IrBlock {
+                pc: base,
+                end_pc: base + (b3_insns.len() as u32) * 4,
+                insns: mk(base, &b3_insns),
+                successors: vec![IrEdge {
+                    kind: EdgeKind::Return,
+                    site: base + ((b3_insns.len() - 1) as u32) * 4,
+                    target: None,
+                    has_cond: false,
+                }],
+            }],
+            resume_entries: vec![base],
+            dispatch_entries: vec![base],
+            direct_calls: vec![],
+        };
+        let f2 = IrFunction {
+            name: "fn_ak_2reg".into(),
+            symbol: "ExecuteFnAk2Reg_00100100".into(),
+            entry: base2,
+            blocks: vec![IrBlock {
+                pc: base2,
+                end_pc: base2 + (b2_insns.len() as u32) * 4,
+                insns: mk(base2, &b2_insns),
+                successors: vec![IrEdge {
+                    kind: EdgeKind::Return,
+                    site: base2 + ((b2_insns.len() - 1) as u32) * 4,
+                    target: None,
+                    has_cond: false,
+                }],
+            }],
+            resume_entries: vec![base2],
+            dispatch_entries: vec![base2],
+            direct_calls: vec![],
+        };
+        let funcs = vec![f1, f2];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+        let dt = build_dispatch_table_data(&funcs);
+        let ctx = ShardContext {
+            cfg: EmitConfig::default(),
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf, _) = compile_shard_to_elf(0, &funcs, &[0, 1], &ctx, true, Some(&dt)).unwrap();
+        assert_eq!(&elf[0..4], b"\x7fELF");
+        let words: Vec<u32> = elf
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        // Expect >=8 wcache `b.hi` checks across f1 (6 hits) + f2 (2 hits).
+        let bhi_cnt = words.iter().filter(|&&w| (w & 0xFF00_001F) == 0x5400_0008).count();
+        assert!(bhi_cnt >= 8, "AK: expected >=8 wcache b.hi checks, found {bhi_cnt}");
+        // Expect `movz w17, #0x2000` (0x5284_0011) poison in C++ Wr* helpers.
+        assert!(
+            words.iter().any(|&w| w == 0x5284_0011),
+            "AK: missing movz w17, #0x2000 poison in C++ slow helper"
+        );
+        // Expect 3-reg negative-offset `stur wRt, [xPtr, #-4]` (opcode 0xB81FC000, mask 0xFFFF_FC00)
+        assert!(
+            words.iter().any(|&w| (w & 0xFFFF_FC00) == 0xB81F_C000),
+            "AK: missing 3-reg negative-offset stur wRt, [xPtr, #-4]"
+        );
+
+        // With block_entry_hooks=true, wcache must be disabled (0 `b.hi` checks).
+        let mut cfg_hooks = EmitConfig::default();
+        cfg_hooks.block_entry_hooks = true;
+        let ctx_hooks = ShardContext {
+            cfg: cfg_hooks,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf_h, _) = compile_shard_to_elf(0, &funcs, &[0, 1], &ctx_hooks, true, Some(&dt)).unwrap();
+        assert_eq!(&elf_h[0..4], b"\x7fELF");
+        let words_h: Vec<u32> = elf_h
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let w17_checks_hooks = words_h
+            .iter()
+            .filter(|&&w| (w & 0xFFC0_03FF) == 0x7100_023F || (w & 0xFFC0_03FF) == 0x5100_0229)
+            .count();
+        assert_eq!(w17_checks_hooks, 0, "AK: wcache must be disabled under block_entry_hooks");
+    }
 }
