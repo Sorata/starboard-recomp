@@ -2840,16 +2840,84 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     bi += 2;
                     continue;
                 }
-                // AG1: Coalesced PUSH {gpr} + VPUSH {vfp} prologue
-                if self.plan.needs_mem_writes
-                    && self.plan.needs_guest
-                    && bi + 1 < coal_limit
-                    && (raw & 0xFFFF_0000) == 0xE92D_0000
-                    && (insns[bi + 1].raw & 0xFFBF_0E00) == 0xED2D_0A00
-                    && self.try_emit_coalesced_push_vpush(insns[bi], insns[bi + 1])
-                {
-                    bi += 2;
-                    continue;
+                // AG1 + AI3: Coalesced PUSH {gpr} [+ VPUSH {vfp}] [+ SUB sp, sp, #imm] prologue
+                if self.plan.needs_mem_writes && (raw & 0xFFFF_0000) == 0xE92D_0000 {
+                    if self.plan.needs_guest
+                        && bi + 1 < coal_limit
+                        && (insns[bi + 1].raw & 0xFFBF_0E00) == 0xED2D_0A00
+                    {
+                        let sub_imm = if bi + 2 < coal_limit && (insns[bi + 2].raw & 0xFFFF_F000) == 0xE24D_D000 {
+                            let r2 = insns[bi + 2].raw;
+                            let imm = (r2 & 0xFF).rotate_right(((r2 >> 8) & 0xF) * 2);
+                            if imm > 0 && imm <= 0xFFF { imm } else { 0 }
+                        } else {
+                            0
+                        };
+                        if sub_imm > 0 && self.try_emit_coalesced_push_vpush(insns[bi], insns[bi + 1], sub_imm) {
+                            bi += 3;
+                            continue;
+                        }
+                        if self.try_emit_coalesced_push_vpush(insns[bi], insns[bi + 1], 0) {
+                            bi += 2;
+                            continue;
+                        }
+                    } else if bi + 1 < coal_limit && (insns[bi + 1].raw & 0xFFFF_F000) == 0xE24D_D000 {
+                        let r1 = insns[bi + 1].raw;
+                        let sub_imm = (r1 & 0xFF).rotate_right(((r1 >> 8) & 0xF) * 2);
+                        let gpr_mask = raw & 0xFFFF;
+                        let gpr_bytes = gpr_mask.count_ones() * 4;
+                        if sub_imm > 0
+                            && gpr_mask != 0
+                            && (gpr_mask & ((1 << 13) | (1 << 15))) == 0
+                            && gpr_bytes + sub_imm <= 0xFFF
+                        {
+                            self.emit_block_transfer_with_sp_adj(raw, insn.pc, 0, sub_imm);
+                            bi += 2;
+                            continue;
+                        }
+                    }
+                }
+                // AI3: Coalesced ADD sp, sp, #imm + [VPOP {vfp}] + POP {gpr[, pc]} epilogue
+                if self.plan.needs_mem_reads && (raw & 0xFFFF_F000) == 0xE28D_D000 {
+                    let add_imm = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2);
+                    if add_imm > 0 && add_imm <= 0xFFF {
+                        if self.plan.needs_guest
+                            && bi + 2 == n_body
+                            && (insns[bi + 1].raw & 0xFFBF_0E00) == 0xECBD_0A00
+                            && (insns[n_body].raw & 0xFFFF_8000) == 0xE8BD_8000
+                            && self.try_emit_coalesced_vpop_pop(insns[bi + 1], insns[n_body], true, add_imm)
+                        {
+                            bi = n_insns + 1;
+                            break;
+                        }
+                        if self.plan.needs_guest
+                            && bi + 2 < coal_limit
+                            && (insns[bi + 1].raw & 0xFFBF_0E00) == 0xECBD_0A00
+                            && (insns[bi + 2].raw & 0xFFFF_8000) == 0xE8BD_0000
+                            && self.try_emit_coalesced_vpop_pop(insns[bi + 1], insns[bi + 2], false, add_imm)
+                        {
+                            bi += 3;
+                            continue;
+                        }
+                        if bi + 1 == n_body && (insns[n_body].raw & 0xFFFF_8000) == 0xE8BD_8000 {
+                            let gpr_mask = insns[n_body].raw & 0xFFFF;
+                            let gpr_bytes = gpr_mask.count_ones() * 4;
+                            if gpr_mask != 0 && (gpr_mask & (1 << 13)) == 0 && add_imm + gpr_bytes <= 0xFFF {
+                                self.emit_block_transfer_with_sp_adj(insns[n_body].raw, insns[n_body].pc, add_imm, 0);
+                                bi = n_insns + 1;
+                                break;
+                            }
+                        }
+                        if bi + 1 < coal_limit && (insns[bi + 1].raw & 0xFFFF_8000) == 0xE8BD_0000 {
+                            let gpr_mask = insns[bi + 1].raw & 0xFFFF;
+                            let gpr_bytes = gpr_mask.count_ones() * 4;
+                            if gpr_mask != 0 && (gpr_mask & (1 << 13)) == 0 && add_imm + gpr_bytes <= 0xFFF {
+                                self.emit_block_transfer_with_sp_adj(insns[bi + 1].raw, insns[bi + 1].pc, add_imm, 0);
+                                bi += 2;
+                                continue;
+                            }
+                        }
+                    }
                 }
                 // AG1: Coalesced VPOP {vfp} + POP {gpr[, pc]} epilogue
                 if self.plan.needs_mem_reads
@@ -2858,14 +2926,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 {
                     if bi + 1 == n_body
                         && (insns[n_body].raw & 0xFFFF_8000) == 0xE8BD_8000
-                        && self.try_emit_coalesced_vpop_pop(insns[bi], insns[n_body], true)
+                        && self.try_emit_coalesced_vpop_pop(insns[bi], insns[n_body], true, 0)
                     {
                         bi = n_insns + 1;
                         break;
                     }
                     if bi + 1 < coal_limit
                         && (insns[bi + 1].raw & 0xFFFF_8000) == 0xE8BD_0000
-                        && self.try_emit_coalesced_vpop_pop(insns[bi], insns[bi + 1], false)
+                        && self.try_emit_coalesced_vpop_pop(insns[bi], insns[bi + 1], false, 0)
                     {
                         bi += 2;
                         continue;

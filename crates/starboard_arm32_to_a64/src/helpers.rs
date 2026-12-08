@@ -37,6 +37,15 @@ pub enum ShardHelper {
     Wr64,
     Ldm,
     Stm,
+    Vldm,
+    Vstm,
+    ZaSqrt,
+    ZaMul,
+    ZaAdd,
+    ZaSub,
+    ZaDiv,
+    ZaVmla,
+    ZaVmls,
     Vfp0,
     Vfp1,
     Vfp2,
@@ -171,6 +180,15 @@ impl ShardHelperTable {
                     let s = self.sym(b, "sm3dl_asm_stm");
                     emit_stm(b, lbl, s, sp);
                 }
+                ShardHelper::Vldm => emit_vldm_fast(b, lbl),
+                ShardHelper::Vstm => emit_vstm_fast(b, lbl),
+                ShardHelper::ZaSqrt => emit_za_sqrt(b, lbl, sp),
+                ShardHelper::ZaMul => emit_za_mul(b, lbl, sp),
+                ShardHelper::ZaAdd => emit_za_add_sub(b, lbl, true, sp),
+                ShardHelper::ZaSub => emit_za_add_sub(b, lbl, false, sp),
+                ShardHelper::ZaDiv => emit_za_div(b, lbl, sp),
+                ShardHelper::ZaVmla => emit_za_vmla_vmls(b, lbl, true, sp),
+                ShardHelper::ZaVmls => emit_za_vmla_vmls(b, lbl, false, sp),
                 ShardHelper::Vfp0 => {
                     let s = self.sym(b, "sm3dl_asm_exec_vfp");
                     emit_vfp_helper(b, lbl, s, 0, sp);
@@ -771,6 +789,285 @@ fn emit_vfp_helper(
     b.cfi_def_cfa_offset(0);
     b.ret();
     b.cfi_endproc();
+}
+
+/// AI2: Aligned two-page VLDM/VPOP leaf fast path (zero stack frame, zero C++ call).
+/// Inputs: `w1` = guest addr, `w2` = word count (1..=32), `w10` = `OFF_GUEST_VFP + first*4`,
+/// `x20` = context, `x23` = GuestState.
+/// Preserves `x3, w4, w14, x20..x24, s0..s31`. Returns `w12 = 0` on success, `1` on bailout
+/// (with zero GuestState modifications on bailout).
+fn emit_vldm_fast(b: &mut A64ObjectBuilder, lbl: LabelId) {
+    let bail = b.new_label();
+    let loop_lbl = b.new_label();
+    b.bind(lbl);
+    b.cfi_startproc();
+    b.tst_w_imm(1, 3);
+    b.b_cond_lbl(CC_NE, bail);
+    b.lsr_w_imm(9, 1, 12);
+    b.add_w_imm(11, 9, 1);
+    b.tbnz_lbl(11, 20, bail); // p0 == 0xFFFFF => wrap/OOB
+    b.ldr_x(15, 20, OFF_CTX_MEMORY);
+    b.ldr_x(16, 15, OFF_MEM_FLAT_READ as u32);
+    b.ldr_x_reg_lsl3(12, 16, 9);
+    b.cbz_lbl(1, 12, bail);
+    b.ldr_x_reg_lsl3(13, 16, 11);
+    b.cbz_lbl(1, 13, bail);
+    // Both p0 and p1 are fast-readable; zero faults possible.
+    b.lsl_w_imm(11, 11, 12);      // w11 = page1_va
+    b.add_x_uxtw(16, 23, 10, 0);  // x16 = &GuestState.vfp[first]
+    b.mov_w(10, 1);               // w10 = cur_va
+    b.bind(loop_lbl);
+    b.cmp_w(10, 11);
+    b.csel_x(9, 12, 13, CC_LO);
+    b.ldr_w_uxtw(0, 9, 10);
+    b.str_w(0, 16, 0);
+    b.add_x_imm(16, 16, 4);
+    b.add_w_imm(10, 10, 4);
+    b.subs_w_imm(2, 2, 1);
+    b.b_cond_lbl(CC_NE, loop_lbl);
+    b.mov_w(12, WZR);
+    b.movz_w(16, 0x2000, 0);
+    b.ret();
+    b.bind(bail);
+    b.movz_w(12, 1, 0);
+    b.movz_w(16, 0x2000, 0);
+    b.ret();
+    b.cfi_endproc();
+}
+
+/// AI2: Aligned two-page VSTM/VPUSH leaf fast path (zero stack frame, zero C++ call).
+/// Inputs: `w1` = guest addr, `w2` = word count (1..=32), `w10` = `OFF_GUEST_VFP + first*4`,
+/// `x22` = `&mFastPageGroups[0]`, `x23` = GuestState (promoted lanes in range already flushed).
+/// Preserves `w4, w14, x20..x24, s0..s31` (and `x3` on bailout; updates `mRangeGeneration`
+/// + per-page `WriteGeneration` and restores hoisted `x3` on success).
+/// Returns `w12 = 0` on success, `1` on bailout (zero guest memory written on bailout).
+fn emit_vstm_fast(b: &mut A64ObjectBuilder, lbl: LabelId) {
+    let bail = b.new_label();
+    let loop_lbl = b.new_label();
+    let p1_lbl = b.new_label();
+    let next_lbl = b.new_label();
+    let gen_done = b.new_label();
+    let wrap1 = b.new_label();
+    let wrap2 = b.new_label();
+    b.bind(lbl);
+    b.cfi_startproc();
+    b.tst_w_imm(1, 3);
+    b.b_cond_lbl(CC_NE, bail);
+    b.lsr_w_imm(9, 1, 12);
+    b.add_w_imm(11, 9, 1);
+    b.tbnz_lbl(11, 20, bail); // p0 == 0xFFFFF => wrap/OOB
+    // Lookup fp0 (x12) and Write ptr0 (x13) for p0
+    b.lsr_w_imm(9, 1, 20);
+    b.ldr_x_reg_lsl3(12, 22, 9);
+    b.cbz_lbl(1, 12, bail);
+    b.ubfx_x(9, 1, 12, 8);
+    b.add_x_lsl(12, 12, 9, 5);
+    b.ldr_x(13, 12, 8);
+    b.cbz_lbl(1, 13, bail);
+    // Lookup fp1 (x15) and Write ptr1 (x16) for p1 = p0 + 1 (w11)
+    b.lsr_w_imm(9, 11, 8);
+    b.ldr_x_reg_lsl3(15, 22, 9);
+    b.cbz_lbl(1, 15, bail);
+    b.and_w_imm(9, 11, 0xFF);
+    b.add_x_lsl(15, 15, 9, 5);
+    b.ldr_x(16, 15, 8);
+    b.cbz_lbl(1, 16, bail);
+    // Both p0 and p1 are fast-writable (not RO, observed, trapped, or deferred).
+    b.and_w_imm(9, 1, 0xFFF);
+    b.add_x_uxtw(13, 13, 9, 0);  // x13 = ptr into p0
+    b.movz_w(11, 4096, 0);
+    b.sub_w(11, 11, 9);
+    b.lsr_w_imm(11, 11, 2);      // w11 = words remaining on p0 (1..1024)
+    b.add_x_uxtw(1, 23, 10, 0);  // x1 = &GuestState.vfp[first]
+    b.mov_w(0, WZR);             // x0 = k1 words written to p0
+    b.mov_w(10, WZR);            // x10 = k2 words written to p1
+    b.bind(loop_lbl);
+    b.ldr_w(9, 1, 0);
+    b.add_x_imm(1, 1, 4);
+    b.cbz_lbl(0, 11, p1_lbl);
+    b.str_w(9, 13, 0);
+    b.add_x_imm(13, 13, 4);
+    b.sub_w_imm(11, 11, 1);
+    b.add_w_imm(0, 0, 1);
+    b.b_lbl(next_lbl);
+    b.bind(p1_lbl);
+    b.str_w(9, 16, 0);
+    b.add_x_imm(16, 16, 4);
+    b.add_w_imm(10, 10, 1);
+    b.bind(next_lbl);
+    b.subs_w_imm(2, 2, 1);
+    b.b_cond_lbl(CC_NE, loop_lbl);
+    // Update mRangeGeneration & per-page WriteGeneration in x3 (restores hoisted x3).
+    b.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+    b.adds_x(3, 3, 0);
+    b.b_cond_lbl(CC_CS, wrap1);
+    b.str_x(3, 12, 16);
+    b.cbz_lbl(0, 10, gen_done);
+    b.adds_x(3, 3, 10);
+    b.b_cond_lbl(CC_CS, wrap2);
+    b.str_x(3, 15, 16);
+    b.bind(gen_done);
+    b.stur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+    b.mov_w(12, WZR);
+    b.movz_w(16, 0x2000, 0);
+    b.ret();
+    b.bind(wrap1);
+    b.str_x(3, 12, 16);
+    b.stur_b(WZR, 22, OFF_MEM_REL_VERSIONS_VALID);
+    b.cbz_lbl(0, 10, gen_done);
+    b.add_x(3, 3, 10);
+    b.str_x(3, 15, 16);
+    b.b_lbl(gen_done);
+    b.bind(wrap2);
+    b.str_x(3, 15, 16);
+    b.stur_b(WZR, 22, OFF_MEM_REL_VERSIONS_VALID);
+    b.b_lbl(gen_done);
+    b.bind(bail);
+    b.movz_w(12, 1, 0);
+    b.movz_w(16, 0x2000, 0);
+    b.ret();
+    b.cfi_endproc();
+}
+
+/// AI1: Common ok/slow epilogue for leaf zero-aware VFP helpers.
+/// Increments sampler `za_hit` (slot 1) on ok when `sample_profile=true`.
+fn emit_za_ret(b: &mut A64ObjectBuilder, ok_lbl: LabelId, slow_lbl: LabelId, sp: Option<SampleSyms>) {
+    b.bind(ok_lbl);
+    if let Some(s) = sp {
+        emit_sp_inc(b, s.counts, 1, 9, 10);
+    }
+    b.mov_w(10, WZR);
+    b.ret();
+    b.bind(slow_lbl);
+    b.movz_w(10, 1, 0);
+    b.ret();
+    b.cfi_endproc();
+}
+
+/// AI1: Leaf zero-aware guard for `VSQRT.F32` (`w9` = result bits, `w10` = input bits).
+/// Clobbers only `w9, w10`; returns `w10 = 0` (exact ±0) or `1` (must run slow path).
+fn emit_za_sqrt(b: &mut A64ObjectBuilder, lbl: LabelId, sp: Option<SampleSyms>) {
+    let ok = b.new_label();
+    let slow = b.new_label();
+    b.bind(lbl);
+    b.cfi_startproc();
+    b.tst_w_imm(9, 0x7FFF_FFFF);
+    b.b_cond_lbl(CC_NE, slow);
+    b.tst_w_imm(10, 0x7FFF_FFFF);
+    b.b_cond_lbl(CC_NE, slow);
+    emit_za_ret(b, ok, slow, sp);
+}
+
+/// AI1: Leaf zero-aware guard for `VMUL`/`VNMUL` (`w9` = res, `w10` = lhs, `w11` = rhs).
+/// Clobbers only `w9..w12`; returns `w10 = 0` (exact ±0) or `1` (slow path).
+fn emit_za_mul(b: &mut A64ObjectBuilder, lbl: LabelId, sp: Option<SampleSyms>) {
+    let ok = b.new_label();
+    let slow = b.new_label();
+    b.bind(lbl);
+    b.cfi_startproc();
+    b.tst_w_imm(9, 0x7FFF_FFFF);
+    b.b_cond_lbl(CC_NE, slow);
+    b.ands_w_imm(10, 10, 0x7FFF_FFFF);
+    b.and_w_imm(11, 11, 0x7FFF_FFFF);
+    b.csel_w(12, 11, 10, CC_EQ);
+    b.csel_w(10, 10, 11, CC_EQ);
+    b.cbnz_lbl(0, 10, slow);
+    b.cbz_lbl(0, 12, ok);
+    b.add_w_imm(12, 12, 0x0080_0000);
+    b.tst_w_imm(12, 0x7F00_0000);
+    b.b_cond_lbl(CC_EQ, slow);
+    emit_za_ret(b, ok, slow, sp);
+}
+
+/// AI1: Leaf zero-aware guard for `VADD`/`VSUB` (`w9` = res, `w10` = lhs, `w11` = rhs).
+/// Clobbers only `w9..w12`; returns `w10 = 0` (exact ±0) or `1` (slow path).
+fn emit_za_add_sub(b: &mut A64ObjectBuilder, lbl: LabelId, is_add: bool, sp: Option<SampleSyms>) {
+    let ok = b.new_label();
+    let slow = b.new_label();
+    let cancel = b.new_label();
+    b.bind(lbl);
+    b.cfi_startproc();
+    b.tst_w_imm(9, 0x7FFF_FFFF);
+    b.b_cond_lbl(CC_NE, slow);
+    b.eor_w(12, 10, 11);
+    if is_add {
+        b.eor_w_imm(12, 12, 0x8000_0000);
+    }
+    b.cbz_lbl(0, 12, cancel);
+    b.orr_w(12, 10, 11);
+    b.tst_w_imm(12, 0x7FFF_FFFF);
+    b.b_cond_lbl(CC_NE, slow);
+    b.b_lbl(ok);
+    b.bind(cancel);
+    b.and_w_imm(12, 10, 0x7FFF_FFFF);
+    b.cbz_lbl(0, 12, ok);
+    b.add_w_imm(12, 12, 0x0080_0000);
+    b.tst_w_imm(12, 0x7F00_0000);
+    b.b_cond_lbl(CC_EQ, slow);
+    emit_za_ret(b, ok, slow, sp);
+}
+
+/// AI1: Leaf zero-aware guard for `VDIV` (`w9` = res, `w10` = lhs, `w11` = rhs).
+/// Clobbers only `w9..w12`; returns `w10 = 0` (exact ±0) or `1` (slow path).
+fn emit_za_div(b: &mut A64ObjectBuilder, lbl: LabelId, sp: Option<SampleSyms>) {
+    let ok = b.new_label();
+    let slow = b.new_label();
+    let inf_lbl = b.new_label();
+    b.bind(lbl);
+    b.cfi_startproc();
+    b.tst_w_imm(9, 0x7FFF_FFFF);
+    b.b_cond_lbl(CC_NE, slow);
+    b.and_w_imm(10, 10, 0x7FFF_FFFF);
+    b.and_w_imm(11, 11, 0x7FFF_FFFF);
+    b.cbnz_lbl(0, 10, inf_lbl);
+    b.cmp_w_imm(11, 0x0080_0000);
+    b.b_cond_lbl(CC_LO, slow);
+    b.b_lbl(ok);
+    b.bind(inf_lbl);
+    b.movz_w(12, 0x7F80, 16);
+    b.cmp_w(11, 12);
+    b.b_cond_lbl(CC_NE, slow);
+    b.add_w_imm(10, 10, 0x0080_0000);
+    b.tst_w_imm(10, 0x7F00_0000);
+    b.b_cond_lbl(CC_EQ, slow);
+    emit_za_ret(b, ok, slow, sp);
+}
+
+/// AI1: Leaf zero-aware guard for `VMLA`/`VMLS`/`VNMLA`/`VNMLS`.
+/// Inputs: `w9` = res, `w10` = acc (`za_s2`), `w11` = prod (`s3`), `w12` = lhs (`za_s0`), `w13` = rhs (`za_s1`).
+/// Clobbers only `w9..w13`; returns `w10 = 0` (exact ±0) or `1` (slow path).
+fn emit_za_vmla_vmls(b: &mut A64ObjectBuilder, lbl: LabelId, is_vmla: bool, sp: Option<SampleSyms>) {
+    let ok = b.new_label();
+    let slow = b.new_label();
+    let cancel = b.new_label();
+    b.bind(lbl);
+    b.cfi_startproc();
+    b.tst_w_imm(9, 0x7FFF_FFFF);
+    b.b_cond_lbl(CC_NE, slow);
+    b.orr_w(9, 10, 11);
+    b.tst_w_imm(9, 0x7FFF_FFFF);
+    b.b_cond_lbl(CC_NE, cancel);
+    b.ands_w_imm(12, 12, 0x7FFF_FFFF);
+    b.and_w_imm(13, 13, 0x7FFF_FFFF);
+    b.csel_w(9, 13, 12, CC_EQ);
+    b.csel_w(10, 12, 13, CC_EQ);
+    b.cbnz_lbl(0, 10, slow);
+    b.cbz_lbl(0, 9, ok);
+    b.add_w_imm(9, 9, 0x0080_0000);
+    b.tst_w_imm(9, 0x7F00_0000);
+    b.b_cond_lbl(CC_EQ, slow);
+    b.b_lbl(ok);
+    b.bind(cancel);
+    b.eor_w(9, 10, 11);
+    if is_vmla {
+        b.eor_w_imm(9, 9, 0x8000_0000);
+    }
+    b.cbnz_lbl(0, 9, slow);
+    b.and_w_imm(9, 10, 0x7FFF_FFFF);
+    b.add_w_imm(9, 9, 0x0080_0000);
+    b.tst_w_imm(9, 0x7F00_0000);
+    b.b_cond_lbl(CC_EQ, slow);
+    emit_za_ret(b, ok, slow, sp);
 }
 
 /// Emit shard-0 fast-ABI indirect dispatch & outer-loop helpers:

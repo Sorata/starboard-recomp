@@ -789,6 +789,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     }
 
     pub fn emit_block_transfer(&mut self, raw: u32, pc: u32) {
+        self.emit_block_transfer_with_sp_adj(raw, pc, 0, 0);
+    }
+
+    /// AI3: Emit LDM/STM, optionally folded with a preceding `ADD sp, sp, #pre_add_sp`
+    /// (for `ADD sp + POP`) or a following `SUB sp, sp, #post_sub_sp` (for `PUSH + SUB sp`),
+    /// preserving exact fault-time `sp` rollback on slow paths.
+    pub fn emit_block_transfer_with_sp_adj(
+        &mut self,
+        raw: u32,
+        pc: u32,
+        pre_add_sp: u32,
+        post_sub_sp: u32,
+    ) {
         self.rcache = None;
         self.w8_has_fpscr_bad = false;
         let pre_index = (raw & (1 << 24)) != 0;
@@ -807,7 +820,27 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         let byte_count = (count * 4) as u32;
 
-        let addr_w = if add_offset && !pre_index {
+        let addr_w = if pre_add_sp > 0 {
+            debug_assert!(
+                load && add_offset && !pre_index && writeback && rn == 13
+                    && (reg_mask & (1 << 13)) == 0
+                    && pre_add_sp + byte_count <= 0xFFF
+            );
+            let base = self.reg_or_load(9, 13, pc);
+            self.hot().add_w_imm(13, base, pre_add_sp);
+            self.hot().add_w_imm(14, base, pre_add_sp + byte_count);
+            13
+        } else if post_sub_sp > 0 {
+            debug_assert!(
+                !load && !add_offset && pre_index && writeback && rn == 13
+                    && (reg_mask & (1 << 13)) == 0
+                    && byte_count + post_sub_sp <= 0xFFF
+            );
+            let base = self.reg_or_load(9, 13, pc);
+            self.hot().sub_w_imm(13, base, byte_count);
+            self.hot().sub_w_imm(14, base, byte_count + post_sub_sp);
+            13
+        } else if add_offset && !pre_index {
             let base = self.reg_or_load(13, rn, pc);
             if base != 13 {
                 self.hot().mov_w(13, base);
@@ -842,9 +875,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let done_lbl = self.new_label();
             if load {
                 debug_assert!(self.plan.needs_mem_reads);
+                let has_pc = (reg_mask & (1 << 15)) != 0;
+                let ret_epi = if has_pc { Some(self.return_epilogue_label(0)) } else { None };
+                if let Some(re) = ret_epi {
+                    if re == self.epi_nf_lbl && self.in_cond_depth == 0 {
+                        self.nzcv_in_hw_only = false;
+                        self.hw_nzcv_valid = false;
+                        self.hw_nz_valid = false;
+                    }
+                }
                 self.emit_fast_read_check(addr_w, byte_count, slow_lbl, 12);
                 self.hot().add_x_uxtw(12, 11, addr_w, 0);
-                let mut has_pc = false;
                 let mut i = 0usize;
                 while i < count {
                     let r0 = registers[i];
@@ -884,7 +925,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let r1 = registers[i + 1];
                         let d0 = self.plan.reg_map[r0 as usize].map_or(9u32, |h| h as u32);
                         let d1 = if r1 == 15 {
-                            has_pc = true;
                             0u32
                         } else {
                             self.plan.reg_map[r1 as usize].map_or(10u32, |h| h as u32)
@@ -902,7 +942,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                         i += 2;
                     } else if r0 == 15 {
-                        has_pc = true;
                         self.hot().ldr_w(0, 12, off as u32);
                         i += 1;
                     } else if let Some(h) = self.plan.reg_map[r0 as usize] {
@@ -917,16 +956,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if writeback {
                     self.emit_store_guest_reg(14, rn);
                 }
-                let ret_epi = self.return_epilogue_label(0);
-                if has_pc {
-                    if ret_epi == self.epi_nf_lbl && self.in_cond_depth == 0 {
-                        self.nzcv_in_hw_only = false;
-                        self.hw_nzcv_valid = false;
-                        self.hw_nz_valid = false;
-                    }
+                if let Some(re) = ret_epi {
                     self.hot().lsl_x_imm(0, 0, 32);
                     self.hot().mov_x(1, XZR);
-                    self.hot().b_lbl(ret_epi);
+                    self.hot().b_lbl(re);
                 } else {
                     self.hot().bind(done_lbl);
                 }
@@ -937,6 +970,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
                 self.scratch.cold.bind(slow_lbl);
                 Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_f, false);
+                if pre_add_sp > 0 {
+                    // Commit ADD sp, sp, #pre_add_sp before LDM (updating promoted r13 too so
+                    // append_shard_mem_call's csgpr flush and fault_epi see updated sp).
+                    if let Some(h) = self.plan.reg_map[13] {
+                        self.scratch.cold.mov_w(h as u32, 13);
+                    }
+                    self.scratch.cold.str_w(13, 21, OFF_STATE_R + 13 * 4);
+                }
                 self.scratch.cold.mov_w(1, addr_w);
                 self.scratch.cold.load_u32(2, reg_mask);
                 self.append_shard_mem_call(ShardHelper::Ldm, pc, true);
@@ -949,11 +990,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.scratch.cold.str_w(14, 21, OFF_STATE_R + (rn as u32) * 4);
                     }
                 }
-                if has_pc {
+                if let Some(re) = ret_epi {
                     self.scratch.cold.mov_w(9, 0);
                     self.scratch.cold.lsl_x_imm(0, 9, 32);
                     self.scratch.cold.mov_x(1, XZR);
-                    self.scratch.cold.b_lbl(ret_epi);
+                    self.scratch.cold.b_lbl(re);
                 } else {
                     self.scratch.cold.b_lbl(done_lbl);
                 }

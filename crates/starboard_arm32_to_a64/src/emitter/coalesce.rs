@@ -2012,9 +2012,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         n_items
     }
 
-    /// AG1: Coalesce `PUSH {gprs}` (`STMDB sp!, {regs}`) immediately followed by `VPUSH {vfp}`
-    /// into 1 write-page lookup, 1 `sp` update, and 1 `RangeGeneration` update.
-    pub fn try_emit_coalesced_push_vpush(&mut self, push_insn: IrInsn, vpush_insn: IrInsn) -> bool {
+    /// AG1 + AI3: Coalesce `PUSH {gprs}` (`STMDB sp!, {regs}`) + `VPUSH {vfp}`
+    /// (and optional `SUB sp, sp, #sub_sp_imm`) into 1 write-page lookup, 1 `sp` update,
+    /// and 1 `RangeGeneration` update.
+    pub fn try_emit_coalesced_push_vpush(
+        &mut self,
+        push_insn: IrInsn,
+        vpush_insn: IrInsn,
+        sub_sp_imm: u32,
+    ) -> bool {
         if self.in_cond_depth != 0 || !self.plan.needs_mem_writes || !self.plan.needs_guest {
             return false;
         }
@@ -2050,6 +2056,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let gpr_bytes = (gpr_count * 4) as u32;
         let vfp_bytes = (vfp_words * 4) as u32;
         let total_bytes = gpr_bytes + vfp_bytes;
+        if total_bytes + sub_sp_imm > 0xFFF {
+            return false;
+        }
         debug_assert!(total_bytes <= 256 && self.needs_memory_reg);
 
         self.rcache = None;
@@ -2059,8 +2068,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let fail_lbl = self.new_label();
 
         let base = self.reg_or_load(9, 13, push_insn.pc);
-        self.hot().sub_w_imm(14, base, total_bytes);
-        let (fp_reg, ptr_reg) = self.emit_write_page_resolve(14, total_bytes, slow_lbl, 0);
+        let addr_w = if sub_sp_imm > 0 {
+            self.hot().sub_w_imm(13, base, total_bytes);
+            self.hot().sub_w_imm(14, base, total_bytes + sub_sp_imm);
+            13u32
+        } else {
+            self.hot().sub_w_imm(14, base, total_bytes);
+            14u32
+        };
+        let (fp_reg, ptr_reg) = self.emit_write_page_resolve(addr_w, total_bytes, slow_lbl, 0);
         self.hot().add_x_uxtw(12, ptr_reg, 10, 0);
 
         let vfp_map = self.plan.vfp_map;
@@ -2198,8 +2214,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.emit_store_guest_reg(14, 13);
         self.emit_write_gen_update(fp_reg, (gpr_count + vfp_words) as u32, done_lbl, true);
 
-        // Cold slow fallback: exact sequential PUSH then VPUSH replay
+        // Cold slow fallback: exact sequential PUSH then VPUSH (+ optional SUB sp) replay
         let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Stm);
+        let vstm_lbl = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Vstm);
+        let vfp_cpp_lbl = self.new_label();
         let vfp_h = match self.ctx.cfg.vfp_mode {
             0 => ShardHelper::Vfp0,
             1 => ShardHelper::Vfp1,
@@ -2222,6 +2240,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.append_shard_mem_call(ShardHelper::Stm, push_insn.pc, false);
         self.emit_cold_cbnz_to_cold(0, 12, fail_lbl);
         self.scratch.cold.str_w(14, 21, OFF_STATE_R + 13 * 4);
+        // AI2: Try two-page Vstm fast path for VPUSH (zero C++ call on page straddle).
+        self.scratch.cold.sub_w_imm(1, 14, vfp_bytes);
+        self.scratch.cold.mov_w(14, 1);
+        self.scratch.cold.movz_w(2, vfp_words as u32, 0);
+        self.scratch.cold.movz_w(10, OFF_GUEST_VFP + (first as u32) * 4, 0);
+        self.scratch.cold.bl_lbl(vstm_lbl);
+        self.emit_cold_cbnz_to_cold(0, 12, vfp_cpp_lbl);
+        if sub_sp_imm > 0 {
+            self.scratch.cold.sub_w_imm(14, 14, sub_sp_imm);
+        }
+        self.scratch.cold.str_w(14, 21, OFF_STATE_R + 13 * 4);
+        Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
+        Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
+        self.scratch.cold.b_lbl(done_lbl);
+        self.scratch.cold.bind(vfp_cpp_lbl);
         self.scratch.cold.load_u32(0, raw1);
         self.scratch.cold.load_u32(1, vpush_insn.pc);
         self.scratch.cold.ldr_x(2, SP, self.frame_spill_off);
@@ -2230,11 +2263,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if self.plan.needs_mem_reads {
             self.scratch.cold.movz_w(16, 0x2000, 0);
         }
+        self.scratch.cold.tst_w_imm(0, 0xFF);
+        self.emit_cold_b_to_cold(CC_NE, fail_lbl);
+        if sub_sp_imm > 0 {
+            self.scratch.cold.ldr_w(9, 21, OFF_STATE_R + 13 * 4);
+            self.scratch.cold.sub_w_imm(9, 9, sub_sp_imm);
+            self.scratch.cold.str_w(9, 21, OFF_STATE_R + 13 * 4);
+        }
         Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
         Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
-        self.scratch.cold.tst_w_imm(0, 0xFF);
-        self.emit_cold_b_to_cold(CC_EQ, done_lbl);
-        self.scratch.cold.b_lbl(fault_epi);
+        self.scratch.cold.b_lbl(done_lbl);
         self.scratch.cold.bind(fail_lbl);
         Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
         Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
@@ -2242,13 +2280,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         true
     }
 
-    /// AG1: Coalesce `VPOP {vfp}` immediately followed by `POP {gprs[, pc]}`
+    /// AG1 + AI3: Coalesce optional `ADD sp, sp, #pre_add_sp` + `VPOP {vfp}` + `POP {gprs[, pc]}`
     /// into 1 read-page check and 1 `sp` update.
     pub fn try_emit_coalesced_vpop_pop(
         &mut self,
         vpop_insn: IrInsn,
         pop_insn: IrInsn,
         expect_pc: bool,
+        pre_add_sp: u32,
     ) -> bool {
         if self.in_cond_depth != 0 || !self.plan.needs_mem_reads || !self.plan.needs_guest {
             return false;
@@ -2286,6 +2325,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let gpr_bytes = (gpr_count * 4) as u32;
         let vfp_bytes = (vfp_words * 4) as u32;
         let total_bytes = gpr_bytes + vfp_bytes;
+        if pre_add_sp + total_bytes > 0xFFF {
+            return false;
+        }
         debug_assert!(total_bytes <= 256 && self.needs_memory_reg);
 
         let ret_epi = if has_pc { Some(self.return_epilogue_label(0)) } else { None };
@@ -2303,11 +2345,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let done_lbl = self.new_label();
         let fail_lbl = self.new_label();
 
-        let base = self.reg_or_load(13, 13, vpop_insn.pc);
-        if base != 13 {
-            self.hot().mov_w(13, base);
+        if pre_add_sp > 0 {
+            let base = self.reg_or_load(9, 13, vpop_insn.pc);
+            self.hot().add_w_imm(13, base, pre_add_sp);
+            self.hot().add_w_imm(14, base, pre_add_sp + total_bytes);
+        } else {
+            let base = self.reg_or_load(13, 13, vpop_insn.pc);
+            if base != 13 {
+                self.hot().mov_w(13, base);
+            }
+            self.hot().add_w_imm(14, 13, total_bytes);
         }
-        self.hot().add_w_imm(14, 13, total_bytes);
         self.emit_fast_read_check(13, total_bytes, slow_lbl, 12);
         self.hot().add_x_uxtw(12, 11, 13, 0);
 
@@ -2444,8 +2492,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().bind(done_lbl);
         }
 
-        // Cold slow fallback: exact sequential VPOP then POP replay
+        // Cold slow fallback: exact sequential [ADD sp,] VPOP then POP replay
         let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Ldm);
+        let vldm_lbl = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Vldm);
+        let vfp_cpp_lbl = self.new_label();
+        let pop_ldm_lbl = self.new_label();
         let vfp_h = match self.ctx.cfg.vfp_mode {
             0 => ShardHelper::Vfp0,
             1 => ShardHelper::Vfp1,
@@ -2461,6 +2512,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.bind(slow_lbl);
         Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_f, false);
         Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_f, false);
+        if pre_add_sp > 0 {
+            // Commit ADD sp, sp, #pre_add_sp before VPOP so any fault sees updated sp.
+            if let Some(h) = self.plan.reg_map[13] {
+                self.scratch.cold.mov_w(h as u32, 13);
+            }
+            self.scratch.cold.str_w(13, 21, OFF_STATE_R + 13 * 4);
+        }
+        // AI2: Try two-page Vldm fast path for VPOP (zero C++ call on page straddle).
+        self.scratch.cold.mov_w(1, 13);
+        self.scratch.cold.movz_w(2, vfp_words as u32, 0);
+        self.scratch.cold.movz_w(10, OFF_GUEST_VFP + (first as u32) * 4, 0);
+        self.scratch.cold.bl_lbl(vldm_lbl);
+        self.emit_cold_cbnz_to_cold(0, 12, vfp_cpp_lbl);
+        self.scratch.cold.ldr_w(1, 21, OFF_STATE_R + 13 * 4);
+        self.scratch.cold.add_w_imm(1, 1, vfp_bytes);
+        self.scratch.cold.str_w(1, 21, OFF_STATE_R + 13 * 4);
+        self.scratch.cold.b_lbl(pop_ldm_lbl);
+        self.scratch.cold.bind(vfp_cpp_lbl);
         self.scratch.cold.load_u32(0, raw0);
         self.scratch.cold.load_u32(1, vpop_insn.pc);
         self.scratch.cold.ldr_x(2, SP, self.frame_spill_off);
@@ -2468,6 +2537,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
         self.scratch.cold.tst_w_imm(0, 0xFF);
         self.emit_cold_b_to_cold(CC_NE, fail_lbl);
+        self.scratch.cold.bind(pop_ldm_lbl);
         self.scratch.cold.ldr_w(1, 21, OFF_STATE_R + 13 * 4);
         self.scratch.cold.add_w_imm(14, 1, gpr_bytes);
         self.scratch.cold.load_u32(2, gpr_mask);

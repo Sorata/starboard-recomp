@@ -986,4 +986,95 @@ mod tests {
         assert!(reg_on.contains("# aot_sample_profile v1 mode=all"));
         assert!(reg_on.contains("0x00100000U, \"fn_prof\""));
     }
+
+    #[test]
+    fn test_batch_ai_cold_za_vldm_vstm_stack_fold() {
+        let base = 0x0010_0000u32;
+        // Function exercising AI1 (repeated VMUL/VADD/VSUB/VDIV/VSQRT/VMLA/VMLS),
+        // AI2 (VLDMIA + VSTMIA), and AI3 (PUSH+VPUSH+SUB sp and ADD sp+VPOP+POP{pc}).
+        let raw_insns: Vec<u32> = vec![
+            0xE92D_40F0, // push {r4-r7, lr}  (20 B)
+            0xED2D_8B04, // vpush {d8-d9}     (16 B)
+            0xE24D_D030, // sub sp, sp, #48   (total_sub = 84 = 0x54)
+            0xEC90_0A04, // vldmia r0, {s0-s3}
+            0xEE20_0A01, // vmul.f32 s0, s0, s1
+            0xEE20_0A01, // vmul.f32 s0, s0, s1 (2nd site shares ZaMul!)
+            0xEE30_0A02, // vadd.f32 s0, s0, s2
+            0xEE30_0A42, // vsub.f32 s0, s0, s2
+            0xEE80_0A03, // vdiv.f32 s0, s0, s3
+            0xEEB1_0AC0, // vsqrt.f32 s0, s0
+            0xEE00_0A01, // vmla.f32 s0, s0, s1
+            0xEE00_0A01, // vmla.f32 s0, s0, s1 (2nd site shares ZaVmla!)
+            0xEE00_0A41, // vmls.f32 s0, s0, s1
+            0xEC81_0A04, // vstmia r1, {s0-s3}
+            0xE28D_D030, // add sp, sp, #48   (total_add = 84 = 0x54)
+            0xECBD_8B04, // vpop {d8-d9}
+            0xE8BD_80F0, // pop {r4-r7, pc}
+        ];
+        let insns: Vec<IrInsn> = raw_insns
+            .iter()
+            .enumerate()
+            .map(|(i, &raw)| IrInsn { pc: base + (i as u32) * 4, raw })
+            .collect();
+        let end_pc = base + (raw_insns.len() as u32) * 4;
+        let func = IrFunction {
+            name: "fn_ai_test".into(),
+            symbol: "ExecuteFnAiTest_00100000".into(),
+            entry: base,
+            blocks: vec![IrBlock {
+                pc: base,
+                end_pc,
+                insns,
+                successors: vec![IrEdge {
+                    kind: EdgeKind::Return,
+                    site: end_pc - 4,
+                    target: None,
+                    has_cond: false,
+                }],
+            }],
+            resume_entries: vec![base],
+            dispatch_entries: vec![base],
+            direct_calls: vec![],
+        };
+        let funcs = vec![func];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+        let dt = build_dispatch_table_data(&funcs);
+        let ctx = ShardContext {
+            cfg: EmitConfig::default(),
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf, _) = compile_shard_to_elf(0, &funcs, &[0], &ctx, true, Some(&dt)).unwrap();
+        assert_eq!(&elf[0..4], b"\x7fELF");
+        let words: Vec<u32> = elf
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        // AI1: `tst w9, #0x7FFFFFFF` (0x7200793F) appears ONLY inside the 7 shared Za* helpers
+        // (1 each in Sqrt/Mul/Add/Sub/Div + 2 each in Vmla/Vmls = 9 total), NOT per VFP op site!
+        let tst_w9_cnt = words.iter().filter(|&&w| w == 0x7200_793F).count();
+        assert_eq!(tst_w9_cnt, 9, "AI1: expected 9 shared Za* tst w9 insns, found {tst_w9_cnt}");
+        // AI2: `tbnz w11, #20, ...` (mask 0xFFF8_001F == 0x37A0_000B) appears in Ldm, Stm, Vldm, Vstm (>=4).
+        let tbnz_w11_20 = words.iter().filter(|&&w| (w & 0xFFF8_001F) == 0x37A0_000B).count();
+        assert!(tbnz_w11_20 >= 4, "AI2: expected Ldm+Stm+Vldm+Vstm two-page guards, found {tbnz_w11_20}");
+        // AI3: Folded `sub w14, <base>, #84` and `add w14, <base>, #84` emitted (regardless of r13 promotion)!
+        assert!(
+            words.iter().any(|&w| (w & 0xFFFF_FC1F) == 0x5101_500E),
+            "AI3: missing folded sub w14, <base>, #84"
+        );
+        assert!(
+            words.iter().any(|&w| (w & 0xFFFF_FC1F) == 0x1101_500E),
+            "AI3: missing folded add w14, <base>, #84"
+        );
+    }
 }
