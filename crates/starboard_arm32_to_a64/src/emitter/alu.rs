@@ -677,6 +677,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let src_rn = self.reg_or_load(9, rn, pc);
                 match opcode {
                     0x2 => {
+                        let shifted_rc = if uncond_ow && rd == rn && imm_val <= 512 {
+                            match self.rcache {
+                                Some((rc_rn, rc_off)) if rc_rn == rn => {
+                                    let noff = rc_off + imm_val as i32;
+                                    if (-512..=512).contains(&noff) { Some((rn, noff)) } else { None }
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
                         let dst = self.dst_reg(12, rd);
                         if setflags {
                             if uncond_ow {
@@ -689,8 +700,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             self.hot().sub_w_imm(dst, src_rn, imm_val);
                         }
                         self.commit_dst(dst, rd);
+                        if let Some(rc) = shifted_rc {
+                            self.rcache = Some(rc);
+                        }
                     }
                     0x4 => {
+                        let shifted_rc = if uncond_ow && rd == rn && imm_val <= 512 {
+                            match self.rcache {
+                                Some((rc_rn, rc_off)) if rc_rn == rn => {
+                                    let noff = rc_off - imm_val as i32;
+                                    if (-512..=512).contains(&noff) { Some((rn, noff)) } else { None }
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
                         let dst = self.dst_reg(12, rd);
                         if setflags {
                             if uncond_ow {
@@ -703,6 +728,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             self.hot().add_w_imm(dst, src_rn, imm_val);
                         }
                         self.commit_dst(dst, rd);
+                        if let Some(rc) = shifted_rc {
+                            self.rcache = Some(rc);
+                        }
                     }
                     0xA => {
                         if uncond_ow {

@@ -481,11 +481,12 @@ pub fn scan_rcache_insns(
             continue;
         }
         let top = (raw >> 26) & 3;
-        if top == 1 && (raw & 0x03B0_0000) == 0x0190_0000 {
+        if top == 1 && (raw & 0x0330_0000) == 0x0110_0000 {
             let rn = ((raw >> 16) & 0xF) as u8;
             let rd = ((raw >> 12) & 0xF) as u8;
             if rn != 15 && rd != 15 {
-                let off = (raw & 0xFFF) as i32;
+                let imm = (raw & 0xFFF) as i32;
+                let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
                 let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
                 if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
                     if rcache_delta_ok(sz, off - cur_off) {
@@ -503,13 +504,39 @@ pub fn scan_rcache_insns(
                 }
                 continue;
             }
-        } else if top == 0 && (raw & 0x0FF0_0090) == 0x01D0_0090 {
+        } else if top == 1 && (raw & 0x0330_0000) == 0x0010_0000 {
+            let rn = ((raw >> 16) & 0xF) as u8;
+            let rd = ((raw >> 12) & 0xF) as u8;
+            let imm = (raw & 0xFFF) as i32;
+            if rn != 15 && rd != 15 && rd != rn && imm <= 512 {
+                let signed_imm = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
+                if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
+                    if rcache_delta_ok(sz, -cur_off) {
+                        seeds.insert(cur_pc);
+                        let new_off = cur_off - signed_imm;
+                        if (-512..=512).contains(&new_off) {
+                            active.insert(rn, (new_off, cur_pc));
+                        } else {
+                            active.remove(&rn);
+                        }
+                    } else {
+                        active.insert(rn, (-signed_imm, insn.pc));
+                    }
+                } else {
+                    active.insert(rn, (-signed_imm, insn.pc));
+                }
+                active.remove(&rd);
+                continue;
+            }
+        } else if top == 0 && (raw & 0x0F70_0090) == 0x0150_0090 {
             let sh = (raw >> 5) & 3;
             if sh != 0 {
                 let rn = ((raw >> 16) & 0xF) as u8;
                 let rd = ((raw >> 12) & 0xF) as u8;
                 if rn != 15 && rd != 15 {
-                    let off = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
+                    let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
+                    let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
                     let sz = if sh == 2 { 1 } else { 2 };
                     if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
                         if rcache_delta_ok(sz, off - cur_off) {
@@ -528,11 +555,36 @@ pub fn scan_rcache_insns(
                     continue;
                 }
             }
-        } else if top == 3 && (raw & 0x0FB0_0E00) == 0x0D90_0A00 {
+        } else if top == 0 && (raw & 0x0F70_00F0) == 0x0140_00D0 {
             let rn = ((raw >> 16) & 0xF) as u8;
-            if rn != 15 {
-                let off = ((raw & 0xFF) << 2) as i32;
-                let sz = if (raw & 0x100) != 0 { 8 } else { 4 };
+            let rd = ((raw >> 12) & 0xF) as u8;
+            if rn != 15 && rd < 14 && (rd & 1) == 0 {
+                let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
+                let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                let clobbers_rn = rd == rn || rd + 1 == rn;
+                if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
+                    if rcache_delta_ok(8, off - cur_off) {
+                        seeds.insert(cur_pc);
+                    } else if !clobbers_rn {
+                        active.insert(rn, (off, insn.pc));
+                    }
+                } else if !clobbers_rn {
+                    active.insert(rn, (off, insn.pc));
+                }
+                if clobbers_rn {
+                    active.remove(&rn);
+                }
+                active.remove(&rd);
+                active.remove(&(rd + 1));
+                continue;
+            }
+        } else if top == 3 && (raw & 0x0F30_0E00) == 0x0D10_0A00 {
+            let is_double = (raw & 0x100) != 0;
+            let rn = ((raw >> 16) & 0xF) as u8;
+            if rn != 15 && (!is_double || (raw & (1 << 22)) == 0) {
+                let imm = ((raw & 0xFF) << 2) as i32;
+                let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                let sz = if is_double { 8 } else { 4 };
                 if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
                     if rcache_delta_ok(sz, off - cur_off) {
                         seeds.insert(cur_pc);
@@ -555,7 +607,40 @@ pub fn scan_rcache_insns(
         {
             active.clear();
         } else if top == 0 {
-            active.remove(&(((raw >> 12) & 0xF) as u8));
+            if (raw & 0x0200_0000) != 0 {
+                let op = (raw >> 21) & 0xF;
+                let rn = ((raw >> 16) & 0xF) as u8;
+                let rd = ((raw >> 12) & 0xF) as u8;
+                if matches!(op, 0x2 | 0x4) && rd == rn && rn != 15 {
+                    let imm_val = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2);
+                    if imm_val <= 512 {
+                        if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
+                            let new_off = if op == 0x4 {
+                                cur_off - imm_val as i32
+                            } else {
+                                cur_off + imm_val as i32
+                            };
+                            if (-512..=512).contains(&new_off) {
+                                active.insert(rn, (new_off, cur_pc));
+                            } else {
+                                active.remove(&rn);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if !matches!(op, 0x8..=0xB) || (raw & (1 << 20)) == 0 {
+                    active.remove(&rd);
+                }
+            } else if (raw & 0x90) == 0x90 {
+                active.remove(&(((raw >> 16) & 0xF) as u8));
+                active.remove(&(((raw >> 12) & 0xF) as u8));
+            } else {
+                let op = (raw >> 21) & 0xF;
+                if !matches!(op, 0x8..=0xB) || (raw & (1 << 20)) == 0 {
+                    active.remove(&(((raw >> 12) & 0xF) as u8));
+                }
+            }
         } else if top == 1 {
             if (raw & 0x0010_0000) != 0 {
                 active.remove(&(((raw >> 12) & 0xF) as u8));

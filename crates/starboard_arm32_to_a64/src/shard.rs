@@ -1077,4 +1077,124 @@ mod tests {
             "AI3: missing folded add w14, <base>, #84"
         );
     }
+
+    #[test]
+    fn test_batch_aj_cold_rcache_shift_neg_postinc_ldrd_fusion() {
+        let base = 0x0010_0000u32;
+        // Block 0: negative-offset LDRs + ADD shift + LDRD + post-inc LDRs + CMP r2,#0 + B.LT
+        // Block 1 (fallthrough): MOVS r4, r3 + B.EQ -> Block 2
+        // Block 2: BX LR
+        let b0_insns: Vec<u32> = vec![
+            0xE510_1004, // ldr r1, [r0, #-4]   (seeds rcache (r0, -4))
+            0xE028_8001, // eor r8, r8, r1      (prevents mem_run coalescing)
+            0xE510_2008, // ldr r2, [r0, #-8]   (rcache hit #1, delta=-4 -> ldur [x15,#-4], cold miss_lbl)
+            0xE280_0008, // add r0, r0, #8      (shifts rcache -> (r0, -12))
+            0xE1C0_40D0, // ldrd r4, [r0, #0]   (rcache hit #2, delta=+12 -> ldur x0, [x15, #12])
+            0xE490_6004, // ldr r6, [r0], #4    (rcache hit #3, post-inc shifts rcache -> (r0, -16))
+            0xE028_8006, // eor r8, r8, r6      (prevents PostLdr coalescing)
+            0xE490_7004, // ldr r7, [r0], #4    (rcache hit #4, post-inc delta=+16)
+            0xE1B0_4003, // movs r4, r3
+            0x0A00_0002, // beq b2 (b0_last + 8 + 8 = b2_pc)
+        ];
+        let b1_pc = base + (b0_insns.len() as u32) * 4;
+        let b1_insns: Vec<u32> = vec![
+            0xE352_0000, // cmp r2, #0
+            0xBA00_0000, // blt b2 (b1_pc + 4 + 8 = b2_pc)
+        ];
+        let b1b_pc = b1_pc + (b1_insns.len() as u32) * 4;
+        let b1b_insns: Vec<u32> = vec![
+            0xE284_4001, // add r4, r4, #1
+        ];
+        let b2_pc = b1b_pc + 4;
+        let b2_insns: Vec<u32> = vec![
+            0xE094_0006, // adds r0, r4, r6 (kills NZCV so flags are dead at b2 entry)
+            0xE12F_FF1E, // bx lr
+        ];
+        let mk = |pc: u32, raw: &[u32]| -> Vec<IrInsn> {
+            raw.iter().enumerate().map(|(i, &w)| IrInsn { pc: pc + (i as u32) * 4, raw: w }).collect()
+        };
+        let b0 = IrBlock {
+            pc: base,
+            end_pc: b1_pc,
+            insns: mk(base, &b0_insns),
+            successors: vec![
+                IrEdge { kind: EdgeKind::Branch, site: b1_pc - 4, target: Some(b2_pc), has_cond: true },
+                IrEdge { kind: EdgeKind::Fallthrough, site: b1_pc - 4, target: Some(b1_pc), has_cond: true },
+            ],
+        };
+        let b1 = IrBlock {
+            pc: b1_pc,
+            end_pc: b1b_pc,
+            insns: mk(b1_pc, &b1_insns),
+            successors: vec![
+                IrEdge { kind: EdgeKind::Branch, site: b1b_pc - 4, target: Some(b2_pc), has_cond: true },
+                IrEdge { kind: EdgeKind::Fallthrough, site: b1b_pc - 4, target: Some(b1b_pc), has_cond: true },
+            ],
+        };
+        let b1b = IrBlock {
+            pc: b1b_pc,
+            end_pc: b2_pc,
+            insns: mk(b1b_pc, &b1b_insns),
+            successors: vec![
+                IrEdge { kind: EdgeKind::Fallthrough, site: b1b_pc, target: Some(b2_pc), has_cond: false },
+            ],
+        };
+        let b2 = IrBlock {
+            pc: b2_pc,
+            end_pc: b2_pc + 8,
+            insns: mk(b2_pc, &b2_insns),
+            successors: vec![IrEdge { kind: EdgeKind::Return, site: b2_pc + 4, target: None, has_cond: false }],
+        };
+        let funcs = vec![IrFunction {
+            name: "fn_aj_test".into(),
+            symbol: "ExecuteFnAjTest_00100000".into(),
+            entry: base,
+            blocks: vec![b0, b1, b1b, b2],
+            resume_entries: vec![base],
+            dispatch_entries: vec![base],
+            direct_calls: vec![],
+        }];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+        let dt = build_dispatch_table_data(&funcs);
+        let ctx = ShardContext {
+            cfg: EmitConfig::default(),
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf, _) = compile_shard_to_elf(0, &funcs, &[0], &ctx, true, Some(&dt)).unwrap();
+        assert_eq!(&elf[0..4], b"\x7fELF");
+        let words: Vec<u32> = elf
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        // AJ1/AJ2: Expect >=4 rcache hits: neg-offset (ldur_w [x15,#-4]), shifted LDRD (ldur_x [x15,#12]),
+        // and 2 post-inc LDRs ([x15,#12] / [x15,#16]). Count `b.hi` (cond=8 -> low 5 bits == 8, top 8 == 0x54).
+        let bhi_cnt = words.iter().filter(|&&w| (w & 0xFF00_001F) == 0x5400_0008).count();
+        assert!(bhi_cnt >= 4, "AJ1/AJ2: expected >=4 rcache b.hi checks, found {bhi_cnt}");
+        // AJ2b: Negative-offset ldur wRt, [x15, #-4] -> 0xB85F_C1E0 (mask 0xFFFF_FFE0)
+        assert!(
+            words.iter().any(|&w| (w & 0xFFFF_FFE0) == 0xB85F_C1E0),
+            "AJ2b: missing negative-offset ldur wRt, [x15, #-4]"
+        );
+        // AJ3: `tbnz wRt, #31, ...` (0x37F8_0000 mask 0xFFF8_0000) from CMP r2,#0 + B.LT
+        assert!(
+            words.iter().any(|&w| (w & 0xFFF8_0000) == 0x37F8_0000),
+            "AJ3: missing fused tbnz wRt, #31 from CMP #0 + B.LT"
+        );
+        // AJ3: `cbz wRt, ...` (0x3400_0000 mask 0xFF00_0000) from MOVS r4, r3 + B.EQ
+        assert!(
+            words.iter().any(|&w| (w & 0xFF00_0000) == 0x3400_0000),
+            "AJ3: missing fused cbz from MOVS Rd, Rm + B.EQ"
+        );
+    }
 }

@@ -354,15 +354,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().load_u32(13, addr);
                     13
                 } else {
-                    if load && add_offset && self.in_cond_depth == 0 {
+                    if load && self.in_cond_depth == 0 {
+                        let signed_off = if add_offset { offset as i32 } else { -(offset as i32) };
                         if is_double {
-                            if self.try_emit_cached_read(8, pc, rn, offset as i32, 0, None, false) {
+                            if self.try_emit_cached_read(8, pc, rn, signed_off, 0, None, false) {
                                 self.hot().stur_x(0, 23, lane_off as i32);
                                 return;
                             }
                         } else {
                             let dst_s = self.plan.vfp_map[lane].map_or(0u32, |s| s as u32);
-                            if self.try_emit_cached_read(4, pc, rn, offset as i32, 0, Some(dst_s), false) {
+                            if self.try_emit_cached_read(4, pc, rn, signed_off, 0, Some(dst_s), false) {
                                 if self.plan.vfp_map[lane].is_none() {
                                     self.hot().str_s(0, 23, lane_off);
                                 }
@@ -384,11 +385,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 };
                 let seed_rcache = if load
                     && rn != 15
-                    && add_offset
                     && self.in_cond_depth == 0
                     && self.rcache_seed_pcs.contains(&pc)
                 {
-                    Some((rn, offset as i32))
+                    let signed_off = if add_offset { offset as i32 } else { -(offset as i32) };
+                    Some((rn, signed_off))
                 } else {
                     None
                 };

@@ -1262,8 +1262,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hot().cmp_w_imm(rm_w, entries.len() as u32);
         self.hot().b_cond_lbl(CC_HS, fallback_lbl);
         self.hot().adr_lbl(12, jtab_lbl);
-        self.hot().add_x_uxtw(13, 12, rm_w, 2);
-        self.hot().ldr_w(13, 13, 0);
+        self.hot().ldr_w_uxtw_lsl2(13, 12, rm_w);
         self.hot().add_x_sxtw(12, 12, 13, 0);
         self.hot().br(12);
         self.hot().bind(fallback_lbl);
@@ -1320,8 +1319,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hot().cmp_w_imm(rm_w, entries.len() as u32);
         self.hot().b_cond_lbl(CC_HS, fallback_lbl);
         self.hot().adr_lbl(12, jtab_lbl);
-        self.hot().add_x_uxtw(13, 12, rm_w, 2);
-        self.hot().ldr_w(13, 13, 0);
+        self.hot().ldr_w_uxtw_lsl2(13, 12, rm_w);
         self.hot().add_x_sxtw(12, 12, 13, 0);
         self.hot().br(12);
         self.hot().bind(fallback_lbl);
@@ -1341,9 +1339,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         true
     }
 
-    /// AF3: Fuse penultimate unconditional zero/single-bit test (`CMP/CMN/TEQ Rn, #0`,
-    /// `TST Rn, Rn`, `MOVS Rn, Rn`, or `TST Rn, #(1<<k)`) with terminal `B.EQ`/`B.NE`
-    /// into a single `CBZ`/`CBNZ` or `TBZ`/`TBNZ` when flags are dead at both successors.
+    /// AF3 + AJ3: Fuse penultimate unconditional zero/sign/single-bit test (`CMP/CMN/TEQ Rn, #0`,
+    /// `TST Rn, Rn`, `MOVS Rd, Rm`, or `TST Rn, #(1<<k)`) with terminal `B.EQ`/`B.NE` (CBZ/CBNZ
+    /// or TBZ/TBNZ) or `B.MI`/`B.PL`/`B.LT`/`B.GE` (TBZ/TBNZ #31) when flags are dead at both
+    /// successors.
     pub fn try_emit_fused_cmp_branch(
         &mut self,
         block: &IrBlock,
@@ -1351,7 +1350,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         term: crate::ir::IrInsn,
     ) -> bool {
         let tcond = (term.raw >> 28) & 0xF;
-        if (tcond != 0 && tcond != 1) || (term.raw & 0x0F00_0000) != 0x0A00_0000 {
+        if !matches!(tcond, 0 | 1 | 4 | 5 | 10 | 11) || (term.raw & 0x0F00_0000) != 0x0A00_0000 {
             return false;
         }
         if !block.successors.iter().any(|e| e.kind == EdgeKind::Fallthrough) {
@@ -1373,45 +1372,80 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return false;
         }
 
-        // Case 1: Zero test -> CBZ / CBNZ (safe for all small_function <= 3000 insns, ±1 MB range)
-        let zero_rn: Option<u8> = if (raw & 0xFFF0_F0FF) == 0xE350_0000
-            || (raw & 0xFFF0_F0FF) == 0xE370_0000
-            || (raw & 0xFFF0_F0FF) == 0xE330_0000
-        {
-            // CMP/CMN/TEQ Rn, #0
-            Some(((raw >> 16) & 0xF) as u8)
-        } else if (raw & 0xFFF0_FFF0) == 0xE110_0000 && ((raw >> 16) & 0xF) == (raw & 0xF) {
-            // TST Rn, Rn (unshifted)
-            Some((raw & 0xF) as u8)
-        } else if (raw & 0xFFFF_0FF0) == 0xE1B0_0000 && ((raw >> 12) & 0xF) == (raw & 0xF) {
-            // MOVS Rn, Rn (unshifted)
-            Some((raw & 0xF) as u8)
-        } else {
-            None
-        };
+        // Classify unconditional zero/sign-test penultimate instructions:
+        // (src_reg, optional_mov_dst, clears_v_flag)
+        let test_info: Option<(u8, Option<u8>, bool)> =
+            if (raw & 0xFFF0_F0FF) == 0xE350_0000 || (raw & 0xFFF0_F0FF) == 0xE370_0000 {
+                // CMP/CMN Rn, #0 (V is always 0, so LT<=>MI and GE<=>PL)
+                Some((((raw >> 16) & 0xF) as u8, None, true))
+            } else if (raw & 0xFFF0_F0FF) == 0xE330_0000 {
+                // TEQ Rn, #0 (preserves V)
+                Some((((raw >> 16) & 0xF) as u8, None, false))
+            } else if (raw & 0xFFF0_FFF0) == 0xE110_0000 && ((raw >> 16) & 0xF) == (raw & 0xF) {
+                // TST Rn, Rn (unshifted, preserves V)
+                Some(((raw & 0xF) as u8, None, false))
+            } else if (raw & 0xFFFF_0FF0) == 0xE1B0_0000 {
+                // MOVS Rd, Rm (unshifted, preserves V)
+                let rd = ((raw >> 12) & 0xF) as u8;
+                let rm = (raw & 0xF) as u8;
+                if rd < 15 && rm < 15 {
+                    Some((rm, if rd != rm { Some(rd) } else { None }, false))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
-        if let Some(rn) = zero_rn {
+        if let Some((rn, mov_dst, clears_v)) = test_info {
             if rn >= 15 {
                 return false;
             }
-            self.nzcv_in_hw_only = false;
-            self.hw_nzcv_valid = false;
-            self.hw_nz_valid = false;
-            let src_w = self.reg_or_load(9, rn, insn.pc);
-            let tgt_lbl = self.blk_label(target);
-            if tcond == 0 {
-                self.hot().cbz_lbl(0, src_w, tgt_lbl);
-            } else {
-                self.hot().cbnz_lbl(0, src_w, tgt_lbl);
+            if tcond == 0 || tcond == 1 {
+                // Case 1: Zero test -> CBZ / CBNZ (safe for all small_function <= 3000 insns, ±1 MB range)
+                self.nzcv_in_hw_only = false;
+                self.hw_nzcv_valid = false;
+                self.hw_nz_valid = false;
+                let src_w = self.reg_or_load(9, rn, insn.pc);
+                if let Some(rd) = mov_dst {
+                    self.emit_store_guest_reg(src_w, rd);
+                }
+                let tgt_lbl = self.blk_label(target);
+                if tcond == 0 {
+                    self.hot().cbz_lbl(0, src_w, tgt_lbl);
+                } else {
+                    self.hot().cbnz_lbl(0, src_w, tgt_lbl);
+                }
+                self.clear_recent();
+                self.emit_goto_or_branch(ft_pc);
+                return true;
             }
-            self.clear_recent();
-            self.emit_goto_or_branch(ft_pc);
-            return true;
+            // Case 2 (AJ3): Sign-bit test -> TBZ / TBNZ #31 (guarded by tiny_function for ±32 KB range)
+            if self.tiny_function && (matches!(tcond, 4 | 5) || (clears_v && matches!(tcond, 10 | 11))) {
+                self.nzcv_in_hw_only = false;
+                self.hw_nzcv_valid = false;
+                self.hw_nz_valid = false;
+                let src_w = self.reg_or_load(9, rn, insn.pc);
+                if let Some(rd) = mov_dst {
+                    self.emit_store_guest_reg(src_w, rd);
+                }
+                let tgt_lbl = self.blk_label(target);
+                if matches!(tcond, 5 | 10) {
+                    // PL / GE -> sign bit == 0
+                    self.hot().tbz_lbl(src_w, 31, tgt_lbl);
+                } else {
+                    // MI / LT -> sign bit == 1
+                    self.hot().tbnz_lbl(src_w, 31, tgt_lbl);
+                }
+                self.clear_recent();
+                self.emit_goto_or_branch(ft_pc);
+                return true;
+            }
         }
 
-        // Case 2: Single-bit test `TST Rn, #(1 << k)` -> TBZ / TBNZ
+        // Case 3: Single-bit test `TST Rn, #(1 << k)` + B.EQ/B.NE -> TBZ / TBNZ
         // Guarded by tiny_function (<= 300 insns) so ±32 KB TBZ range can never overflow.
-        if self.tiny_function && (raw & 0xFFF0_F000) == 0xE310_0000 {
+        if self.tiny_function && (tcond == 0 || tcond == 1) && (raw & 0xFFF0_F000) == 0xE310_0000 {
             let rn = ((raw >> 16) & 0xF) as u8;
             if rn >= 15 {
                 return false;
