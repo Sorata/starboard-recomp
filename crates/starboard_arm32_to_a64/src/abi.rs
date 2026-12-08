@@ -150,6 +150,21 @@ pub fn sm3dl_default_external_access() -> HashMap<u32, ExternalAccess> {
     m
 }
 
+/// Default SM3DL host-written `.text` ranges that must never be literal-folded
+/// (matches `whole_aot_cpp.py::HOST_WRITTEN_TEXT_RANGES`, as `(start, length)`).
+pub fn sm3dl_default_excluded_literal_ranges() -> Vec<(u32, u32)> {
+    vec![
+        (0x003C_C430, 4),
+        (0x0046_73BC, 4),
+        (0x0046_7688, 4),
+        (0x002F_0404, 4),
+        (0x002F_0410, 4),
+        (0x0044_262C, 4),
+        (0x0044_264C, 4),
+        (0x0042_D9F0, 4),
+    ]
+}
+
 /// True if `raw` is a guarded binary32 VFP arithmetic/compare/convert instruction.
 #[inline]
 pub const fn is_guarded_vfp_op(raw: u32, vfp_mode: u8) -> bool {

@@ -1,0 +1,3277 @@
+//! Core ARM32 -> AArch64 direct binary function emitter (`FnEmitter`).
+//!
+//! Emits directly into `A64ObjectBuilder` + reusable `ColdBuf` streams with
+//! zero assembly-text formatting and zero external dependencies.
+
+pub mod alu;
+pub mod coalesce;
+pub mod control;
+pub mod frameless;
+pub mod memory;
+pub mod vfp;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use starboard_a64_elf::builder::{A64ObjectBuilder, LabelId, SymId};
+use starboard_a64_elf::encode::*;
+
+use crate::abi::*;
+use crate::emit_ops::*;
+use crate::helpers::{ShardHelper, ShardHelperTable};
+use crate::ir::{EdgeKind, IrBlock, IrFunction, IrInsn, LiteralImage};
+use crate::liveness::{
+    analyze_function_liveness, find_self_killing_flag_blocks, instruction_effects_raw,
+    InterproceduralFlags,
+};
+use crate::planner::{plan_function_resources, FunctionPlan};
+use crate::program_info::AsmProgramInfo;
+
+/// Global codegen options for a shard compilation.
+#[derive(Debug, Clone, Copy)]
+pub struct EmitConfig {
+    /// 0 = software VFP, 1 = native AArch64 VFP, 2 = native VFP + zero-aware fast paths.
+    pub vfp_mode: u8,
+    pub block_entry_hooks: bool,
+    pub lean_stats: bool,
+    pub fast_indirect: bool,
+    pub omit_cpp_wrapper: bool,
+    pub fold_literals: bool,
+}
+
+impl Default for EmitConfig {
+    fn default() -> Self {
+        Self {
+            vfp_mode: 2,
+            block_entry_hooks: false,
+            lean_stats: true,
+            fast_indirect: true,
+            omit_cpp_wrapper: true,
+            fold_literals: true,
+        }
+    }
+}
+
+/// Shared immutable context across all functions in a shard.
+pub struct ShardContext<'a> {
+    pub cfg: EmitConfig,
+    pub function_symbols: &'a HashMap<u32, String>,
+    pub function_entries: &'a HashSet<u32>,
+    pub external_entries: &'a HashSet<u32>,
+    pub external_access: &'a HashMap<u32, ExternalAccess>,
+    pub literal_image: Option<&'a LiteralImage<'a>>,
+    pub callee_flags: Option<&'a InterproceduralFlags>,
+    pub program_info: Option<&'a AsmProgramInfo>,
+}
+
+/// Reusable scratch buffers carried across functions in a shard (zero per-fn Vec allocs).
+pub struct ShardScratch {
+    pub body: ColdBuf,
+    pub cold: ColdBuf,
+    pub helpers: ShardHelperTable,
+    pub folded_literals: HashSet<u32>,
+    sym_cache: HashMap<String, SymId>,
+}
+
+impl ShardScratch {
+    pub fn new() -> Self {
+        Self {
+            body: ColdBuf::with_capacity(4096),
+            cold: ColdBuf::with_capacity(2048),
+            helpers: ShardHelperTable::new(),
+            folded_literals: HashSet::new(),
+            sym_cache: HashMap::new(),
+        }
+    }
+
+    pub fn intern_sym(&mut self, obj: &mut A64ObjectBuilder, name: &str) -> SymId {
+        if let Some(&id) = self.sym_cache.get(name) {
+            return id;
+        }
+        let id = obj.intern_sym(name);
+        self.sym_cache.insert(name.to_string(), id);
+        id
+    }
+}
+
+// ---------------------------------------------------------------------------
+// O(1) AArch64 binary instruction tracker for HW NZCV & [x21]/[x23] forwarding
+// ---------------------------------------------------------------------------
+
+#[inline]
+pub fn insn_clobbers_nzcv(w: u32) -> bool {
+    // ADDS/SUBS imm (includes CMP/CMN imm)
+    if (w & 0x3F00_0000) == 0x3100_0000 { return true; }
+    // ADDS/SUBS shifted or extended (includes CMP/CMN reg)
+    if (w & 0x3F20_0000) == 0x2B00_0000 || (w & 0x3FE0_0000) == 0x2B20_0000 { return true; }
+    // ANDS imm (includes TST imm)
+    if (w & 0x7F80_0000) == 0x7200_0000 { return true; }
+    // ANDS/BICS shifted (includes TST reg)
+    if (w & 0x7F00_0000) == 0x6A00_0000 { return true; }
+    // ADCS/SBCS
+    if (w & 0x3FE0_FC00) == 0x3A00_0000 { return true; }
+    // CCMP/CCMN
+    if (w & 0x3FE0_0410) == 0x3A40_0000 { return true; }
+    // FCMP/FCMPE
+    if (w & 0xFF20_FC00) == 0x1E20_2000 { return true; }
+    // MRS/MSR
+    if (w & 0xFFD0_0000) == 0xD510_0000 { return true; }
+    // BR/BLR/RET
+    if (w & 0xFE1F_FC1F) == 0xD61F_0000 { return true; }
+    false
+}
+
+#[inline]
+fn inv_gpr(recent: &mut [u8; 15], host_reg: u32) {
+    if host_reg < 31 {
+        let h = host_reg as u8;
+        for slot in recent.iter_mut() {
+            if *slot == h {
+                *slot = 0xFF;
+            }
+        }
+    }
+}
+
+#[inline]
+fn inv_vfp(recent: &mut [u8; 32], host_s: u32) {
+    let h = host_s as u8;
+    for slot in recent.iter_mut() {
+        if *slot == h {
+            *slot = 0xFF;
+        }
+    }
+}
+
+/// Sound O(1) update of `recent_gpr` (`[x21, #r*4]`) and `recent_vfp` (`[x23, #76 + lane*4]`)
+/// for a single emitted AArch64 word `w`.
+pub fn track_emitted_word(w: u32, recent_gpr: &mut [u8; 15], recent_vfp: &mut [u8; 32]) {
+    // 1. Exact unsigned-imm LDR/STR W on [x21, #off]
+    let hi_ldst = w & 0xFFC0_03E0;
+    if hi_ldst == 0xB940_02A0 {
+        // ldr wRt, [x21, #off]
+        let rt = w & 31;
+        inv_gpr(recent_gpr, rt);
+        let off = ((w >> 10) & 0xFFF) * 4;
+        if off < 60 && (rt < 29 || rt == 31) {
+            recent_gpr[(off / 4) as usize] = rt as u8;
+        }
+        return;
+    }
+    if hi_ldst == 0xB900_02A0 {
+        // str wRt, [x21, #off]
+        let rt = w & 31;
+        let off = ((w >> 10) & 0xFFF) * 4;
+        if off < 60 {
+            recent_gpr[(off / 4) as usize] = if rt < 29 || rt == 31 { rt as u8 } else { 0xFF };
+        }
+        return;
+    }
+    // 2. Exact unsigned-imm LDR/STR S on [x23, #off]
+    if hi_ldst == 0xBD40_02E0 {
+        let rt = w & 31;
+        inv_vfp(recent_vfp, rt);
+        let off = ((w >> 10) & 0xFFF) * 4;
+        if off >= OFF_GUEST_VFP && off < OFF_GUEST_VFP + 128 {
+            recent_vfp[((off - OFF_GUEST_VFP) / 4) as usize] = rt as u8;
+        }
+        return;
+    }
+    if hi_ldst == 0xBD00_02E0 {
+        let rt = w & 31;
+        let off = ((w >> 10) & 0xFFF) * 4;
+        if off >= OFF_GUEST_VFP && off < OFF_GUEST_VFP + 128 {
+            recent_vfp[((off - OFF_GUEST_VFP) / 4) as usize] = rt as u8;
+        }
+        return;
+    }
+    // 3. Exact signed-offset LDP/STP W on [x21, #off]
+    if (w & 0xFFC0_03E0) == 0x2940_02A0 || (w & 0xFFC0_03E0) == 0x2900_02A0 {
+        let is_load = (w & (1 << 22)) != 0;
+        let rt1 = w & 31;
+        let rt2 = (w >> 10) & 31;
+        let imm7 = (((w >> 15) & 0x7F) as i32) << 25 >> 25;
+        let off = imm7 * 4;
+        if is_load {
+            inv_gpr(recent_gpr, rt1);
+            inv_gpr(recent_gpr, rt2);
+        }
+        if off >= 0 && off < 60 {
+            let r0 = (off / 4) as usize;
+            recent_gpr[r0] = if rt1 < 29 || rt1 == 31 { rt1 as u8 } else { 0xFF };
+            if r0 + 1 < 15 {
+                recent_gpr[r0 + 1] = if rt2 < 29 || rt2 == 31 { rt2 as u8 } else { 0xFF };
+            }
+        }
+        return;
+    }
+    // 4. Exact signed-offset LDP/STP S on [x23, #off]
+    if (w & 0xFFC0_03E0) == 0x2D40_02E0 || (w & 0xFFC0_03E0) == 0x2D00_02E0 {
+        let is_load = (w & (1 << 22)) != 0;
+        let rt1 = w & 31;
+        let rt2 = (w >> 10) & 31;
+        let imm7 = (((w >> 15) & 0x7F) as i32) << 25 >> 25;
+        let off = imm7 * 4;
+        if is_load {
+            inv_vfp(recent_vfp, rt1);
+            inv_vfp(recent_vfp, rt2);
+        }
+        if off >= OFF_GUEST_VFP as i32 && off < (OFF_GUEST_VFP + 128) as i32 {
+            let l0 = ((off - OFF_GUEST_VFP as i32) / 4) as usize;
+            recent_vfp[l0] = rt1 as u8;
+            if l0 + 1 < 32 {
+                recent_vfp[l0 + 1] = rt2 as u8;
+            }
+        }
+        return;
+    }
+    // 5. Any store to [x23, #off] (e.g. STR W / STP W / STR D) invalidates VFP cache conservatively.
+    let rn = (w >> 5) & 31;
+    // NOP / DMB / MSR / CMP / CMN / TST / CCMP / CCMN / FCMP / FCMPE write no GPR/FP dst
+    if w == INSN_NOP
+        || (w & 0xFFFF_F0FF) == 0xD503_30BF
+        || (w & 0xFFF0_0000) == 0xD510_0000
+        || (w & 0x3FE0_0410) == 0x3A40_0000
+        || (w & 0xFF20_FC00) == 0x1E20_2000
+    {
+        return;
+    }
+    // Branches / calls -> clear both
+    if (w & 0xFE1F_FC1F) == 0xD61F_0000 {
+        *recent_gpr = [0xFF; 15];
+        *recent_vfp = [0xFF; 32];
+        return;
+    }
+    // Load/store space: bits [27:25] = x10x (0x0A000000 mask -> bit27=1, bit25=0)
+    if (w & 0x0A00_0000) == 0x0800_0000 {
+        let is_fp = (w & (1 << 26)) != 0;
+        let is_pair = (w & 0x3A00_0000) == 0x2800_0000;
+        if is_pair {
+            let is_load = (w & (1 << 22)) != 0;
+            let mode = (w >> 23) & 3;
+            if mode == 1 || mode == 3 {
+                inv_gpr(recent_gpr, rn);
+            }
+            if is_load {
+                let rt1 = w & 31;
+                let rt2 = (w >> 10) & 31;
+                if is_fp {
+                    inv_vfp(recent_vfp, rt1);
+                    inv_vfp(recent_vfp, rt2);
+                } else {
+                    inv_gpr(recent_gpr, rt1);
+                    inv_gpr(recent_gpr, rt2);
+                }
+            } else {
+                if rn == 21 { *recent_gpr = [0xFF; 15]; }
+                if rn == 23 { *recent_vfp = [0xFF; 32]; }
+            }
+            return;
+        }
+        // Single load/store (uimm, simm9, reg)
+        let opc = (w >> 22) & 3;
+        let is_store = if is_fp { (opc & 1) == 0 } else { opc == 0 };
+        if is_store {
+            if rn == 21 { *recent_gpr = [0xFF; 15]; }
+            if rn == 23 { *recent_vfp = [0xFF; 32]; }
+            // Check pre/post-index writeback on simm9
+            if (w & 0x3B20_0400) == 0x3800_0400 {
+                inv_gpr(recent_gpr, rn);
+            }
+        } else {
+            let rt = w & 31;
+            if is_fp {
+                inv_vfp(recent_vfp, rt);
+            } else {
+                inv_gpr(recent_gpr, rt);
+            }
+            if (w & 0x3B20_0400) == 0x3800_0400 {
+                inv_gpr(recent_gpr, rn);
+            }
+        }
+        return;
+    }
+    // Scalar FP / SIMD space: bits [28:25] == 0b1111 or 0b0111
+    if (w & 0x0E00_0000) == 0x0E00_0000 {
+        let rd = w & 31;
+        // FP -> GPR: FMOV w/x, s/d or FCVTZS/FCVTZU w/x, s/d: (w & 0x7F20_FC00) == 0x1E20_0000 with opcode in {0,1,6}
+        if (w & 0x7F20_FC00) == 0x1E20_0000 {
+            let op = (w >> 16) & 7;
+            if matches!(op, 0 | 1 | 6) {
+                inv_gpr(recent_gpr, rd);
+                return;
+            }
+        }
+        inv_vfp(recent_vfp, rd);
+        return;
+    }
+    // General GPR instruction (ALU, shift, mul, csel, movw, mrs, etc.)
+    let rd = w & 31;
+    inv_gpr(recent_gpr, rd);
+}
+
+/// Checked hot instruction stream (isomorphic to Python `self._emit(...)`).
+pub struct HotStream<'a> {
+    body: &'a mut ColdBuf,
+    hw_nzcv_valid: &'a mut bool,
+    hw_nz_valid: &'a mut bool,
+    nzcv_in_hw_only: &'a mut bool,
+    touched_w24: &'a mut bool,
+    recent_gpr: &'a mut [u8; 15],
+    recent_vfp: &'a mut [u8; 32],
+    overwrite_all_nzcv: bool,
+}
+
+impl<'a> HotStream<'a> {
+    #[inline]
+    fn flush_nzcv_for_branch(&mut self) {
+        if *self.hw_nzcv_valid || *self.hw_nz_valid {
+            if self.overwrite_all_nzcv {
+                *self.nzcv_in_hw_only = false;
+            } else if *self.nzcv_in_hw_only {
+                self.body.mrs_nzcv(24);
+                *self.touched_w24 = true;
+                *self.nzcv_in_hw_only = false;
+            }
+            *self.hw_nzcv_valid = false;
+            *self.hw_nz_valid = false;
+        }
+        *self.recent_gpr = [0xFF; 15];
+        *self.recent_vfp = [0xFF; 32];
+    }
+}
+
+impl<'a> EmitA64 for HotStream<'a> {
+    #[inline]
+    fn word(&mut self, w: u32) {
+        if (*self.hw_nzcv_valid || *self.hw_nz_valid) && insn_clobbers_nzcv(w) {
+            if self.overwrite_all_nzcv {
+                *self.nzcv_in_hw_only = false;
+            } else if *self.nzcv_in_hw_only {
+                self.body.mrs_nzcv(24);
+                *self.touched_w24 = true;
+                *self.nzcv_in_hw_only = false;
+            }
+            *self.hw_nzcv_valid = false;
+            *self.hw_nz_valid = false;
+        }
+        track_emitted_word(w, self.recent_gpr, self.recent_vfp);
+        self.body.word(w);
+    }
+    #[inline] fn bind(&mut self, lbl: LabelId) { self.flush_nzcv_for_branch(); self.body.bind(lbl); }
+    #[inline] fn b_lbl(&mut self, lbl: LabelId) { self.flush_nzcv_for_branch(); self.body.b_lbl(lbl); }
+    #[inline] fn bl_lbl(&mut self, lbl: LabelId) { self.flush_nzcv_for_branch(); self.body.bl_lbl(lbl); }
+    #[inline] fn b_cond_lbl(&mut self, cond: u32, lbl: LabelId) { self.flush_nzcv_for_branch(); self.body.b_cond_lbl(cond, lbl); }
+    #[inline] fn cbz_lbl(&mut self, sf: u32, rt: u32, lbl: LabelId) { self.flush_nzcv_for_branch(); self.body.cbz_lbl(sf, rt, lbl); }
+    #[inline] fn cbnz_lbl(&mut self, sf: u32, rt: u32, lbl: LabelId) { self.flush_nzcv_for_branch(); self.body.cbnz_lbl(sf, rt, lbl); }
+    #[inline] fn tbz_lbl(&mut self, rt: u32, bit: u32, lbl: LabelId) { self.flush_nzcv_for_branch(); self.body.tbz_lbl(rt, bit, lbl); }
+    #[inline] fn tbnz_lbl(&mut self, rt: u32, bit: u32, lbl: LabelId) { self.flush_nzcv_for_branch(); self.body.tbnz_lbl(rt, bit, lbl); }
+    #[inline] fn adr_lbl(&mut self, rd: u32, lbl: LabelId) { inv_gpr(self.recent_gpr, rd); self.body.adr_lbl(rd, lbl); }
+    #[inline] fn data_word(&mut self, w: u32) { self.body.data_word(w); }
+    #[inline] fn word_label_diff(&mut self, t: LabelId, b: LabelId) { self.body.word_label_diff(t, b); }
+    #[inline] fn b_sym(&mut self, sym: SymId) { self.flush_nzcv_for_branch(); self.body.b_sym(sym); }
+    #[inline] fn bl_sym(&mut self, sym: SymId) { self.flush_nzcv_for_branch(); self.body.bl_sym(sym); }
+    #[inline] fn adrp_sym(&mut self, rd: u32, sym: SymId) { inv_gpr(self.recent_gpr, rd); self.body.adrp_sym(rd, sym); }
+    #[inline] fn add_lo12_sym(&mut self, rd: u32, rn: u32, sym: SymId) { inv_gpr(self.recent_gpr, rd); self.body.add_lo12_sym(rd, rn, sym); }
+    #[inline] fn align(&mut self, a: usize) { self.body.align(a); }
+    #[inline] fn cfi_def_cfa_offset(&mut self, off: u32) { self.body.cfi_def_cfa_offset(off); }
+    #[inline] fn cfi_offset(&mut self, reg: u32, off: i32) { self.body.cfi_offset(reg, off); }
+    #[inline] fn cfi_remember_state(&mut self) { self.body.cfi_remember_state(); }
+    #[inline] fn cfi_restore_state(&mut self) { self.body.cfi_restore_state(); }
+}
+
+// ---------------------------------------------------------------------------
+// rcache & nz_only_hw scanners (exact port of whole_aot_aarch64_asm.py)
+// ---------------------------------------------------------------------------
+
+#[inline]
+pub fn rcache_delta_ok(size: u32, delta: i32) -> bool {
+    if delta < -256 || delta + size as i32 > 0xFFF {
+        return false;
+    }
+    if delta < 0 || size == 1 {
+        return true;
+    }
+    ((delta as u32) & (size - 1)) == 0 || delta <= 255
+}
+
+pub fn emit_a64_ldr_imm<E: EmitA64 + ?Sized>(
+    out: &mut E,
+    rt: u32,
+    base: u32,
+    size: u32,
+    delta: i32,
+    signed: bool,
+    is_fp: bool,
+) -> bool {
+    if delta < -256 || delta + size as i32 > 0xFFF {
+        return false;
+    }
+    if is_fp {
+        if delta < 0 {
+            match size {
+                4 => { out.ldur_s(rt, base, delta); true }
+                8 => { out.ldur_d(rt, base, delta); true }
+                _ => false,
+            }
+        } else {
+            let u = delta as u32;
+            match size {
+                4 if (u & 3) == 0 => { out.ldr_s(rt, base, u); true }
+                4 if delta <= 255 => { out.ldur_s(rt, base, delta); true }
+                8 if (u & 7) == 0 => { out.ldr_d(rt, base, u); true }
+                8 if delta <= 255 => { out.ldur_d(rt, base, delta); true }
+                _ => false,
+            }
+        }
+    } else if delta < 0 {
+        match size {
+            1 => { if signed { out.ldursb_w(rt, base, delta); } else { out.ldur_b(rt, base, delta); } true }
+            2 => { if signed { out.ldursh_w(rt, base, delta); } else { out.ldurh(rt, base, delta); } true }
+            4 => { out.ldur_w(rt, base, delta); true }
+            8 => { out.ldur_x(rt, base, delta); true }
+            _ => false,
+        }
+    } else {
+        let u = delta as u32;
+        match size {
+            1 => { if signed { out.ldrsb_w(rt, base, u); } else { out.ldrb(rt, base, u); } true }
+            2 if (u & 1) == 0 => { if signed { out.ldrsh_w(rt, base, u); } else { out.ldrh(rt, base, u); } true }
+            2 if delta <= 255 => { if signed { out.ldursh_w(rt, base, delta); } else { out.ldurh(rt, base, delta); } true }
+            4 if (u & 3) == 0 => { out.ldr_w(rt, base, u); true }
+            4 if delta <= 255 => { out.ldur_w(rt, base, delta); true }
+            8 if (u & 7) == 0 => { out.ldr_x(rt, base, u); true }
+            8 if delta <= 255 => { out.ldur_x(rt, base, delta); true }
+            _ => false,
+        }
+    }
+}
+
+pub fn scan_rcache_insns(
+    insns: &[IrInsn],
+    active: &mut HashMap<u8, (i32, u32)>,
+    seeds: &mut HashSet<u32>,
+) {
+    for insn in insns {
+        let raw = insn.raw;
+        if (raw & 0x0F00_0000) == 0x0A00_0000 && (raw >> 28) != 0xF {
+            continue;
+        }
+        if (raw & 0xF000_0000) != 0xE000_0000 {
+            active.clear();
+            continue;
+        }
+        let top = (raw >> 26) & 3;
+        if top == 1 && (raw & 0x03B0_0000) == 0x0190_0000 {
+            let rn = ((raw >> 16) & 0xF) as u8;
+            let rd = ((raw >> 12) & 0xF) as u8;
+            if rn != 15 && rd != 15 {
+                let off = (raw & 0xFFF) as i32;
+                let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
+                if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
+                    if rcache_delta_ok(sz, off - cur_off) {
+                        seeds.insert(cur_pc);
+                    } else if rd != rn {
+                        active.insert(rn, (off, insn.pc));
+                    }
+                } else if rd != rn {
+                    active.insert(rn, (off, insn.pc));
+                }
+                if rd == rn {
+                    active.remove(&rn);
+                } else {
+                    active.remove(&rd);
+                }
+                continue;
+            }
+        } else if top == 0 && (raw & 0x0FF0_0090) == 0x01D0_0090 {
+            let sh = (raw >> 5) & 3;
+            if sh != 0 {
+                let rn = ((raw >> 16) & 0xF) as u8;
+                let rd = ((raw >> 12) & 0xF) as u8;
+                if rn != 15 && rd != 15 {
+                    let off = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
+                    let sz = if sh == 2 { 1 } else { 2 };
+                    if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
+                        if rcache_delta_ok(sz, off - cur_off) {
+                            seeds.insert(cur_pc);
+                        } else if rd != rn {
+                            active.insert(rn, (off, insn.pc));
+                        }
+                    } else if rd != rn {
+                        active.insert(rn, (off, insn.pc));
+                    }
+                    if rd == rn {
+                        active.remove(&rn);
+                    } else {
+                        active.remove(&rd);
+                    }
+                    continue;
+                }
+            }
+        } else if top == 3 && (raw & 0x0FB0_0E00) == 0x0D90_0A00 {
+            let rn = ((raw >> 16) & 0xF) as u8;
+            if rn != 15 {
+                let off = ((raw & 0xFF) << 2) as i32;
+                let sz = if (raw & 0x100) != 0 { 8 } else { 4 };
+                if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
+                    if rcache_delta_ok(sz, off - cur_off) {
+                        seeds.insert(cur_pc);
+                    } else {
+                        active.insert(rn, (off, insn.pc));
+                    }
+                } else {
+                    active.insert(rn, (off, insn.pc));
+                }
+                continue;
+            }
+        }
+        if active.is_empty() {
+            continue;
+        }
+        if top == 2
+            || (raw & 0x0F00_0000) == 0x0F00_0000
+            || (raw & 0x0FFF_FFF0) == 0x012F_FF30
+            || (top == 3 && (raw & 0x0E00_0E00) == 0x0C00_0A00)
+        {
+            active.clear();
+        } else if top == 0 {
+            active.remove(&(((raw >> 12) & 0xF) as u8));
+        } else if top == 1 {
+            if (raw & 0x0010_0000) != 0 {
+                active.remove(&(((raw >> 12) & 0xF) as u8));
+            }
+            if (raw & 0x0020_0000) != 0 || (raw & 0x0100_0000) == 0 {
+                active.remove(&(((raw >> 16) & 0xF) as u8));
+            }
+        } else if top == 3 && (raw & 0x0FF0_0F7F) == 0x0E10_0A10 {
+            active.remove(&(((raw >> 12) & 0xF) as u8));
+        }
+    }
+}
+
+pub fn scan_block_rcache_seeds(insns: &[IrInsn]) -> HashSet<u32> {
+    let mut seeds = HashSet::new();
+    if insns.len() < 2 {
+        return seeds;
+    }
+    let mut active = HashMap::new();
+    scan_rcache_insns(insns, &mut active, &mut seeds);
+    seeds
+}
+
+pub fn rcache_terminal_preserves_cache(block: &IrBlock) -> bool {
+    let Some(last) = block.insns.last() else { return false };
+    let lraw = last.raw;
+    if (lraw & 0x0F00_0000) == 0x0A00_0000 && (lraw >> 28) != 0xF {
+        return true;
+    }
+    block.successors.len() == 1
+        && block.successors[0].kind == EdgeKind::Fallthrough
+        && (lraw & 0x0F00_0000) != 0x0B00_0000
+        && (lraw & 0x0F00_0000) != 0x0F00_0000
+        && (lraw & 0x0FFF_FFF0) != 0x012F_FF30
+        && (lraw & 0xFE00_0000) != 0xFA00_0000
+        && (lraw & 0x0E00_0000) != 0x0800_0000
+}
+
+pub fn scan_fn_rcache_seeds(
+    blocks: &[IrBlock],
+    rcache_single_pred: &HashMap<u32, u32>,
+) -> HashSet<u32> {
+    let mut seeds = HashSet::new();
+    let mut out_active: HashMap<u32, HashMap<u8, (i32, u32)>> = HashMap::new();
+    for blk in blocks {
+        let mut active = rcache_single_pred
+            .get(&blk.pc)
+            .and_then(|p| out_active.get(p))
+            .cloned()
+            .unwrap_or_default();
+        scan_rcache_insns(&blk.insns, &mut active, &mut seeds);
+        if !active.is_empty() && rcache_terminal_preserves_cache(blk) {
+            out_active.insert(blk.pc, active);
+        }
+    }
+    seeds
+}
+
+pub fn scan_block_nz_only_hw_pcs(
+    block: &IrBlock,
+    block_pcs: &HashSet<u32>,
+    block_live_in: &HashMap<u32, u8>,
+    return_flags_dead: bool,
+    block_entry_hooks: bool,
+) -> HashSet<u32> {
+    let mut nz_only = HashSet::new();
+    if block.insns.is_empty() || block_entry_hooks {
+        return nz_only;
+    }
+    let mut cv_live = true;
+    let last = block.insns.last().unwrap();
+    let lraw = last.raw;
+    let lcond = (lraw >> 28) & 0xF;
+    const FLAG_CV: u8 = crate::liveness::FLAG_C | crate::liveness::FLAG_V;
+    if lcond == 0xE && (lraw & 0x0F00_0000) == 0x0A00_0000 {
+        let t = branch_target(last.pc, lraw);
+        if block_pcs.contains(&t) {
+            cv_live = (block_live_in.get(&t).copied().unwrap_or(0xF) & FLAG_CV) != 0;
+        }
+    } else if matches!(lcond, 0 | 1 | 4 | 5) && (lraw & 0x0F00_0000) == 0x0A00_0000 {
+        let t = branch_target(last.pc, lraw);
+        let ft = last.pc.wrapping_add(4);
+        if block_pcs.contains(&t) && block_pcs.contains(&ft) {
+            let m = block_live_in.get(&t).copied().unwrap_or(0xF)
+                | block_live_in.get(&ft).copied().unwrap_or(0xF);
+            cv_live = (m & FLAG_CV) != 0;
+        }
+    } else if matches!(lraw, 0xE12F_FF1E | 0xE1A0_F00E) && return_flags_dead {
+        cv_live = false;
+    } else if block.successors.len() == 1 && block.successors[0].kind == EdgeKind::Fallthrough {
+        if let Some(ft) = block.successors[0].target {
+            if block_pcs.contains(&ft) {
+                cv_live = (block_live_in.get(&ft).copied().unwrap_or(0xF) & FLAG_CV) != 0;
+            }
+        }
+    }
+
+    for insn in block.insns.iter().rev() {
+        let raw = insn.raw;
+        let cond = (raw >> 28) & 0xF;
+        let top = (raw >> 26) & 3;
+        let is_dp = top == 0
+            && ((raw & (1 << 25)) != 0 || (raw & 0x90) != 0x90)
+            && (raw & 0x0190_0000) != 0x0100_0000;
+        let is_rrx = is_dp
+            && (raw & (1 << 25)) == 0
+            && (raw & (1 << 4)) == 0
+            && ((raw >> 5) & 0x7F) == 0x03;
+        if !cv_live && cond == 0xE && is_dp && !is_rrx && (raw & (1 << 20)) != 0 {
+            let op = (raw >> 21) & 0xF;
+            if matches!(op, 0x0 | 0x8 | 0xE) && (op == 0x8 || ((raw >> 12) & 0xF) != 15) {
+                nz_only.insert(insn.pc);
+            }
+        }
+        if cond == 0xE && is_dp && !is_rrx && (raw & (1 << 20)) != 0 {
+            let op = (raw >> 21) & 0xF;
+            if matches!(op, 0x2 | 0x3 | 0x4 | 0xA | 0xB)
+                && (matches!(op, 0xA | 0xB) || ((raw >> 12) & 0xF) != 15)
+            {
+                cv_live = false;
+                continue;
+            }
+        }
+        if !matches!(cond, 0xE | 0 | 1 | 4 | 5) {
+            cv_live = true;
+            continue;
+        }
+        if is_dp {
+            let op = (raw >> 21) & 0xF;
+            if is_rrx
+                || matches!(op, 0x5 | 0x6 | 0x7)
+                || (!matches!(op, 0x8..=0xB) && ((raw >> 12) & 0xF) == 15)
+            {
+                cv_live = true;
+            }
+            continue;
+        }
+        if (matches!(raw & 0x0FF0_0000, 0x0300_0000 | 0x0340_0000) && ((raw >> 12) & 0xF) != 15)
+            || (raw & 0x0FFF_0FF0) == 0x016F_0F10
+            || ((raw & 0x0FC0_00F0) == 0x0000_0090 && ((raw >> 16) & 0xF) != 15)
+            || matches!(raw, 0xE12F_FF1E | 0xE1A0_F00E)
+            || (raw & 0x0F00_0000) == 0x0A00_0000
+            || (matches!(raw & 0x0FFF_0FF0, 0x06BF_0F30 | 0x06BF_0FB0 | 0x06FF_0FB0)
+                && ((raw >> 12) & 0xF) != 15)
+            || (matches!(raw & 0x0FF0_0070, 0x0680_0010 | 0x0680_0050) && ((raw >> 12) & 0xF) != 15)
+            || (matches!(raw & 0x0FF0_00F0, 0x06A0_0070 | 0x06B0_0070 | 0x06E0_0070 | 0x06F0_0070)
+                && ((raw >> 12) & 0xF) != 15)
+        {
+            continue;
+        }
+        cv_live = true;
+    }
+    nz_only
+}
+
+// ---------------------------------------------------------------------------
+// FnEmitter: per-function direct binary AArch64 emitter
+// ---------------------------------------------------------------------------
+
+pub struct FnEmitter<'a, 'b> {
+    pub func: &'a IrFunction,
+    pub ctx: &'a ShardContext<'a>,
+    pub obj: &'b mut A64ObjectBuilder,
+    pub scratch: &'b mut ShardScratch,
+
+    // Derived ABI flags
+    pub fast_abi: bool,
+    pub fast_indirect: bool,
+    pub omit_cpp_wrapper: bool,
+    pub small_function: bool,
+    pub has_pc_switches: bool,
+    pub uses_flags: bool,
+    pub return_flags_dead: bool,
+
+    // Liveness & resource plan
+    pub plan: FunctionPlan,
+    pub block_pcs: HashSet<u32>,
+    pub direct_calls: HashMap<u32, u32>,
+    pub required_flags_by_pc: HashMap<u32, u8>,
+    pub block_live_in: HashMap<u32, u8>,
+    pub self_killing_blocks: HashSet<u32>,
+    pub hw_backedge_safe: HashSet<u32>,
+    pub dirty_in: HashMap<u32, bool>,
+    pub clean_passthrough: HashSet<u32>,
+    pub entry_flags_dead: bool,
+    pub entry_not_reentered: bool,
+    pub single_pred_blocks: HashSet<u32>,
+    pub rcache_single_pred: HashMap<u32, u32>,
+    pub block_order: HashMap<u32, usize>,
+    pub direct_hw_blim_blocks: HashSet<u32>,
+
+    // Frame layout
+    pub needs_memory_reg: bool,
+    pub saved_regs: Vec<u8>,
+    pub saved_d_regs: Vec<u8>,
+    pub frame_spill_off: u32,
+    pub spill0_off: u32,
+    pub spill1_off: u32,
+    pub fpscr_spill_off: i32,
+    pub saved_regs_base_off: u32,
+
+    // Promoted GPR / VFP subsets
+    pub written_promoted_gprs: u16,
+    pub written_promoted_vfp: u32,
+    pub csgpr_items: Vec<(u8, u8)>,
+    pub csvfp_items: Vec<(u8, u8)>,
+    pub has_csgpr: bool,
+    pub has_csvfp: bool,
+    pub has_cs_flush: bool,
+    pub has_cs_reload: bool,
+
+    // Block / function labels
+    pub blk_labels: HashMap<u32, LabelId>,
+    pub blk_body_labels: HashMap<u32, LabelId>,
+    pub blim_labels: HashMap<u32, LabelId>,
+    pub blim_hw_labels: HashMap<u32, LabelId>,
+    pub hook_labels: HashMap<u32, LabelId>,
+    pub hook_hw_labels: HashMap<u32, LabelId>,
+    pub epi_lbl: LabelId,
+    pub epi_nf_lbl: LabelId,
+    pub epi_raw_lbl: LabelId,
+    pub vfp_slow_lbl: LabelId,
+    pub vfp_slow_raw_lbl: LabelId,
+    pub cs_flush_lbl: LabelId,
+    pub csgpr_flush_lbl: LabelId,
+    pub csvfp_flush_lbl: LabelId,
+    pub cs_reload_lbl: LabelId,
+    pub csgpr_reload_lbl: LabelId,
+    pub csvfp_reload_lbl: LabelId,
+    pub tail_labels: BTreeMap<u32, LabelId>,
+    pub tail_nf_labels: BTreeMap<u32, LabelId>,
+    pub tail_ind_lbl: Option<LabelId>,
+    pub tail_ind_nf_lbl: Option<LabelId>,
+    pub cs_shard_wrappers: BTreeMap<(ShardHelper, u16), LabelId>,
+
+    // Mutable per-block / per-function emission state
+    pub hw_nzcv_valid: bool,
+    pub hw_nz_valid: bool,
+    pub nzcv_in_hw_only: bool,
+    pub in_cond_depth: u32,
+    pub touched_w24: bool,
+    pub epi_reached: bool,
+    pub epi_nf_reached: bool,
+    pub tail_flag_reached: BTreeSet<u32>,
+    pub tail_ind_flag_reached: bool,
+    pub next_block_pc: Option<u32>,
+    pub rcache: Option<(u8, i32)>,
+    pub rcache_seed_pcs: HashSet<u32>,
+    pub nz_only_hw_pcs: HashSet<u32>,
+    pub w8_has_fpscr_bad: bool,
+    pub cur_in_loop: bool,
+    pub skip_vfp_fpscr_guard: bool,
+    pub x3_gen_valid: bool,
+    pub flags_dirty_in_block: bool,
+    pub hw_entry_targets: BTreeSet<u32>,
+    pub uses_vfp_slow: bool,
+    pub used_cs_flush: bool,
+    pub used_csgpr_flush: bool,
+    pub used_csvfp_flush: bool,
+    pub used_cs_reload: bool,
+    pub used_csgpr_reload: bool,
+    pub used_csvfp_reload: bool,
+    pub in_frameless: bool,
+    pub recent_gpr: [u8; 15],
+    pub recent_vfp: [u8; 32],
+}
+
+impl<'a, 'b> FnEmitter<'a, 'b> {
+    pub fn new(
+        func: &'a IrFunction,
+        ctx: &'a ShardContext<'a>,
+        obj: &'b mut A64ObjectBuilder,
+        scratch: &'b mut ShardScratch,
+    ) -> Self {
+        let cfg = ctx.cfg;
+        let fast_abi = !cfg.block_entry_hooks;
+        let fast_indirect = cfg.fast_indirect && fast_abi && cfg.lean_stats;
+        let omit_cpp_wrapper = cfg.omit_cpp_wrapper && fast_abi;
+
+        let block_pcs: HashSet<u32> = func.blocks.iter().map(|b| b.pc).collect();
+        let direct_calls: HashMap<u32, u32> = func.direct_calls.iter().copied().collect();
+
+        let liveness = analyze_function_liveness(func, ctx.callee_flags, fast_abi);
+        let uses_flags = liveness.promoted_flags != 0;
+        let self_killing_blocks = if uses_flags {
+            find_self_killing_flag_blocks(func, &liveness.required_by_pc)
+        } else {
+            HashSet::new()
+        };
+        let return_flags_dead = fast_abi
+            && ctx
+                .callee_flags
+                .map_or(false, |cf| cf.returns_live.get(&func.entry).copied().unwrap_or(0xF) == 0);
+
+        let plan = plan_function_resources(
+            func,
+            uses_flags,
+            cfg.vfp_mode,
+            ctx.program_info,
+            cfg.block_entry_hooks,
+            ctx.function_entries,
+            ctx.external_access,
+        );
+
+        let fn_entry = func.entry;
+        let blocks = &func.blocks;
+        let total_insns: usize = blocks.iter().map(|b| b.insns.len()).sum();
+        let mut inlined_extra_insns = 0usize;
+        let mut inlined_extra_blocks = 0usize;
+        if let Some(pinfo) = ctx.program_info {
+            for &tgt in plan.inlined_bl_targets.values() {
+                if let Some(leaf) = pinfo.inline_leaves.get(&tgt) {
+                    inlined_extra_insns += leaf.body_insns;
+                    inlined_extra_blocks += leaf.blocks.len();
+                }
+            }
+        }
+
+        // Predecessor & call-block analysis
+        let mut pred_non_resume: HashSet<u32> = HashSet::new();
+        let mut uncond_call_blocks: HashSet<u32> = HashSet::new();
+        for blk in blocks {
+            let bpc = blk.pc;
+            let mut is_uncond_call = false;
+            if let Some(last) = blk.insns.last() {
+                if !plan.inlined_bl_targets.contains_key(&bpc) {
+                    let lr = last.raw;
+                    if ((lr >> 28) & 0xF) == 0xE
+                        && ((lr & 0x0F00_0000) == 0x0B00_0000
+                            || (lr & 0x0FFF_FFF0) == 0x012F_FF30
+                            || ((lr & 0x0C00_0000) == 0
+                                && ((lr >> 21) & 0xF) == 0x4
+                                && ((lr >> 12) & 0xF) == 15
+                                && blk.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall)))
+                    {
+                        is_uncond_call = true;
+                        uncond_call_blocks.insert(bpc);
+                    }
+                }
+            }
+            for e in &blk.successors {
+                let Some(ti) = e.target else { continue };
+                if !block_pcs.contains(&ti) || e.kind == EdgeKind::DirectCall {
+                    continue;
+                }
+                if !(e.kind == EdgeKind::Resume && is_uncond_call) {
+                    pred_non_resume.insert(ti);
+                }
+            }
+        }
+        let entry_not_reentered = !pred_non_resume.contains(&fn_entry);
+
+        // Dirty-flags & clean-passthrough analysis
+        let mut dirty_in: HashMap<u32, bool> = HashMap::new();
+        let mut clean_passthrough: HashSet<u32> = HashSet::new();
+        let mut entry_flags_dead = false;
+        if uses_flags && !cfg.block_entry_hooks {
+            let mut b_reads: HashMap<u32, bool> = HashMap::with_capacity(blocks.len());
+            let mut b_writes: HashMap<u32, bool> = HashMap::with_capacity(blocks.len());
+            let mut b_succs: HashMap<u32, Vec<u32>> = HashMap::with_capacity(blocks.len());
+            for blk in blocks {
+                let bpc = blk.pc;
+                let mut r_any = false;
+                let mut w_any = false;
+                for insn in &blk.insns {
+                    let eff = instruction_effects_raw(insn.raw);
+                    if eff.flag_reads != 0 { r_any = true; }
+                    if eff.flag_writes != 0 { w_any = true; }
+                    if r_any && w_any { break; }
+                }
+                if let Some(&tgt) = plan.inlined_bl_targets.get(&bpc) {
+                    if let Some(leaf) = ctx.program_info.and_then(|p| p.inline_leaves.get(&tgt)) {
+                        if leaf.reads_flags { r_any = true; }
+                        if leaf.writes_flags { w_any = true; }
+                    }
+                }
+                b_reads.insert(bpc, r_any);
+                b_writes.insert(bpc, w_any);
+                let is_uc = uncond_call_blocks.contains(&bpc);
+                let mut succs = Vec::new();
+                for e in &blk.successors {
+                    let Some(ti) = e.target else { continue };
+                    if !block_pcs.contains(&ti) || e.kind == EdgeKind::DirectCall {
+                        continue;
+                    }
+                    if e.kind == EdgeKind::Resume && is_uc {
+                        continue;
+                    }
+                    succs.push(ti);
+                }
+                b_succs.insert(bpc, succs);
+                dirty_in.insert(bpc, false);
+            }
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for blk in blocks {
+                    let bpc = blk.pc;
+                    if dirty_in[&bpc] || b_writes[&bpc] {
+                        for &s in &b_succs[&bpc] {
+                            if !dirty_in[&s] {
+                                dirty_in.insert(s, true);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut no_flag_reach: HashSet<u32> = blocks
+                .iter()
+                .filter(|b| !b_reads[&b.pc] && !b_writes[&b.pc])
+                .map(|b| b.pc)
+                .collect();
+            let mut changed2 = true;
+            while changed2 {
+                changed2 = false;
+                let cur: Vec<u32> = no_flag_reach.iter().copied().collect();
+                for bpc in cur {
+                    if b_succs[&bpc].iter().any(|s| !no_flag_reach.contains(s)) {
+                        no_flag_reach.remove(&bpc);
+                        changed2 = true;
+                    }
+                }
+            }
+            for bpc in no_flag_reach {
+                if !dirty_in[&bpc] {
+                    clean_passthrough.insert(bpc);
+                }
+            }
+            entry_flags_dead = std::iter::once(fn_entry)
+                .chain(func.effective_dispatch_entries().iter().copied())
+                .all(|e| {
+                    liveness.block_live_in.get(&e).copied().unwrap_or(0xF) == 0
+                        || clean_passthrough.contains(&e)
+                });
+        }
+
+        // HW backedge-safe blocks
+        let mut hw_backedge_safe = self_killing_blocks.clone();
+        if uses_flags && !cfg.block_entry_hooks {
+            let reads_map = ctx.callee_flags.map(|cf| &cf.entry_reads);
+            for blk in blocks {
+                let bpc = blk.pc;
+                if hw_backedge_safe.contains(&bpc) || plan.inlined_bl_targets.contains_key(&bpc) {
+                    continue;
+                }
+                if blk.insns.is_empty() {
+                    continue;
+                }
+                let mut saw_nz_write = false;
+                let mut killed_all = false;
+                for insn in &blk.insns {
+                    let r = insn.raw;
+                    let c = (r >> 28) & 0xF;
+                    let top = (r >> 26) & 3;
+                    let is_dp = top == 0
+                        && ((r & (1 << 25)) != 0 || (r & 0x90) != 0x90)
+                        && (r & 0x0190_0000) != 0x0100_0000;
+                    let is_reg_shift = is_dp && (r & (1 << 25)) == 0 && (r & (1 << 4)) != 0;
+                    let is_rrx = is_dp && (r & (1 << 25)) == 0 && (r & (1 << 4)) == 0 && ((r >> 5) & 0x7F) == 0x03;
+                    if is_rrx || (is_reg_shift && ((r & (1 << 20)) != 0 || c != 0xE)) {
+                        break;
+                    }
+                    if r == 0xE12F_FF1E && return_flags_dead && !saw_nz_write {
+                        killed_all = true;
+                        break;
+                    }
+                    if c == 0xE && is_dp && (r & (1 << 20)) != 0 {
+                        let op = (r >> 21) & 0xF;
+                        if matches!(op, 0x2 | 0x3 | 0x4 | 0xA | 0xB)
+                            && (matches!(op, 0xA | 0xB) || ((r >> 12) & 0xF) != 15)
+                        {
+                            if liveness.required_by_pc.get(&insn.pc).copied().unwrap_or(0xF) != 0 {
+                                killed_all = true;
+                            }
+                            break;
+                        }
+                        if matches!(op, 0x0 | 0x1 | 0x8 | 0x9 | 0xC | 0xD | 0xE | 0xF)
+                            && (matches!(op, 0x8 | 0x9) || ((r >> 12) & 0xF) != 15)
+                        {
+                            saw_nz_write = true;
+                            continue;
+                        }
+                    }
+                    if c != 0xE && !(saw_nz_write && matches!(c, 0 | 1 | 4 | 5)) {
+                        break;
+                    }
+                    if is_dp {
+                        let op = (r >> 21) & 0xF;
+                        if matches!(op, 0x5 | 0x6 | 0x7)
+                            || (!matches!(op, 0x8..=0xB) && ((r >> 12) & 0xF) == 15)
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    if (matches!(r & 0x0FF0_0000, 0x0300_0000 | 0x0340_0000) && ((r >> 12) & 0xF) != 15)
+                        || (r & 0x0FFF_0FF0) == 0x016F_0F10
+                        || ((r & 0x0FC0_00F0) == 0x0000_0090 && ((r >> 16) & 0xF) != 15)
+                        || (matches!(r & 0x0FFF_0FF0, 0x06BF_0F30 | 0x06BF_0FB0 | 0x06FF_0FB0) && ((r >> 12) & 0xF) != 15)
+                        || (matches!(r & 0x0FF0_0070, 0x0680_0010 | 0x0680_0050) && ((r >> 12) & 0xF) != 15)
+                        || (matches!(r & 0x0FF0_00F0, 0x06A0_0070 | 0x06B0_0070 | 0x06E0_0070 | 0x06F0_0070) && ((r >> 12) & 0xF) != 15)
+                    {
+                        continue;
+                    }
+                    break;
+                }
+                if killed_all {
+                    hw_backedge_safe.insert(bpc);
+                    continue;
+                }
+                let Some(rm) = reads_map else { continue };
+                if liveness.block_live_in.get(&bpc).copied().unwrap_or(0xF) != 0 {
+                    continue;
+                }
+                let last = blk.insns.last().unwrap();
+                if ((last.raw >> 28) & 0xF) != 0xE || (last.raw & 0x0F00_0000) != 0x0B00_0000 {
+                    continue;
+                }
+                let target_pc = branch_target(last.pc, last.raw);
+                let resume_pc = last.pc.wrapping_add(4);
+                if !ctx.function_symbols.contains_key(&target_pc)
+                    || rm.get(&target_pc).copied().unwrap_or(0xF) != 0
+                    || liveness.block_live_in.get(&resume_pc).copied().unwrap_or(0xF) != 0
+                {
+                    continue;
+                }
+                let safe = blk.insns[..blk.insns.len() - 1].iter().all(|insn| {
+                    let r = insn.raw;
+                    ((r >> 28) & 0xF) == 0xE
+                        && (r & 0x0C00_0000) == 0
+                        && !((r & 0x0200_0000) == 0 && (r & 0x90) == 0x90)
+                        && !((r & 0x0FB0_0000) == 0x0100_0000 && (r & 0x10) == 0)
+                });
+                if safe {
+                    hw_backedge_safe.insert(bpc);
+                }
+            }
+        }
+
+        // Single-predecessor maps
+        let mut pred_counts: HashMap<u32, usize> = blocks.iter().map(|b| (b.pc, 0)).collect();
+        let mut pred_source: HashMap<u32, u32> = HashMap::new();
+        let mut rcache_disallowed: HashSet<u32> = HashSet::new();
+        rcache_disallowed.insert(fn_entry);
+        let mut disallowed_single: HashSet<u32> = HashSet::new();
+        disallowed_single.insert(fn_entry);
+        for &e in &func.dispatch_entries { disallowed_single.insert(e); }
+        for &e in &func.resume_entries { disallowed_single.insert(e); }
+        for blk in blocks {
+            for e in &blk.successors {
+                if e.kind == EdgeKind::DirectCall { continue; }
+                let Some(ti) = e.target else { continue };
+                if let Some(cnt) = pred_counts.get_mut(&ti) {
+                    *cnt += 1;
+                    pred_source.insert(ti, blk.pc);
+                    if !matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough) {
+                        disallowed_single.insert(ti);
+                        rcache_disallowed.insert(ti);
+                    }
+                }
+            }
+        }
+        let single_pred_blocks: HashSet<u32> = pred_counts
+            .iter()
+            .filter(|(&bpc, &cnt)| cnt == 1 && !disallowed_single.contains(&bpc))
+            .map(|(&bpc, _)| bpc)
+            .collect();
+        let block_order: HashMap<u32, usize> = blocks.iter().enumerate().map(|(i, b)| (b.pc, i)).collect();
+        let rcache_single_pred: HashMap<u32, u32> = pred_counts
+            .iter()
+            .filter(|(&bpc, &cnt)| {
+                cnt == 1
+                    && !rcache_disallowed.contains(&bpc)
+                    && block_order[&pred_source[&bpc]] < block_order[&bpc]
+            })
+            .map(|(&bpc, _)| (bpc, pred_source[&bpc]))
+            .collect();
+
+        // Callee-saved register list
+        let needs_memory_reg = plan.needs_mem_reads || plan.needs_mem_writes;
+        let mut used_w_mask = 0u32;
+        for h in plan.reg_map.iter().flatten() {
+            used_w_mask |= 1u32 << *h;
+        }
+        if let Some(r) = plan.fpscr_bad_reg {
+            used_w_mask |= 1u32 << r;
+        }
+        if let Some(r) = plan.rtab_reg {
+            if r != 22 {
+                used_w_mask |= 1u32 << r;
+            }
+        }
+        let mut saved_regs = Vec::new();
+        for idx in 19u8..=28 {
+            if (!fast_abi && (idx == 20 || idx == 21))
+                || (idx == 22 && needs_memory_reg)
+                || (idx == 23 && plan.needs_guest)
+                || (idx == 24 && uses_flags)
+                || ((used_w_mask & (1u32 << idx)) != 0)
+            {
+                saved_regs.push(idx);
+            }
+        }
+        let mut saved_d_regs: Vec<u8> = plan
+            .vfp_map
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&s| is_callee_saved_vfp(s))
+            .collect();
+        saved_d_regs.sort_unstable();
+        saved_d_regs.dedup();
+
+        let frame_spill_off = 16u32;
+        let spill0_off = 24u32;
+        let spill1_off = 28u32;
+        let mut spill_end = 32u32;
+        let mut fpscr_spill_off = -1i32;
+        if plan.use_fpscr_cache && plan.fpscr_bad_reg.is_none() {
+            fpscr_spill_off = 32;
+            spill_end = 40;
+        }
+        let saved_regs_base_off = spill_end;
+
+        let mut written_promoted_gprs = 0u16;
+        for (r, h) in plan.reg_map.iter().enumerate() {
+            if h.is_some() && (plan.fn_written_gprs & (1u16 << r)) != 0 {
+                written_promoted_gprs |= 1u16 << r;
+            }
+        }
+        let mut written_promoted_vfp = 0u32;
+        for (l, h) in plan.vfp_map.iter().enumerate() {
+            if h.is_some() && (plan.fn_written_vfp & (1u32 << l)) != 0 {
+                written_promoted_vfp |= 1u32 << l;
+            }
+        }
+        let mut csgpr_items = Vec::new();
+        for (r, h) in plan.reg_map.iter().enumerate() {
+            if let Some(hr) = *h {
+                if !is_callee_saved_gpr(hr) {
+                    csgpr_items.push((r as u8, hr));
+                }
+            }
+        }
+        let mut csvfp_items = Vec::new();
+        for (l, h) in plan.vfp_map.iter().enumerate() {
+            if let Some(hs) = *h {
+                if !is_callee_saved_vfp(hs) {
+                    csvfp_items.push((l as u8, hs));
+                }
+            }
+        }
+        let has_csgpr = !csgpr_items.is_empty();
+        let has_csvfp = !csvfp_items.is_empty();
+        let has_csgpr_flush = csgpr_items.iter().any(|&(r, _)| (written_promoted_gprs & (1 << r)) != 0);
+        let has_csvfp_flush = csvfp_items.iter().any(|&(l, _)| (written_promoted_vfp & (1 << l)) != 0);
+        let has_cs_flush = has_csgpr_flush || has_csvfp_flush;
+        let has_cs_reload = has_csgpr || has_csvfp;
+
+        let pc_switches = blocks
+            .iter()
+            .filter(|b| {
+                b.insns.last().map_or(false, |ins| {
+                    (ins.raw & 0x0C00_0000) == 0x0400_0000 && ((ins.raw >> 12) & 0xF) == 15
+                })
+            })
+            .count();
+        let has_pc_switches = pc_switches > 0;
+        let small_function = (total_insns + inlined_extra_insns) <= 3000
+            && (blocks.len() + inlined_extra_blocks) <= 600
+            && pc_switches <= 16;
+
+        // Pre-allocate block labels
+        let mut blk_labels = HashMap::with_capacity(blocks.len());
+        let mut blk_body_labels = HashMap::with_capacity(blocks.len());
+        let mut blim_labels = HashMap::with_capacity(blocks.len());
+        let blim_hw_labels = HashMap::new();
+        let mut hook_labels = HashMap::new();
+        let hook_hw_labels = HashMap::new();
+        for b in blocks {
+            blk_labels.insert(b.pc, obj.new_label());
+            blk_body_labels.insert(b.pc, obj.new_label());
+            blim_labels.insert(b.pc, obj.new_label());
+            if cfg.block_entry_hooks {
+                hook_labels.insert(b.pc, obj.new_label());
+            }
+        }
+        let epi_lbl = obj.new_label();
+        let epi_nf_lbl = obj.new_label();
+        let epi_raw_lbl = obj.new_label();
+        let vfp_slow_lbl = obj.new_label();
+        let vfp_slow_raw_lbl = obj.new_label();
+        let cs_flush_lbl = obj.new_label();
+        let csgpr_flush_lbl = obj.new_label();
+        let csvfp_flush_lbl = obj.new_label();
+        let cs_reload_lbl = obj.new_label();
+        let csgpr_reload_lbl = obj.new_label();
+        let csvfp_reload_lbl = obj.new_label();
+
+        Self {
+            func,
+            ctx,
+            obj,
+            scratch,
+            fast_abi,
+            fast_indirect,
+            omit_cpp_wrapper,
+            small_function,
+            has_pc_switches,
+            uses_flags,
+            return_flags_dead,
+            plan,
+            block_pcs,
+            direct_calls,
+            required_flags_by_pc: liveness.required_by_pc,
+            block_live_in: liveness.block_live_in,
+            self_killing_blocks,
+            hw_backedge_safe,
+            dirty_in,
+            clean_passthrough,
+            entry_flags_dead,
+            entry_not_reentered,
+            single_pred_blocks,
+            rcache_single_pred,
+            block_order,
+            direct_hw_blim_blocks: HashSet::new(),
+            needs_memory_reg,
+            saved_regs,
+            saved_d_regs,
+            frame_spill_off,
+            spill0_off,
+            spill1_off,
+            fpscr_spill_off,
+            saved_regs_base_off,
+            written_promoted_gprs,
+            written_promoted_vfp,
+            csgpr_items,
+            csvfp_items,
+            has_csgpr,
+            has_csvfp,
+            has_cs_flush,
+            has_cs_reload,
+            blk_labels,
+            blk_body_labels,
+            blim_labels,
+            blim_hw_labels,
+            hook_labels,
+            hook_hw_labels,
+            epi_lbl,
+            epi_nf_lbl,
+            epi_raw_lbl,
+            vfp_slow_lbl,
+            vfp_slow_raw_lbl,
+            cs_flush_lbl,
+            csgpr_flush_lbl,
+            csvfp_flush_lbl,
+            cs_reload_lbl,
+            csgpr_reload_lbl,
+            csvfp_reload_lbl,
+            tail_labels: BTreeMap::new(),
+            tail_nf_labels: BTreeMap::new(),
+            tail_ind_lbl: None,
+            tail_ind_nf_lbl: None,
+            cs_shard_wrappers: BTreeMap::new(),
+            hw_nzcv_valid: false,
+            hw_nz_valid: false,
+            nzcv_in_hw_only: false,
+            in_cond_depth: 0,
+            touched_w24: false,
+            epi_reached: false,
+            epi_nf_reached: false,
+            tail_flag_reached: BTreeSet::new(),
+            tail_ind_flag_reached: false,
+            next_block_pc: None,
+            rcache: None,
+            rcache_seed_pcs: HashSet::new(),
+            nz_only_hw_pcs: HashSet::new(),
+            w8_has_fpscr_bad: false,
+            cur_in_loop: false,
+            skip_vfp_fpscr_guard: false,
+            x3_gen_valid: false,
+            flags_dirty_in_block: true,
+            hw_entry_targets: BTreeSet::new(),
+            uses_vfp_slow: false,
+            used_cs_flush: false,
+            used_csgpr_flush: false,
+            used_csvfp_flush: false,
+            used_cs_reload: false,
+            used_csgpr_reload: false,
+            used_csvfp_reload: false,
+            in_frameless: false,
+            recent_gpr: [0xFF; 15],
+            recent_vfp: [0xFF; 32],
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Stream accessors & label allocation
+    // -----------------------------------------------------------------------
+
+    #[inline]
+    pub fn hot(&mut self) -> HotStream<'_> {
+        HotStream {
+            body: &mut self.scratch.body,
+            hw_nzcv_valid: &mut self.hw_nzcv_valid,
+            hw_nz_valid: &mut self.hw_nz_valid,
+            nzcv_in_hw_only: &mut self.nzcv_in_hw_only,
+            touched_w24: &mut self.touched_w24,
+            recent_gpr: &mut self.recent_gpr,
+            recent_vfp: &mut self.recent_vfp,
+            overwrite_all_nzcv: false,
+        }
+    }
+
+    #[inline]
+    pub fn hot_overwrite_nzcv(&mut self) -> HotStream<'_> {
+        HotStream {
+            body: &mut self.scratch.body,
+            hw_nzcv_valid: &mut self.hw_nzcv_valid,
+            hw_nz_valid: &mut self.hw_nz_valid,
+            nzcv_in_hw_only: &mut self.nzcv_in_hw_only,
+            touched_w24: &mut self.touched_w24,
+            recent_gpr: &mut self.recent_gpr,
+            recent_vfp: &mut self.recent_vfp,
+            overwrite_all_nzcv: true,
+        }
+    }
+
+    #[inline]
+    pub fn clear_recent(&mut self) {
+        self.recent_gpr = [0xFF; 15];
+        self.recent_vfp = [0xFF; 32];
+    }
+
+    #[inline]
+    pub fn new_label(&mut self) -> LabelId {
+        self.obj.new_label()
+    }
+
+    #[inline]
+    pub fn intern_sym(&mut self, name: &str) -> SymId {
+        self.scratch.intern_sym(self.obj, name)
+    }
+
+    #[inline]
+    pub fn flags_needed(&self, pc: u32) -> bool {
+        self.required_flags_by_pc.get(&pc).copied().unwrap_or(0xF) != 0
+    }
+
+    #[inline]
+    pub fn blk_label(&self, pc: u32) -> LabelId {
+        self.blk_labels[&pc]
+    }
+
+    #[inline]
+    pub fn blk_body_label(&self, pc: u32) -> LabelId {
+        self.blk_body_labels[&pc]
+    }
+
+    #[inline]
+    pub fn blim_label(&self, pc: u32) -> LabelId {
+        self.blim_labels[&pc]
+    }
+
+    pub fn blim_hw_label(&mut self, pc: u32) -> LabelId {
+        let obj = &mut *self.obj;
+        *self.blim_hw_labels.entry(pc).or_insert_with(|| obj.new_label())
+    }
+
+    pub fn hook_hw_label(&mut self, pc: u32) -> LabelId {
+        let obj = &mut *self.obj;
+        *self.hook_hw_labels.entry(pc).or_insert_with(|| obj.new_label())
+    }
+
+    pub fn tail_label(&mut self, target: u32, noflags: bool) -> LabelId {
+        let obj = &mut *self.obj;
+        if noflags {
+            // Ensure primary entry exists in tail_labels so epilogue emits this target
+            self.tail_labels.entry(target).or_insert_with(|| obj.new_label());
+            *self.tail_nf_labels.entry(target).or_insert_with(|| obj.new_label())
+        } else {
+            self.tail_flag_reached.insert(target);
+            *self.tail_labels.entry(target).or_insert_with(|| obj.new_label())
+        }
+    }
+
+    pub fn tail_ind_label(&mut self, noflags: bool) -> LabelId {
+        if self.tail_ind_lbl.is_none() {
+            self.tail_ind_lbl = Some(self.obj.new_label());
+        }
+        if noflags {
+            if self.tail_ind_nf_lbl.is_none() {
+                self.tail_ind_nf_lbl = Some(self.obj.new_label());
+            }
+            self.tail_ind_nf_lbl.unwrap()
+        } else {
+            self.tail_ind_flag_reached = true;
+            self.tail_ind_lbl.unwrap()
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Cold branch helpers (small vs large function range safety)
+    // -----------------------------------------------------------------------
+
+    #[inline]
+    pub fn append_cold_b_to<E: EmitA64 + ?Sized>(
+        out: &mut E,
+        obj: &mut A64ObjectBuilder,
+        small: bool,
+        cond: u32,
+        target: LabelId,
+    ) {
+        if small {
+            out.b_cond_lbl(cond, target);
+        } else {
+            let skip = obj.new_label();
+            out.b_cond_lbl(invert_cond(cond), skip);
+            out.b_lbl(target);
+            out.bind(skip);
+        }
+    }
+
+    #[inline]
+    pub fn append_cold_cbz_to<E: EmitA64 + ?Sized>(
+        out: &mut E,
+        obj: &mut A64ObjectBuilder,
+        small: bool,
+        sf: u32,
+        rt: u32,
+        target: LabelId,
+    ) {
+        if small {
+            out.cbz_lbl(sf, rt, target);
+        } else {
+            let skip = obj.new_label();
+            out.cbnz_lbl(sf, rt, skip);
+            out.b_lbl(target);
+            out.bind(skip);
+        }
+    }
+
+    #[inline]
+    pub fn append_cold_cbnz_to<E: EmitA64 + ?Sized>(
+        out: &mut E,
+        obj: &mut A64ObjectBuilder,
+        small: bool,
+        sf: u32,
+        rt: u32,
+        target: LabelId,
+    ) {
+        if small {
+            out.cbnz_lbl(sf, rt, target);
+        } else {
+            let skip = obj.new_label();
+            out.cbz_lbl(sf, rt, skip);
+            out.b_lbl(target);
+            out.bind(skip);
+        }
+    }
+
+    pub fn emit_cold_b(&mut self, cond: u32, target: LabelId) {
+        if self.small_function {
+            self.hot().b_cond_lbl(cond, target);
+        } else {
+            let skip = self.new_label();
+            self.hot().b_cond_lbl(invert_cond(cond), skip);
+            self.hot().b_lbl(target);
+            self.hot().bind(skip);
+        }
+    }
+
+    pub fn emit_cold_cbz(&mut self, sf: u32, rt: u32, target: LabelId) {
+        if self.small_function {
+            self.hot().cbz_lbl(sf, rt, target);
+        } else {
+            let skip = self.new_label();
+            self.hot().cbnz_lbl(sf, rt, skip);
+            self.hot().b_lbl(target);
+            self.hot().bind(skip);
+        }
+    }
+
+    pub fn emit_cold_cbnz(&mut self, sf: u32, rt: u32, target: LabelId) {
+        if self.small_function {
+            self.hot().cbnz_lbl(sf, rt, target);
+        } else {
+            let skip = self.new_label();
+            self.hot().cbz_lbl(sf, rt, skip);
+            self.hot().b_lbl(target);
+            self.hot().bind(skip);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // NZCV / w24 condition & flag helpers
+    // -----------------------------------------------------------------------
+
+    #[inline]
+    pub fn emit_materialize_nzcv(&mut self) {
+        if self.nzcv_in_hw_only {
+            self.scratch.body.mrs_nzcv(24);
+            self.touched_w24 = true;
+            self.nzcv_in_hw_only = false;
+        }
+    }
+
+    #[inline]
+    pub fn emit_sync_hw_nzcv(&mut self) {
+        if !self.hw_nzcv_valid {
+            self.scratch.body.msr_nzcv(24);
+            self.touched_w24 = true;
+            self.hw_nzcv_valid = true;
+            self.hw_nz_valid = false;
+        }
+    }
+
+    #[inline]
+    pub fn emit_sync_hw_cond(&mut self, cond: u32) {
+        if !self.hw_nzcv_valid && !(self.hw_nz_valid && matches!(cond, 0 | 1 | 4 | 5)) {
+            self.emit_sync_hw_nzcv();
+        }
+    }
+
+    #[inline]
+    pub fn emit_capture_hw_nzcv(&mut self) {
+        debug_assert!(self.uses_flags);
+        self.hw_nz_valid = false;
+        if self.in_cond_depth == 0 {
+            self.hw_nzcv_valid = true;
+            self.nzcv_in_hw_only = true;
+        } else {
+            self.scratch.body.mrs_nzcv(24);
+            self.touched_w24 = true;
+            self.hw_nzcv_valid = true;
+            self.nzcv_in_hw_only = false;
+        }
+    }
+
+    /// Branch directly testing ARM32 `cond` (or inverse) on packed NZCV in `w24`.
+    /// Precondition: `w24` is already materialized (`!self.nzcv_in_hw_only`).
+    pub fn emit_branch_w24_cond(
+        &mut self,
+        cond: u32,
+        target: LabelId,
+        invert: bool,
+        local_skip: bool,
+    ) {
+        self.touched_w24 = true;
+        self.clear_recent();
+        let eff = if invert { cond ^ 1 } else { cond };
+        // Single-flag conditions: EQ(0), NE(1), CS(2), CC(3), MI(4), PL(5), VS(6), VC(7)
+        if eff <= 7 {
+            let (bit, is_nz) = match eff {
+                0 => (30u32, true),  // EQ: Z == 1
+                1 => (30, false),    // NE: Z == 0
+                2 => (29, true),     // CS: C == 1
+                3 => (29, false),    // CC: C == 0
+                4 => (31, true),     // MI: N == 1
+                5 => (31, false),    // PL: N == 0
+                6 => (28, true),     // VS: V == 1
+                _ => (28, false),    // VC: V == 0
+            };
+            if local_skip {
+                if is_nz {
+                    self.scratch.body.tbnz_lbl(24, bit, target);
+                } else {
+                    self.scratch.body.tbz_lbl(24, bit, target);
+                }
+            } else {
+                self.hw_nzcv_valid = false;
+                self.hw_nz_valid = false;
+                self.scratch.body.tst_w_imm(24, 1u32 << bit);
+                let cc = if is_nz { CC_NE } else { CC_EQ };
+                self.scratch.body.b_cond_lbl(cc, target);
+            }
+            return;
+        }
+        if eff == 8 || eff == 9 {
+            // HI (C & ~Z == 1) / LS (C & ~Z == 0)
+            self.scratch.body.bic_w_lsr(9, 24, 24, 1);
+            if local_skip {
+                if eff == 8 {
+                    self.scratch.body.tbnz_lbl(9, 29, target);
+                } else {
+                    self.scratch.body.tbz_lbl(9, 29, target);
+                }
+            } else {
+                self.hw_nzcv_valid = false;
+                self.hw_nz_valid = false;
+                self.scratch.body.tst_w_imm(9, 0x2000_0000);
+                self.scratch.body.b_cond_lbl(if eff == 8 { CC_NE } else { CC_EQ }, target);
+            }
+            return;
+        }
+        if eff == 10 || eff == 11 {
+            // GE (N ^ V == 0) / LT (N ^ V == 1)
+            self.scratch.body.eor_w_lsl(9, 24, 24, 3);
+            if local_skip {
+                if eff == 10 {
+                    self.scratch.body.tbz_lbl(9, 31, target);
+                } else {
+                    self.scratch.body.tbnz_lbl(9, 31, target);
+                }
+            } else {
+                self.hw_nzcv_valid = false;
+                self.hw_nz_valid = false;
+                self.scratch.body.tst_w_imm(9, 0x8000_0000);
+                self.scratch.body.b_cond_lbl(if eff == 10 { CC_EQ } else { CC_NE }, target);
+            }
+            return;
+        }
+        // GT (12: (N ^ V) | Z == 0) / LE (13: (N ^ V) | Z == 1)
+        self.scratch.body.eor_w_lsl(9, 24, 24, 3);
+        self.scratch.body.orr_w_lsl(9, 9, 24, 1);
+        if local_skip {
+            if eff == 12 {
+                self.scratch.body.tbz_lbl(9, 31, target);
+            } else {
+                self.scratch.body.tbnz_lbl(9, 31, target);
+            }
+        } else {
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+            self.scratch.body.tst_w_imm(9, 0x8000_0000);
+            self.scratch.body.b_cond_lbl(if eff == 12 { CC_EQ } else { CC_NE }, target);
+        }
+    }
+
+    /// Prepare hardware NZCV so `(true_cc, false_cc)` reflects ARM32 `cond` without `msr nzcv, x24`.
+    pub fn emit_cond_to_hw_cc(&mut self, cond: u32) -> (u32, u32) {
+        if self.hw_nzcv_valid || (self.hw_nz_valid && matches!(cond, 0 | 1 | 4 | 5)) {
+            return (cond, invert_cond(cond));
+        }
+        self.touched_w24 = true;
+        self.hw_nzcv_valid = false;
+        self.hw_nz_valid = false;
+        inv_gpr(&mut self.recent_gpr, 9);
+        if cond <= 7 {
+            let (bit, is_nz) = match cond {
+                0 => (30u32, true),
+                1 => (30, false),
+                2 => (29, true),
+                3 => (29, false),
+                4 => (31, true),
+                5 => (31, false),
+                6 => (28, true),
+                _ => (28, false),
+            };
+            self.scratch.body.tst_w_imm(24, 1u32 << bit);
+            return if is_nz { (CC_NE, CC_EQ) } else { (CC_EQ, CC_NE) };
+        }
+        if cond == 8 || cond == 9 {
+            self.scratch.body.bic_w_lsr(9, 24, 24, 1);
+            self.scratch.body.tst_w_imm(9, 0x2000_0000);
+            return if cond == 8 { (CC_NE, CC_EQ) } else { (CC_EQ, CC_NE) };
+        }
+        if cond == 10 || cond == 11 {
+            self.scratch.body.eor_w_lsl(9, 24, 24, 3);
+            self.scratch.body.tst_w_imm(9, 0x8000_0000);
+            return if cond == 10 { (CC_EQ, CC_NE) } else { (CC_NE, CC_EQ) };
+        }
+        self.scratch.body.eor_w_lsl(9, 24, 24, 3);
+        self.scratch.body.orr_w_lsl(9, 9, 24, 1);
+        self.scratch.body.tst_w_imm(9, 0x8000_0000);
+        if cond == 12 { (CC_EQ, CC_NE) } else { (CC_NE, CC_EQ) }
+    }
+
+    // -----------------------------------------------------------------------
+    // Guest GPR / VFP load, store, promotion, flush, reload
+    // -----------------------------------------------------------------------
+
+    #[inline]
+    pub fn invalidate_rcache_reg(&mut self, index: u8) {
+        if let Some((rn, _)) = self.rcache {
+            if rn == index {
+                self.rcache = None;
+            }
+        }
+    }
+
+    pub fn emit_load_guest_reg(&mut self, wreg: u32, index: u8, pc: u32) {
+        if index == 15 {
+            self.hot().load_u32(wreg, pc.wrapping_add(8));
+        } else if let Some(h) = self.plan.reg_map[index as usize] {
+            if wreg != h as u32 {
+                self.hot().mov_w(wreg, h as u32);
+            }
+        } else {
+            self.hot().ldr_w(wreg, 21, OFF_STATE_R + (index as u32) * 4);
+        }
+    }
+
+    pub fn emit_store_guest_reg(&mut self, wreg: u32, index: u8) {
+        self.invalidate_rcache_reg(index);
+        if let Some(h) = self.plan.reg_map[index as usize] {
+            if wreg != h as u32 {
+                self.hot().mov_w(h as u32, wreg);
+            }
+        } else {
+            self.hot().str_w(wreg, 21, OFF_STATE_R + (index as u32) * 4);
+        }
+    }
+
+    pub fn reg_or_load(&mut self, scratch_w: u32, index: u8, pc: u32) -> u32 {
+        if index < 15 {
+            if let Some(h) = self.plan.reg_map[index as usize] {
+                return h as u32;
+            }
+            let prev = self.recent_gpr[index as usize];
+            if prev != 0xFF {
+                if prev as u32 != scratch_w {
+                    self.hot().mov_w(scratch_w, prev as u32);
+                }
+                return scratch_w;
+            }
+        }
+        self.emit_load_guest_reg(scratch_w, index, pc);
+        scratch_w
+    }
+
+    #[inline]
+    pub fn dst_reg(&self, scratch_w: u32, index: u8) -> u32 {
+        if index < 15 {
+            if let Some(h) = self.plan.reg_map[index as usize] {
+                return h as u32;
+            }
+        }
+        scratch_w
+    }
+
+    #[inline]
+    pub fn commit_dst(&mut self, dst_w: u32, index: u8) {
+        self.invalidate_rcache_reg(index);
+        if index < 15 && self.plan.reg_map[index as usize].is_none() {
+            self.hot().str_w(dst_w, 21, OFF_STATE_R + (index as u32) * 4);
+        }
+    }
+
+    pub fn vfp_or_load(&mut self, scratch_s: u32, lane: u8) -> u32 {
+        if let Some(p) = self.plan.vfp_map[lane as usize] {
+            return p as u32;
+        }
+        let prev = self.recent_vfp[lane as usize];
+        if prev != 0xFF {
+            if prev as u32 != scratch_s {
+                self.hot().fmov_s(scratch_s, prev as u32);
+            }
+            return scratch_s;
+        }
+        self.hot().ldr_s(scratch_s, 23, OFF_GUEST_VFP + (lane as u32) * 4);
+        scratch_s
+    }
+
+    pub fn vfp_load_pair(&mut self, left: u8, right: u8) -> (u32, u32) {
+        let lp = self.plan.vfp_map[left as usize];
+        let rp = self.plan.vfp_map[right as usize];
+        if let (Some(l), Some(r)) = (lp, rp) {
+            return (l as u32, r as u32);
+        }
+        if let Some(l) = lp {
+            return (l as u32, self.vfp_or_load(1, right));
+        }
+        if let Some(r) = rp {
+            return (self.vfp_or_load(0, left), r as u32);
+        }
+        if left == right {
+            let s = self.vfp_or_load(0, left);
+            return (s, s);
+        }
+        let l_prev = self.recent_vfp[left as usize];
+        let r_prev = self.recent_vfp[right as usize];
+        if l_prev != 0xFF || r_prev != 0xFF {
+            if l_prev == 1 && r_prev == 0 {
+                self.hot().fmov_s(2, 0);
+                self.hot().fmov_s(0, 1);
+                self.hot().fmov_s(1, 2);
+                return (0, 1);
+            }
+            if r_prev == 0 {
+                self.hot().fmov_s(1, 0);
+                if l_prev != 0xFF {
+                    if l_prev != 0 {
+                        self.hot().fmov_s(0, l_prev as u32);
+                    }
+                } else {
+                    self.hot().ldr_s(0, 23, OFF_GUEST_VFP + (left as u32) * 4);
+                }
+                return (0, 1);
+            }
+            if l_prev != 0xFF {
+                if l_prev != 0 {
+                    self.hot().fmov_s(0, l_prev as u32);
+                }
+            } else {
+                self.hot().ldr_s(0, 23, OFF_GUEST_VFP + (left as u32) * 4);
+            }
+            if r_prev != 0xFF {
+                if r_prev != 1 {
+                    self.hot().fmov_s(1, r_prev as u32);
+                }
+            } else {
+                self.hot().ldr_s(1, 23, OFF_GUEST_VFP + (right as u32) * 4);
+            }
+            return (0, 1);
+        }
+        if right == left + 1 {
+            self.hot().ldp_s(0, 1, 23, (OFF_GUEST_VFP + (left as u32) * 4) as i32);
+        } else if left == right + 1 {
+            self.hot().ldp_s(1, 0, 23, (OFF_GUEST_VFP + (right as u32) * 4) as i32);
+        } else {
+            self.hot().ldr_s(0, 23, OFF_GUEST_VFP + (left as u32) * 4);
+            self.hot().ldr_s(1, 23, OFF_GUEST_VFP + (right as u32) * 4);
+        }
+        (0, 1)
+    }
+
+    pub fn emit_paired_gpr_ops<E: EmitA64 + ?Sized>(out: &mut E, items: &[(u8, u8)], is_load: bool) {
+        let mut i = 0;
+        let n = items.len();
+        while i < n {
+            let (r0, h0) = items[i];
+            let off = (OFF_STATE_R + (r0 as u32) * 4) as i32;
+            if i + 1 < n && items[i + 1].0 == r0 + 1 {
+                let h1 = items[i + 1].1;
+                if is_load { out.ldp_w(h0 as u32, h1 as u32, 21, off); }
+                else { out.stp_w(h0 as u32, h1 as u32, 21, off); }
+                i += 2;
+            } else {
+                if is_load { out.ldr_w(h0 as u32, 21, off as u32); }
+                else { out.str_w(h0 as u32, 21, off as u32); }
+                i += 1;
+            }
+        }
+    }
+
+    pub fn emit_paired_vfp_ops<E: EmitA64 + ?Sized>(out: &mut E, items: &[(u8, u8)], is_load: bool) {
+        let mut i = 0;
+        let n = items.len();
+        while i < n {
+            let (l0, s0) = items[i];
+            let off = (OFF_GUEST_VFP + (l0 as u32) * 4) as i32;
+            if i + 1 < n && items[i + 1].0 == l0 + 1 {
+                let s1 = items[i + 1].1;
+                if is_load { out.ldp_s(s0 as u32, s1 as u32, 23, off); }
+                else { out.stp_s(s0 as u32, s1 as u32, 23, off); }
+                i += 2;
+            } else {
+                if is_load { out.ldr_s(s0 as u32, 23, off as u32); }
+                else { out.str_s(s0 as u32, 23, off as u32); }
+                i += 1;
+            }
+        }
+    }
+
+    pub fn flush_promoted_gpr_items(&self, mask: u16) -> Vec<(u8, u8)> {
+        let mut v = Vec::new();
+        for r in 0..15u8 {
+            if (mask & (1u16 << r)) != 0 {
+                if let Some(h) = self.plan.reg_map[r as usize] {
+                    v.push((r, h));
+                }
+            }
+        }
+        v
+    }
+
+    pub fn reload_promoted_gpr_items(&self, mask: u16) -> Vec<(u8, u8)> {
+        self.flush_promoted_gpr_items(mask)
+    }
+
+    pub fn flush_promoted_vfp_items(&self, mask: u32) -> Vec<(u8, u8)> {
+        let mut v = Vec::new();
+        for l in 0..32u8 {
+            if (mask & (1u32 << l)) != 0 {
+                if let Some(s) = self.plan.vfp_map[l as usize] {
+                    v.push((l, s));
+                }
+            }
+        }
+        v
+    }
+
+    pub fn emit_flush_promoted_regs_to<E: EmitA64 + ?Sized>(&self, out: &mut E) {
+        let items = self.flush_promoted_gpr_items(self.written_promoted_gprs);
+        Self::emit_paired_gpr_ops(out, &items, false);
+    }
+
+    pub fn emit_reload_promoted_regs_to<E: EmitA64 + ?Sized>(&self, out: &mut E) {
+        let items = self.reload_promoted_gpr_items(0x7FFF);
+        Self::emit_paired_gpr_ops(out, &items, true);
+    }
+
+    pub fn emit_flush_promoted_vfp_to<E: EmitA64 + ?Sized>(&self, out: &mut E) {
+        let items = self.flush_promoted_vfp_items(self.written_promoted_vfp);
+        Self::emit_paired_vfp_ops(out, &items, false);
+    }
+
+    pub fn emit_reload_promoted_vfp_to<E: EmitA64 + ?Sized>(&self, out: &mut E) {
+        let items = self.flush_promoted_vfp_items(0xFFFF_FFFF);
+        Self::emit_paired_vfp_ops(out, &items, true);
+    }
+
+    pub fn emit_flush_gpr_subset_to(&mut self, mask: u16, include_cs: bool, to_cold: bool) {
+        let mut eff = mask & self.written_promoted_gprs;
+        if include_cs {
+            for &(r, _) in &self.csgpr_items {
+                if (self.written_promoted_gprs & (1 << r)) != 0 {
+                    eff |= 1 << r;
+                }
+            }
+        }
+        let items = self.flush_promoted_gpr_items(eff);
+        if to_cold {
+            Self::emit_paired_gpr_ops(&mut self.scratch.cold, &items, false);
+        } else {
+            Self::emit_paired_gpr_ops(&mut self.scratch.body, &items, false);
+        }
+    }
+
+    pub fn emit_flush_gpr_subset(&mut self, mask: u16, include_cs: bool) {
+        self.emit_flush_gpr_subset_to(mask, include_cs, false);
+    }
+
+    pub fn emit_reload_gpr_subset(&mut self, mask: u16, include_cs: bool) {
+        let mut eff = mask;
+        if include_cs {
+            for &(r, _) in &self.csgpr_items {
+                eff |= 1 << r;
+            }
+        }
+        let items = self.reload_promoted_gpr_items(eff);
+        Self::emit_paired_gpr_ops(&mut self.scratch.body, &items, true);
+    }
+
+    pub fn emit_flush_vfp_subset_to(&mut self, mask: u32, include_cs: bool, to_cold: bool) {
+        let mut eff = mask & self.written_promoted_vfp;
+        if include_cs {
+            for &(l, _) in &self.csvfp_items {
+                if (self.written_promoted_vfp & (1 << l)) != 0 {
+                    eff |= 1 << l;
+                }
+            }
+        }
+        let items = self.flush_promoted_vfp_items(eff);
+        if to_cold {
+            Self::emit_paired_vfp_ops(&mut self.scratch.cold, &items, false);
+        } else {
+            Self::emit_paired_vfp_ops(&mut self.scratch.body, &items, false);
+        }
+    }
+
+    pub fn emit_flush_vfp_subset(&mut self, mask: u32, include_cs: bool) {
+        self.emit_flush_vfp_subset_to(mask, include_cs, false);
+    }
+
+    pub fn emit_reload_vfp_subset(&mut self, mask: u32, include_cs: bool) {
+        let mut eff = mask;
+        if include_cs {
+            for &(l, _) in &self.csvfp_items {
+                eff |= 1 << l;
+            }
+        }
+        let items = self.flush_promoted_vfp_items(eff);
+        Self::emit_paired_vfp_ops(&mut self.scratch.body, &items, true);
+    }
+
+    pub fn emit_cold_b_to_cold(&mut self, cond: u32, target: LabelId) {
+        Self::append_cold_b_to(&mut self.scratch.cold, self.obj, self.small_function, cond, target);
+    }
+
+    pub fn emit_cold_cbz_to_cold(&mut self, sf: u32, rt: u32, target: LabelId) {
+        Self::append_cold_cbz_to(&mut self.scratch.cold, self.obj, self.small_function, sf, rt, target);
+    }
+
+    pub fn emit_cold_cbnz_to_cold(&mut self, sf: u32, rt: u32, target: LabelId) {
+        Self::append_cold_cbnz_to(&mut self.scratch.cold, self.obj, self.small_function, sf, rt, target);
+    }
+
+    pub fn emit_cs_flush_call_to(&mut self, to_cold: bool) {
+        if self.in_frameless {
+            return;
+        }
+        let has_v = self.csvfp_items.iter().any(|&(l, _)| (self.written_promoted_vfp & (1 << l)) != 0);
+        let has_g = self.csgpr_items.iter().any(|&(r, _)| (self.written_promoted_gprs & (1 << r)) != 0);
+        let lbl = if has_v && has_g {
+            self.used_cs_flush = true;
+            self.used_csgpr_flush = true;
+            self.cs_flush_lbl
+        } else if has_v {
+            self.used_csvfp_flush = true;
+            self.csvfp_flush_lbl
+        } else if has_g {
+            self.used_csgpr_flush = true;
+            self.csgpr_flush_lbl
+        } else {
+            return;
+        };
+        if to_cold {
+            self.scratch.cold.bl_lbl(lbl);
+        } else {
+            self.scratch.body.bl_lbl(lbl);
+            self.clear_recent();
+        }
+    }
+
+    pub fn emit_cs_reload_call_to(&mut self, to_cold: bool) {
+        if self.in_frameless {
+            return;
+        }
+        let lbl = if self.has_csvfp && self.has_csgpr {
+            self.used_cs_reload = true;
+            self.used_csgpr_reload = true;
+            self.cs_reload_lbl
+        } else if self.has_csvfp {
+            self.used_csvfp_reload = true;
+            self.csvfp_reload_lbl
+        } else if self.has_csgpr {
+            self.used_csgpr_reload = true;
+            self.csgpr_reload_lbl
+        } else {
+            return;
+        };
+        if to_cold {
+            self.scratch.cold.bl_lbl(lbl);
+        } else {
+            self.scratch.body.bl_lbl(lbl);
+            self.clear_recent();
+        }
+    }
+
+    pub fn emit_csgpr_flush_call_to(&mut self, to_cold: bool) {
+        if self.in_frameless { return; }
+        let has_g = self.csgpr_items.iter().any(|&(r, _)| (self.written_promoted_gprs & (1 << r)) != 0);
+        if !has_g { return; }
+        self.used_csgpr_flush = true;
+        if to_cold { self.scratch.cold.bl_lbl(self.csgpr_flush_lbl); }
+        else { self.scratch.body.bl_lbl(self.csgpr_flush_lbl); self.clear_recent(); }
+    }
+
+    pub fn emit_csgpr_reload_call_to(&mut self, to_cold: bool) {
+        if self.in_frameless || !self.has_csgpr { return; }
+        self.used_csgpr_reload = true;
+        if to_cold { self.scratch.cold.bl_lbl(self.csgpr_reload_lbl); }
+        else { self.scratch.body.bl_lbl(self.csgpr_reload_lbl); self.clear_recent(); }
+    }
+
+    pub fn emit_csvfp_flush_call_to(&mut self, to_cold: bool) {
+        if self.in_frameless { return; }
+        let has_v = self.csvfp_items.iter().any(|&(l, _)| (self.written_promoted_vfp & (1 << l)) != 0);
+        if !has_v { return; }
+        self.used_csvfp_flush = true;
+        if to_cold { self.scratch.cold.bl_lbl(self.csvfp_flush_lbl); }
+        else { self.scratch.body.bl_lbl(self.csvfp_flush_lbl); self.clear_recent(); }
+    }
+
+    pub fn emit_csvfp_reload_call_to(&mut self, to_cold: bool) {
+        if self.in_frameless || !self.has_csvfp { return; }
+        self.used_csvfp_reload = true;
+        if to_cold { self.scratch.cold.bl_lbl(self.csvfp_reload_lbl); }
+        else { self.scratch.body.bl_lbl(self.csvfp_reload_lbl); self.clear_recent(); }
+    }
+
+    pub fn emit_flush_flags_raw<E: EmitA64 + ?Sized>(out: &mut E) {
+        out.rbit_w(11, 24);
+        out.movz_w(13, 0x4081, 0);
+        out.movk_w(13, 0x20, 16);
+        out.mul_w(11, 11, 13);
+        out.and_w_imm(11, 11, 0x0101_0101);
+        out.str_w(11, 21, OFF_STATE_FLAG_N);
+    }
+
+    pub fn emit_reload_flags_raw<E: EmitA64 + ?Sized>(out: &mut E) {
+        out.ldr_w(11, 21, OFF_STATE_FLAG_N);
+        out.movz_w(13, 0x2010, 0);
+        out.movk_w(13, 0x8040, 16);
+        out.mul_w(24, 11, 13);
+        out.and_w_imm(24, 24, 0xF000_0000);
+    }
+
+    pub fn emit_flush_flags(&mut self, to_cold: bool) {
+        if !self.uses_flags {
+            return;
+        }
+        self.touched_w24 = true;
+        if to_cold {
+            Self::emit_flush_flags_raw(&mut self.scratch.cold);
+        } else {
+            self.emit_materialize_nzcv();
+            self.rcache = None;
+            Self::emit_flush_flags_raw(&mut self.scratch.body);
+            inv_gpr(&mut self.recent_gpr, 11);
+            inv_gpr(&mut self.recent_gpr, 13);
+        }
+    }
+
+    pub fn emit_reload_flags(&mut self, to_cold: bool) {
+        if !self.uses_flags {
+            return;
+        }
+        self.touched_w24 = true;
+        if to_cold {
+            Self::emit_reload_flags_raw(&mut self.scratch.cold);
+        } else {
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+            self.nzcv_in_hw_only = false;
+            self.rcache = None;
+            Self::emit_reload_flags_raw(&mut self.scratch.body);
+            inv_gpr(&mut self.recent_gpr, 11);
+            inv_gpr(&mut self.recent_gpr, 13);
+        }
+    }
+
+    pub fn callee_needs_flags(&self, target: u32) -> bool {
+        if !self.uses_flags {
+            return false;
+        }
+        if self.ctx.cfg.block_entry_hooks {
+            return true;
+        }
+        self.ctx
+            .callee_flags
+            .map_or(true, |cf| cf.entry_live.get(&target).copied().unwrap_or(0xF) != 0)
+    }
+
+    pub fn callee_reads_flags(&self, target: u32) -> bool {
+        if !self.uses_flags {
+            return false;
+        }
+        if self.ctx.cfg.block_entry_hooks {
+            return true;
+        }
+        self.ctx
+            .callee_flags
+            .map_or(true, |cf| cf.entry_reads.get(&target).copied().unwrap_or(0xF) != 0)
+    }
+
+    pub fn fault_epilogue_label(&mut self) -> LabelId {
+        if self.uses_flags && !self.ctx.cfg.block_entry_hooks && !self.flags_dirty_in_block {
+            self.epi_nf_reached = true;
+            self.epi_nf_lbl
+        } else {
+            self.epi_reached = true;
+            self.epi_lbl
+        }
+    }
+
+    pub fn return_epilogue_label(&mut self, kind: u32) -> LabelId {
+        if self.uses_flags
+            && !self.ctx.cfg.block_entry_hooks
+            && (!self.flags_dirty_in_block || (kind == 0 && self.return_flags_dead))
+        {
+            self.epi_nf_reached = true;
+            self.epi_nf_lbl
+        } else {
+            self.epi_reached = true;
+            self.epi_lbl
+        }
+    }
+
+    pub fn emit_return_flow_imm(&mut self, kind: u32, pc_val: u32, detail: u32) {
+        let epi = self.return_epilogue_label(kind);
+        if epi == self.epi_nf_lbl && self.in_cond_depth == 0 {
+            self.nzcv_in_hw_only = false;
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+        }
+        self.hot().load_u32(9, pc_val);
+        if kind == 0 {
+            self.hot().lsl_x_imm(0, 9, 32);
+        } else {
+            self.hot().movz_x(0, kind, 0);
+            self.hot().orr_x_lsl(0, 0, 9, 32);
+        }
+        if detail == 0 {
+            self.hot().mov_x(1, XZR);
+        } else {
+            self.hot().load_u32(1, detail);
+        }
+        self.hot().b_lbl(epi);
+    }
+
+    pub fn emit_return_flow_reg(&mut self, kind: u32, wpc_reg: u32) {
+        let epi = self.return_epilogue_label(kind);
+        if epi == self.epi_nf_lbl && self.in_cond_depth == 0 {
+            self.nzcv_in_hw_only = false;
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+        }
+        let xpc = if wpc_reg == 3 {
+            self.hot().mov_w(9, 3);
+            9
+        } else {
+            wpc_reg
+        };
+        if kind == 0 {
+            self.hot().lsl_x_imm(0, xpc, 32);
+        } else {
+            self.hot().movz_x(0, kind, 0);
+            self.hot().orr_x_lsl(0, 0, xpc, 32);
+        }
+        self.hot().mov_x(1, XZR);
+        self.hot().b_lbl(epi);
+    }
+
+    pub fn emit_goto_or_branch(&mut self, target: u32) {
+        if self.block_pcs.contains(&target) {
+            if self.next_block_pc == Some(target) {
+                return;
+            }
+            let lbl = self.blk_label(target);
+            self.hot().b_lbl(lbl);
+        } else {
+            self.emit_return_flow_imm(1, target, 0);
+        }
+    }
+
+    pub fn compute_block_flags_live_before(&self, block: &IrBlock) -> (Vec<u8>, u8) {
+        let live_out: u8 = if block.successors.is_empty() {
+            0xF
+        } else {
+            let mut lo = 0u8;
+            let reads_map = self.ctx.callee_flags.map(|cf| &cf.entry_reads);
+            let ret_flags = if self.return_flags_dead { 0u8 } else { 0xFu8 };
+            for e in &block.successors {
+                if let Some(t) = e.target {
+                    if self.block_pcs.contains(&t) {
+                        lo |= self.block_live_in.get(&t).copied().unwrap_or(0xF);
+                        continue;
+                    }
+                }
+                match e.kind {
+                    EdgeKind::Return => lo |= ret_flags,
+                    EdgeKind::Call | EdgeKind::DirectCall => {
+                        if let (Some(t), Some(rm)) = (e.target, reads_map) {
+                            if let Some(&cf) = rm.get(&t) {
+                                lo |= cf;
+                                continue;
+                            }
+                        }
+                        lo = 0xF;
+                        break;
+                    }
+                    EdgeKind::Branch => {
+                        if let (Some(t), Some(rm)) = (e.target, reads_map) {
+                            if let Some(&cf) = rm.get(&t) {
+                                lo |= cf | ret_flags;
+                                continue;
+                            }
+                        }
+                        lo = 0xF;
+                        break;
+                    }
+                    _ => {
+                        lo = 0xF;
+                        break;
+                    }
+                }
+            }
+            lo
+        };
+        let n = block.insns.len();
+        let mut live_before = vec![0u8; n];
+        let mut live = live_out;
+        let inlined_bl = self.plan.inlined_bl_targets.contains_key(&block.pc);
+        for i in (0..n).rev() {
+            if inlined_bl && i == n - 1 {
+                live = 0xF;
+                live_before[i] = live;
+                continue;
+            }
+            let eff = instruction_effects_raw(block.insns[i].raw);
+            if eff.predicated {
+                live |= eff.flag_reads;
+            } else {
+                live = (live & !eff.flag_writes) | eff.flag_reads;
+            }
+            live_before[i] = live;
+        }
+        (live_before, live_out)
+    }
+
+    pub fn emit_set_q_flag_cold(&mut self, inv_cond: u32) {
+        let skip = self.new_label();
+        self.hot().b_cond_lbl(inv_cond, skip);
+        self.hot().ldr_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+        self.hot().orr_w_imm(14, 14, 0x0800_0000);
+        self.hot().str_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+        self.hot().bind(skip);
+    }
+
+    /// Emit `func` directly into `self.obj` (trying frameless leaf fast path first).
+    pub fn emit_function(mut self) {
+        self.scratch.body.clear();
+        self.scratch.cold.clear();
+
+        self.in_frameless = true;
+        let did_frameless = self.try_emit_frameless_leaf();
+        self.in_frameless = false;
+        if did_frameless {
+            return;
+        }
+        self.emit_framed_function();
+    }
+
+    fn emit_framed_function(mut self) {
+        let fn_entry = self.func.entry;
+        let extra_entries: Vec<u32> = self
+            .func
+            .effective_dispatch_entries()
+            .iter()
+            .copied()
+            .filter(|&e| e != fn_entry)
+            .collect();
+        let fast_sym_name = fast_execute_symbol(fn_entry);
+        let mangled_name = mangle_execute_symbol(&self.func.symbol);
+
+        // Emit body prologue (after frame push, which we emit into `obj` once uses_w24 is known).
+        if self.fast_abi {
+            if !extra_entries.is_empty() {
+                self.scratch.body.and_w_imm(12, 0, 1);
+                self.scratch.body.and_x_imm(0, 0, !1u64);
+            }
+            self.scratch.body.str_x(0, SP, self.frame_spill_off);
+        } else {
+            self.scratch.body.str_x(0, SP, self.frame_spill_off);
+            self.scratch.body.mov_x(20, 1);
+            self.scratch.body.mov_x(21, 2);
+            self.scratch.body.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+        }
+
+        if self.needs_memory_reg {
+            self.scratch.body.ldr_x(22, 20, OFF_CTX_MEMORY);
+            if self.plan.needs_mem_writes {
+                if let Some(rt) = self.plan.rtab_reg {
+                    self.scratch.body.ldr_x(rt as u32, 22, OFF_MEM_FLAT_READ as u32);
+                }
+                self.scratch.body.add_x_imm(22, 22, OFF_MEM_FAST_GROUPS as u32);
+            } else {
+                self.scratch.body.ldr_x(22, 22, OFF_MEM_FLAT_READ as u32);
+            }
+        }
+        if self.plan.needs_guest {
+            self.scratch.body.ldr_x(23, 0, 0);
+            self.emit_refresh_fpscr_cache(false);
+            let vfp_items = self.flush_promoted_vfp_items(0xFFFF_FFFF);
+            Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_items, true);
+        }
+        if !self.entry_flags_dead {
+            self.emit_reload_flags(false);
+        }
+        let gpr_items = self.reload_promoted_gpr_items(0x7FFF);
+        Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_items, true);
+        self.clear_recent();
+
+        // Entry dispatch
+        let blocks = &self.func.blocks;
+        if self.fast_abi {
+            if !extra_entries.is_empty() {
+                let resume_lbl = self.new_label();
+                Self::append_cold_cbnz_to(&mut self.scratch.body, self.obj, self.small_function, 0, 12, resume_lbl);
+                self.emit_cold_resume_switch(resume_lbl, fn_entry, &extra_entries, true);
+            }
+            if !(blocks.first().map_or(false, |b| b.pc == fn_entry)) {
+                let lbl = self.blk_label(fn_entry);
+                self.scratch.body.b_lbl(lbl);
+            }
+        } else if blocks.first().map_or(false, |b| b.pc == fn_entry) {
+            if extra_entries.is_empty() {
+                let err_lbl = self.new_label();
+                self.scratch.body.load_u32(9, fn_entry);
+                self.scratch.body.cmp_w(3, 9);
+                Self::append_cold_b_to(&mut self.scratch.body, self.obj, self.small_function, CC_NE, err_lbl);
+                self.scratch.cold.bind(err_lbl);
+                self.scratch.cold.mov_w(9, 3);
+                self.scratch.cold.movz_x(0, 5, 0);
+                self.scratch.cold.orr_x_lsl(0, 0, 9, 32);
+                self.scratch.cold.mov_x(1, XZR);
+                self.scratch.cold.b_lbl(self.epi_raw_lbl);
+            } else {
+                let resume_lbl = self.new_label();
+                self.scratch.body.load_u32(9, fn_entry);
+                self.scratch.body.cmp_w(3, 9);
+                Self::append_cold_b_to(&mut self.scratch.body, self.obj, self.small_function, CC_NE, resume_lbl);
+                self.emit_cold_resume_switch(resume_lbl, fn_entry, &extra_entries, false);
+            }
+        } else {
+            let skip = self.new_label();
+            let entry_lbl = self.blk_label(fn_entry);
+            self.scratch.body.load_u32(9, fn_entry);
+            self.scratch.body.cmp_w(3, 9);
+            self.scratch.body.b_cond_lbl(CC_NE, skip);
+            self.scratch.body.b_lbl(entry_lbl);
+            self.scratch.body.bind(skip);
+            if self.plan.needs_mem_reads {
+                self.scratch.body.movz_w(16, 0x2000, 0);
+            }
+            self.emit_pc_switch(3, &extra_entries, false);
+        }
+
+        // Basic blocks loop
+        let n_blocks = blocks.len();
+        let use_shared_blim = n_blocks >= 2;
+        let fn_hi16 = ((fn_entry >> 16) & 0xFFFF) as u32;
+        let blim_tail_lbl = self.new_label();
+        let blim_tail_raw_lbl = self.new_label();
+        let blim_tail_nf_lbl = self.new_label();
+        let blim_tail_nf_raw_lbl = self.new_label();
+        let mut used_blim_tail = false;
+        let mut used_blim_tail_nf = false;
+
+        let check_vcmp = self.ctx.cfg.vfp_mode != 0 && self.uses_flags;
+        let use_fn_rcache = self.plan.needs_mem_reads && !self.has_pc_switches;
+        let fn_rcache_seeds = if use_fn_rcache {
+            scan_fn_rcache_seeds(blocks, &self.rcache_single_pred)
+        } else {
+            HashSet::new()
+        };
+        let mut in_rcache: HashMap<u32, (u8, i32)> = HashMap::new();
+
+        for idx in 0..n_blocks {
+            let block = &blocks[idx];
+            let bpc = block.pc;
+            self.next_block_pc = blocks.get(idx + 1).map(|b| b.pc);
+            self.rcache = if use_fn_rcache { in_rcache.get(&bpc).copied() } else { None };
+            self.w8_has_fpscr_bad = false;
+            self.x3_gen_valid = false;
+            self.cur_in_loop = self.plan.loop_pcs.contains(&bpc);
+            self.flags_dirty_in_block = if self.ctx.cfg.block_entry_hooks || !self.uses_flags {
+                true
+            } else {
+                self.dirty_in.get(&bpc).copied().unwrap_or(true)
+            };
+            self.rcache_seed_pcs = if use_fn_rcache {
+                fn_rcache_seeds.clone()
+            } else if self.plan.needs_mem_reads {
+                scan_block_rcache_seeds(&block.insns)
+            } else {
+                HashSet::new()
+            };
+            self.nz_only_hw_pcs = if self.uses_flags {
+                scan_block_nz_only_hw_pcs(
+                    block,
+                    &self.block_pcs,
+                    &self.block_live_in,
+                    self.return_flags_dead,
+                    self.ctx.cfg.block_entry_hooks,
+                )
+            } else {
+                HashSet::new()
+            };
+            if self.hw_nzcv_valid {
+                if self.nzcv_in_hw_only {
+                    self.scratch.body.mrs_nzcv(24);
+                    self.touched_w24 = true;
+                    self.nzcv_in_hw_only = false;
+                }
+                self.hw_nzcv_valid = false;
+            }
+            self.hw_nz_valid = false;
+            self.clear_recent();
+
+            let blk_lbl = self.blk_label(bpc);
+            let body_lbl = self.blk_body_label(bpc);
+            let blim_lbl = self.blim_label(bpc);
+            if self.ctx.cfg.block_entry_hooks {
+                let hook_lbl = self.hook_labels[&bpc];
+                let hook_done = self.new_label();
+                let (word_off, bit_pos) = bit_index_for_pc(bpc);
+                self.scratch.body.bind(blk_lbl);
+                if self.small_function {
+                    self.scratch.body.cbz_lbl(0, 4, blim_lbl);
+                } else {
+                    let ok = self.new_label();
+                    self.scratch.body.cbnz_lbl(0, 4, ok);
+                    self.scratch.body.b_lbl(blim_lbl);
+                    self.scratch.body.bind(ok);
+                }
+                self.scratch.body.sub_w_imm(4, 4, 1);
+                self.scratch.body.ldr_x(9, 20, OFF_CTX_BLOCK_GATE);
+                self.scratch.body.cbz_lbl(1, 9, hook_done);
+                self.scratch.body.ldr_x(10, 9, word_off);
+                self.scratch.body.tbz_lbl(10, bit_pos as u32, hook_done);
+                self.scratch.body.b_lbl(hook_lbl);
+                self.scratch.body.bind(hook_done);
+                self.scratch.body.bind(body_lbl);
+
+                // Cold hook stub
+                let run_hook_sym = self.intern_sym("sm3dl_asm_run_block_hook");
+                self.scratch.cold.bind(hook_lbl);
+                let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs);
+                Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_f, false);
+                let vfp_f = self.flush_promoted_vfp_items(self.written_promoted_vfp);
+                Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_f, false);
+                self.emit_flush_flags(true);
+                self.scratch.cold.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+                self.scratch.cold.mov_x(0, 20);
+                self.scratch.cold.ldr_x(1, SP, self.frame_spill_off);
+                self.scratch.cold.mov_x(2, 21);
+                self.scratch.cold.load_u32(3, bpc);
+                self.scratch.cold.bl_sym(run_hook_sym);
+                self.scratch.cold.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                if self.plan.needs_mem_reads {
+                    self.scratch.cold.movz_w(16, 0x2000, 0);
+                }
+                let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
+                Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
+                let vfp_r = self.flush_promoted_vfp_items(0xFFFF_FFFF);
+                Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
+                self.emit_reload_flags(true);
+                self.emit_refresh_fpscr_cache(true);
+                self.scratch.cold.b_lbl(hook_done);
+            } else {
+                let blim_entry = if self.small_function && self.direct_hw_blim_blocks.contains(&bpc) {
+                    self.blim_hw_label(bpc)
+                } else {
+                    blim_lbl
+                };
+                self.scratch.body.bind(blk_lbl);
+                if self.small_function {
+                    self.scratch.body.cbz_lbl(0, 4, blim_entry);
+                } else {
+                    let ok = self.new_label();
+                    self.scratch.body.cbnz_lbl(0, 4, ok);
+                    self.scratch.body.b_lbl(blim_lbl);
+                    self.scratch.body.bind(ok);
+                }
+                self.scratch.body.sub_w_imm(4, 4, 1);
+                self.scratch.body.bind(body_lbl);
+            }
+
+            // Cold block-limit stub
+            let blim_nf = self.uses_flags
+                && !self.ctx.cfg.block_entry_hooks
+                && !self.dirty_in.get(&bpc).copied().unwrap_or(true);
+            if bpc == fn_entry && self.entry_not_reentered {
+                self.scratch.cold.bind(blim_lbl);
+                self.scratch.cold.str_w(WZR, 20, OFF_CTX_BLOCKS_REM);
+                self.scratch.cold.ldr_x(9, 20, OFF_CTX_STATS);
+                self.scratch.cold.ldr_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
+                self.scratch.cold.add_x_imm(10, 10, 1);
+                self.scratch.cold.str_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
+                self.scratch.cold.load_u32(10, bpc);
+                self.scratch.cold.movz_x(0, 3, 0);
+                self.scratch.cold.orr_x_lsl(0, 0, 10, 32);
+                self.scratch.cold.mov_x(1, XZR);
+                self.scratch.cold.b_lbl(self.epi_raw_lbl);
+            } else if use_shared_blim {
+                let (bt_lbl, bt_raw) = if blim_nf {
+                    used_blim_tail_nf = true;
+                    self.epi_nf_reached = true;
+                    (blim_tail_nf_lbl, blim_tail_nf_raw_lbl)
+                } else {
+                    used_blim_tail = true;
+                    self.epi_reached = true;
+                    (blim_tail_lbl, blim_tail_raw_lbl)
+                };
+                self.scratch.cold.bind(blim_lbl);
+                if ((bpc >> 16) & 0xFFFF) == fn_hi16 {
+                    self.scratch.cold.movz_w(1, bpc & 0xFFFF, 0);
+                    self.scratch.cold.b_lbl(bt_lbl);
+                } else {
+                    self.scratch.cold.load_u32(1, bpc);
+                    self.scratch.cold.b_lbl(bt_raw);
+                }
+            } else {
+                let tgt_epi = if blim_nf {
+                    self.epi_nf_reached = true;
+                    self.epi_nf_lbl
+                } else {
+                    self.epi_reached = true;
+                    self.epi_lbl
+                };
+                self.scratch.cold.bind(blim_lbl);
+                self.scratch.cold.str_w(WZR, 20, OFF_CTX_BLOCKS_REM);
+                self.scratch.cold.ldr_x(9, 20, OFF_CTX_STATS);
+                self.scratch.cold.ldr_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
+                self.scratch.cold.add_x_imm(10, 10, 1);
+                self.scratch.cold.str_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
+                self.scratch.cold.load_u32(10, bpc);
+                self.scratch.cold.movz_x(0, 3, 0);
+                self.scratch.cold.orr_x_lsl(0, 0, 10, 32);
+                self.scratch.cold.mov_x(1, XZR);
+                self.scratch.cold.b_lbl(tgt_epi);
+            }
+
+            // Emit block body instructions
+            let insns = &block.insns;
+            let n_insns = insns.len();
+            let n_body = n_insns.saturating_sub(1);
+            let (flags_live_before, live_out_flags) = if self.uses_flags && !self.ctx.cfg.block_entry_hooks {
+                let (lb, lo) = self.compute_block_flags_live_before(block);
+                (Some(lb), lo)
+            } else {
+                (None, 0xFu8)
+            };
+            let fallthrough_target = if n_insns >= 2
+                && block.successors.len() == 1
+                && block.successors[0].kind == EdgeKind::Fallthrough
+            {
+                block.successors[0].target
+            } else {
+                None
+            };
+            let coal_limit = if fallthrough_target.is_some() { n_insns } else { n_body };
+            let can_coal_vfp = self.ctx.cfg.vfp_mode != 0;
+
+            let mut bi = 0usize;
+            while bi < n_body {
+                if self.nzcv_in_hw_only {
+                    if let Some(ref lb) = flags_live_before {
+                        if lb[bi] == 0 {
+                            self.nzcv_in_hw_only = false;
+                            self.hw_nzcv_valid = false;
+                            self.hw_nz_valid = false;
+                        }
+                    }
+                }
+                let insn = insns[bi];
+                let raw = insn.raw;
+                // Fused VCMP + VMRS APSR_nzcv, FPSCR
+                if check_vcmp
+                    && bi + 1 < n_body
+                    && (raw & 0xFFBF_0F50) == 0xEEB4_0A40
+                    && insns[bi + 1].raw == 0xEEF1_FA10
+                    && self.flags_needed(insns[bi + 1].pc)
+                {
+                    self.emit_fused_vcmp_vmrs(raw, insn.pc);
+                    self.flags_dirty_in_block = true;
+                    bi += 2;
+                    continue;
+                }
+                // Coalesced LDM/STM / VLDM/VSTM block copy
+                if bi + 1 < coal_limit
+                    && ((raw & 0xFFD0_0000) == 0xE890_0000 || (raw & 0xFF90_0E00) == 0xEC90_0A00)
+                {
+                    let consumed = self.try_emit_coalesced_block_copy(insns, bi, coal_limit);
+                    if consumed > 0 {
+                        bi += consumed;
+                        continue;
+                    }
+                }
+                // Coalesced LDR/STR copy run
+                if bi + 3 < coal_limit
+                    && ((raw & 0xFFF0_0000) == 0xE590_0000
+                        || (raw & 0xFFB0_0F00) == 0xED90_0A00
+                        || (raw & 0xFFF0_0FFF) == 0xE490_0004)
+                {
+                    let consumed = self.try_emit_coalesced_copy_run(insns, bi, coal_limit);
+                    if consumed > 0 {
+                        bi += consumed;
+                        continue;
+                    }
+                }
+                // Coalesced init stores / Batch AE generalized RW/RMW coalescing
+                if self.plan.needs_mem_writes
+                    && bi + 1 < coal_limit
+                    && ((raw & 0xFF20_0000) == 0xE500_0000
+                        || (raw & 0xFF60_0090) == 0xE140_0090
+                        || (raw & 0xFF20_0F00) == 0xED00_0A00)
+                {
+                    let consumed = self.try_emit_coalesced_init_stores(insns, bi, coal_limit);
+                    if consumed > 0 {
+                        bi += consumed;
+                        continue;
+                    }
+                }
+                // Coalesced same-base load/store run
+                if bi + 1 < coal_limit
+                    && ((raw & 0xFF60_0000) == 0xE500_0000
+                        || (raw & 0xFF20_0F00) == 0xED00_0A00
+                        || (raw & 0xFFE0_0FFF) == 0xE480_0004)
+                {
+                    let consumed = self.try_emit_coalesced_mem_run(insns, bi, coal_limit);
+                    if consumed > 0 {
+                        bi += consumed;
+                        continue;
+                    }
+                }
+                // Coalesced VFP run (single FPSCR check for entire run)
+                if can_coal_vfp && bi + 1 < coal_limit && (raw & 0xFF00_0F10) == 0xEE00_0A00 {
+                    let consumed = self.try_emit_coalesced_vfp_run(insns, bi, coal_limit);
+                    if consumed > 0 {
+                        bi += consumed;
+                        continue;
+                    }
+                }
+                self.emit_non_control(raw, insn.pc);
+                if self.uses_flags && !self.flags_dirty_in_block && instruction_effects_raw(raw).flag_writes != 0 {
+                    self.flags_dirty_in_block = true;
+                }
+                bi += 1;
+            }
+
+            if bi == n_insns {
+                let ft = fallthrough_target.unwrap();
+                if self.nzcv_in_hw_only && !self.ctx.cfg.block_entry_hooks && live_out_flags == 0 {
+                    self.nzcv_in_hw_only = false;
+                    self.hw_nzcv_valid = false;
+                    self.hw_nz_valid = false;
+                }
+                self.emit_goto_or_branch(ft);
+            } else if n_insns > 0 {
+                if self.nzcv_in_hw_only {
+                    if let Some(ref lb) = flags_live_before {
+                        if lb[bi] == 0 {
+                            self.nzcv_in_hw_only = false;
+                            self.hw_nzcv_valid = false;
+                            self.hw_nz_valid = false;
+                        }
+                    }
+                }
+                self.emit_terminal(block);
+            }
+
+            if self.nzcv_in_hw_only {
+                if self.ctx.cfg.block_entry_hooks || live_out_flags != 0 {
+                    self.scratch.body.mrs_nzcv(24);
+                    self.touched_w24 = true;
+                }
+                self.nzcv_in_hw_only = false;
+            }
+            if use_fn_rcache && self.rcache.is_some() && (bi == n_insns || rcache_terminal_preserves_cache(block)) {
+                let rc = self.rcache.unwrap();
+                for e in &block.successors {
+                    if matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough) {
+                        if let Some(ti) = e.target {
+                            if self.rcache_single_pred.get(&ti) == Some(&bpc) {
+                                in_rcache.insert(ti, rc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.next_block_pc = None;
+
+        // Shared blim_tail stubs
+        if used_blim_tail {
+            self.scratch.cold.bind(blim_tail_lbl);
+            if fn_hi16 != 0 {
+                self.scratch.cold.movk_w(1, fn_hi16, 16);
+            }
+            self.scratch.cold.bind(blim_tail_raw_lbl);
+            self.scratch.cold.str_w(WZR, 20, OFF_CTX_BLOCKS_REM);
+            self.scratch.cold.ldr_x(9, 20, OFF_CTX_STATS);
+            self.scratch.cold.ldr_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
+            self.scratch.cold.add_x_imm(10, 10, 1);
+            self.scratch.cold.str_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
+            self.scratch.cold.movz_x(0, 3, 0);
+            self.scratch.cold.orr_x_lsl(0, 0, 1, 32);
+            self.scratch.cold.mov_x(1, XZR);
+            self.scratch.cold.b_lbl(self.epi_lbl);
+        }
+        if used_blim_tail_nf {
+            self.scratch.cold.bind(blim_tail_nf_lbl);
+            if fn_hi16 != 0 {
+                self.scratch.cold.movk_w(1, fn_hi16, 16);
+            }
+            self.scratch.cold.bind(blim_tail_nf_raw_lbl);
+            self.scratch.cold.str_w(WZR, 20, OFF_CTX_BLOCKS_REM);
+            self.scratch.cold.ldr_x(9, 20, OFF_CTX_STATS);
+            self.scratch.cold.ldr_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
+            self.scratch.cold.add_x_imm(10, 10, 1);
+            self.scratch.cold.str_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
+            self.scratch.cold.movz_x(0, 3, 0);
+            self.scratch.cold.orr_x_lsl(0, 0, 1, 32);
+            self.scratch.cold.mov_x(1, XZR);
+            self.scratch.cold.b_lbl(self.epi_nf_lbl);
+        }
+
+        // HW entry target cold materializers
+        let hw_tgts: Vec<u32> = self.hw_entry_targets.iter().copied().collect();
+        for tpc in hw_tgts {
+            let hw_blim = self.blim_hw_label(tpc);
+            let blim = self.blim_label(tpc);
+            self.scratch.cold.bind(hw_blim);
+            self.scratch.cold.mrs_nzcv(24);
+            self.touched_w24 = true;
+            self.scratch.cold.b_lbl(blim);
+            if self.ctx.cfg.block_entry_hooks {
+                let hw_hook = self.hook_hw_label(tpc);
+                let hook = self.hook_labels[&tpc];
+                self.scratch.cold.bind(hw_hook);
+                self.scratch.cold.mrs_nzcv(24);
+                self.scratch.cold.b_lbl(hook);
+            }
+        }
+
+        // Shared VFP slow helper stub
+        if self.uses_vfp_slow {
+            let vfp_h = match self.ctx.cfg.vfp_mode {
+                0 => ShardHelper::Vfp0,
+                1 => ShardHelper::Vfp1,
+                _ => ShardHelper::Vfp2,
+            };
+            let sh_lbl = self.scratch.helpers.get_or_alloc(self.obj, vfp_h);
+            self.scratch.cold.bind(self.vfp_slow_lbl);
+            if fn_hi16 != 0 {
+                self.scratch.cold.movk_w(1, fn_hi16, 16);
+            }
+            self.scratch.cold.bind(self.vfp_slow_raw_lbl);
+            self.scratch.cold.str_x(LR, SP, self.spill0_off);
+            let vfp_f = self.flush_promoted_vfp_items(self.written_promoted_vfp);
+            Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_f, false);
+            self.emit_csgpr_flush_call_to(true);
+            self.scratch.cold.ldr_x(2, SP, self.frame_spill_off);
+            self.scratch.cold.bl_lbl(sh_lbl);
+            self.scratch.cold.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+            if self.plan.needs_mem_reads {
+                self.scratch.cold.movz_w(16, 0x2000, 0);
+            }
+            if self.plan.use_fpscr_cache && self.plan.fpscr_bad_reg.is_none() {
+                self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+            }
+            self.emit_csgpr_reload_call_to(true);
+            let vfp_r = self.flush_promoted_vfp_items(0xFFFF_FFFF);
+            Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
+            self.scratch.cold.tst_w_imm(0, 0xFF);
+            self.epi_reached = true;
+            Self::append_cold_b_to(&mut self.scratch.cold, self.obj, self.small_function, CC_NE, self.epi_lbl);
+            self.scratch.cold.ldr_x(LR, SP, self.spill0_off);
+            self.scratch.cold.ret();
+        }
+
+        // Caller-saved flush/reload mini-helpers in cold stream
+        let csgpr_flush_items: Vec<(u8, u8)> = self
+            .csgpr_items
+            .iter()
+            .copied()
+            .filter(|&(r, _)| (self.written_promoted_gprs & (1 << r)) != 0)
+            .collect();
+        let csvfp_flush_items: Vec<(u8, u8)> = self
+            .csvfp_items
+            .iter()
+            .copied()
+            .filter(|&(l, _)| (self.written_promoted_vfp & (1 << l)) != 0)
+            .collect();
+
+        // If any cs_shard_wrappers exist, ensure the mini-helpers they call are emitted.
+        if !self.cs_shard_wrappers.is_empty() {
+            let has_v = !csvfp_flush_items.is_empty();
+            let has_g = !csgpr_flush_items.is_empty();
+            if has_v && has_g {
+                self.used_cs_flush = true;
+            } else if has_v {
+                self.used_csvfp_flush = true;
+            } else if has_g {
+                self.used_csgpr_flush = true;
+            }
+            if self.has_csvfp && self.has_csgpr {
+                self.used_cs_reload = true;
+            } else if self.has_csvfp {
+                self.used_csvfp_reload = true;
+            } else if self.has_csgpr {
+                self.used_csgpr_reload = true;
+            }
+        }
+
+        if self.used_cs_flush {
+            self.scratch.cold.bind(self.cs_flush_lbl);
+            Self::emit_paired_vfp_ops(&mut self.scratch.cold, &csvfp_flush_items, false);
+            self.scratch.cold.bind(self.csgpr_flush_lbl);
+            Self::emit_paired_gpr_ops(&mut self.scratch.cold, &csgpr_flush_items, false);
+            self.scratch.cold.ret();
+        } else if self.used_csgpr_flush {
+            self.scratch.cold.bind(self.csgpr_flush_lbl);
+            Self::emit_paired_gpr_ops(&mut self.scratch.cold, &csgpr_flush_items, false);
+            self.scratch.cold.ret();
+        }
+        if self.used_csvfp_flush {
+            self.scratch.cold.bind(self.csvfp_flush_lbl);
+            Self::emit_paired_vfp_ops(&mut self.scratch.cold, &csvfp_flush_items, false);
+            self.scratch.cold.ret();
+        }
+        if self.used_cs_reload {
+            self.scratch.cold.bind(self.cs_reload_lbl);
+            Self::emit_paired_vfp_ops(&mut self.scratch.cold, &self.csvfp_items, true);
+            self.scratch.cold.bind(self.csgpr_reload_lbl);
+            Self::emit_paired_gpr_ops(&mut self.scratch.cold, &self.csgpr_items, true);
+            self.scratch.cold.ret();
+        } else if self.used_csgpr_reload {
+            self.scratch.cold.bind(self.csgpr_reload_lbl);
+            Self::emit_paired_gpr_ops(&mut self.scratch.cold, &self.csgpr_items, true);
+            self.scratch.cold.ret();
+        }
+        if self.used_csvfp_reload {
+            self.scratch.cold.bind(self.csvfp_reload_lbl);
+            Self::emit_paired_vfp_ops(&mut self.scratch.cold, &self.csvfp_items, true);
+            self.scratch.cold.ret();
+        }
+
+        // Determine final saved_regs (pruning x24 if never touched!)
+        let uses_w24 = !self.uses_flags
+            || !self.entry_flags_dead
+            || self.epi_reached
+            || !self.tail_flag_reached.is_empty()
+            || self.tail_ind_flag_reached
+            || self.touched_w24;
+        let final_saved_regs: Vec<u8> = if self.uses_flags && !uses_w24 {
+            self.saved_regs.iter().copied().filter(|&r| r != 24).collect()
+        } else {
+            self.saved_regs.clone()
+        };
+        let final_saved_d = self.saved_d_regs.clone();
+        let fs: u32 = (self.saved_regs_base_off + ((final_saved_regs.len() + final_saved_d.len()) as u32) * 8 + 15) & !15;
+
+        // -------------------------------------------------------------------
+        // Now emit final machine code directly into `self.obj`!
+        // -------------------------------------------------------------------
+        self.obj.align(4);
+
+        // Optional C++ wrapper thunk when fast_abi && !omit_cpp_wrapper
+        if self.fast_abi && !self.omit_cpp_wrapper {
+            let wrap_sym = self.obj.define_func_sym(&mangled_name, true);
+            self.obj.cfi_startproc();
+            let fast_sym_ref = self.scratch.intern_sym(self.obj, &fast_sym_name);
+            if extra_entries.is_empty() {
+                let err_lbl = self.obj.new_label();
+                self.obj.load_u32(9, fn_entry);
+                self.obj.cmp_w(3, 9);
+                self.obj.b_cond_lbl(CC_NE, err_lbl);
+                self.obj.cfi_remember_state();
+                self.obj.stp_x_pre(FP, LR, SP, -32);
+                self.obj.cfi_def_cfa_offset(32);
+                self.obj.cfi_offset(29, -32);
+                self.obj.cfi_offset(30, -24);
+                self.obj.mov_sp(FP, SP);
+                self.obj.stp_x(20, 21, SP, 16);
+                self.obj.cfi_offset(20, -16);
+                self.obj.cfi_offset(21, -8);
+                self.obj.mov_x(20, 1);
+                self.obj.mov_x(21, 2);
+                self.obj.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                self.obj.bl_sym(fast_sym_ref);
+                self.obj.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+                self.obj.ldp_x(20, 21, SP, 16);
+                self.obj.ldp_x_post(FP, LR, SP, 32);
+                self.obj.cfi_def_cfa_offset(0);
+                self.obj.ret();
+                self.obj.bind(err_lbl);
+                self.obj.cfi_restore_state();
+                self.obj.mov_w(9, 3);
+                self.obj.movz_x(0, 5, 0);
+                self.obj.orr_x_lsl(0, 0, 9, 32);
+                self.obj.mov_x(1, XZR);
+                self.obj.ret();
+            } else {
+                let same_lbl = self.obj.new_label();
+                self.obj.stp_x_pre(FP, LR, SP, -32);
+                self.obj.cfi_def_cfa_offset(32);
+                self.obj.cfi_offset(29, -32);
+                self.obj.cfi_offset(30, -24);
+                self.obj.mov_sp(FP, SP);
+                self.obj.stp_x(20, 21, SP, 16);
+                self.obj.cfi_offset(20, -16);
+                self.obj.cfi_offset(21, -8);
+                self.obj.mov_x(20, 1);
+                self.obj.mov_x(21, 2);
+                self.obj.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                self.obj.load_u32(9, fn_entry);
+                self.obj.cmp_w(3, 9);
+                self.obj.b_cond_lbl(CC_EQ, same_lbl);
+                self.obj.orr_x_imm(0, 0, 1);
+                self.obj.bind(same_lbl);
+                self.obj.bl_sym(fast_sym_ref);
+                self.obj.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+                self.obj.ldp_x(20, 21, SP, 16);
+                self.obj.ldp_x_post(FP, LR, SP, 32);
+                self.obj.cfi_def_cfa_offset(0);
+                self.obj.ret();
+            }
+            self.obj.cfi_endproc();
+            self.obj.end_sym_size(wrap_sym);
+            self.obj.align(4);
+        }
+
+        let body_sym_name = if self.fast_abi { &fast_sym_name } else { &mangled_name };
+        let body_sym = self.obj.define_func_sym(body_sym_name, true);
+        self.obj.cfi_startproc();
+
+        // Emit frame push + DWARF CFI
+        self.obj.stp_x_pre(FP, LR, SP, -(fs as i32));
+        self.obj.cfi_def_cfa_offset(fs);
+        self.obj.cfi_offset(29, -(fs as i32));
+        self.obj.cfi_offset(30, -((fs - 8) as i32));
+        self.obj.mov_sp(FP, SP);
+
+        let mut save_pairs: Vec<(u32, bool, u8, Option<u8>)> = Vec::new();
+        let mut off = self.saved_regs_base_off;
+        let mut si = 0;
+        while si + 1 < final_saved_regs.len() {
+            let (r0, r1) = (final_saved_regs[si], final_saved_regs[si + 1]);
+            self.obj.stp_x(r0 as u32, r1 as u32, SP, off as i32);
+            self.obj.cfi_offset(r0 as u32, -((fs - off) as i32));
+            self.obj.cfi_offset(r1 as u32, -((fs - (off + 8)) as i32));
+            save_pairs.push((off, false, r0, Some(r1)));
+            off += 16;
+            si += 2;
+        }
+        if si < final_saved_regs.len() {
+            let r0 = final_saved_regs[si];
+            self.obj.str_x(r0 as u32, SP, off);
+            self.obj.cfi_offset(r0 as u32, -((fs - off) as i32));
+            save_pairs.push((off, false, r0, None));
+            off += 8;
+        }
+        let mut di = 0;
+        while di + 1 < final_saved_d.len() {
+            let (d0, d1) = (final_saved_d[di], final_saved_d[di + 1]);
+            self.obj.stp_d(d0 as u32, d1 as u32, SP, off as i32);
+            self.obj.cfi_offset(64 + d0 as u32, -((fs - off) as i32));
+            self.obj.cfi_offset(64 + d1 as u32, -((fs - (off + 8)) as i32));
+            save_pairs.push((off, true, d0, Some(d1)));
+            off += 16;
+            di += 2;
+        }
+        if di < final_saved_d.len() {
+            let d0 = final_saved_d[di];
+            self.obj.str_d(d0 as u32, SP, off);
+            self.obj.cfi_offset(64 + d0 as u32, -((fs - off) as i32));
+            save_pairs.push((off, true, d0, None));
+        }
+
+        // Flush hot body (popping redundant trailing `b epi` if it falls right into epilogue!)
+        if let Some(&ColdOp::BLbl(last_lbl)) = self.scratch.body.ops.last() {
+            let fall_lbl = if self.uses_flags && !self.epi_reached {
+                self.epi_nf_lbl
+            } else {
+                self.epi_lbl
+            };
+            if last_lbl == fall_lbl {
+                self.scratch.body.ops.pop();
+            }
+        }
+        self.scratch.body.flush_into(self.obj);
+
+        // Shared epilogue
+        if self.uses_flags {
+            if self.epi_reached {
+                self.obj.bind(self.epi_lbl);
+                Self::emit_flush_flags_raw(self.obj);
+                self.obj.bind(self.epi_nf_lbl);
+            } else {
+                self.obj.bind(self.epi_nf_lbl);
+            }
+        } else {
+            self.obj.bind(self.epi_lbl);
+            self.obj.bind(self.epi_nf_lbl);
+        }
+        if !self.fast_abi {
+            self.obj.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+        }
+        let gpr_flush_all = self.flush_promoted_gpr_items(self.written_promoted_gprs);
+        let vfp_flush_all = self.flush_promoted_vfp_items(self.written_promoted_vfp);
+        Self::emit_paired_gpr_ops(self.obj, &gpr_flush_all, false);
+        Self::emit_paired_vfp_ops(self.obj, &vfp_flush_all, false);
+
+        self.obj.bind(self.epi_raw_lbl);
+        Self::emit_restore_frame(self.obj, &save_pairs, fs);
+        self.obj.ret();
+
+        // Flush cold stubs
+        self.scratch.cold.flush_into(self.obj);
+
+        // Direct tail call epilogues
+        let tail_entries: Vec<(u32, LabelId)> = self.tail_labels.iter().map(|(&k, &v)| (k, v)).collect();
+        for (tpc, t_lbl) in tail_entries {
+            let is_fast_tail = self.fast_abi
+                && self.ctx.program_info.map_or(false, |p| p.asm_entries.contains(&tpc));
+            if self.uses_flags {
+                if self.tail_flag_reached.contains(&tpc) {
+                    self.obj.bind(t_lbl);
+                    Self::emit_flush_flags_raw(self.obj);
+                }
+                if let Some(&nf_lbl) = self.tail_nf_labels.get(&tpc) {
+                    self.obj.bind(nf_lbl);
+                }
+            } else {
+                self.obj.bind(t_lbl);
+            }
+            if !is_fast_tail {
+                self.obj.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+            }
+            if !self.ctx.cfg.lean_stats {
+                self.obj.ldr_x(9, 20, OFF_CTX_STATS);
+                self.obj.ldr_x(10, 9, OFF_STATS_DIRECT_CALLS);
+                self.obj.add_x_imm(10, 10, 1);
+                self.obj.str_x(10, 9, OFF_STATS_DIRECT_CALLS);
+            }
+            Self::emit_paired_gpr_ops(self.obj, &gpr_flush_all, false);
+            Self::emit_paired_vfp_ops(self.obj, &vfp_flush_all, false);
+
+            if is_fast_tail {
+                let fast_tgt_name = fast_execute_symbol(tpc);
+                let tgt_sym = self.scratch.intern_sym(self.obj, &fast_tgt_name);
+                self.obj.ldr_x(0, SP, self.frame_spill_off);
+                self.obj.cfi_remember_state();
+                Self::emit_restore_frame(self.obj, &save_pairs, fs);
+                self.obj.cfi_def_cfa_offset(0);
+                // Direct `b tgt_sym` resolves to 0 relocations when intra-shard, or R_AARCH64_JUMP26 cross-shard!
+                self.obj.b_sym(tgt_sym);
+                self.obj.cfi_restore_state();
+            } else if self.fast_abi {
+                let callee_name = mangle_execute_symbol(&self.ctx.function_symbols[&tpc]);
+                let callee_sym = self.scratch.intern_sym(self.obj, &callee_name);
+                self.obj.ldr_x(0, SP, self.frame_spill_off);
+                self.obj.mov_x(1, 20);
+                self.obj.mov_x(2, 21);
+                self.obj.load_u32(3, tpc);
+                self.obj.bl_sym(callee_sym);
+                self.obj.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                self.obj.b_lbl(self.epi_raw_lbl);
+            } else {
+                let callee_name = mangle_execute_symbol(&self.ctx.function_symbols[&tpc]);
+                let callee_sym = self.scratch.intern_sym(self.obj, &callee_name);
+                self.obj.ldr_x(0, SP, self.frame_spill_off);
+                self.obj.mov_x(1, 20);
+                self.obj.mov_x(2, 21);
+                self.obj.load_u32(3, tpc);
+                self.obj.cfi_remember_state();
+                Self::emit_restore_frame(self.obj, &save_pairs, fs);
+                self.obj.cfi_def_cfa_offset(0);
+                self.obj.b_sym(callee_sym);
+                self.obj.cfi_restore_state();
+            }
+        }
+
+        // Tail indirect epilogue
+        if let Some(ti_lbl) = self.tail_ind_lbl {
+            if self.uses_flags {
+                if self.tail_ind_flag_reached {
+                    self.obj.bind(ti_lbl);
+                    Self::emit_flush_flags_raw(self.obj);
+                }
+                if let Some(nf_lbl) = self.tail_ind_nf_lbl {
+                    self.obj.bind(nf_lbl);
+                }
+            } else {
+                self.obj.bind(ti_lbl);
+            }
+            if !self.fast_indirect {
+                self.obj.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+            }
+            Self::emit_paired_gpr_ops(self.obj, &gpr_flush_all, false);
+            Self::emit_paired_vfp_ops(self.obj, &vfp_flush_all, false);
+            if self.fast_indirect {
+                let tgt_sym = self.scratch.intern_sym(self.obj, "sm3dl_afast_tail_indirect");
+                self.obj.mov_w(3, 9);
+                self.obj.ldr_x(0, SP, self.frame_spill_off);
+                self.obj.cfi_remember_state();
+                Self::emit_restore_frame(self.obj, &save_pairs, fs);
+                self.obj.cfi_def_cfa_offset(0);
+                self.obj.b_sym(tgt_sym);
+                self.obj.cfi_restore_state();
+            } else if self.fast_abi {
+                let tgt_sym = self.scratch.intern_sym(self.obj, MANGLED_TAIL_INDIRECT);
+                self.obj.mov_w(0, 9);
+                self.obj.ldr_x(1, SP, self.frame_spill_off);
+                self.obj.mov_x(2, 20);
+                self.obj.mov_x(3, 21);
+                self.obj.bl_sym(tgt_sym);
+                self.obj.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                self.obj.b_lbl(self.epi_raw_lbl);
+            } else {
+                let tgt_sym = self.scratch.intern_sym(self.obj, MANGLED_TAIL_INDIRECT);
+                self.obj.mov_w(0, 9);
+                self.obj.ldr_x(1, SP, self.frame_spill_off);
+                self.obj.mov_x(2, 20);
+                self.obj.mov_x(3, 21);
+                self.obj.cfi_remember_state();
+                Self::emit_restore_frame(self.obj, &save_pairs, fs);
+                self.obj.cfi_def_cfa_offset(0);
+                self.obj.b_sym(tgt_sym);
+                self.obj.cfi_restore_state();
+            }
+        }
+
+        self.obj.cfi_endproc();
+        self.obj.end_sym_size(body_sym);
+
+        // Out-of-line caller-saved shard wrappers (each with own CFI FDE)
+        let cs_wraps: Vec<((ShardHelper, u16), LabelId)> =
+            self.cs_shard_wrappers.iter().map(|(&k, &v)| (k, v)).collect();
+        for ((sh, hi16), wlbl) in cs_wraps {
+            let target_lbl = if hi16 == 0 {
+                self.scratch.helpers.get_or_alloc(self.obj, sh)
+            } else {
+                self.scratch.helpers.get_or_alloc_hi16(self.obj, sh, hi16)
+            };
+            self.obj.bind(wlbl);
+            self.obj.cfi_startproc();
+            self.obj.stp_x_pre(FP, LR, SP, -16);
+            self.obj.cfi_def_cfa_offset(16);
+            self.obj.cfi_offset(29, -16);
+            self.obj.cfi_offset(30, -8);
+            // Inline call to flush helper
+            let has_v = !csvfp_flush_items.is_empty();
+            let has_g = !csgpr_flush_items.is_empty();
+            if has_v && has_g {
+                self.obj.bl_lbl(self.cs_flush_lbl);
+            } else if has_v {
+                self.obj.bl_lbl(self.csvfp_flush_lbl);
+            } else if has_g {
+                self.obj.bl_lbl(self.csgpr_flush_lbl);
+            }
+            self.obj.bl_lbl(target_lbl);
+            if self.has_csvfp && self.has_csgpr {
+                self.obj.bl_lbl(self.cs_reload_lbl);
+            } else if self.has_csvfp {
+                self.obj.bl_lbl(self.csvfp_reload_lbl);
+            } else if self.has_csgpr {
+                self.obj.bl_lbl(self.csgpr_reload_lbl);
+            }
+            self.obj.ldp_x_post(FP, LR, SP, 16);
+            self.obj.cfi_def_cfa_offset(0);
+            self.obj.ret();
+            self.obj.cfi_endproc();
+        }
+    }
+
+    fn emit_restore_frame(
+        obj: &mut A64ObjectBuilder,
+        save_pairs: &[(u32, bool, u8, Option<u8>)],
+        fs: u32,
+    ) {
+        for &(off, is_d, r0, r1_opt) in save_pairs.iter().rev() {
+            match (is_d, r1_opt) {
+                (false, Some(r1)) => obj.ldp_x(r0 as u32, r1 as u32, SP, off as i32),
+                (false, None) => obj.ldr_x(r0 as u32, SP, off),
+                (true, Some(d1)) => obj.ldp_d(r0 as u32, d1 as u32, SP, off as i32),
+                (true, None) => obj.ldr_d(r0 as u32, SP, off),
+            }
+        }
+        obj.ldp_x_post(FP, LR, SP, fs as i32);
+    }
+}

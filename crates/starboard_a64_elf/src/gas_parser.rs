@@ -334,11 +334,28 @@ pub fn assemble_gas_to_elf64(src: &str) -> Result<Vec<u8>, String> {
     let mut syms: HashMap<String, SymMeta> = HashMap::new();
     let mut sym_order: Vec<String> = Vec::with_capacity(256);
     let mut num_labels: Vec<Vec<(usize, u8)>> = Vec::new();
+    let mut sec_map_state: Vec<u8> = Vec::with_capacity(16);
+    let mut mapping_syms: Vec<(usize, u64, bool)> = Vec::with_capacity(128);
     let mut fixups: Vec<Fixup> = Vec::with_capacity(4096);
     let mut fdes: Vec<FdeRecord> = Vec::with_capacity(256);
     let mut active_cfi: Option<ActiveCfi> = None;
 
     let mut cur_sec: Option<usize> = None;
+
+    let mark_mapping = |s_idx: usize,
+                        is_code: bool,
+                        sections: &[ElfSection],
+                        sec_map_state: &mut Vec<u8>,
+                        mapping_syms: &mut Vec<(usize, u64, bool)>| {
+        if sec_map_state.len() <= s_idx {
+            sec_map_state.resize(s_idx + 1, 0);
+        }
+        let want = if is_code { 1u8 } else { 2u8 };
+        if sec_map_state[s_idx] != want {
+            sec_map_state[s_idx] = want;
+            mapping_syms.push((s_idx, sections[s_idx].data.len() as u64, is_code));
+        }
+    };
 
     let get_or_create_sec = |name: &str,
                              sh_type: u32,
@@ -578,6 +595,7 @@ pub fn assemble_gas_to_elf64(src: &str) -> Result<Vec<u8>, String> {
                 }
                 ".word" | ".4byte" => {
                     let s_idx = ensure_text(&mut cur_sec, &mut sections, &mut sec_map, &mut num_labels);
+                    mark_mapping(s_idx, false, &sections, &mut sec_map_state, &mut mapping_syms);
                     for item in split_operands(rest) {
                         if let Ok(v) = parse_imm(item) {
                             sections[s_idx].data.extend_from_slice(&(v as u32).to_le_bytes());
@@ -596,6 +614,7 @@ pub fn assemble_gas_to_elf64(src: &str) -> Result<Vec<u8>, String> {
                 }
                 ".xword" | ".quad" | ".8byte" => {
                     let s_idx = ensure_text(&mut cur_sec, &mut sections, &mut sec_map, &mut num_labels);
+                    mark_mapping(s_idx, false, &sections, &mut sec_map_state, &mut mapping_syms);
                     for item in split_operands(rest) {
                         if let Ok(v) = parse_imm(item) {
                             sections[s_idx].data.extend_from_slice(&(v as u64).to_le_bytes());
@@ -614,6 +633,7 @@ pub fn assemble_gas_to_elf64(src: &str) -> Result<Vec<u8>, String> {
                 }
                 ".byte" => {
                     let s_idx = ensure_text(&mut cur_sec, &mut sections, &mut sec_map, &mut num_labels);
+                    mark_mapping(s_idx, false, &sections, &mut sec_map_state, &mut mapping_syms);
                     for item in split_operands(rest) {
                         let v = parse_imm(item)?;
                         sections[s_idx].data.push(v as u8);
@@ -621,6 +641,7 @@ pub fn assemble_gas_to_elf64(src: &str) -> Result<Vec<u8>, String> {
                 }
                 ".hword" | ".2byte" => {
                     let s_idx = ensure_text(&mut cur_sec, &mut sections, &mut sec_map, &mut num_labels);
+                    mark_mapping(s_idx, false, &sections, &mut sec_map_state, &mut mapping_syms);
                     for item in split_operands(rest) {
                         let v = parse_imm(item)?;
                         sections[s_idx].data.extend_from_slice(&(v as u16).to_le_bytes());
@@ -628,6 +649,7 @@ pub fn assemble_gas_to_elf64(src: &str) -> Result<Vec<u8>, String> {
                 }
                 ".zero" | ".space" => {
                     let s_idx = ensure_text(&mut cur_sec, &mut sections, &mut sec_map, &mut num_labels);
+                    mark_mapping(s_idx, false, &sections, &mut sec_map_state, &mut mapping_syms);
                     let n = parse_imm(split_operands(rest)[0])? as usize;
                     let new_len = sections[s_idx].data.len() + n;
                     sections[s_idx].data.resize(new_len, 0);
@@ -692,6 +714,7 @@ pub fn assemble_gas_to_elf64(src: &str) -> Result<Vec<u8>, String> {
 
         // Encode AArch64 instruction!
         let s_idx = ensure_text(&mut cur_sec, &mut sections, &mut sec_map, &mut num_labels);
+        mark_mapping(s_idx, true, &sections, &mut sec_map_state, &mut mapping_syms);
         let insn_off = sections[s_idx].data.len();
         let ops = split_operands(rest);
         let (word, opt_fixup) = encode_insn(tok, &ops, line_no)
@@ -869,8 +892,19 @@ pub fn assemble_gas_to_elf64(src: &str) -> Result<Vec<u8>, String> {
         });
     }
 
-    // Build symbol list (omit `.L*` local labels just like GAS!).
-    let mut elf_syms: Vec<ElfSymbol> = Vec::with_capacity(sym_order.len());
+    // Build symbol list (omit `.L*` local labels just like GAS; include AArch64 `$x`/`$d` mapping symbols).
+    let mut elf_syms: Vec<ElfSymbol> = Vec::with_capacity(mapping_syms.len() + sym_order.len());
+    for (sec_idx, value, is_code) in mapping_syms {
+        elf_syms.push(ElfSymbol {
+            name: if is_code { "$x" } else { "$d" }.to_owned(),
+            binding: STB_LOCAL,
+            sym_type: STT_NOTYPE,
+            visibility: 0,
+            sec_idx: Some(sec_idx),
+            value,
+            size: 0,
+        });
+    }
     for name in sym_order {
         let meta = &syms[&name];
         if name.starts_with(".L") && meta.binding == STB_LOCAL {

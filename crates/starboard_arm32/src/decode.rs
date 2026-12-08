@@ -761,6 +761,26 @@ fn decode_top3(raw: u32, cond: u8) -> DecodedArm {
 
     let cp = (raw >> 8) & 0xF;
     if cp != 10 && cp != 11 {
+        if (raw & 0x0F00_0000) == 0x0E00_0000 {
+            // CDP / MRC / MCR (cp != 10, 11)
+            return base_insn(raw, cond, InsnKind::Coprocessor, SemanticCat::DecodedCoprocessor);
+        }
+        if (raw & 0x0E00_0000) == 0x0C00_0000 {
+            let op24_21 = (raw >> 21) & 0xF;
+            return match op24_21 {
+                0 => base_insn(raw, cond, InsnKind::Unknown, SemanticCat::Unknown),
+                2 => base_insn(raw, cond, InsnKind::Coprocessor, SemanticCat::DecodedCoprocessor), // MCRR / MRRC
+                _ if (op24_21 & 2) == 0 => {
+                    base_insn(raw, cond, InsnKind::Coprocessor, SemanticCat::DecodedCoprocessor) // LDC / STC
+                }
+                _ => base_insn(
+                    raw,
+                    cond,
+                    InsnKind::OtherArchitectural,
+                    SemanticCat::DecodedOtherArchitectural, // LDCL / STCL
+                ),
+            };
+        }
         return base_insn(raw, cond, InsnKind::Unknown, SemanticCat::Unknown);
     }
 

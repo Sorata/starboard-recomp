@@ -195,7 +195,9 @@ pub fn write_elf64(sections: &[ElfSection], symbols: &[ElfSymbol]) -> Vec<u8> {
             st_value: sym.value,
             st_size: sym.size,
         });
-        sym_name_to_idx.insert(sym.name.clone(), idx);
+        if sym.name != "$x" && sym.name != "$d" {
+            sym_name_to_idx.insert(sym.name.clone(), idx);
+        }
     }
 
     let first_global_idx = raw_syms.len() as u32;

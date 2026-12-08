@@ -1,0 +1,1127 @@
+//! ARM32 single, extra (H/SB/SH/D), and block (LDM/STM) memory emitters,
+//! fast flat-page read & write-page resolution, rcache, and shard helpers.
+
+use starboard_a64_elf::builder::LabelId;
+use starboard_a64_elf::encode::ShiftKind;
+
+use crate::abi::*;
+use crate::emit_ops::*;
+use crate::emitter::{emit_a64_ldr_imm, rcache_delta_ok, FnEmitter};
+use crate::helpers::ShardHelper;
+
+impl<'a, 'b> FnEmitter<'a, 'b> {
+    pub fn emit_fast_read_check(
+        &mut self,
+        addr_w: u32,
+        span: u32,
+        slow_lbl: LabelId,
+        off_reg: u32,
+    ) {
+        self.emit_materialize_nzcv();
+        self.hw_nzcv_valid = false;
+        self.hw_nz_valid = false;
+        let rtab = self.plan.rtab_reg;
+        if span == 1 {
+            if let Some(rt) = rtab {
+                self.hot().lsr_w_imm(10, addr_w, 12);
+                self.hot().ldr_x_reg_lsl3(11, rt as u32, 10);
+            } else {
+                self.hot().ldur_x(9, 22, OFF_MEM_REL_FLAT_READ);
+                self.hot().lsr_w_imm(10, addr_w, 12);
+                self.hot().ldr_x_reg_lsl3(11, 9, 10);
+            }
+            self.emit_cold_cbz(1, 11, slow_lbl);
+            return;
+        }
+        if let Some(rt) = rtab {
+            self.hot().lsr_w_imm(10, addr_w, 12);
+            self.hot().and_w_imm(off_reg, addr_w, 0xFFF);
+            self.hot().ldr_x_reg_lsl3(11, rt as u32, 10);
+        } else {
+            self.hot().ldur_x(9, 22, OFF_MEM_REL_FLAT_READ);
+            self.hot().lsr_w_imm(10, addr_w, 12);
+            self.hot().and_w_imm(off_reg, addr_w, 0xFFF);
+            self.hot().ldr_x_reg_lsl3(11, 9, 10);
+        }
+        self.hot().cmp_w_imm(off_reg, 4096 - span);
+        self.hot().ccmp_x_imm(11, 0, 4, CC_LS);
+        self.emit_cold_b(CC_EQ, slow_lbl);
+    }
+
+    /// Resolve writable fast page into `(fp_reg, ptr_reg=x12, x3=range_gen, w10=page_off)`.
+    pub fn emit_write_page_resolve(
+        &mut self,
+        addr_w: u32,
+        span: u32,
+        slow_lbl: LabelId,
+        fp_scratch: u32,
+    ) -> (u32, u32) {
+        self.emit_materialize_nzcv();
+        self.hw_nzcv_valid = false;
+        self.hw_nz_valid = false;
+        let fp_reg = fp_scratch;
+        let ptr_reg = 12u32;
+        self.hot().lsr_w_imm(11, addr_w, 20);
+        self.hot().ldr_x_reg_lsl3(fp_reg, 22, 11);
+        self.hot().and_w_imm(10, addr_w, 0xFFF);
+        if span > 1 {
+            self.hot().cmp_w_imm(10, 4096 - span);
+            self.hot().ccmp_x_imm(fp_reg, 0, 4, CC_LS);
+            self.emit_cold_b(CC_EQ, slow_lbl);
+        } else {
+            self.emit_cold_cbz(1, fp_reg, slow_lbl);
+        }
+        self.hot().ubfx_x(11, addr_w, 12, 8);
+        self.hot().add_x_lsl(fp_reg, fp_reg, 11, 5);
+        self.hot().ldr_x(ptr_reg, fp_reg, 8);
+        self.emit_cold_cbz(1, ptr_reg, slow_lbl);
+        if !self.x3_gen_valid || self.in_cond_depth > 0 {
+            self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+        }
+        if self.in_cond_depth == 0 {
+            self.x3_gen_valid = true;
+        }
+        (fp_reg, ptr_reg)
+    }
+
+    pub fn emit_write_gen_update(
+        &mut self,
+        fp_reg: u32,
+        count: u32,
+        resume_lbl: LabelId,
+        emit_resume: bool,
+    ) {
+        self.hw_nz_valid = false;
+        let wrap_lbl = self.new_label();
+        if count == 1 {
+            self.hot().add_x_imm(3, 3, 1);
+            self.hot().stur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+            self.hot().str_x(3, fp_reg, 16);
+            self.emit_cold_cbz(1, 3, wrap_lbl);
+        } else {
+            self.hot().adds_x_imm(3, 3, count);
+            self.hot().stur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+            self.hot().str_x(3, fp_reg, 16);
+            self.emit_cold_b(CC_CS, wrap_lbl);
+        }
+        if emit_resume {
+            self.hot().bind(resume_lbl);
+        }
+        self.scratch.cold.bind(wrap_lbl);
+        self.scratch.cold.stur_b(WZR, 22, OFF_MEM_REL_VERSIONS_VALID);
+        self.scratch.cold.b_lbl(resume_lbl);
+    }
+
+    /// Append a cold call to a shard memory helper (handling hi16 trampolines & cs wrappers).
+    pub fn append_shard_mem_call(&mut self, sh: ShardHelper, pc: u32, emit_cs_save: bool) {
+        let lo16 = pc & 0xFFFF;
+        let hi16 = ((pc >> 16) & 0xFFFF) as u16;
+        // Register shard helper + optional hi16 trampoline
+        let sh_lbl = if hi16 == 0 {
+            self.scratch.helpers.get_or_alloc(self.obj, sh)
+        } else {
+            self.scratch.helpers.get_or_alloc_hi16(self.obj, sh, hi16)
+        };
+        self.scratch.cold.movz_w(3, lo16, 0);
+        let need_cs = emit_cs_save && !self.in_frameless && (self.has_cs_flush || self.has_cs_reload);
+        if need_cs {
+            let obj = &mut *self.obj;
+            let wlbl = *self
+                .cs_shard_wrappers
+                .entry((sh, hi16))
+                .or_insert_with(|| obj.new_label());
+            self.scratch.cold.bl_lbl(wlbl);
+        } else {
+            self.scratch.cold.bl_lbl(sh_lbl);
+        }
+    }
+
+    pub fn emit_memory_fault(&mut self, pc: u32, addr_w: u32) {
+        let lbl = self.new_label();
+        let epi = self.fault_epilogue_label();
+        let mat = epi == self.epi_lbl && self.nzcv_in_hw_only;
+        self.hot().b_lbl(lbl);
+        self.scratch.cold.bind(lbl);
+        if mat {
+            self.scratch.cold.mrs_nzcv(24);
+            self.touched_w24 = true;
+        }
+        self.scratch.cold.mov_w(1, addr_w);
+        self.scratch.cold.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+        self.scratch.cold.ldr_x(9, 20, OFF_CTX_STATS);
+        self.scratch.cold.ldr_x(10, 9, OFF_STATS_MEMORY_FAULTS);
+        self.scratch.cold.add_x_imm(10, 10, 1);
+        self.scratch.cold.str_x(10, 9, OFF_STATS_MEMORY_FAULTS);
+        self.scratch.cold.load_u32(10, pc);
+        self.scratch.cold.movz_x(0, 4, 0);
+        self.scratch.cold.orr_x_lsl(0, 0, 10, 32);
+        self.scratch.cold.b_lbl(epi);
+    }
+
+    pub fn try_emit_cached_read(
+        &mut self,
+        size: u32,
+        pc: u32,
+        rn: u8,
+        off: i32,
+        dst_w: u32,
+        dst_s: Option<u32>,
+        signed: bool,
+    ) -> bool {
+        if self.in_cond_depth != 0 {
+            return false;
+        }
+        let Some((rc_rn, rc_off)) = self.rcache else { return false };
+        if rc_rn != rn {
+            return false;
+        }
+        let delta = off - rc_off;
+        if !rcache_delta_ok(size, delta) {
+            return false;
+        }
+        debug_assert!(self.plan.needs_mem_reads);
+        let (sh, rc_sh) = match size {
+            1 => (ShardHelper::Rd8, ShardHelper::RcRd8),
+            2 => (ShardHelper::Rd16, ShardHelper::RcRd16),
+            4 => (ShardHelper::Rd32, ShardHelper::RcRd32),
+            8 => (ShardHelper::Rd64, ShardHelper::RcRd64),
+            _ => unreachable!(),
+        };
+        let _ = self.scratch.helpers.get_or_alloc(self.obj, sh);
+        let rc_lbl = self.scratch.helpers.get_or_alloc(self.obj, rc_sh);
+        self.w8_has_fpscr_bad = false;
+        let slow_lbl = self.new_label();
+        let done_lbl = self.new_label();
+        let miss_lbl = self.new_label();
+
+        self.emit_materialize_nzcv();
+        self.hw_nzcv_valid = false;
+        self.hw_nz_valid = false;
+        if delta >= 0 {
+            let limit = 4096 - (delta as u32 + size);
+            self.hot().cmp_w_imm(16, limit);
+        } else {
+            let lo = (-delta) as u32;
+            let hi = (4096 - size + lo).min(4095);
+            let span_hi = hi - lo;
+            self.hot().sub_w_imm(9, 16, lo);
+            self.hot().cmp_w_imm(9, span_hi);
+        }
+        self.hot().b_cond_lbl(CC_HI, miss_lbl);
+        let (rt, is_fp) = if let Some(s) = dst_s {
+            (s, true)
+        } else if size == 8 {
+            (0, false)
+        } else {
+            (dst_w, false)
+        };
+        let ok = emit_a64_ldr_imm(&mut self.hot(), rt, 15, size, delta, signed, is_fp);
+        debug_assert!(ok);
+        self.hot().b_lbl(done_lbl);
+        self.hot().bind(miss_lbl);
+        if let Some(base_w) = self.plan.reg_map[rn as usize] {
+            let bw = base_w as u32;
+            if off == 0 {
+                self.hot().mov_w(1, bw);
+            } else if off > 0 {
+                self.hot().add_w_imm(1, bw, off as u32);
+            } else {
+                self.hot().sub_w_imm(1, bw, (-off) as u32);
+            }
+        } else {
+            self.hot().ldr_w(1, 21, OFF_STATE_R + (rn as u32) * 4);
+            if off > 0 {
+                self.hot().add_w_imm(1, 1, off as u32);
+            } else if off < 0 {
+                self.hot().sub_w_imm(1, 1, (-off) as u32);
+            }
+        }
+        self.hot().bl_lbl(rc_lbl);
+        self.emit_cold_cbnz(0, 12, slow_lbl);
+        if signed {
+            if size == 1 {
+                self.hot().sxtb_w(dst_w, 0);
+            } else {
+                self.hot().sxth_w(dst_w, 0);
+            }
+        } else if let Some(s) = dst_s {
+            self.hot().fmov_s_w(s, 0);
+        } else if size < 8 && dst_w != 0 {
+            self.hot().mov_w(dst_w, 0);
+        }
+        self.hot().bind(done_lbl);
+
+        // Cold slow path
+        let fault_epi = self.fault_epilogue_label();
+        self.scratch.cold.bind(slow_lbl);
+        self.append_shard_mem_call(sh, pc, true);
+        self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+        if signed {
+            if size == 1 {
+                self.scratch.cold.sxtb_w(dst_w, 0);
+            } else {
+                self.scratch.cold.sxth_w(dst_w, 0);
+            }
+        } else if let Some(s) = dst_s {
+            self.scratch.cold.fmov_s_w(s, 0);
+        } else if size < 8 && dst_w != 0 {
+            self.scratch.cold.mov_w(dst_w, 0);
+        }
+        if self.x3_gen_valid {
+            self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+        }
+        self.scratch.cold.b_lbl(done_lbl);
+        true
+    }
+
+    pub fn emit_fast_read(
+        &mut self,
+        size: u32,
+        pc: u32,
+        addr_w: u32,
+        dst_w: u32,
+        dst_s: Option<u32>,
+        seed_rcache: Option<(u8, i32)>,
+    ) {
+        debug_assert!(self.plan.needs_mem_reads);
+        let sh = match size {
+            1 => ShardHelper::Rd8,
+            2 => ShardHelper::Rd16,
+            4 => ShardHelper::Rd32,
+            _ => unreachable!(),
+        };
+        let _ = self.scratch.helpers.get_or_alloc(self.obj, sh);
+        self.w8_has_fpscr_bad = false;
+        let slow_lbl = self.new_label();
+        let done_lbl = self.new_label();
+        let seed = if self.in_cond_depth == 0 { seed_rcache } else { None };
+        let off_reg = if seed.is_some() { 16 } else { 12 };
+        self.emit_fast_read_check(addr_w, size, slow_lbl, off_reg);
+        if let Some(s) = seed {
+            if size == 1 {
+                self.hot().and_w_imm(16, addr_w, 0xFFF);
+            }
+            self.hot().add_x_uxtw(15, 11, addr_w, 0);
+            if let Some(sr) = dst_s {
+                self.hot().ldr_s(sr, 15, 0);
+            } else {
+                match size {
+                    1 => self.hot().ldrb(dst_w, 15, 0),
+                    2 => self.hot().ldrh(dst_w, 15, 0),
+                    _ => self.hot().ldr_w(dst_w, 15, 0),
+                }
+            }
+            self.hot().bind(done_lbl);
+            self.rcache = Some(s);
+        } else {
+            if let Some(sr) = dst_s {
+                self.hot().ldr_s_uxtw(sr, 11, addr_w);
+            } else {
+                match size {
+                    1 => self.hot().ldrb_uxtw(dst_w, 11, addr_w),
+                    2 => self.hot().ldrh_uxtw(dst_w, 11, addr_w),
+                    _ => self.hot().ldr_w_uxtw(dst_w, 11, addr_w),
+                }
+            }
+            self.hot().bind(done_lbl);
+        }
+        let fault_epi = self.fault_epilogue_label();
+        self.scratch.cold.bind(slow_lbl);
+        if addr_w != 1 {
+            self.scratch.cold.mov_w(1, addr_w);
+        }
+        self.append_shard_mem_call(sh, pc, true);
+        self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+        if let Some(sr) = dst_s {
+            self.scratch.cold.fmov_s_w(sr, 0);
+        } else if dst_w != 0 {
+            self.scratch.cold.mov_w(dst_w, 0);
+        }
+        if self.x3_gen_valid {
+            self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+        }
+        self.scratch.cold.b_lbl(done_lbl);
+    }
+
+    pub fn emit_fast_write(
+        &mut self,
+        size: u32,
+        pc: u32,
+        addr_w: u32,
+        src_w: u32,
+        src_s: Option<u32>,
+        _store_rn: i32,
+    ) {
+        debug_assert!(self.plan.needs_mem_writes);
+        let sh = match size {
+            1 => ShardHelper::Wr8,
+            2 => ShardHelper::Wr16,
+            4 => ShardHelper::Wr32,
+            _ => unreachable!(),
+        };
+        let _ = self.scratch.helpers.get_or_alloc(self.obj, sh);
+        self.w8_has_fpscr_bad = false;
+        let slow_lbl = self.new_label();
+        let done_lbl = self.new_label();
+        let (fp_reg, ptr_reg) = self.emit_write_page_resolve(addr_w, size, slow_lbl, 0);
+        if let Some(sr) = src_s {
+            self.hot().str_s_uxtw(sr, ptr_reg, 10);
+        } else {
+            match size {
+                1 => self.hot().strb_uxtw(src_w, ptr_reg, 10),
+                2 => self.hot().strh_uxtw(src_w, ptr_reg, 10),
+                _ => self.hot().str_w_uxtw(src_w, ptr_reg, 10),
+            }
+        }
+        self.emit_write_gen_update(fp_reg, 1, done_lbl, true);
+        let fault_epi = self.fault_epilogue_label();
+        self.scratch.cold.bind(slow_lbl);
+        if let Some(sr) = src_s {
+            self.scratch.cold.fmov_w_s(2, sr);
+        } else if src_w != 2 {
+            self.scratch.cold.mov_w(2, src_w);
+        }
+        if addr_w != 1 {
+            self.scratch.cold.mov_w(1, addr_w);
+        }
+        self.append_shard_mem_call(sh, pc, true);
+        self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+        self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+        self.scratch.cold.b_lbl(done_lbl);
+    }
+
+    pub fn emit_fast_read64(
+        &mut self,
+        pc: u32,
+        addr_w: u32,
+        seed_rcache: Option<(u8, i32)>,
+    ) {
+        debug_assert!(self.plan.needs_mem_reads);
+        let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Rd64);
+        self.w8_has_fpscr_bad = false;
+        let slow_lbl = self.new_label();
+        let done_lbl = self.new_label();
+        let seed = if self.in_cond_depth == 0 { seed_rcache } else { None };
+        let off_reg = if seed.is_some() { 16 } else { 12 };
+        self.emit_fast_read_check(addr_w, 8, slow_lbl, off_reg);
+        if let Some(s) = seed {
+            self.hot().add_x_uxtw(15, 11, addr_w, 0);
+            self.hot().ldr_x(0, 15, 0);
+            self.hot().bind(done_lbl);
+            self.rcache = Some(s);
+        } else {
+            self.hot().ldr_x_uxtw(0, 11, addr_w);
+            self.hot().bind(done_lbl);
+        }
+        let fault_epi = self.fault_epilogue_label();
+        self.scratch.cold.bind(slow_lbl);
+        if addr_w != 1 {
+            self.scratch.cold.mov_w(1, addr_w);
+        }
+        self.append_shard_mem_call(ShardHelper::Rd64, pc, true);
+        self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+        if self.x3_gen_valid {
+            self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+        }
+        self.scratch.cold.b_lbl(done_lbl);
+    }
+
+    pub fn emit_fast_write64(&mut self, pc: u32, addr_w: u32, _store_rn: i32) {
+        debug_assert!(self.plan.needs_mem_writes);
+        let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Wr64);
+        self.w8_has_fpscr_bad = false;
+        let slow_lbl = self.new_label();
+        let done_lbl = self.new_label();
+        let (fp_reg, ptr_reg) = self.emit_write_page_resolve(addr_w, 8, slow_lbl, 0);
+        self.hot().str_x_uxtw(2, ptr_reg, 10);
+        self.emit_write_gen_update(fp_reg, 1, done_lbl, true);
+        let fault_epi = self.fault_epilogue_label();
+        self.scratch.cold.bind(slow_lbl);
+        if addr_w != 1 {
+            self.scratch.cold.mov_w(1, addr_w);
+        }
+        self.append_shard_mem_call(ShardHelper::Wr64, pc, true);
+        self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+        self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+        self.scratch.cold.b_lbl(done_lbl);
+    }
+
+    pub fn emit_single_memory(&mut self, raw: u32, pc: u32, allow_pc_load: bool) {
+        let reg_offset = (raw & (1 << 25)) != 0;
+        let pre_index = (raw & (1 << 24)) != 0;
+        let add_offset = (raw & (1 << 23)) != 0;
+        let byte_xfer = (raw & (1 << 22)) != 0;
+        let writeback = (raw & (1 << 21)) != 0 || !pre_index;
+        let load = (raw & (1 << 20)) != 0;
+        let rn = ((raw >> 16) & 0xF) as u8;
+        let rd = ((raw >> 12) & 0xF) as u8;
+
+        // Fold immutable PC-relative literal loads
+        if let Some(lit_img) = self.ctx.literal_image {
+            if self.ctx.cfg.fold_literals
+                && load
+                && rn == 15
+                && !reg_offset
+                && pre_index
+                && !writeback
+                && !(rd == 15 && (!allow_pc_load || byte_xfer))
+            {
+                let imm = raw & 0xFFF;
+                let addr = if add_offset {
+                    pc.wrapping_add(8).wrapping_add(imm)
+                } else {
+                    pc.wrapping_add(8).wrapping_sub(imm)
+                };
+                let size = if byte_xfer { 1 } else { 4 };
+                if let Some(literal) = lit_img.word(addr, size) {
+                    let lit32 = literal as u32;
+                    self.scratch.folded_literals.insert(addr);
+                    if rd != 15 {
+                        if lit32 == 0 && self.plan.reg_map[rd as usize].is_none() {
+                            self.invalidate_rcache_reg(rd);
+                            self.hot().str_w(WZR, 21, OFF_STATE_R + (rd as u32) * 4);
+                        } else {
+                            let dst_w = self.dst_reg(10, rd);
+                            self.hot().load_u32(dst_w, lit32);
+                            self.commit_dst(dst_w, rd);
+                        }
+                    } else {
+                        self.emit_goto_or_branch(lit32);
+                    }
+                    return;
+                }
+            }
+        }
+
+        if load
+            && !reg_offset
+            && pre_index
+            && !writeback
+            && add_offset
+            && rn != 15
+            && rd != 15
+            && self.in_cond_depth == 0
+        {
+            let imm = (raw & 0xFFF) as i32;
+            let size = if byte_xfer { 1 } else { 4 };
+            let dst_w = self.dst_reg(0, rd);
+            if self.try_emit_cached_read(size, pc, rn, imm, dst_w, None, false) {
+                self.commit_dst(dst_w, rd);
+                return;
+            }
+        }
+
+        let mut seed_rcache: Option<(u8, i32)> = None;
+        let addr_w = if !reg_offset {
+            let imm = raw & 0xFFF;
+            if pre_index && !writeback {
+                if load
+                    && add_offset
+                    && rn != 15
+                    && rd != 15
+                    && rd != rn
+                    && self.in_cond_depth == 0
+                    && self.rcache_seed_pcs.contains(&pc)
+                {
+                    seed_rcache = Some((rn, imm as i32));
+                }
+                if imm == 0 {
+                    self.reg_or_load(13, rn, pc)
+                } else {
+                    let base = self.reg_or_load(9, rn, pc);
+                    if add_offset {
+                        self.hot().add_w_imm(13, base, imm);
+                    } else {
+                        self.hot().sub_w_imm(13, base, imm);
+                    }
+                    13
+                }
+            } else if pre_index {
+                let base = self.reg_or_load(9, rn, pc);
+                if imm == 0 {
+                    self.hot().mov_w(14, base);
+                } else if add_offset {
+                    self.hot().add_w_imm(14, base, imm);
+                } else {
+                    self.hot().sub_w_imm(14, base, imm);
+                }
+                14
+            } else {
+                let aw = self.reg_or_load(13, rn, pc);
+                if imm == 0 {
+                    self.hot().mov_w(14, aw);
+                } else if add_offset {
+                    self.hot().add_w_imm(14, aw, imm);
+                } else {
+                    self.hot().sub_w_imm(14, aw, imm);
+                }
+                aw
+            }
+        } else {
+            let rm = (raw & 0xF) as u8;
+            let shift_type = (raw >> 5) & 0x3;
+            let amount = (raw >> 7) & 0x1F;
+            let can_fuse = (raw & (1 << 4)) == 0
+                && (shift_type == 0 || ((shift_type == 1 || shift_type == 2) && amount != 0));
+            let (base, op2_reg, op2_sh, op2_amt) = if can_fuse {
+                let rm_w = self.reg_or_load(10, rm, pc);
+                let b = self.reg_or_load(9, rn, pc);
+                (b, rm_w, shift_from_u32(shift_type), amount)
+            } else {
+                self.emit_shifted_register(raw, pc, 10, None);
+                let b = self.reg_or_load(9, rn, pc);
+                (b, 10, ShiftKind::Lsl, 0)
+            };
+            if pre_index && !writeback {
+                if add_offset {
+                    self.hot().add_w_sh(13, base, op2_reg, op2_sh, op2_amt);
+                } else {
+                    self.hot().sub_w_sh(13, base, op2_reg, op2_sh, op2_amt);
+                }
+                13
+            } else if pre_index {
+                if add_offset {
+                    self.hot().add_w_sh(14, base, op2_reg, op2_sh, op2_amt);
+                } else {
+                    self.hot().sub_w_sh(14, base, op2_reg, op2_sh, op2_amt);
+                }
+                14
+            } else {
+                if add_offset {
+                    self.hot().add_w_sh(14, base, op2_reg, op2_sh, op2_amt);
+                } else {
+                    self.hot().sub_w_sh(14, base, op2_reg, op2_sh, op2_amt);
+                }
+                if base == 9 {
+                    self.hot().mov_w(13, 9);
+                    13
+                } else {
+                    base
+                }
+            }
+        };
+
+        if load {
+            let dst_w = if rd != 15 { self.dst_reg(0, rd) } else { 0 };
+            self.emit_fast_read(if byte_xfer { 1 } else { 4 }, pc, addr_w, dst_w, None, seed_rcache);
+            if rd != 15 {
+                self.commit_dst(dst_w, rd);
+                if writeback {
+                    self.emit_store_guest_reg(14, rn);
+                }
+            } else {
+                if writeback {
+                    self.emit_store_guest_reg(14, rn);
+                }
+                self.hot().mov_w(10, 0);
+                let mut targets: Vec<u32> = self.block_pcs.iter().copied().collect();
+                targets.sort_unstable();
+                self.emit_pc_switch(10, &targets, true);
+            }
+        } else {
+            let src_w = self.reg_or_load(2, rd, pc);
+            self.emit_fast_write(if byte_xfer { 1 } else { 4 }, pc, addr_w, src_w, None, rn as i32);
+            if writeback {
+                self.emit_store_guest_reg(14, rn);
+            }
+        }
+    }
+
+    pub fn emit_extra_memory(&mut self, raw: u32, pc: u32) {
+        let op = (raw >> 5) & 0x3;
+        let encoded_load = (raw & (1 << 20)) != 0;
+        let immediate = (raw & (1 << 22)) != 0;
+        let pre_index = (raw & (1 << 24)) != 0;
+        let add_offset = (raw & (1 << 23)) != 0;
+        let writeback = (raw & (1 << 21)) != 0 || !pre_index;
+        let rn = ((raw >> 16) & 0xF) as u8;
+        let rd = ((raw >> 12) & 0xF) as u8;
+        let dbl = matches!(op, 2 | 3) && !encoded_load;
+        let load = encoded_load || (op == 2 && dbl);
+
+        if let Some(lit_img) = self.ctx.literal_image {
+            if self.ctx.cfg.fold_literals
+                && load
+                && rn == 15
+                && immediate
+                && pre_index
+                && !writeback
+                && rd != 15
+                && (!dbl || rd < 14)
+            {
+                let imm = ((raw >> 4) & 0xF0) | (raw & 0xF);
+                let addr = if add_offset {
+                    pc.wrapping_add(8).wrapping_add(imm)
+                } else {
+                    pc.wrapping_add(8).wrapping_sub(imm)
+                };
+                let size = if dbl { 8 } else if op == 2 { 1 } else { 2 };
+                if let Some(literal) = lit_img.word(addr, size) {
+                    self.scratch.folded_literals.insert(addr);
+                    if dbl {
+                        let lo = literal as u32;
+                        let hi = (literal >> 32) as u32;
+                        let dst_lo = self.dst_reg(9, rd);
+                        self.hot().load_u32(dst_lo, lo);
+                        self.commit_dst(dst_lo, rd);
+                        let dst_hi = self.dst_reg(10, rd + 1);
+                        self.hot().load_u32(dst_hi, hi);
+                        self.commit_dst(dst_hi, rd + 1);
+                    } else {
+                        let val = if op == 2 && (literal & 0x80) != 0 {
+                            (literal as i8) as i32 as u32
+                        } else if op == 3 && (literal & 0x8000) != 0 {
+                            (literal as i16) as i32 as u32
+                        } else {
+                            literal as u32
+                        };
+                        if val == 0 && self.plan.reg_map[rd as usize].is_none() {
+                            self.invalidate_rcache_reg(rd);
+                            self.hot().str_w(WZR, 21, OFF_STATE_R + (rd as u32) * 4);
+                        } else {
+                            let dst_w = self.dst_reg(10, rd);
+                            self.hot().load_u32(dst_w, val);
+                            self.commit_dst(dst_w, rd);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        if load
+            && !dbl
+            && immediate
+            && pre_index
+            && !writeback
+            && add_offset
+            && rn != 15
+            && rd != 15
+            && self.in_cond_depth == 0
+        {
+            let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
+            let size = if op == 2 { 1 } else { 2 };
+            let signed = matches!(op, 2 | 3);
+            let dst_w = self.dst_reg(0, rd);
+            if self.try_emit_cached_read(size, pc, rn, imm, dst_w, None, signed) {
+                self.commit_dst(dst_w, rd);
+                return;
+            }
+        }
+
+        let mut seed_rcache: Option<(u8, i32)> = None;
+        let addr_w = if immediate {
+            let imm = ((raw >> 4) & 0xF0) | (raw & 0xF);
+            if load
+                && !dbl
+                && pre_index
+                && !writeback
+                && add_offset
+                && rn != 15
+                && rd != 15
+                && rd != rn
+                && self.in_cond_depth == 0
+                && self.rcache_seed_pcs.contains(&pc)
+            {
+                seed_rcache = Some((rn, imm as i32));
+            }
+            if pre_index && !writeback && imm == 0 {
+                self.reg_or_load(13, rn, pc)
+            } else {
+                let base = self.reg_or_load(9, rn, pc);
+                if imm == 0 {
+                    self.hot().mov_w(14, base);
+                } else if add_offset {
+                    self.hot().add_w_imm(14, base, imm);
+                } else {
+                    self.hot().sub_w_imm(14, base, imm);
+                }
+                if pre_index {
+                    14
+                } else if base == 9 {
+                    self.hot().mov_w(13, 9);
+                    13
+                } else {
+                    base
+                }
+            }
+        } else {
+            let off_w = self.reg_or_load(10, (raw & 0xF) as u8, pc);
+            let base = self.reg_or_load(9, rn, pc);
+            if add_offset {
+                self.hot().add_w(14, base, off_w);
+            } else {
+                self.hot().sub_w(14, base, off_w);
+            }
+            if pre_index {
+                14
+            } else if base == 9 {
+                self.hot().mov_w(13, 9);
+                13
+            } else {
+                base
+            }
+        };
+
+        if dbl && load {
+            self.emit_fast_read64(pc, addr_w, None);
+            self.emit_store_guest_reg(0, rd);
+            self.hot().lsr_x_imm(9, 0, 32);
+            self.emit_store_guest_reg(9, rd + 1);
+        } else if dbl {
+            let lo_w = self.reg_or_load(9, rd, pc);
+            let hi_w = self.reg_or_load(10, rd + 1, pc);
+            self.hot().orr_x_lsl(2, lo_w, hi_w, 32);
+            self.emit_fast_write64(pc, addr_w, rn as i32);
+        } else if load {
+            if op == 1 {
+                let dst_w = self.dst_reg(0, rd);
+                self.emit_fast_read(2, pc, addr_w, dst_w, None, seed_rcache);
+                self.commit_dst(dst_w, rd);
+            } else if op == 2 {
+                self.emit_fast_read(1, pc, addr_w, 0, None, seed_rcache);
+                let dst_w = self.dst_reg(0, rd);
+                self.hot().sxtb_w(dst_w, 0);
+                self.commit_dst(dst_w, rd);
+            } else {
+                self.emit_fast_read(2, pc, addr_w, 0, None, seed_rcache);
+                let dst_w = self.dst_reg(0, rd);
+                self.hot().sxth_w(dst_w, 0);
+                self.commit_dst(dst_w, rd);
+            }
+        } else {
+            let src_w = self.reg_or_load(2, rd, pc);
+            self.emit_fast_write(2, pc, addr_w, src_w, None, rn as i32);
+        }
+
+        if writeback {
+            self.emit_store_guest_reg(14, rn);
+        }
+    }
+
+    pub fn emit_block_transfer(&mut self, raw: u32, pc: u32) {
+        self.rcache = None;
+        self.w8_has_fpscr_bad = false;
+        let pre_index = (raw & (1 << 24)) != 0;
+        let add_offset = (raw & (1 << 23)) != 0;
+        let writeback = (raw & (1 << 21)) != 0;
+        let load = (raw & (1 << 20)) != 0;
+        let rn = ((raw >> 16) & 0xF) as u8;
+        let reg_mask = raw & 0xFFFF;
+        let mut registers = [0u8; 16];
+        let mut count = 0usize;
+        for r in 0..16u8 {
+            if (reg_mask & (1 << r)) != 0 {
+                registers[count] = r;
+                count += 1;
+            }
+        }
+        let byte_count = (count * 4) as u32;
+
+        let addr_w = if add_offset && !pre_index {
+            let base = self.reg_or_load(13, rn, pc);
+            if base != 13 {
+                self.hot().mov_w(13, base);
+            }
+            if writeback {
+                self.hot().add_w_imm(14, 13, byte_count);
+            }
+            13
+        } else {
+            let base = self.reg_or_load(9, rn, pc);
+            if add_offset {
+                self.hot().add_w_imm(13, base, 4);
+                if writeback {
+                    self.hot().add_w_imm(14, base, byte_count);
+                }
+                13
+            } else if pre_index && writeback {
+                self.hot().sub_w_imm(14, base, byte_count);
+                14
+            } else {
+                let adj = if pre_index { byte_count } else { byte_count.saturating_sub(4) };
+                self.hot().sub_w_imm(13, base, adj);
+                if writeback {
+                    self.hot().sub_w_imm(14, base, byte_count);
+                }
+                13
+            }
+        };
+
+        if count >= 1 {
+            let slow_lbl = self.new_label();
+            let done_lbl = self.new_label();
+            if load {
+                debug_assert!(self.plan.needs_mem_reads);
+                self.emit_fast_read_check(addr_w, byte_count, slow_lbl, 12);
+                self.hot().add_x_uxtw(12, 11, addr_w, 0);
+                let mut has_pc = false;
+                let mut i = 0usize;
+                while i < count {
+                    let r0 = registers[i];
+                    let off = (i * 4) as i32;
+                    if i + 7 < count
+                        && (i & 3) == 0
+                        && (r0 & 3) == 0
+                        && r0 + 7 < 15
+                        && (0..8).all(|k| {
+                            registers[i + k] == r0 + k as u8
+                                && self.plan.reg_map[(r0 + k as u8) as usize].is_none()
+                        })
+                    {
+                        self.hot().ldp_q(0, 1, 12, off);
+                        self.hot().stp_q(0, 1, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
+                        i += 8;
+                        continue;
+                    }
+                    if i + 3 < count
+                        && (i & 1) == 0
+                        && (r0 & 1) == 0
+                        && r0 + 3 < 15
+                        && registers[i + 1] == r0 + 1
+                        && registers[i + 2] == r0 + 2
+                        && registers[i + 3] == r0 + 3
+                        && self.plan.reg_map[r0 as usize].is_none()
+                        && self.plan.reg_map[(r0 + 1) as usize].is_none()
+                        && self.plan.reg_map[(r0 + 2) as usize].is_none()
+                        && self.plan.reg_map[(r0 + 3) as usize].is_none()
+                    {
+                        self.hot().ldp_x(9, 10, 12, off);
+                        self.hot().stp_x(9, 10, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
+                        i += 4;
+                        continue;
+                    }
+                    if i + 1 < count {
+                        let r1 = registers[i + 1];
+                        let d0 = self.plan.reg_map[r0 as usize].map_or(9u32, |h| h as u32);
+                        let d1 = if r1 == 15 {
+                            has_pc = true;
+                            0u32
+                        } else {
+                            self.plan.reg_map[r1 as usize].map_or(10u32, |h| h as u32)
+                        };
+                        self.hot().ldp_w(d0, d1, 12, off);
+                        if d0 == 9 && d1 == 10 && r1 == r0 + 1 {
+                            self.hot().stp_w(9, 10, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
+                        } else {
+                            if d0 == 9 {
+                                self.hot().str_w(9, 21, OFF_STATE_R + (r0 as u32) * 4);
+                            }
+                            if d1 == 10 {
+                                self.hot().str_w(10, 21, OFF_STATE_R + (r1 as u32) * 4);
+                            }
+                        }
+                        i += 2;
+                    } else if r0 == 15 {
+                        has_pc = true;
+                        self.hot().ldr_w(0, 12, off as u32);
+                        i += 1;
+                    } else if let Some(h) = self.plan.reg_map[r0 as usize] {
+                        self.hot().ldr_w(h as u32, 12, off as u32);
+                        i += 1;
+                    } else {
+                        self.hot().ldr_w(9, 12, off as u32);
+                        self.hot().str_w(9, 21, OFF_STATE_R + (r0 as u32) * 4);
+                        i += 1;
+                    }
+                }
+                if writeback {
+                    self.emit_store_guest_reg(14, rn);
+                }
+                let ret_epi = self.return_epilogue_label(0);
+                if has_pc {
+                    if ret_epi == self.epi_nf_lbl && self.in_cond_depth == 0 {
+                        self.nzcv_in_hw_only = false;
+                        self.hw_nzcv_valid = false;
+                        self.hw_nz_valid = false;
+                    }
+                    self.hot().lsl_x_imm(0, 0, 32);
+                    self.hot().mov_x(1, XZR);
+                    self.hot().b_lbl(ret_epi);
+                } else {
+                    self.hot().bind(done_lbl);
+                }
+
+                let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Ldm);
+                let fault_epi = self.fault_epilogue_label();
+                let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs);
+                let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
+                self.scratch.cold.bind(slow_lbl);
+                Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_f, false);
+                self.scratch.cold.mov_w(1, addr_w);
+                self.scratch.cold.load_u32(2, reg_mask);
+                self.append_shard_mem_call(ShardHelper::Ldm, pc, true);
+                Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
+                self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+                if writeback {
+                    if let Some(h) = self.plan.reg_map[rn as usize] {
+                        self.scratch.cold.mov_w(h as u32, 14);
+                    } else {
+                        self.scratch.cold.str_w(14, 21, OFF_STATE_R + (rn as u32) * 4);
+                    }
+                }
+                if has_pc {
+                    self.scratch.cold.mov_w(9, 0);
+                    self.scratch.cold.lsl_x_imm(0, 9, 32);
+                    self.scratch.cold.mov_x(1, XZR);
+                    self.scratch.cold.b_lbl(ret_epi);
+                } else {
+                    if self.x3_gen_valid {
+                        self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+                    }
+                    self.scratch.cold.b_lbl(done_lbl);
+                }
+            } else {
+                debug_assert!(self.plan.needs_mem_writes);
+                let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Stm);
+                let (fp_reg, ptr_reg) = self.emit_write_page_resolve(addr_w, byte_count, slow_lbl, 0);
+                self.hot().add_x_uxtw(12, ptr_reg, 10, 0);
+                let mut i = 0usize;
+                while i < count {
+                    let r0 = registers[i];
+                    let off = (i * 4) as i32;
+                    if i + 7 < count
+                        && (i & 3) == 0
+                        && (r0 & 3) == 0
+                        && r0 + 7 < 15
+                        && (0..8).all(|k| {
+                            registers[i + k] == r0 + k as u8
+                                && self.plan.reg_map[(r0 + k as u8) as usize].is_none()
+                        })
+                    {
+                        self.hot().ldp_q(0, 1, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
+                        self.hot().stp_q(0, 1, 12, off);
+                        i += 8;
+                        continue;
+                    }
+                    if i + 3 < count
+                        && (i & 1) == 0
+                        && (r0 & 1) == 0
+                        && r0 + 3 < 15
+                        && registers[i + 1] == r0 + 1
+                        && registers[i + 2] == r0 + 2
+                        && registers[i + 3] == r0 + 3
+                        && self.plan.reg_map[r0 as usize].is_none()
+                        && self.plan.reg_map[(r0 + 1) as usize].is_none()
+                        && self.plan.reg_map[(r0 + 2) as usize].is_none()
+                        && self.plan.reg_map[(r0 + 3) as usize].is_none()
+                    {
+                        self.hot().ldp_x(9, 10, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
+                        self.hot().stp_x(9, 10, 12, off);
+                        i += 4;
+                        continue;
+                    }
+                    if i + 1 < count {
+                        let r1 = registers[i + 1];
+                        if self.plan.reg_map[r0 as usize].is_none()
+                            && r1 != 15
+                            && self.plan.reg_map[r1 as usize].is_none()
+                            && r1 == r0 + 1
+                        {
+                            self.hot().ldp_w(9, 10, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
+                            self.hot().stp_w(9, 10, 12, off);
+                        } else {
+                            let s0 = if let Some(h) = self.plan.reg_map[r0 as usize] {
+                                h as u32
+                            } else {
+                                self.hot().ldr_w(9, 21, OFF_STATE_R + (r0 as u32) * 4);
+                                9
+                            };
+                            let s1 = if r1 == 15 {
+                                self.hot().load_u32(10, pc.wrapping_add(8));
+                                10
+                            } else if let Some(h) = self.plan.reg_map[r1 as usize] {
+                                h as u32
+                            } else {
+                                self.hot().ldr_w(10, 21, OFF_STATE_R + (r1 as u32) * 4);
+                                10
+                            };
+                            self.hot().stp_w(s0, s1, 12, off);
+                        }
+                        i += 2;
+                    } else if r0 == 15 {
+                        self.hot().load_u32(9, pc.wrapping_add(8));
+                        self.hot().str_w(9, 12, off as u32);
+                        i += 1;
+                    } else if let Some(h) = self.plan.reg_map[r0 as usize] {
+                        self.hot().str_w(h as u32, 12, off as u32);
+                        i += 1;
+                    } else {
+                        self.hot().ldr_w(9, 21, OFF_STATE_R + (r0 as u32) * 4);
+                        self.hot().str_w(9, 12, off as u32);
+                        i += 1;
+                    }
+                }
+                self.emit_write_gen_update(fp_reg, count as u32, done_lbl, true);
+                if writeback {
+                    self.emit_store_guest_reg(14, rn);
+                }
+
+                let fault_epi = self.fault_epilogue_label();
+                let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs);
+                self.scratch.cold.bind(slow_lbl);
+                Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_f, false);
+                self.scratch.cold.mov_w(1, addr_w);
+                self.scratch.cold.load_u32(2, reg_mask);
+                self.append_shard_mem_call(ShardHelper::Stm, pc, true);
+                self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+                self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+                self.scratch.cold.b_lbl(done_lbl);
+            }
+            return;
+        }
+
+        // Empty reg_mask fallback (count == 0)
+        self.x3_gen_valid = false;
+        let spill0_off = self.spill0_off;
+        if writeback {
+            self.hot().str_w(14, SP, spill0_off);
+        }
+        self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
+        self.hot().ldr_x(0, 20, OFF_CTX_MEMORY);
+        self.hot().mov_w(1, addr_w);
+        self.hot().load_u32(2, reg_mask);
+        let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs);
+        Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_f, false);
+        self.clear_recent();
+        if load {
+            self.hot().mov_x(3, 21);
+            self.emit_csvfp_flush_call_to(false);
+            let sym = self.intern_sym("sm3dl_asm_ldm");
+            self.hot().bl_sym(sym);
+            self.emit_csvfp_reload_call_to(false);
+            self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+            let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
+            Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_r, true);
+            self.clear_recent();
+            let ok_lbl = self.new_label();
+            self.hot().tbnz_lbl(0, 32, ok_lbl);
+            self.emit_memory_fault(pc, 0);
+            self.hot().bind(ok_lbl);
+            if writeback {
+                self.hot().ldr_w(14, SP, spill0_off);
+                self.emit_store_guest_reg(14, rn);
+            }
+            if (reg_mask & (1 << 15)) != 0 {
+                self.hot().mov_w(9, 0);
+                self.emit_return_flow_reg(0, 9);
+            }
+        } else {
+            self.hot().load_u32(3, pc.wrapping_add(8));
+            self.hot().mov_x(4, 21);
+            self.emit_csvfp_flush_call_to(false);
+            let sym = self.intern_sym("sm3dl_asm_stm");
+            self.hot().bl_sym(sym);
+            self.emit_cs_reload_call_to(false);
+            self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+            let ok_lbl = self.new_label();
+            self.hot().tbnz_lbl(0, 32, ok_lbl);
+            self.emit_memory_fault(pc, 0);
+            self.hot().bind(ok_lbl);
+            if writeback {
+                self.hot().ldr_w(14, SP, spill0_off);
+                self.emit_store_guest_reg(14, rn);
+            }
+        }
+    }
+}

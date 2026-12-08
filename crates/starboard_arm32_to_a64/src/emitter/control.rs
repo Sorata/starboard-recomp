@@ -1,0 +1,1171 @@
+//! Control-flow, call/return, inline-leaf BL expansion, PC switch,
+//! cold resume switch, and C++ helper call emission for `FnEmitter`.
+
+use std::collections::HashMap;
+
+use starboard_a64_elf::builder::LabelId;
+
+use crate::abi::*;
+use crate::emit_ops::*;
+use crate::emitter::alu::is_prefetch;
+use crate::emitter::FnEmitter;
+use crate::ir::{EdgeKind, IrBlock};
+use crate::liveness::instruction_effects_raw;
+
+impl<'a, 'b> FnEmitter<'a, 'b> {
+    pub fn emit_exec_helper(
+        &mut self,
+        helper: &str,
+        raw: u32,
+        pc: u32,
+        flush_flags: bool,
+        reload_flags: bool,
+        pass_native_vfp: bool,
+    ) {
+        let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs);
+        Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_f, false);
+        if pass_native_vfp {
+            let vfp_f = self.flush_promoted_vfp_items(self.written_promoted_vfp);
+            Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_f, false);
+        }
+        self.clear_recent();
+        if flush_flags && (self.ctx.cfg.block_entry_hooks || self.flags_dirty_in_block) {
+            self.emit_flush_flags(false);
+        }
+        self.rcache = None;
+        self.w8_has_fpscr_bad = false;
+        self.x3_gen_valid = false;
+        let frame_off = self.frame_spill_off;
+        let vfp_mode = self.ctx.cfg.vfp_mode as u32;
+        self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
+        self.hot().load_u32(0, raw);
+        self.hot().load_u32(1, pc);
+        self.hot().ldr_x(2, SP, frame_off);
+        self.hot().mov_x(3, 20);
+        self.hot().mov_x(4, 21);
+        if pass_native_vfp {
+            self.hot().movz_w(5, vfp_mode, 0);
+        } else {
+            self.emit_csvfp_flush_call_to(false);
+        }
+        let sym = self.intern_sym(helper);
+        self.hot().bl_sym(sym);
+        self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+        let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
+        Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_r, true);
+        if pass_native_vfp {
+            let vfp_r = self.flush_promoted_vfp_items(0xFFFF_FFFF);
+            Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_r, true);
+        } else {
+            self.emit_csvfp_reload_call_to(false);
+        }
+        self.clear_recent();
+        if reload_flags {
+            self.emit_reload_flags(false);
+            self.flags_dirty_in_block = true;
+        }
+        let ok_lbl = self.new_label();
+        let err_epi = if reload_flags {
+            self.epi_reached = true;
+            self.epi_lbl
+        } else {
+            self.fault_epilogue_label()
+        };
+        self.hot().tst_w_imm(0, 0xFF);
+        self.hot().b_cond_lbl(CC_EQ, ok_lbl);
+        self.hot().b_lbl(err_epi);
+        self.hot().bind(ok_lbl);
+    }
+
+    pub fn emit_direct_branch(&mut self, target: u32) {
+        if self.block_pcs.contains(&target) {
+            if !self.ctx.cfg.block_entry_hooks
+                && self.in_cond_depth == 0
+                && self.nzcv_in_hw_only
+                && self.block_live_in.get(&target).copied().unwrap_or(0xF) == 0
+            {
+                self.nzcv_in_hw_only = false;
+                self.hw_nzcv_valid = false;
+                self.hw_nz_valid = false;
+            }
+            if self.next_block_pc == Some(target) {
+                return;
+            }
+            let lbl = self.blk_label(target);
+            self.hot().b_lbl(lbl);
+        } else if self.ctx.function_symbols.contains_key(&target) {
+            let nf = self.uses_flags
+                && !self.ctx.cfg.block_entry_hooks
+                && (!self.flags_dirty_in_block || !self.callee_needs_flags(target));
+            let tlbl = self.tail_label(target, nf);
+            if nf {
+                if self.in_cond_depth == 0 {
+                    self.nzcv_in_hw_only = false;
+                    self.hw_nzcv_valid = false;
+                    self.hw_nz_valid = false;
+                }
+                self.hot().b_lbl(tlbl);
+            } else {
+                self.emit_materialize_nzcv();
+                self.hot().b_lbl(tlbl);
+            }
+        } else {
+            self.emit_return_flow_imm(1, target, 0);
+        }
+    }
+
+    pub fn emit_pc_switch(&mut self, wreg: u32, targets: &[u32], default_branch: bool) {
+        let default_kind = if default_branch { 1 } else { 5 };
+        if targets.is_empty() {
+            self.emit_return_flow_reg(default_kind, wreg);
+            return;
+        }
+
+        if targets.len() >= 4 {
+            self.emit_materialize_nzcv();
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+            self.x3_gen_valid = false;
+            let tab_lbl = self.new_label();
+            let loop_lbl = self.new_label();
+            let hit_lbl = self.new_label();
+            let miss_lbl = self.new_label();
+            self.hot().adr_lbl(12, tab_lbl);
+            self.hot().mov_w(9, WZR);
+            self.hot().load_u32(11, targets.len() as u32);
+            self.hot().bind(loop_lbl);
+            self.hot().cmp_w(9, 11);
+            self.hot().b_cond_lbl(CC_HS, miss_lbl);
+            self.hot().add_w(13, 9, 11);
+            self.hot().lsr_w_imm(13, 13, 1);
+            self.hot().ldr_x_reg_lsl3(14, 12, 13);
+            self.hot().cmp_w(wreg, 14);
+            self.hot().b_cond_lbl(CC_EQ, hit_lbl);
+            self.hot().add_w_imm(14, 13, 1);
+            self.hot().csel_w(9, 14, 9, CC_HI);
+            self.hot().csel_w(11, 13, 11, CC_LO);
+            self.hot().b_lbl(loop_lbl);
+            self.hot().bind(hit_lbl);
+            self.hot().add_x_asr(12, 12, 14, 32);
+            self.hot().br(12);
+            self.hot().bind(miss_lbl);
+            self.emit_return_flow_reg(default_kind, wreg);
+
+            self.scratch.cold.align(8);
+            self.scratch.cold.bind(tab_lbl);
+            for &t in targets {
+                let blbl = self.blk_label(t);
+                self.scratch.cold.data_word(t);
+                self.scratch.cold.word_label_diff(blbl, tab_lbl);
+            }
+            return;
+        }
+
+        for &t in targets {
+            self.emit_materialize_nzcv();
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+            let skip = self.new_label();
+            let blbl = self.blk_label(t);
+            self.hot().load_u32(9, t);
+            self.hot().cmp_w(wreg, 9);
+            self.hot().b_cond_lbl(CC_NE, skip);
+            self.hot().b_lbl(blbl);
+            self.hot().bind(skip);
+        }
+        self.emit_return_flow_reg(default_kind, wreg);
+    }
+
+    pub fn emit_cold_resume_switch(
+        &mut self,
+        resume_lbl: LabelId,
+        fn_entry: u32,
+        extra_entries: &[u32],
+        load_entry: bool,
+    ) {
+        let mut pairs: Vec<(u32, u32)> = extra_entries
+            .iter()
+            .map(|&t| (t.wrapping_sub(fn_entry), t))
+            .collect();
+        pairs.sort_unstable();
+        let bad_pc_lbl = self.new_label();
+
+        self.scratch.cold.bind(resume_lbl);
+        if self.plan.needs_mem_reads {
+            self.scratch.cold.movz_w(16, 0x2000, 0);
+        }
+        if load_entry {
+            self.scratch.cold.load_u32(9, fn_entry);
+        }
+        self.scratch.cold.sub_w(9, 3, 9);
+
+        if pairs.len() >= 4 {
+            let tab_lbl = self.new_label();
+            let loop_lbl = self.new_label();
+            let hit_lbl = self.new_label();
+            self.scratch.cold.adr_lbl(12, tab_lbl);
+            self.scratch.cold.mov_w(10, WZR);
+            self.scratch.cold.load_u32(11, pairs.len() as u32);
+            self.scratch.cold.bind(loop_lbl);
+            self.scratch.cold.cmp_w(10, 11);
+            self.scratch.cold.b_cond_lbl(CC_HS, bad_pc_lbl);
+            self.scratch.cold.add_w(13, 10, 11);
+            self.scratch.cold.lsr_w_imm(13, 13, 1);
+            self.scratch.cold.ldr_x_reg_lsl3(14, 12, 13);
+            self.scratch.cold.cmp_w(9, 14);
+            self.scratch.cold.b_cond_lbl(CC_EQ, hit_lbl);
+            self.scratch.cold.add_w_imm(14, 13, 1);
+            self.scratch.cold.csel_w(10, 14, 10, CC_HI);
+            self.scratch.cold.csel_w(11, 13, 11, CC_LO);
+            self.scratch.cold.b_lbl(loop_lbl);
+            self.scratch.cold.bind(hit_lbl);
+            self.scratch.cold.add_x_asr(12, 12, 14, 32);
+            self.scratch.cold.br(12);
+            self.scratch.cold.bind(bad_pc_lbl);
+            self.scratch.cold.mov_w(9, 3);
+            self.scratch.cold.movz_x(0, 5, 0);
+            self.scratch.cold.orr_x_lsl(0, 0, 9, 32);
+            self.scratch.cold.mov_x(1, XZR);
+            self.scratch.cold.b_lbl(self.epi_raw_lbl);
+            self.scratch.cold.align(8);
+            self.scratch.cold.bind(tab_lbl);
+            for (delta, t) in pairs {
+                let blbl = self.blk_label(t);
+                self.scratch.cold.data_word(delta);
+                self.scratch.cold.word_label_diff(blbl, tab_lbl);
+            }
+            return;
+        }
+
+        for (delta, t) in pairs {
+            let blbl = self.blk_label(t);
+            if delta <= 4095 {
+                self.scratch.cold.cmp_w_imm(9, delta);
+            } else {
+                self.scratch.cold.load_u32(10, delta);
+                self.scratch.cold.cmp_w(9, 10);
+            }
+            self.emit_cold_b_to_cold(CC_EQ, blbl);
+        }
+        self.scratch.cold.bind(bad_pc_lbl);
+        self.scratch.cold.mov_w(9, 3);
+        self.scratch.cold.movz_x(0, 5, 0);
+        self.scratch.cold.orr_x_lsl(0, 0, 9, 32);
+        self.scratch.cold.mov_x(1, XZR);
+        self.scratch.cold.b_lbl(self.epi_raw_lbl);
+    }
+
+    pub fn emit_check_call_return(&mut self, return_pc: u32, abnormal_lbl: Option<LabelId>) {
+        self.hot().and_x_imm(9, 0, 0xFFFF_FFFF_0000_00FF);
+        let lo = return_pc & 0xFFFF;
+        let hi = (return_pc >> 16) & 0xFFFF;
+        if hi == 0 {
+            self.hot().movz_x(10, lo, 32);
+        } else if lo == 0 {
+            self.hot().movz_x(10, hi, 48);
+        } else {
+            self.hot().movz_x(10, lo, 32);
+            self.hot().movk_x(10, hi, 48);
+        }
+        self.hot().cmp_x(9, 10);
+        let tgt = abnormal_lbl.unwrap_or(self.epi_raw_lbl);
+        self.emit_cold_b(CC_NE, tgt);
+    }
+
+    pub fn emit_terminal(&mut self, block: &IrBlock) {
+        let item = *block.insns.last().unwrap();
+        let raw = item.raw;
+        let pc = item.pc;
+        let cond = (raw >> 28) & 0xF;
+        let frame_off = self.frame_spill_off;
+
+        // Hints overlapping loads to r15
+        if raw == 0xF57F_F01F
+            || is_prefetch(raw)
+            || matches!(raw & 0xFFFF_FFF0, 0xF57F_F040 | 0xF57F_F050 | 0xF57F_F060)
+        {
+            self.emit_non_control(raw, pc);
+            let ft = block.successors.iter().find(|e| e.kind == EdgeKind::Fallthrough).unwrap().target.unwrap();
+            self.emit_goto_or_branch(ft);
+            return;
+        }
+
+        // B / BL
+        if (raw & 0x0E00_0000) == 0x0A00_0000 && cond != 0xF {
+            let target = branch_target(pc, raw);
+            if (raw & (1 << 24)) != 0 {
+                let return_pc = pc.wrapping_add(4);
+                // Inline-leaf BL expansion
+                if let Some(&leaf_tgt) = self.plan.inlined_bl_targets.get(&block.pc) {
+                    if let Some(leaf) = self.ctx.program_info.and_then(|p| p.inline_leaves.get(&leaf_tgt)) {
+                        self.emit_inlined_leaf_bl(leaf, return_pc);
+                        return;
+                    }
+                }
+
+                let skip = self.begin_cond(raw, false);
+                self.x3_gen_valid = false;
+                if !self.ctx.cfg.lean_stats {
+                    self.hot().ldr_x(9, 20, OFF_CTX_STATS);
+                    self.hot().ldr_x(10, 9, OFF_STATS_DIRECT_CALLS);
+                    self.hot().add_x_imm(10, 10, 1);
+                    self.hot().str_x(10, 9, OFF_STATS_DIRECT_CALLS);
+                }
+                self.hot().load_u32(9, return_pc);
+                self.emit_store_guest_reg(9, 14);
+
+                let mut flush_gprs: Option<u16> = None;
+                let mut reload_gprs: Option<u16> = None;
+                let mut flush_vfp: Option<u32> = None;
+                let mut reload_vfp: Option<u32> = None;
+                let mut ext_flags_preserved = false;
+                let mut ext_no_in_flags = false;
+                let mut fpscr_preserved = false;
+
+                let mut prom_gpr_mask = 0u16;
+                for (r, h) in self.plan.reg_map.iter().enumerate() {
+                    if h.is_some() { prom_gpr_mask |= 1 << r; }
+                }
+                let mut prom_vfp_mask = 0u32;
+                for (l, h) in self.plan.vfp_map.iter().enumerate() {
+                    if h.is_some() { prom_vfp_mask |= 1 << l; }
+                }
+                let mut csgpr_mask = 0u16;
+                for &(r, _) in &self.csgpr_items { csgpr_mask |= 1 << r; }
+                let mut csvfp_mask = 0u32;
+                for &(l, _) in &self.csvfp_items { csvfp_mask |= 1 << l; }
+
+                if cond == 0xE && !self.ctx.cfg.block_entry_hooks {
+                    if self.ctx.function_symbols.contains_key(&target) {
+                        if let Some(sm) = self.ctx.program_info.and_then(|p| p.callee_summaries.get(&target)) {
+                            if !sm.may_throw {
+                                let gtouch = sm.gpr_reads | sm.gpr_writes | (1 << 14);
+                                let vtouch = sm.vfp_reads | sm.vfp_writes;
+                                flush_gprs = Some(prom_gpr_mask & gtouch);
+                                reload_gprs = Some(prom_gpr_mask & sm.gpr_writes);
+                                flush_vfp = Some(prom_vfp_mask & vtouch);
+                                reload_vfp = Some(prom_vfp_mask & sm.vfp_writes);
+                                if !sm.writes_fpscr_mode {
+                                    fpscr_preserved = true;
+                                }
+                            }
+                        }
+                    } else if let Some(ext) = self.ctx.external_access.get(&target) {
+                        let gtouch = ext.in_gpr_mask | ext.out_gpr_mask | (1 << 14);
+                        flush_gprs = Some(prom_gpr_mask & gtouch);
+                        reload_gprs = Some(prom_gpr_mask & ext.out_gpr_mask);
+                        if !ext.touches_vfp {
+                            flush_vfp = Some(0);
+                            reload_vfp = Some(0);
+                            fpscr_preserved = true;
+                        }
+                        if !ext.in_flags {
+                            ext_no_in_flags = true;
+                        }
+                        if !ext.in_flags && !ext.out_flags {
+                            ext_flags_preserved = true;
+                        }
+                    }
+                }
+
+                if self.has_csgpr {
+                    if let Some(m) = flush_gprs.as_mut() { *m |= csgpr_mask; }
+                    if let Some(m) = reload_gprs.as_mut() { *m |= csgpr_mask; }
+                }
+                if self.has_csvfp {
+                    if let Some(m) = flush_vfp.as_mut() { *m |= csvfp_mask; }
+                    if let Some(m) = reload_vfp.as_mut() { *m |= csvfp_mask; }
+                }
+
+                let cs_flush_both = self.has_csgpr
+                    && self.has_csvfp
+                    && flush_gprs == Some(csgpr_mask)
+                    && flush_vfp == Some(csvfp_mask);
+                if cs_flush_both {
+                    self.emit_cs_flush_call_to(false);
+                } else {
+                    match flush_gprs {
+                        None => {
+                            let items = self.flush_promoted_gpr_items(self.written_promoted_gprs);
+                            Self::emit_paired_gpr_ops(&mut self.scratch.body, &items, false);
+                            self.clear_recent();
+                        }
+                        Some(m) if self.has_csgpr && m == csgpr_mask => self.emit_csgpr_flush_call_to(false),
+                        Some(m) => {
+                            self.emit_flush_gpr_subset(m, false);
+                            self.clear_recent();
+                        }
+                    }
+                    match flush_vfp {
+                        None => {
+                            let items = self.flush_promoted_vfp_items(self.written_promoted_vfp);
+                            Self::emit_paired_vfp_ops(&mut self.scratch.body, &items, false);
+                            self.clear_recent();
+                        }
+                        Some(m) if self.has_csvfp && m == csvfp_mask => self.emit_csvfp_flush_call_to(false),
+                        Some(m) => {
+                            self.emit_flush_vfp_subset(m, false);
+                            self.clear_recent();
+                        }
+                    }
+                }
+
+                let live_after = self.block_live_in.get(&return_pc).copied().unwrap_or(0xF);
+                let skip_pre_flags = cond == 0xE
+                    && !self.ctx.cfg.block_entry_hooks
+                    && (!self.flags_dirty_in_block
+                        || (ext_no_in_flags && live_after == 0)
+                        || (self.ctx.function_symbols.contains_key(&target)
+                            && (!self.callee_needs_flags(target)
+                                || (!self.callee_reads_flags(target) && live_after == 0))));
+                let abn_flush_flags = ext_no_in_flags
+                    && skip_pre_flags
+                    && self.flags_dirty_in_block
+                    && self.uses_flags;
+                if skip_pre_flags {
+                    if ext_flags_preserved || abn_flush_flags {
+                        self.emit_materialize_nzcv();
+                    } else {
+                        self.nzcv_in_hw_only = false;
+                    }
+                    self.hw_nzcv_valid = false;
+                    self.hw_nz_valid = false;
+                    self.rcache = None;
+                } else {
+                    self.emit_flush_flags(false);
+                }
+
+                let is_fast_call = self.fast_abi
+                    && self.ctx.program_info.map_or(false, |p| p.asm_entries.contains(&target));
+                if is_fast_call {
+                    let fname = fast_execute_symbol(target);
+                    let sym = self.intern_sym(&fname);
+                    self.hot().ldr_x(0, SP, frame_off);
+                    self.hot().bl_sym(sym);
+                } else {
+                    self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
+                    if let Some(fn_sym_base) = self.ctx.function_symbols.get(&target) {
+                        let callee = mangle_execute_symbol(fn_sym_base);
+                        let sym = self.intern_sym(&callee);
+                        self.hot().ldr_x(0, SP, frame_off);
+                        self.hot().mov_x(1, 20);
+                        self.hot().mov_x(2, 21);
+                        self.hot().load_u32(3, target);
+                        self.hot().bl_sym(sym);
+                    } else {
+                        let sym = self.intern_sym("sm3dl_asm_call_external");
+                        self.hot().mov_x(0, 20);
+                        self.hot().load_u32(1, target);
+                        self.hot().ldr_x(2, SP, frame_off);
+                        self.hot().mov_x(3, 21);
+                        self.hot().bl_sym(sym);
+                    }
+                }
+
+                let kept_gprs = match flush_gprs {
+                    Some(m) => self.written_promoted_gprs & !m,
+                    None => 0,
+                };
+                let kept_vfp = match flush_vfp {
+                    Some(m) => self.written_promoted_vfp & !m,
+                    None => 0,
+                };
+                let abn_lbl = if kept_gprs != 0 || kept_vfp != 0 || abn_flush_flags {
+                    let lbl = self.new_label();
+                    self.scratch.cold.bind(lbl);
+                    if abn_flush_flags {
+                        self.emit_flush_flags(true);
+                    }
+                    if kept_gprs != 0 {
+                        self.emit_flush_gpr_subset_to(kept_gprs, false, true);
+                    }
+                    if kept_vfp != 0 {
+                        self.emit_flush_vfp_subset_to(kept_vfp, false, true);
+                    }
+                    self.scratch.cold.b_lbl(self.epi_raw_lbl);
+                    Some(lbl)
+                } else {
+                    None
+                };
+
+                if !is_fast_call && self.fast_abi {
+                    self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                }
+                self.emit_check_call_return(return_pc, abn_lbl);
+                if !self.fast_abi {
+                    self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                }
+                let cs_reload_both = self.has_csgpr
+                    && self.has_csvfp
+                    && reload_gprs == Some(csgpr_mask)
+                    && reload_vfp == Some(csvfp_mask);
+                if cs_reload_both {
+                    self.emit_cs_reload_call_to(false);
+                } else {
+                    match reload_gprs {
+                        None => {
+                            let items = self.reload_promoted_gpr_items(0x7FFF);
+                            Self::emit_paired_gpr_ops(&mut self.scratch.body, &items, true);
+                            self.clear_recent();
+                        }
+                        Some(m) if self.has_csgpr && m == csgpr_mask => self.emit_csgpr_reload_call_to(false),
+                        Some(m) => {
+                            self.emit_reload_gpr_subset(m, false);
+                            self.clear_recent();
+                        }
+                    }
+                    match reload_vfp {
+                        None => {
+                            let items = self.flush_promoted_vfp_items(0xFFFF_FFFF);
+                            Self::emit_paired_vfp_ops(&mut self.scratch.body, &items, true);
+                            self.clear_recent();
+                        }
+                        Some(m) if self.has_csvfp && m == csvfp_mask => self.emit_csvfp_reload_call_to(false),
+                        Some(m) => {
+                            self.emit_reload_vfp_subset(m, false);
+                            self.clear_recent();
+                        }
+                    }
+                }
+
+                let skip_post_flags = cond == 0xE
+                    && !self.ctx.cfg.block_entry_hooks
+                    && (ext_flags_preserved
+                        || live_after == 0
+                        || self.clean_passthrough.contains(&return_pc));
+                if skip_post_flags {
+                    self.hw_nzcv_valid = false;
+                    self.hw_nz_valid = false;
+                    self.nzcv_in_hw_only = false;
+                    self.rcache = None;
+                } else {
+                    self.emit_reload_flags(false);
+                }
+                if !fpscr_preserved {
+                    self.emit_refresh_fpscr_cache(false);
+                } else {
+                    self.w8_has_fpscr_bad = false;
+                }
+                self.end_cond(skip);
+                self.emit_goto_or_branch(return_pc);
+                return;
+            }
+
+            // B (unconditional or conditional)
+            let normalized_guaranteed = block
+                .successors
+                .iter()
+                .any(|e| e.kind == EdgeKind::Branch && e.target == Some(target) && !e.has_cond)
+                && !block.successors.iter().any(|e| e.kind == EdgeKind::Fallthrough);
+            if cond == 0xE || normalized_guaranteed {
+                self.emit_direct_branch(target);
+                return;
+            }
+            if self.small_function && self.block_pcs.contains(&target) && cond < 0xE {
+                let ft_pc = pc.wrapping_add(4);
+                let cur_ord = self.block_order.get(&block.pc).copied().unwrap_or(usize::MAX);
+                let ft_dead = !self.ctx.cfg.block_entry_hooks
+                    && self.block_live_in.get(&ft_pc).copied().unwrap_or(0xF) == 0;
+                let tgt_dead = !self.ctx.cfg.block_entry_hooks
+                    && self.block_live_in.get(&target).copied().unwrap_or(0xF) == 0;
+                let ft_hw = !self.ctx.cfg.block_entry_hooks
+                    && (self.hw_backedge_safe.contains(&ft_pc) || ft_dead)
+                    && self.single_pred_blocks.contains(&ft_pc)
+                    && self.block_order.get(&ft_pc).copied().unwrap_or(0) > cur_ord;
+
+                if self.nzcv_in_hw_only && target <= block.pc && self.hw_backedge_safe.contains(&target) {
+                    self.hw_entry_targets.insert(target);
+                    let ft_lbl = self.new_label();
+                    let blim_hw = self.blim_hw_label(target);
+                    let body_lbl = self.blk_body_label(target);
+                    self.scratch.body.b_cond_lbl(invert_cond(cond), ft_lbl);
+                    self.scratch.body.cbz_lbl(0, 4, blim_hw);
+                    self.scratch.body.sub_w_imm(4, 4, 1);
+                    if self.ctx.cfg.block_entry_hooks {
+                        let (word_off, bit_pos) = bit_index_for_pc(target);
+                        let hook_hw = self.hook_hw_label(target);
+                        let skip_h = self.new_label();
+                        self.scratch.body.ldr_x(9, 20, OFF_CTX_BLOCK_GATE);
+                        self.scratch.body.cbz_lbl(1, 9, body_lbl);
+                        self.scratch.body.ldr_x(10, 9, word_off);
+                        self.scratch.body.tbz_lbl(10, bit_pos as u32, skip_h);
+                        self.scratch.body.b_lbl(hook_hw);
+                        self.scratch.body.bind(skip_h);
+                    }
+                    self.scratch.body.b_lbl(body_lbl);
+                    self.scratch.body.bind(ft_lbl);
+                    self.clear_recent();
+                    if ft_hw {
+                        self.direct_hw_blim_blocks.insert(ft_pc);
+                        self.hw_entry_targets.insert(ft_pc);
+                        self.nzcv_in_hw_only = false;
+                        self.hw_nzcv_valid = false;
+                        self.hw_nz_valid = false;
+                    } else if ft_dead {
+                        self.nzcv_in_hw_only = false;
+                        self.hw_nzcv_valid = false;
+                        self.hw_nz_valid = false;
+                    } else {
+                        self.scratch.body.mrs_nzcv(24);
+                        self.touched_w24 = true;
+                        self.nzcv_in_hw_only = false;
+                        self.hw_nzcv_valid = true;
+                        self.hw_nz_valid = false;
+                    }
+                    self.emit_goto_or_branch(ft_pc);
+                    return;
+                }
+                if self.nzcv_in_hw_only && !self.ctx.cfg.block_entry_hooks {
+                    let tgt_hw = (self.hw_backedge_safe.contains(&target) || tgt_dead)
+                        && self.single_pred_blocks.contains(&target)
+                        && self.block_order.get(&target).copied().unwrap_or(0) > cur_ord;
+                    let tgt_ok = tgt_hw || tgt_dead;
+                    let ft_ok = ft_hw || ft_dead;
+                    let tgt_lbl = self.blk_label(target);
+                    if tgt_ok && ft_ok {
+                        if tgt_hw {
+                            self.direct_hw_blim_blocks.insert(target);
+                            self.hw_entry_targets.insert(target);
+                        }
+                        if ft_hw {
+                            self.direct_hw_blim_blocks.insert(ft_pc);
+                            self.hw_entry_targets.insert(ft_pc);
+                        }
+                        self.scratch.body.b_cond_lbl(cond, tgt_lbl);
+                        self.clear_recent();
+                        self.nzcv_in_hw_only = false;
+                        self.hw_nzcv_valid = false;
+                        self.hw_nz_valid = false;
+                        self.emit_goto_or_branch(ft_pc);
+                        return;
+                    }
+                    if tgt_ok {
+                        if tgt_hw {
+                            self.direct_hw_blim_blocks.insert(target);
+                            self.hw_entry_targets.insert(target);
+                        }
+                        self.scratch.body.b_cond_lbl(cond, tgt_lbl);
+                        self.clear_recent();
+                        self.emit_materialize_nzcv();
+                        self.hw_nzcv_valid = false;
+                        self.hw_nz_valid = false;
+                        self.emit_goto_or_branch(ft_pc);
+                        return;
+                    }
+                    if ft_ok {
+                        if ft_hw {
+                            self.direct_hw_blim_blocks.insert(ft_pc);
+                            self.hw_entry_targets.insert(ft_pc);
+                        }
+                        let ft_lbl = self.blk_label(ft_pc);
+                        self.scratch.body.b_cond_lbl(invert_cond(cond), ft_lbl);
+                        self.clear_recent();
+                        self.emit_materialize_nzcv();
+                        self.hw_nzcv_valid = false;
+                        self.hw_nz_valid = false;
+                        self.hot().b_lbl(tgt_lbl);
+                        return;
+                    }
+                }
+                self.emit_materialize_nzcv();
+                let tgt_lbl = self.blk_label(target);
+                if self.hw_nzcv_valid {
+                    self.hot().b_cond_lbl(cond, tgt_lbl);
+                } else if self.hw_nz_valid && matches!(cond, 0 | 1 | 4 | 5) {
+                    self.hw_nz_valid = false;
+                    self.hot().b_cond_lbl(cond, tgt_lbl);
+                } else {
+                    self.emit_branch_w24_cond(cond, tgt_lbl, false, false);
+                }
+                self.emit_goto_or_branch(ft_pc);
+                return;
+            }
+            if self.small_function && self.ctx.function_symbols.contains_key(&target) && cond < 0xE {
+                let ft_pc = pc.wrapping_add(4);
+                let nf = self.uses_flags
+                    && !self.ctx.cfg.block_entry_hooks
+                    && (!self.flags_dirty_in_block || !self.callee_needs_flags(target));
+                let tail_lbl = self.tail_label(target, nf);
+                if self.nzcv_in_hw_only && nf {
+                    self.scratch.body.b_cond_lbl(cond, tail_lbl);
+                    self.clear_recent();
+                    let cur_ord = self.block_order.get(&block.pc).copied().unwrap_or(usize::MAX);
+                    let ft_dead = !self.ctx.cfg.block_entry_hooks
+                        && self.block_live_in.get(&ft_pc).copied().unwrap_or(0xF) == 0;
+                    if !self.ctx.cfg.block_entry_hooks
+                        && (self.hw_backedge_safe.contains(&ft_pc) || ft_dead)
+                        && self.single_pred_blocks.contains(&ft_pc)
+                        && self.block_order.get(&ft_pc).copied().unwrap_or(0) > cur_ord
+                    {
+                        self.direct_hw_blim_blocks.insert(ft_pc);
+                        self.hw_entry_targets.insert(ft_pc);
+                        self.nzcv_in_hw_only = false;
+                    } else if ft_dead {
+                        self.nzcv_in_hw_only = false;
+                    } else {
+                        self.emit_materialize_nzcv();
+                    }
+                    self.hw_nzcv_valid = false;
+                    self.hw_nz_valid = false;
+                } else {
+                    self.emit_materialize_nzcv();
+                    if self.hw_nzcv_valid {
+                        self.hot().b_cond_lbl(cond, tail_lbl);
+                    } else if self.hw_nz_valid && matches!(cond, 0 | 1 | 4 | 5) {
+                        self.hw_nz_valid = false;
+                        self.hot().b_cond_lbl(cond, tail_lbl);
+                    } else {
+                        self.emit_branch_w24_cond(cond, tail_lbl, false, false);
+                    }
+                }
+                self.emit_goto_or_branch(ft_pc);
+                return;
+            }
+            let skip = self.begin_cond(raw, false);
+            self.emit_direct_branch(target);
+            self.end_cond(skip);
+            self.emit_goto_or_branch(pc.wrapping_add(4));
+            return;
+        }
+
+        // BX Rm
+        if (raw & 0x0FFF_FFF0) == 0x012F_FF10 {
+            let rm = (raw & 0xF) as u8;
+            let skip = self.begin_cond(raw, false);
+            self.emit_load_guest_reg(9, rm, pc);
+            if rm == 14 {
+                self.emit_return_flow_reg(0, 9);
+            } else {
+                let nf = self.uses_flags
+                    && !self.ctx.cfg.block_entry_hooks
+                    && !self.flags_dirty_in_block;
+                let tlbl = self.tail_ind_label(nf);
+                if nf {
+                    if self.in_cond_depth == 0 {
+                        self.nzcv_in_hw_only = false;
+                        self.hw_nzcv_valid = false;
+                        self.hw_nz_valid = false;
+                    }
+                    self.hot().b_lbl(tlbl);
+                } else {
+                    self.emit_materialize_nzcv();
+                    self.hot().b_lbl(tlbl);
+                }
+            }
+            self.end_cond(skip);
+            if cond != 0xE {
+                self.emit_goto_or_branch(pc.wrapping_add(4));
+            }
+            return;
+        }
+
+        // BLX Rm
+        if (raw & 0x0FFF_FFF0) == 0x012F_FF30 {
+            let rm = (raw & 0xF) as u8;
+            let return_pc = pc.wrapping_add(4);
+            let skip = self.begin_cond(raw, false);
+            if self.fast_indirect {
+                self.x3_gen_valid = false;
+                let rm_w = self.reg_or_load(3, rm, pc);
+                if rm_w != 3 {
+                    self.hot().mov_w(3, rm_w);
+                }
+            } else {
+                let rm_w = self.reg_or_load(14, rm, pc);
+                if rm_w != 14 {
+                    self.hot().mov_w(14, rm_w);
+                }
+            }
+            self.hot().load_u32(9, return_pc);
+            self.emit_store_guest_reg(9, 14);
+            let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs);
+            let vfp_f = self.flush_promoted_vfp_items(self.written_promoted_vfp);
+            Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_f, false);
+            Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_f, false);
+            self.clear_recent();
+            if cond == 0xE && !self.ctx.cfg.block_entry_hooks && !self.flags_dirty_in_block {
+                self.nzcv_in_hw_only = false;
+                self.hw_nzcv_valid = false;
+                self.hw_nz_valid = false;
+                self.rcache = None;
+            } else {
+                self.emit_flush_flags(false);
+            }
+            if self.fast_indirect {
+                let sym = self.intern_sym("sm3dl_afast_indirect");
+                self.hot().ldr_x(0, SP, frame_off);
+                self.hot().bl_sym(sym);
+            } else {
+                let sym_name = if self.ctx.cfg.lean_stats {
+                    MANGLED_INDIRECT
+                } else {
+                    "sm3dl_asm_call_indirect"
+                };
+                let sym = self.intern_sym(sym_name);
+                self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
+                self.hot().mov_w(0, 14);
+                self.hot().ldr_x(1, SP, frame_off);
+                self.hot().mov_x(2, 20);
+                self.hot().mov_x(3, 21);
+                self.hot().bl_sym(sym);
+                if self.fast_abi {
+                    self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                }
+            }
+            self.emit_check_call_return(return_pc, None);
+            if !self.fast_abi {
+                self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+            }
+            let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
+            let vfp_r = self.flush_promoted_vfp_items(0xFFFF_FFFF);
+            Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_r, true);
+            Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_r, true);
+            self.clear_recent();
+            if cond == 0xE
+                && !self.ctx.cfg.block_entry_hooks
+                && (self.block_live_in.get(&return_pc).copied().unwrap_or(0xF) == 0
+                    || self.clean_passthrough.contains(&return_pc))
+            {
+                self.hw_nzcv_valid = false;
+                self.hw_nz_valid = false;
+                self.nzcv_in_hw_only = false;
+                self.rcache = None;
+            } else {
+                self.emit_reload_flags(false);
+            }
+            self.emit_refresh_fpscr_cache(false);
+            self.end_cond(skip);
+            self.emit_goto_or_branch(return_pc);
+            return;
+        }
+
+        // ADD pc, rn, op2
+        if (raw & 0x0C00_0000) == 0 && ((raw >> 21) & 0xF) == 0x4 && ((raw >> 12) & 0xF) == 15 {
+            let rn = ((raw >> 16) & 0xF) as u8;
+            let indirect_call = block.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall);
+            let skip = self.begin_cond(raw, false);
+            self.emit_operand2(raw, pc, 10, None);
+            self.emit_load_guest_reg(9, rn, pc);
+            self.hot().add_w(14, 9, 10);
+            if indirect_call {
+                let return_pc = block
+                    .successors
+                    .iter()
+                    .find(|e| e.kind == EdgeKind::Resume)
+                    .unwrap()
+                    .target
+                    .unwrap();
+                let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs);
+                let vfp_f = self.flush_promoted_vfp_items(self.written_promoted_vfp);
+                Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_f, false);
+                Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_f, false);
+                self.clear_recent();
+                if cond == 0xE && !self.ctx.cfg.block_entry_hooks && !self.flags_dirty_in_block {
+                    self.nzcv_in_hw_only = false;
+                    self.hw_nzcv_valid = false;
+                    self.hw_nz_valid = false;
+                    self.rcache = None;
+                } else {
+                    self.emit_flush_flags(false);
+                }
+                if self.fast_indirect {
+                    let sym = self.intern_sym("sm3dl_afast_indirect");
+                    self.hot().mov_w(3, 14);
+                    self.hot().ldr_x(0, SP, frame_off);
+                    self.hot().bl_sym(sym);
+                } else {
+                    let sym_name = if self.ctx.cfg.lean_stats {
+                        MANGLED_INDIRECT
+                    } else {
+                        "sm3dl_asm_call_indirect"
+                    };
+                    let sym = self.intern_sym(sym_name);
+                    self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
+                    self.hot().mov_w(0, 14);
+                    self.hot().ldr_x(1, SP, frame_off);
+                    self.hot().mov_x(2, 20);
+                    self.hot().mov_x(3, 21);
+                    self.hot().bl_sym(sym);
+                    if self.fast_abi {
+                        self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                    }
+                }
+                self.emit_check_call_return(return_pc, None);
+                if !self.fast_abi {
+                    self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                }
+                let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
+                let vfp_r = self.flush_promoted_vfp_items(0xFFFF_FFFF);
+                Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_r, true);
+                Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_r, true);
+                self.clear_recent();
+                if cond == 0xE
+                    && !self.ctx.cfg.block_entry_hooks
+                    && (self.block_live_in.get(&return_pc).copied().unwrap_or(0xF) == 0
+                        || self.clean_passthrough.contains(&return_pc))
+                {
+                    self.hw_nzcv_valid = false;
+                    self.hw_nz_valid = false;
+                    self.nzcv_in_hw_only = false;
+                    self.rcache = None;
+                } else {
+                    self.emit_reload_flags(false);
+                }
+                self.emit_refresh_fpscr_cache(false);
+                self.emit_goto_or_branch(return_pc);
+            } else {
+                self.emit_return_flow_reg(1, 14);
+            }
+            self.end_cond(skip);
+            if cond != 0xE {
+                self.emit_goto_or_branch(pc.wrapping_add(4));
+            }
+            return;
+        }
+
+        // MOV pc, op2
+        if (raw & 0x0C00_0000) == 0 && ((raw >> 21) & 0xF) == 0xD && ((raw >> 12) & 0xF) == 15 {
+            let is_link_return = (raw & 0x0200_0FFF) == 0x0000_000E;
+            let skip = self.begin_cond(raw, false);
+            self.emit_operand2(raw, pc, 9, None);
+            self.emit_return_flow_reg(if is_link_return { 0 } else { 1 }, 9);
+            self.end_cond(skip);
+            if cond != 0xE {
+                self.emit_goto_or_branch(pc.wrapping_add(4));
+            }
+            return;
+        }
+
+        // LDM ..., {..., pc}
+        if (raw & 0x0E00_0000) == 0x0800_0000 && (raw & (1 << 20)) != 0 && (raw & (1 << 15)) != 0 {
+            self.emit_non_control(raw, pc);
+            if cond != 0xE {
+                self.emit_goto_or_branch(pc.wrapping_add(4));
+            }
+            return;
+        }
+
+        // LDR pc, ...
+        if (raw & 0x0C00_0000) == 0x0400_0000 && ((raw >> 12) & 0xF) == 15 {
+            let skip = self.begin_cond(raw, false);
+            self.emit_single_memory(raw, pc, true);
+            self.end_cond(skip);
+            if cond != 0xE {
+                self.emit_goto_or_branch(pc.wrapping_add(4));
+            }
+            return;
+        }
+
+        // SVC #imm24
+        if (raw & 0x0F00_0000) == 0x0F00_0000 {
+            let skip = self.begin_cond(raw, false);
+            let epi = self.fault_epilogue_label();
+            if epi == self.epi_lbl {
+                self.emit_materialize_nzcv();
+            }
+            self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
+            self.hot().ldr_x(9, 20, OFF_CTX_STATS);
+            self.hot().ldr_x(10, 9, OFF_STATS_SVC_EXITS);
+            self.hot().add_x_imm(10, 10, 1);
+            self.hot().str_x(10, 9, OFF_STATS_SVC_EXITS);
+            self.hot().load_u32(9, pc);
+            self.hot().movz_x(0, 2, 0);
+            self.hot().orr_x_lsl(0, 0, 9, 32);
+            self.hot().load_u32(1, raw & 0x00FF_FFFF);
+            self.hot().b_lbl(epi);
+            self.end_cond(skip);
+            if cond != 0xE {
+                self.emit_goto_or_branch(pc.wrapping_add(4));
+            }
+            return;
+        }
+
+        // Ordinary non-control terminal falling through
+        self.emit_non_control(raw, pc);
+        let ft = block.successors.iter().find(|e| e.kind == EdgeKind::Fallthrough).unwrap().target.unwrap();
+        self.emit_goto_or_branch(ft);
+    }
+
+    fn emit_inlined_leaf_bl(&mut self, leaf: &crate::program_info::InlineLeafInfo, return_pc: u32) {
+        if !self.ctx.cfg.lean_stats {
+            self.hot().ldr_x(9, 20, OFF_CTX_STATS);
+            self.hot().ldr_x(10, 9, OFF_STATS_DIRECT_CALLS);
+            self.hot().add_x_imm(10, 10, 1);
+            self.hot().str_x(10, 9, OFF_STATS_DIRECT_CALLS);
+        }
+        self.hot().load_u32(9, return_pc);
+        self.emit_store_guest_reg(9, 14);
+        self.emit_materialize_nzcv();
+        self.hw_nzcv_valid = false;
+        self.hw_nz_valid = false;
+        self.rcache = None;
+
+        let l_blocks = &leaf.blocks;
+        let n_lb = l_blocks.len();
+        let inl_done_lbl = self.new_label();
+        let mut need_done_lbl = false;
+        let mut lb_labels: HashMap<u32, LabelId> = HashMap::with_capacity(n_lb);
+        for lb in l_blocks {
+            lb_labels.insert(lb.pc, self.new_label());
+        }
+
+        let pre_dirty = self.flags_dirty_in_block;
+        let mut inl_dirty_in: HashMap<u32, bool> = l_blocks.iter().map(|lb| (lb.pc, false)).collect();
+        inl_dirty_in.insert(l_blocks[0].pc, pre_dirty);
+        let mut post_dirty = false;
+        for lb in l_blocks {
+            let lb_d = inl_dirty_in[&lb.pc];
+            let lb_w = lb.insns.iter().any(|li| {
+                instruction_effects_raw(li.raw).flag_writes != 0
+                    || (((li.raw >> 26) & 3) == 0
+                        && (li.raw & (1 << 20)) != 0
+                        && (li.raw & 0x0FB0_0000) != 0x0300_0000
+                        && (li.raw & 0x0190_0000) != 0x0100_0000)
+            });
+            let out_d = lb_d || lb_w;
+            for edge in &lb.successors {
+                if edge.kind == EdgeKind::Return {
+                    if out_d {
+                        post_dirty = true;
+                    }
+                } else if let Some(t) = edge.target {
+                    if inl_dirty_in.contains_key(&t) && out_d {
+                        inl_dirty_in.insert(t, true);
+                    }
+                }
+            }
+        }
+
+        for (lb_idx, lb) in l_blocks.iter().enumerate() {
+            let lb_pc = lb.pc;
+            let next_lb_pc = l_blocks.get(lb_idx + 1).map(|b| b.pc);
+            self.flags_dirty_in_block = inl_dirty_in[&lb_pc];
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+            self.nzcv_in_hw_only = false;
+            self.rcache = None;
+            self.w8_has_fpscr_bad = false;
+            self.x3_gen_valid = false;
+            if lb_idx > 0 {
+                self.hot().bind(lb_labels[&lb_pc]);
+            }
+            let inlblim_lbl = self.new_label();
+            self.emit_cold_cbz(0, 4, inlblim_lbl);
+            self.hot().sub_w_imm(4, 4, 1);
+
+            let fault_epi = self.fault_epilogue_label();
+            self.scratch.cold.bind(inlblim_lbl);
+            self.scratch.cold.str_w(WZR, 20, OFF_CTX_BLOCKS_REM);
+            self.scratch.cold.ldr_x(9, 20, OFF_CTX_STATS);
+            self.scratch.cold.ldr_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
+            self.scratch.cold.add_x_imm(10, 10, 1);
+            self.scratch.cold.str_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
+            self.scratch.cold.load_u32(10, lb_pc);
+            self.scratch.cold.movz_x(0, 3, 0);
+            self.scratch.cold.orr_x_lsl(0, 0, 10, 32);
+            self.scratch.cold.mov_x(1, XZR);
+            self.scratch.cold.b_lbl(fault_epi);
+
+            let l_insns = &lb.insns;
+            let term = *l_insns.last().unwrap();
+            let traw = term.raw;
+            let tcond = (traw >> 28) & 0xF;
+            let is_ret_term = matches!(traw & 0x0FFF_FFFF, 0x012F_FF1E | 0x01A0_F00E);
+            let is_br_term = (traw & 0x0F00_0000) == 0x0A00_0000;
+            let n_non_ctrl = if is_ret_term || is_br_term {
+                l_insns.len() - 1
+            } else {
+                l_insns.len()
+            };
+            let mut li = 0usize;
+            while li < n_non_ctrl {
+                let linsn = l_insns[li];
+                let lraw = linsn.raw;
+                if li + 1 < n_non_ctrl
+                    && ((lraw & 0xFF60_0000) == 0xE500_0000
+                        || (lraw & 0xFF20_0F00) == 0xED00_0A00
+                        || (lraw & 0xFFE0_0FFF) == 0xE480_0004)
+                {
+                    let consumed = self.try_emit_coalesced_mem_run(l_insns, li, n_non_ctrl);
+                    if consumed > 0 {
+                        li += consumed;
+                        continue;
+                    }
+                }
+                self.emit_non_control(lraw, linsn.pc);
+                if self.uses_flags
+                    && !self.flags_dirty_in_block
+                    && (instruction_effects_raw(lraw).flag_writes != 0
+                        || (((lraw >> 26) & 3) == 0
+                            && (lraw & (1 << 20)) != 0
+                            && (lraw & 0x0FB0_0000) != 0x0300_0000
+                            && (lraw & 0x0190_0000) != 0x0100_0000))
+                {
+                    self.flags_dirty_in_block = true;
+                }
+                li += 1;
+            }
+
+            if is_ret_term {
+                if tcond == 0xE {
+                    self.emit_materialize_nzcv();
+                    if lb_idx + 1 < n_lb {
+                        need_done_lbl = true;
+                        self.hot().b_lbl(inl_done_lbl);
+                    }
+                } else {
+                    need_done_lbl = true;
+                    self.emit_inl_cond_branch(tcond, inl_done_lbl);
+                    let ft_pc = term.pc.wrapping_add(4);
+                    if next_lb_pc != Some(ft_pc) {
+                        self.hot().b_lbl(lb_labels[&ft_pc]);
+                    }
+                }
+            } else if is_br_term {
+                let btarg = branch_target(term.pc, traw);
+                if tcond == 0xE {
+                    self.emit_materialize_nzcv();
+                    if next_lb_pc != Some(btarg) {
+                        self.hot().b_lbl(lb_labels[&btarg]);
+                    }
+                } else {
+                    self.emit_inl_cond_branch(tcond, lb_labels[&btarg]);
+                    let ft_pc = term.pc.wrapping_add(4);
+                    if next_lb_pc != Some(ft_pc) {
+                        self.hot().b_lbl(lb_labels[&ft_pc]);
+                    }
+                }
+            } else {
+                self.emit_materialize_nzcv();
+                let ft_pc = lb.successors.iter().find(|e| e.kind == EdgeKind::Fallthrough).unwrap().target.unwrap();
+                if next_lb_pc != Some(ft_pc) {
+                    self.hot().b_lbl(lb_labels[&ft_pc]);
+                }
+            }
+        }
+
+        if need_done_lbl {
+            self.hot().bind(inl_done_lbl);
+        }
+        self.flags_dirty_in_block = post_dirty;
+        self.hw_nzcv_valid = false;
+        self.hw_nz_valid = false;
+        self.nzcv_in_hw_only = false;
+        self.rcache = None;
+        self.w8_has_fpscr_bad = false;
+        self.x3_gen_valid = false;
+        self.emit_goto_or_branch(return_pc);
+    }
+
+    fn emit_inl_cond_branch(&mut self, tcond: u32, tgt_lbl: LabelId) {
+        self.emit_materialize_nzcv();
+        if self.hw_nzcv_valid {
+            self.hot().b_cond_lbl(tcond, tgt_lbl);
+        } else if self.hw_nz_valid && matches!(tcond, 0 | 1 | 4 | 5) {
+            self.hw_nz_valid = false;
+            self.hot().b_cond_lbl(tcond, tgt_lbl);
+        } else {
+            self.emit_branch_w24_cond(tcond, tgt_lbl, false, true);
+        }
+    }
+}

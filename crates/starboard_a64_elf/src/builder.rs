@@ -15,7 +15,7 @@ use crate::elf64::{
     R_AARCH64_JUMP26, R_AARCH64_LDST128_ABS_LO12_NC, R_AARCH64_LDST16_ABS_LO12_NC,
     R_AARCH64_LDST32_ABS_LO12_NC, R_AARCH64_LDST64_ABS_LO12_NC, R_AARCH64_LDST8_ABS_LO12_NC,
     R_AARCH64_PREL32, R_AARCH64_TSTBR14, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHT_PROGBITS,
-    STB_GLOBAL, STT_FUNC, STT_OBJECT, STV_DEFAULT, STV_HIDDEN,
+    STB_GLOBAL, STB_LOCAL, STT_FUNC, STT_NOTYPE, STT_OBJECT, STV_DEFAULT, STV_HIDDEN,
 };
 use crate::encode::*;
 
@@ -80,6 +80,8 @@ pub struct A64ObjectBuilder {
     sym_fixups: Vec<(usize, usize, SymId, u32, i64)>, // (sec_idx, offset, sym_id, r_type, addend)
     fdes: Vec<FdeRecord>,
     active_cfi: Option<ActiveCfi>,
+    sec_map_state: Vec<u8>, // 0 = unset, 1 = $x (code), 2 = $d (data)
+    mapping_syms: Vec<(usize, u64, bool)>,
     /// If true, intra-section `.hidden` `b`/`bl` calls are resolved directly without ELF relocs.
     pub resolve_hidden_intra_section: bool,
 }
@@ -97,6 +99,8 @@ impl A64ObjectBuilder {
             sym_fixups: Vec::with_capacity(512),
             fdes: Vec::with_capacity(128),
             active_cfi: None,
+            sec_map_state: Vec::with_capacity(8),
+            mapping_syms: Vec::with_capacity(64),
             resolve_hidden_intra_section: true,
         };
         b.switch_text();
@@ -117,6 +121,7 @@ impl A64ObjectBuilder {
             data: Vec::with_capacity(if (sh_flags & SHF_EXECINSTR) != 0 { 65536 } else { 4096 }),
             relocs: Vec::new(),
         });
+        self.sec_map_state.push(0);
         self.sec_map.insert(name.to_owned(), idx);
         self.cur_sec = idx;
         idx
@@ -137,6 +142,17 @@ impl A64ObjectBuilder {
     #[inline]
     pub fn cur_offset(&self) -> usize {
         self.sections[self.cur_sec].data.len()
+    }
+
+    #[inline]
+    fn mark_mapping(&mut self, is_code: bool) {
+        let s = self.cur_sec;
+        let want = if is_code { 1u8 } else { 2u8 };
+        if self.sec_map_state[s] != want {
+            self.sec_map_state[s] = want;
+            let off = self.sections[s].data.len() as u64;
+            self.mapping_syms.push((s, off, is_code));
+        }
     }
 
     pub fn align(&mut self, align: usize) {
@@ -162,11 +178,20 @@ impl A64ObjectBuilder {
 
     #[inline]
     pub fn emit_u32(&mut self, word: u32) {
+        let is_exec = (self.sections[self.cur_sec].sh_flags & SHF_EXECINSTR) != 0;
+        self.mark_mapping(is_exec);
+        self.sections[self.cur_sec].data.extend_from_slice(&word.to_le_bytes());
+    }
+
+    #[inline]
+    pub fn emit_data_u32(&mut self, word: u32) {
+        self.mark_mapping(false);
         self.sections[self.cur_sec].data.extend_from_slice(&word.to_le_bytes());
     }
 
     #[inline]
     pub fn emit_u64(&mut self, val: u64) {
+        self.mark_mapping(false);
         self.sections[self.cur_sec].data.extend_from_slice(&val.to_le_bytes());
     }
 
@@ -205,6 +230,11 @@ impl A64ObjectBuilder {
         for sym in &mut self.syms {
             if sym.defined && sym.sec_idx == Some(sec_idx) && (sym.value as usize) > byte_offset {
                 sym.value += shift as u64;
+            }
+        }
+        for m in &mut self.mapping_syms {
+            if m.0 == sec_idx && (m.1 as usize) > byte_offset {
+                m.1 += shift as u64;
             }
         }
         if let Some(ref mut cfi) = self.active_cfi {
@@ -440,8 +470,9 @@ impl A64ObjectBuilder {
 
     #[inline]
     pub fn emit_word_label_diff(&mut self, target: LabelId, base: LabelId) {
+        self.mark_mapping(false);
         let off = self.cur_offset();
-        self.emit_u32(0);
+        self.sections[self.cur_sec].data.extend_from_slice(&0u32.to_le_bytes());
         self.local_fixups.push(LocalFixup {
             sec_idx: self.cur_sec,
             offset: off,
@@ -621,10 +652,21 @@ impl A64ObjectBuilder {
             });
         }
 
-        let elf_syms: Vec<ElfSymbol> = self
-            .syms
-            .into_iter()
-            .map(|s| ElfSymbol {
+        let mut elf_syms: Vec<ElfSymbol> =
+            Vec::with_capacity(self.mapping_syms.len() + self.syms.len());
+        for (sec_idx, value, is_code) in self.mapping_syms {
+            elf_syms.push(ElfSymbol {
+                name: if is_code { "$x" } else { "$d" }.to_owned(),
+                binding: STB_LOCAL,
+                sym_type: STT_NOTYPE,
+                visibility: STV_DEFAULT,
+                sec_idx: Some(sec_idx),
+                value,
+                size: 0,
+            });
+        }
+        for s in self.syms {
+            elf_syms.push(ElfSymbol {
                 name: s.name,
                 binding: if s.defined { s.binding } else { STB_GLOBAL },
                 sym_type: s.sym_type,
@@ -632,8 +674,8 @@ impl A64ObjectBuilder {
                 sec_idx: s.sec_idx,
                 value: s.value,
                 size: s.size,
-            })
-            .collect();
+            });
+        }
 
         Ok(write_elf64(&self.sections, &elf_syms))
     }

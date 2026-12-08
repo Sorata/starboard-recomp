@@ -57,5 +57,15 @@ mod tests {
         let vadd = decode_arm_word(0xEE30_0A81);
         assert_eq!(vadd.kind, InsnKind::VfpSimd);
         assert_eq!(vadd.semantic, SemanticCat::VfpScalar);
+
+        // CDP (e.g. 0x3EFFFFED from real CTR ROM), MCRR, LDC, LDCL
+        let cdp = decode_arm_word(0x3EFF_FFED);
+        assert_eq!(cdp.kind, InsnKind::Coprocessor);
+        assert_eq!(cdp.semantic, SemanticCat::DecodedCoprocessor);
+        assert!(!cdp.ends_block());
+        assert_eq!(decode_arm_word(0xEC40_0F00).semantic, SemanticCat::DecodedCoprocessor);
+        assert_eq!(decode_arm_word(0xEC90_0F00).semantic, SemanticCat::DecodedCoprocessor);
+        assert_eq!(decode_arm_word(0xEC60_0F00).semantic, SemanticCat::DecodedOtherArchitectural);
+        assert_eq!(decode_arm_word(0xEC00_0F00).semantic, SemanticCat::Unknown);
     }
 }

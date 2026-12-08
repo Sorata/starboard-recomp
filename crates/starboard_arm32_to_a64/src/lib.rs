@@ -6,6 +6,7 @@
 
 pub mod abi;
 pub mod emit_ops;
+pub mod emitter;
 pub mod helpers;
 pub mod ir;
 pub mod json_loader;
@@ -13,3 +14,4 @@ pub mod liveness;
 pub mod planner;
 pub mod program_info;
 pub mod registry;
+pub mod shard;

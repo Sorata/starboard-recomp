@@ -464,3 +464,29 @@ pub fn load_program_and_selection(
         selection_sha256,
     })
 }
+
+/// Load only a `whole_aot_selection_v1` JSON file (used when combining ROM discovery
+/// with an explicit selection/external-override manifest).
+pub fn load_selection_only(
+    selection_path: &Path,
+) -> Result<(HashSet<u32>, HashSet<u32>, String), String> {
+    let sel_raw = std::fs::read(selection_path).map_err(|e| format!("read selection: {e}"))?;
+    let selection_sha256 = starboard_arm32::sha256::sha256_hex(&sel_raw);
+    let sel = Parser::new(&sel_raw).parse_val()?;
+    if sel.get("format").and_then(|v| v.as_str()) != Some("sm3dl_whole_aot_function_selection_v1") {
+        return Err("invalid whole-AOT selection format".into());
+    }
+    let mut selected = HashSet::new();
+    for item in sel.get("functions").and_then(|v| v.as_arr()).unwrap_or(&[]) {
+        if let Some(e) = item.get("entry").and_then(|v| v.as_u32()) {
+            selected.insert(e);
+        }
+    }
+    let mut external = HashSet::new();
+    for item in sel.get("external_functions").and_then(|v| v.as_arr()).unwrap_or(&[]) {
+        if let Some(e) = item.get("entry").and_then(|v| v.as_u32()) {
+            external.insert(e);
+        }
+    }
+    Ok((selected, external, selection_sha256))
+}
