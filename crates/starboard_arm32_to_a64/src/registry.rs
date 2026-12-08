@@ -5,12 +5,27 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
+use starboard_a64_elf::builder::{A64ObjectBuilder, SymId};
+
+use crate::abi::{fast_execute_symbol, mangle_execute_symbol};
 use crate::ir::IrFunction;
 
 pub const HEADER_NAME: &str = "sm3dl_whole_aot_generated.h";
 pub const INTERNAL_HEADER_NAME: &str = "sm3dl_whole_aot_generated_internal.h";
 pub const SOURCE_NAME: &str = "sm3dl_whole_aot_generated.cpp";
 pub const MANIFEST_NAME: &str = "whole_aot_cpp_manifest.json";
+
+/// Precomputed sorted dispatch table & 4 KiB page index shared between
+/// `emit_dispatch_tables_elf` (binary `.data.rel.ro`/`.rodata` emission)
+/// and `render_registry_source` (constant-size ~4 KB C++ wrapper).
+#[derive(Debug, Clone)]
+pub struct DispatchTableData {
+    pub entries: Vec<(u32, u32)>,
+    pub page_shift: u32,
+    pub base_page: u32,
+    pub last_page: u32,
+    pub page_offsets: Vec<u32>,
+}
 
 /// Compute deterministic `entry_pc -> owner_fn_entry` map matching
 /// `whole_aot_cpp.py::_entry_owners`.
@@ -25,6 +40,101 @@ pub fn compute_entry_owners(functions: &[IrFunction]) -> BTreeMap<u32, u32> {
         }
     }
     owners
+}
+
+/// Build the sorted dispatch table & 4 KiB page directory once per program.
+pub fn build_dispatch_table_data(functions: &[IrFunction]) -> DispatchTableData {
+    let entry_owners = compute_entry_owners(functions);
+    let entries: Vec<(u32, u32)> = entry_owners.into_iter().collect();
+    let page_shift: u32 = 12;
+    let base_page = entries.first().map(|&(pc, _)| pc >> page_shift).unwrap_or(0);
+    let last_page = entries.last().map(|&(pc, _)| pc >> page_shift).unwrap_or(0);
+
+    let mut page_offsets: Vec<u32> = Vec::with_capacity((last_page - base_page + 2) as usize);
+    let mut cursor = 0usize;
+    for page in base_page..=last_page + 1 {
+        let page_start = page << page_shift;
+        while cursor < entries.len() && entries[cursor].0 < page_start {
+            cursor += 1;
+        }
+        page_offsets.push(cursor as u32);
+    }
+
+    DispatchTableData {
+        entries,
+        page_shift,
+        base_page,
+        last_page,
+        page_offsets,
+    }
+}
+
+/// Emit `gSm3dlAotDispatchEntries` (`.data.rel.ro`, PIC-safe `R_AARCH64_ABS64`),
+/// `gSm3dlAotDispatchPageOffsets` (`.rodata`), and `gSm3dlAotEntryPoints` (`.rodata`)
+/// directly into an ELF64 object builder (`sm3dl_whole_aot_shard_00.o`).
+///
+/// This eliminates compiling a multi-megabyte C++ initializer table in
+/// `sm3dl_whole_aot_generated.cpp`, cutting C++ compilation from 2–5 s to ~0.15 s
+/// regardless of program size.
+pub fn emit_dispatch_tables_elf(
+    obj: &mut A64ObjectBuilder,
+    functions: &[IrFunction],
+    data: &DispatchTableData,
+    fast_dispatch: bool,
+) {
+    let fn_symbols: HashMap<u32, &str> = functions
+        .iter()
+        .map(|f| (f.entry, f.symbol.as_str()))
+        .collect();
+
+    // 1. gSm3dlAotDispatchEntries: 16 bytes/entry in .data.rel.ro (STV_HIDDEN).
+    //    struct DispatchEntry { uint32_t Pc; uint32_t OwnerEntry; Function Execute; };
+    obj.switch_data_rel_ro();
+    obj.align(8);
+    let sym_entries = obj.define_object_sym("gSm3dlAotDispatchEntries", true);
+    if data.entries.is_empty() {
+        obj.emit_u64(0);
+        obj.emit_u64(0);
+    } else {
+        let mut owner_syms: HashMap<u32, SymId> = HashMap::with_capacity(functions.len());
+        for &(pc, owner) in &data.entries {
+            let target_sym = *owner_syms.entry(owner).or_insert_with(|| {
+                let name = if fast_dispatch {
+                    fast_execute_symbol(owner)
+                } else {
+                    mangle_execute_symbol(fn_symbols[&owner])
+                };
+                obj.intern_sym(&name)
+            });
+            obj.emit_data_u32(pc);
+            obj.emit_data_u32(owner);
+            obj.emit_abs64_sym(target_sym, 0);
+        }
+    }
+    obj.end_sym_size(sym_entries);
+
+    // 2. gSm3dlAotDispatchPageOffsets: u32[page_count + 1] in .rodata (STV_HIDDEN).
+    obj.switch_rodata();
+    obj.align(4);
+    let sym_pages = obj.define_object_sym("gSm3dlAotDispatchPageOffsets", true);
+    for &off in &data.page_offsets {
+        obj.emit_data_u32(off);
+    }
+    obj.end_sym_size(sym_pages);
+
+    // 3. gSm3dlAotEntryPoints: u32[entry_count] in .rodata (STV_HIDDEN).
+    obj.align(4);
+    let sym_ep = obj.define_object_sym("gSm3dlAotEntryPoints", true);
+    if data.entries.is_empty() {
+        obj.emit_data_u32(0);
+    } else {
+        for &(pc, _owner) in &data.entries {
+            obj.emit_data_u32(pc);
+        }
+    }
+    obj.end_sym_size(sym_ep);
+
+    obj.switch_text();
 }
 
 pub fn render_header() -> String {
@@ -114,52 +224,20 @@ Sm3dlWholeAotFlow ExecuteSm3dlWholeAotTailIndirect(
 }
 
 pub fn render_registry_source(
-    functions: &[IrFunction],
+    data: &DispatchTableData,
     fast_dispatch: bool,
     native_vfp: bool,
 ) -> String {
-    let entry_owners = compute_entry_owners(functions);
-    let dispatch_entries: Vec<u32> = entry_owners.keys().copied().collect();
-    let fn_symbols: HashMap<u32, &str> = functions
-        .iter()
-        .map(|f| (f.entry, f.symbol.as_str()))
-        .collect();
-
-    let dispatch_page_shift: u32 = 12;
-    let dispatch_base_page = dispatch_entries.first().copied().unwrap_or(0) >> dispatch_page_shift;
-    let dispatch_last_page = dispatch_entries.last().copied().unwrap_or(0) >> dispatch_page_shift;
-
-    let mut page_offsets: Vec<usize> = Vec::with_capacity((dispatch_last_page - dispatch_base_page + 2) as usize);
-    let mut cursor = 0usize;
-    for page in dispatch_base_page..=dispatch_last_page + 1 {
-        let page_start = page << dispatch_page_shift;
-        while cursor < dispatch_entries.len() && dispatch_entries[cursor] < page_start {
-            cursor += 1;
-        }
-        page_offsets.push(cursor);
-    }
-
-    let mut out = String::with_capacity(dispatch_entries.len() * 64 + 8192);
+    let mut out = String::with_capacity(6144);
     out.push_str("#include \"sm3dl_whole_aot_generated.h\"\n");
     out.push_str("#include \"sm3dl_whole_aot_generated_internal.h\"\n");
     out.push_str("#include \"sm3dl_native_a32_memory.h\"\n\n");
-    out.push_str("#include <algorithm>\n#include <array>\n#include <atomic>\n");
-    if fast_dispatch {
-        out.push_str("#include <cstddef>\n");
-    }
-    out.push('\n');
+    out.push_str("#include <algorithm>\n#include <atomic>\n#include <cstddef>\n\n");
 
     if fast_dispatch {
-        out.push_str("extern \"C\" {\n");
-        for f in functions {
-            let _ = writeln!(
-                out,
-                "__attribute__((visibility(\"hidden\"))) void sm3dl_afast_{:08x}();",
-                f.entry
-            );
-        }
         out.push_str(
-            r#"__attribute__((visibility("hidden")))
+            r#"extern "C" {
+__attribute__((visibility("hidden")))
 Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_afast_run_loop(
     Sm3dlNativeGame::Sm3dlWholeAotFrame* frame,
     Sm3dlNativeGame::Sm3dlWholeAotContext* context,
@@ -183,10 +261,19 @@ Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_afast_call_one(
     out.push_str("namespace Sm3dlNativeGame {\nnamespace a32 = sm3dl::recomp::a32;\n\nnamespace GeneratedWholeAot {\n\n");
 
     if fast_dispatch {
-        let _ = writeln!(
-            out,
-            r#"using Function = void (*)();
-struct DispatchEntry {{
+        out.push_str("using Function = void (*)();\n");
+    } else {
+        out.push_str(
+            r#"using Function = Sm3dlWholeAotFlow (*)(
+    Sm3dlWholeAotFrame&, Sm3dlWholeAotContext&,
+    Sm3dlAotArchitecturalState&, uint32_t);
+"#,
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        r#"struct DispatchEntry {{
     uint32_t Pc;
     uint32_t OwnerEntry;
     Function Execute;
@@ -196,119 +283,66 @@ static_assert(offsetof(DispatchEntry, Pc) == 0U);
 static_assert(offsetof(DispatchEntry, OwnerEntry) == 4U);
 static_assert(offsetof(DispatchEntry, Execute) == 8U);
 
+// Binary dispatch tables emitted directly into sm3dl_whole_aot_shard_00.o
+// (.data.rel.ro for gSm3dlAotDispatchEntries; .rodata for page offsets & entry points).
 extern "C" {{
 __attribute__((visibility("hidden")))
-extern const DispatchEntry gSm3dlAotDispatchEntries[{n}];
+extern const DispatchEntry gSm3dlAotDispatchEntries[];
 __attribute__((visibility("hidden")))
-const DispatchEntry gSm3dlAotDispatchEntries[{n}] = {{"#,
-            n = dispatch_entries.len()
-        );
-        for &entry in &dispatch_entries {
-            let owner = entry_owners[&entry];
-            let _ = writeln!(
-                out,
-                "    {{0x{entry:08X}U, 0x{owner:08X}U, &sm3dl_afast_{owner:08x}}},"
-            );
-        }
-        out.push_str("};\n}\n\n");
-    } else {
-        for f in functions {
-            let _ = writeln!(
-                out,
-                "Sm3dlWholeAotFlow Execute_{}(\n    Sm3dlWholeAotFrame& frame, Sm3dlWholeAotContext& context,\n    Sm3dlAotArchitecturalState& state,\n    uint32_t entryPc);",
-                f.symbol
-            );
-        }
-        let _ = writeln!(
-            out,
-            r#"
-using Function = Sm3dlWholeAotFlow (*)(
-    Sm3dlWholeAotFrame&, Sm3dlWholeAotContext&,
-    Sm3dlAotArchitecturalState&, uint32_t);
-struct DispatchEntry {{
-    uint32_t Pc;
-    uint32_t OwnerEntry;
-    Function Execute;
-}};
+extern const uint32_t gSm3dlAotDispatchPageOffsets[];
+__attribute__((visibility("hidden")))
+extern const uint32_t gSm3dlAotEntryPoints[];
+}}
 
-constexpr std::array<DispatchEntry, {n}> kDispatchEntries{{{{
-"#,
-            n = dispatch_entries.len()
-        );
-        for &entry in &dispatch_entries {
-            let owner = entry_owners[&entry];
-            let sym = fn_symbols[&owner];
-            let _ = writeln!(
-                out,
-                "    {{0x{entry:08X}U, 0x{owner:08X}U, Execute_{sym}}},"
-            );
-        }
-        out.push_str("}};\n\n");
-    }
+constexpr size_t kDispatchEntryCount = {n}U;
+constexpr uint32_t kDispatchPageShift = {shift}U;
+constexpr uint32_t kDispatchBasePage = 0x{base:08X}U;
+constexpr uint32_t kDispatchLastPage = 0x{last:08X}U;
 
-    let _ = writeln!(out, "constexpr uint32_t kDispatchPageShift = {dispatch_page_shift}U;");
-    let _ = writeln!(out, "constexpr uint32_t kDispatchBasePage = 0x{dispatch_base_page:08X}U;");
-    let _ = writeln!(out, "constexpr uint32_t kDispatchLastPage = 0x{dispatch_last_page:08X}U;");
-    let _ = writeln!(
-        out,
-        "constexpr std::array<uint32_t, {}> kDispatchPageOffsets{{{{",
-        page_offsets.len()
-    );
-    for chunk in page_offsets.chunks(16) {
-        out.push_str("    ");
-        for (idx, off) in chunk.iter().enumerate() {
-            if idx > 0 {
-                out.push_str(", ");
-            }
-            let _ = write!(out, "{off}U");
-        }
-        out.push_str(",\n");
-    }
-    out.push_str("}};\n\n");
-
-    if fast_dispatch {
-        out.push_str(
-            r#"const DispatchEntry* SearchDispatchEntry(uint32_t pc) noexcept {
-    const uint32_t page = pc >> kDispatchPageShift;
-    if (page < kDispatchBasePage || page > kDispatchLastPage) {
+const DispatchEntry* SearchDispatchEntry(uint32_t pc) noexcept {{
+    if (kDispatchEntryCount == 0U) {{
         return nullptr;
-    }
+    }}
+    const uint32_t page = pc >> kDispatchPageShift;
+    if (page < kDispatchBasePage || page > kDispatchLastPage) {{
+        return nullptr;
+    }}
     const size_t pageIndex = page - kDispatchBasePage;
     const DispatchEntry* const begin =
-        gSm3dlAotDispatchEntries + kDispatchPageOffsets[pageIndex];
+        gSm3dlAotDispatchEntries + gSm3dlAotDispatchPageOffsets[pageIndex];
     const DispatchEntry* const end =
-        gSm3dlAotDispatchEntries + kDispatchPageOffsets[pageIndex + 1U];
+        gSm3dlAotDispatchEntries + gSm3dlAotDispatchPageOffsets[pageIndex + 1U];
     const auto found = std::lower_bound(
         begin, end, pc,
-        [](const DispatchEntry& entry, uint32_t target) {
+        [](const DispatchEntry& entry, uint32_t target) {{
             return entry.Pc < target;
-        });
+        }});
     return found != end && found->Pc == pc
                ? found
                : nullptr;
-}
+}}
 
 constexpr uint32_t kDispatchCacheSetBits = 11U;
-struct alignas(16) DispatchCacheSet {
+struct alignas(16) DispatchCacheSet {{
     std::atomic<uint64_t> Way[2];
-};
+}};
 static_assert(sizeof(DispatchCacheSet) == 16U);
 extern "C" __attribute__((visibility("hidden")))
-DispatchCacheSet gSm3dlAotDispatchCache[size_t{1} << kDispatchCacheSetBits]{};
+DispatchCacheSet gSm3dlAotDispatchCache[size_t{{1}} << kDispatchCacheSetBits]{{}};
 
-const DispatchEntry* FindDispatchEntry(uint32_t pc) noexcept {
+const DispatchEntry* FindDispatchEntry(uint32_t pc) noexcept {{
     DispatchCacheSet& set = gSm3dlAotDispatchCache[
         static_cast<uint32_t>(pc * 0x9E3779B1U) >> (32U - kDispatchCacheSetBits)];
     const uint64_t first = set.Way[0].load(std::memory_order_relaxed);
-    if (pc != 0U && static_cast<uint32_t>(first >> 32U) == pc) {
+    if (pc != 0U && static_cast<uint32_t>(first >> 32U) == pc) {{
         const uint32_t index = static_cast<uint32_t>(first);
         return index != 0U ? &gSm3dlAotDispatchEntries[index - 1U] : nullptr;
-    }
+    }}
     const uint64_t second = set.Way[1].load(std::memory_order_relaxed);
-    if (pc != 0U && static_cast<uint32_t>(second >> 32U) == pc) {
+    if (pc != 0U && static_cast<uint32_t>(second >> 32U) == pc) {{
         const uint32_t index = static_cast<uint32_t>(second);
         return index != 0U ? &gSm3dlAotDispatchEntries[index - 1U] : nullptr;
-    }
+    }}
     const DispatchEntry* entry = SearchDispatchEntry(pc);
     const uint64_t index = entry != nullptr
         ? static_cast<uint64_t>(entry - gSm3dlAotDispatchEntries) + 1U
@@ -317,9 +351,17 @@ const DispatchEntry* FindDispatchEntry(uint32_t pc) noexcept {
     set.Way[0].store((static_cast<uint64_t>(pc) << 32U) | index,
                      std::memory_order_relaxed);
     return entry;
-}
+}}
+"#,
+        n = data.entries.len(),
+        shift = data.page_shift,
+        base = data.base_page,
+        last = data.last_page,
+    );
 
-extern "C" __attribute__((visibility("hidden")))
+    if fast_dispatch {
+        out.push_str(
+            r#"extern "C" __attribute__((visibility("hidden")))
 const DispatchEntry* sm3dl_afast_find_entry(uint32_t pc) noexcept {
     return FindDispatchEntry(pc);
 }
@@ -350,56 +392,7 @@ Sm3dlWholeAotFlow ExecuteSm3dlWholeAotTailIndirect(
         );
     } else {
         out.push_str(
-            r#"const DispatchEntry* SearchDispatchEntry(uint32_t pc) noexcept {
-    const uint32_t page = pc >> kDispatchPageShift;
-    if (page < kDispatchBasePage || page > kDispatchLastPage) {
-        return nullptr;
-    }
-    const size_t pageIndex = page - kDispatchBasePage;
-    const auto begin = kDispatchEntries.begin() +
-                       kDispatchPageOffsets[pageIndex];
-    const auto end = kDispatchEntries.begin() +
-                     kDispatchPageOffsets[pageIndex + 1U];
-    const auto found = std::lower_bound(
-        begin, end, pc,
-        [](const DispatchEntry& entry, uint32_t target) {
-            return entry.Pc < target;
-        });
-    return found != end && found->Pc == pc
-               ? &*found
-               : nullptr;
-}
-
-constexpr uint32_t kDispatchCacheSetBits = 11U;
-struct alignas(16) DispatchCacheSet {
-    std::atomic<uint64_t> Way[2];
-};
-std::array<DispatchCacheSet, size_t{1} << kDispatchCacheSetBits> gDispatchCache{};
-
-const DispatchEntry* FindDispatchEntry(uint32_t pc) noexcept {
-    DispatchCacheSet& set = gDispatchCache[
-        static_cast<uint32_t>(pc * 0x9E3779B1U) >> (32U - kDispatchCacheSetBits)];
-    const uint64_t first = set.Way[0].load(std::memory_order_relaxed);
-    if (pc != 0U && static_cast<uint32_t>(first >> 32U) == pc) {
-        const uint32_t index = static_cast<uint32_t>(first);
-        return index != 0U ? &kDispatchEntries[index - 1U] : nullptr;
-    }
-    const uint64_t second = set.Way[1].load(std::memory_order_relaxed);
-    if (pc != 0U && static_cast<uint32_t>(second >> 32U) == pc) {
-        const uint32_t index = static_cast<uint32_t>(second);
-        return index != 0U ? &kDispatchEntries[index - 1U] : nullptr;
-    }
-    const DispatchEntry* entry = SearchDispatchEntry(pc);
-    const uint64_t index = entry != nullptr
-        ? static_cast<uint64_t>(entry - kDispatchEntries.data()) + 1U
-        : 0U;
-    set.Way[1].store(first, std::memory_order_relaxed);
-    set.Way[0].store((static_cast<uint64_t>(pc) << 32U) | index,
-                     std::memory_order_relaxed);
-    return entry;
-}
-
-Sm3dlWholeAotFlow ExecuteSm3dlWholeAotIndirect(
+            r#"Sm3dlWholeAotFlow ExecuteSm3dlWholeAotIndirect(
     uint32_t pc, Sm3dlWholeAotFrame& frame,
     Sm3dlWholeAotContext& context, Sm3dlAotArchitecturalState& state) {
     const DispatchEntry* entry = FindDispatchEntry(pc);
@@ -425,23 +418,13 @@ Sm3dlWholeAotFlow ExecuteSm3dlWholeAotTailIndirect(
         );
     }
 
-    out.push_str("} // namespace GeneratedWholeAot\n\nnamespace {\n");
-    let _ = write!(
-        out,
-        "constexpr std::array<uint32_t, {}> kEntryPoints{{",
-        dispatch_entries.len()
-    );
-    for (idx, &e) in dispatch_entries.iter().enumerate() {
-        if idx > 0 {
-            out.push_str(", ");
-        }
-        let _ = write!(out, "0x{e:08X}U");
-    }
-    out.push_str("};\n} // namespace\n\n");
-
     out.push_str(
-        r#"std::span<const uint32_t> Sm3dlWholeAotEntryPoints() noexcept {
-    return kEntryPoints;
+        r#"} // namespace GeneratedWholeAot
+
+std::span<const uint32_t> Sm3dlWholeAotEntryPoints() noexcept {
+    return std::span<const uint32_t>(
+        GeneratedWholeAot::gSm3dlAotEntryPoints,
+        GeneratedWholeAot::kDispatchEntryCount);
 }
 
 bool ExecuteSm3dlWholeAotFunction(

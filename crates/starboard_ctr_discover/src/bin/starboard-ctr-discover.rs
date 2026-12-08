@@ -16,6 +16,12 @@ use starboard_ctr_discover::{
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "Usage: starboard-ctr-discover --code <code.bin> --exheader <exheader.bin> --output <inventory.csv> [--profile <name>] [--program-output <json>] [--selection-output <json>]"
+        );
+        return;
+    }
     let mut code_path: Option<PathBuf> = None;
     let mut exheader_path: Option<PathBuf> = None;
     let mut output_csv: Option<PathBuf> = None;

@@ -20,8 +20,9 @@ use crate::ir::{IrFunction, LiteralImage};
 use crate::liveness::compute_interprocedural_flags;
 use crate::program_info::compute_asm_program_info;
 use crate::registry::{
-    render_header, render_internal_header, render_manifest_json, render_registry_source,
-    ShardManifestRecord, HEADER_NAME, INTERNAL_HEADER_NAME, MANIFEST_NAME, SOURCE_NAME,
+    build_dispatch_table_data, emit_dispatch_tables_elf, render_header, render_internal_header,
+    render_manifest_json, render_registry_source, DispatchTableData, ShardManifestRecord,
+    HEADER_NAME, INTERNAL_HEADER_NAME, MANIFEST_NAME, SOURCE_NAME,
 };
 
 /// Exact port of `whole_aot_cpp.py::_stable_shard_index`.
@@ -86,6 +87,7 @@ pub fn compile_shard_to_elf(
     indices: &[usize],
     ctx: &ShardContext<'_>,
     emit_fast_dispatch: bool,
+    dispatch_tables: Option<&DispatchTableData>,
 ) -> Result<(Vec<u8>, usize), String> {
     let mut obj = A64ObjectBuilder::new();
     obj.resolve_hidden_intra_section = true;
@@ -100,9 +102,16 @@ pub fn compile_shard_to_elf(
     // Emit shard-local cold helpers & hi16 trampolines in the same `.text` section.
     scratch.helpers.emit_all(&mut obj);
 
-    // On shard 0, emit fast-ABI indirect dispatch & outer-loop helpers when enabled.
-    if shard_idx == 0 && emit_fast_dispatch {
-        emit_fast_dispatch_helpers(&mut obj);
+    // On shard 0, emit fast-ABI indirect dispatch & outer-loop helpers when enabled,
+    // plus the binary dispatch tables (.data.rel.ro + .rodata) so sm3dl_whole_aot_generated.cpp
+    // stays ~4 KB regardless of function count.
+    if shard_idx == 0 {
+        if emit_fast_dispatch {
+            emit_fast_dispatch_helpers(&mut obj);
+        }
+        if let Some(dt) = dispatch_tables {
+            emit_dispatch_tables_elf(&mut obj, functions, dt, emit_fast_dispatch);
+        }
     }
 
     let bytes = obj.finish_elf64()?;
@@ -140,9 +149,10 @@ pub fn compile_program_to_dir(
         None
     };
 
-    // Global interprocedural flag liveness & program info (callee summaries + inline leaves).
+    // Global interprocedural flag liveness, program info, and sorted dispatch table.
     let callee_flags = compute_interprocedural_flags(functions, &external_set, cfg.block_entry_hooks);
     let program_info = compute_asm_program_info(functions, &external_set, function_entries.clone());
+    let dispatch_data = build_dispatch_table_data(functions);
 
     let shard_ctx = ShardContext {
         cfg,
@@ -179,6 +189,7 @@ pub fn compile_program_to_dir(
                 &buckets[sidx],
                 &shard_ctx,
                 fast_dispatch,
+                if sidx == 0 { Some(&dispatch_data) } else { None },
             ));
         }
     } else {
@@ -188,6 +199,7 @@ pub fn compile_program_to_dir(
             let order_ref = &order;
             let buckets_ref = &buckets;
             let ctx_ref = &shard_ctx;
+            let dt_ref = &dispatch_data;
             let next_ref = &next_task;
             let slots_ref = &slot_mutexes;
             for _ in 0..num_workers {
@@ -203,6 +215,7 @@ pub fn compile_program_to_dir(
                         &buckets_ref[sidx],
                         ctx_ref,
                         fast_dispatch,
+                        if sidx == 0 { Some(dt_ref) } else { None },
                     );
                     *slots_ref[sidx].lock().unwrap() = Some(res);
                 });
@@ -274,10 +287,10 @@ pub fn compile_program_to_dir(
         }
     }
 
-    // Emit C++ header, internal header, and dispatch registry source.
+    // Emit C++ header, internal header, and constant-size dispatch registry source.
     let header_src = render_header();
     let internal_src = render_internal_header();
-    let registry_src = render_registry_source(functions, fast_dispatch, cfg.vfp_mode != 0);
+    let registry_src = render_registry_source(&dispatch_data, fast_dispatch, cfg.vfp_mode != 0);
 
     write_if_changed(&out_dir.join(HEADER_NAME), header_src.as_bytes())?;
     write_if_changed(&out_dir.join(INTERNAL_HEADER_NAME), internal_src.as_bytes())?;
@@ -437,9 +450,19 @@ mod tests {
             callee_flags: Some(&cf),
             program_info: Some(&pinfo),
         };
-        let (elf, _) = compile_shard_to_elf(0, &funcs, &[0, 1], &ctx, true).unwrap();
+        let dt = build_dispatch_table_data(&funcs);
+        let (elf, _) = compile_shard_to_elf(0, &funcs, &[0, 1], &ctx, true, Some(&dt)).unwrap();
         assert_eq!(&elf[0..4], b"\x7fELF");
         assert!(elf.len() > 256);
+        assert!(elf.windows(12).any(|w| w == b".data.rel.ro"));
+        assert!(elf.windows(24).any(|w| w == b"gSm3dlAotDispatchEntries"));
+        assert!(elf.windows(28).any(|w| w == b"gSm3dlAotDispatchPageOffsets"));
+        assert!(elf.windows(20).any(|w| w == b"gSm3dlAotEntryPoints"));
+        let reg_fast = render_registry_source(&dt, true, true);
+        let reg_wrap = render_registry_source(&dt, false, true);
+        assert!(reg_fast.len() < 12288 && reg_wrap.len() < 12288, "len fast={} wrap={}", reg_fast.len(), reg_wrap.len());
+        assert!(reg_fast.contains("extern const DispatchEntry gSm3dlAotDispatchEntries[];"));
+        assert!(reg_wrap.contains("extern const DispatchEntry gSm3dlAotDispatchEntries[];"));
     }
 
     #[test]

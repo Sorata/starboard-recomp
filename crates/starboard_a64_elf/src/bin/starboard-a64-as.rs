@@ -28,6 +28,10 @@ fn assemble_one(src_path: &PathBuf, out_path: &PathBuf) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("Usage: starboard-a64-as [-o OUT.o] IN.S | --batch PAIRS [--jobs N]");
+        return;
+    }
     let mut out_path: Option<PathBuf> = None;
     let mut in_path: Option<PathBuf> = None;
     let mut batch_path: Option<PathBuf> = None;
