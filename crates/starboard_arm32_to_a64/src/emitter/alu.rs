@@ -1255,7 +1255,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let rt = ((raw >> 12) & 0xF) as u8;
                     self.clear_mem_caches();
                     self.emit_load_guest_reg(14, rn, pc);
-                    self.emit_fast_read(ex_size, pc, 14, 0, None, None);
+                    self.emit_fast_read(ex_size, pc, 14, 0, None, None, false);
                     self.emit_store_guest_reg(0, rt);
                     if self.plan.needs_mem_writes {
                         self.hot().ldp_x(9, 10, 22, OFF_MEM_REL_RANGE_GEN);

@@ -38,6 +38,10 @@ pub struct EmitConfig {
     pub fold_literals: bool,
     /// Opt-in 500us guest-PC sampling profiler + per-function slow counters (off by default).
     pub sample_profile: bool,
+    /// Enable zero-spill write-page cache (`wcache`; `--no-wcache` / `SM3DL_AOT_NO_WCACHE=1` disables).
+    pub enable_wcache: bool,
+    /// Outline non-loop zero-aware VFP arithmetic checks into `.cold` (`--no-za-outline` / `SM3DL_AOT_NO_ZA_OUTLINE=1` disables).
+    pub enable_za_outline: bool,
 }
 
 impl Default for EmitConfig {
@@ -50,6 +54,8 @@ impl Default for EmitConfig {
             omit_cpp_wrapper: true,
             fold_literals: true,
             sample_profile: false,
+            enable_wcache: true,
+            enable_za_outline: true,
         }
     }
 }
@@ -651,6 +657,19 @@ pub fn scan_rcache_insns(
         if active.is_empty() {
             continue;
         }
+        if top == 2 && (raw & 0x0200_0000) == 0 && (raw & 0xFFFF) != 0 && (raw & (1 << 15)) == 0 {
+            if (raw & (1 << 20)) != 0 {
+                for r in 0..15u8 {
+                    if (raw & (1 << r)) != 0 {
+                        active.remove(&r);
+                    }
+                }
+            }
+            if (raw & (1 << 21)) != 0 {
+                active.remove(&(((raw >> 16) & 0xF) as u8));
+            }
+            continue;
+        }
         if top == 2
             || (raw & 0x0F00_0000) == 0x0F00_0000
             || (raw & 0x0FFF_FFF0) == 0x012F_FF30
@@ -872,7 +891,80 @@ pub fn scan_wcache_insns(
                 continue;
             }
         }
+        if top == 2 && (raw & 0x0210_0000) == 0x0000_0000 {
+            // STM / PUSH (L == 0)
+            let rn = ((raw >> 16) & 0xF) as u8;
+            let mask = raw & 0xFFFF;
+            let count = mask.count_ones() as i32;
+            let pre_index = (raw & (1 << 24)) != 0;
+            let add_offset = (raw & (1 << 23)) != 0;
+            let writeback = (raw & (1 << 21)) != 0;
+            if rn != 15 && count >= 1 && (mask & (1 << 15)) == 0 && (!writeback || (mask & (1 << rn)) == 0) {
+                let byte_count = count * 4;
+                let start_off = if add_offset && !pre_index {
+                    0
+                } else if add_offset {
+                    4
+                } else if pre_index {
+                    -byte_count
+                } else {
+                    -byte_count + 4
+                };
+                if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
+                    let d_min = start_off - cur_off;
+                    if (-512..=512).contains(&d_min) {
+                        seeds.insert(cur_pc);
+                        if writeback {
+                            let new_off = if add_offset {
+                                cur_off - byte_count
+                            } else {
+                                cur_off + byte_count
+                            };
+                            if (-512..=512).contains(&new_off) {
+                                active.insert(rn, (new_off, cur_pc));
+                            } else {
+                                active.remove(&rn);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let post_off = if !writeback {
+                    start_off
+                } else if add_offset {
+                    start_off - byte_count
+                } else {
+                    start_off + byte_count
+                };
+                if (-512..=512).contains(&post_off) {
+                    active.insert(rn, (post_off, insn.pc));
+                } else {
+                    active.remove(&rn);
+                }
+                continue;
+            }
+        }
+        if (raw & 0xFFBF_0E00) == 0xED2D_0A00 {
+            // VPUSH: fused PUSH+VPUSH preserves r13 seed at offset 0.
+            let prev_sp = active.get(&13).copied();
+            active.clear();
+            if let Some((0, ppc)) = prev_sp {
+                active.insert(13, (0, ppc));
+            }
+            continue;
+        }
         if active.is_empty() {
+            continue;
+        }
+        if top == 2 && (raw & 0x0210_0000) == 0x0010_0000 && (raw & 0xFFFF) != 0 && (raw & (1 << 15)) == 0 {
+            for r in 0..15u8 {
+                if (raw & (1 << r)) != 0 {
+                    active.remove(&r);
+                }
+            }
+            if (raw & (1 << 21)) != 0 {
+                active.remove(&(((raw >> 16) & 0xF) as u8));
+            }
             continue;
         }
         if top == 2
@@ -1215,7 +1307,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 .callee_flags
                 .map_or(false, |cf| cf.returns_live.get(&func.entry).copied().unwrap_or(0xF) == 0);
 
-        let plan = plan_function_resources(
+        let mut plan = plan_function_resources(
             func,
             uses_flags,
             cfg.vfp_mode,
@@ -1224,6 +1316,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             ctx.function_entries,
             ctx.external_access,
         );
+        if !cfg.enable_wcache {
+            plan.wcache_fp_reg = None;
+            plan.wcache_ptr_reg = None;
+        }
 
         let fn_entry = func.entry;
         let blocks = &func.blocks;
@@ -3026,6 +3122,27 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             HashSet::new()
         };
         let mut in_wcache: HashMap<u32, (u8, i32)> = HashMap::new();
+        let can_prop_w8 = !self.ctx.cfg.block_entry_hooks
+            && self.plan.use_fpscr_cache
+            && self.plan.fpscr_bad_reg.is_none()
+            && !self.has_pc_switches;
+        let mut w8_preds: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut w8_disallowed: HashSet<u32> = HashSet::new();
+        if can_prop_w8 {
+            for blk in blocks {
+                for e in &blk.successors {
+                    if let Some(ti) = e.target {
+                        if self.block_pcs.contains(&ti) {
+                            w8_preds.entry(ti).or_default().push(blk.pc);
+                            if !matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough) {
+                                w8_disallowed.insert(ti);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut blk_out_w8: HashMap<u32, bool> = HashMap::new();
 
         for idx in 0..n_blocks {
             let block = &blocks[idx];
@@ -3033,7 +3150,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.next_block_pc = blocks.get(idx + 1).map(|b| b.pc);
             self.rcache = if use_fn_rcache { in_rcache.get(&bpc).copied() } else { None };
             self.wcache = if use_fn_wcache { in_wcache.get(&bpc).copied() } else { None };
-            self.w8_has_fpscr_bad = false;
+            self.w8_has_fpscr_bad = if can_prop_w8 && !w8_disallowed.contains(&bpc) {
+                match w8_preds.get(&bpc) {
+                    None => bpc == fn_entry,
+                    Some(ps) if ps.is_empty() => bpc == fn_entry,
+                    Some(ps) => ps.iter().all(|p| blk_out_w8.get(p) == Some(&true)),
+                }
+            } else {
+                false
+            };
             self.x3_gen_valid = self.hoist_x3_gen && self.x3_need.contains(&bpc);
             self.cur_in_loop = self.plan.loop_pcs.contains(&bpc);
             self.flags_dirty_in_block = if self.ctx.cfg.block_entry_hooks || !self.uses_flags {
@@ -3479,6 +3604,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                     }
                 }
+            }
+            if can_prop_w8 {
+                blk_out_w8.insert(
+                    bpc,
+                    self.w8_has_fpscr_bad && (bi == n_insns || rcache_terminal_preserves_cache(block)),
+                );
             }
         }
         self.next_block_pc = None;

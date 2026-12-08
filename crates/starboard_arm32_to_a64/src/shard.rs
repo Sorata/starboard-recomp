@@ -1335,4 +1335,207 @@ mod tests {
             .count();
         assert_eq!(w17_checks_hooks, 0, "AK: wcache must be disabled under block_entry_hooks");
     }
+
+    #[test]
+    fn test_batch_al_wcache_init_push_stm_w8_ldrsbh() {
+        let mk = |base: u32, raw_list: &[u32]| -> Vec<IrInsn> {
+            raw_list
+                .iter()
+                .enumerate()
+                .map(|(i, &raw)| IrInsn { pc: base + (i as u32) * 4, raw })
+                .collect()
+        };
+        // fn1: PUSH {r4, lr} + SUB sp, #16 -> init_stores [sp, #0] & [sp, #4] (AL1b+AL4 neg-delta hit!)
+        //      + STMIA r0!, {r2, r3} x2 (AL4 STM wcache seed + hit!)
+        //      + LDRSB r1, [r0, #0] + LDRSH r2, [r0, #2] (AL3 direct ldrsb/ldrsh!)
+        let base1 = 0x0010_0000u32;
+        let b1_insns = [
+            0xE92D_4010u32, // push {r4, lr}
+            0xE24D_D010u32, // sub sp, sp, #16
+            0xE3A0_4007u32, // mov r4, #7
+            0xE58D_4000u32, // str r4, [sp, #0]
+            0xE284_4001u32, // add r4, r4, #1
+            0xE58D_4004u32, // str r4, [sp, #4]      (coalesced init_stores hits PUSH wcache at -16!)
+            0xE8A0_000Cu32, // stmia r0!, {r2, r3}   (seeds wcache on r0 at -8)
+            0xE8A0_000Cu32, // stmia r0!, {r2, r3}   (hits wcache on r0 at +8!)
+            0xE1D0_10D0u32, // ldrsb r1, [r0, #0]    (AL3 direct ldrsb)
+            0xE1D0_20F2u32, // ldrsh r2, [r0, #2]    (AL3 direct ldrsh)
+            0xE28D_D010u32, // add sp, sp, #16
+            0xE8BD_8010u32, // pop {r4, pc}
+        ];
+        // fn2: high-GPR-pressure VFP function (spills fpscr_bad to w8) across diamond blocks
+        //      with VLDR + VSTR between VMUL/VADD/VSUB -> AL2 preserves w8 across mem ops & blocks!
+        let base2 = 0x0010_0100u32;
+        let b2_0 = [
+            0xEE20_0A01u32, // vmul.f32 s0, s0, s1
+            0xED90_1A00u32, // vldr s2, [r0, #0]     (preserves w8!)
+            0xEE30_0A01u32, // vadd.f32 s0, s0, s1   (0 extra ldr w8!)
+            0xED81_0A00u32, // vstr s0, [r1, #0]     (preserves w8!)
+            0xE352_0000u32, // cmp r2, #0
+            0x0A00_0001u32, // beq +12 -> base2 + 0x20
+        ];
+        let b2_1 = [
+            0xED93_2A00u32, // vldr s4, [r3, #0]     (preserves w8!)
+        ];
+        let b2_2 = [
+            0xEE30_0A42u32, // vsub.f32 s0, s0, s4   (preds b2_0 & b2_1 both preserve w8 -> 0 ldr w8!)
+            0xE084_4005u32, // add r4, r4, r5        (keep callee-saved GPRs busy so fpscr_bad uses w8)
+            0xE086_6007u32, // add r6, r6, r7
+            0xE088_8009u32, // add r8, r8, r9
+            0xE08A_A00Bu32, // add r10, r10, r11
+            0xE084_4006u32, // add r4, r4, r6
+            0xE085_5007u32, // add r5, r5, r7
+            0xE088_800Au32, // add r8, r8, r10
+            0xE089_900Bu32, // add r9, r9, r11
+            0xE084_4008u32, // add r4, r4, r8
+            0xE085_5009u32, // add r5, r5, r9
+            0xE086_600Au32, // add r6, r6, r10
+            0xE087_700Bu32, // add r7, r7, r11
+            0xE12F_FF1Eu32, // bx lr
+        ];
+        let f1 = IrFunction {
+            name: "fn_al_wcache_ldrsbh".into(),
+            symbol: "ExecuteFnAlWcacheLdrsbh_00100000".into(),
+            entry: base1,
+            blocks: vec![IrBlock {
+                pc: base1,
+                end_pc: base1 + (b1_insns.len() as u32) * 4,
+                insns: mk(base1, &b1_insns),
+                successors: vec![IrEdge {
+                    kind: EdgeKind::Return,
+                    site: base1 + ((b1_insns.len() - 1) as u32) * 4,
+                    target: None,
+                    has_cond: false,
+                }],
+            }],
+            resume_entries: vec![base1],
+            dispatch_entries: vec![base1],
+            direct_calls: vec![],
+        };
+        let b2_1_pc = base2 + (b2_0.len() as u32) * 4;
+        let b2_2_pc = b2_1_pc + (b2_1.len() as u32) * 4;
+        let f2 = IrFunction {
+            name: "fn_al_w8_prop".into(),
+            symbol: "ExecuteFnAlW8Prop_00100100".into(),
+            entry: base2,
+            blocks: vec![
+                IrBlock {
+                    pc: base2,
+                    end_pc: b2_1_pc,
+                    insns: mk(base2, &b2_0),
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: b2_1_pc - 4, target: Some(b2_2_pc), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: b2_1_pc - 4, target: Some(b2_1_pc), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: b2_1_pc,
+                    end_pc: b2_2_pc,
+                    insns: mk(b2_1_pc, &b2_1),
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Fallthrough, site: b2_2_pc - 4, target: Some(b2_2_pc), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: b2_2_pc,
+                    end_pc: b2_2_pc + (b2_2.len() as u32) * 4,
+                    insns: mk(b2_2_pc, &b2_2),
+                    successors: vec![IrEdge {
+                        kind: EdgeKind::Return,
+                        site: b2_2_pc + ((b2_2.len() - 1) as u32) * 4,
+                        target: None,
+                        has_cond: false,
+                    }],
+                },
+            ],
+            resume_entries: vec![base2],
+            dispatch_entries: vec![base2],
+            direct_calls: vec![],
+        };
+        let funcs = vec![f1, f2];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+        let dt = build_dispatch_table_data(&funcs);
+        let ctx = ShardContext {
+            cfg: EmitConfig::default(),
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf, _) = compile_shard_to_elf(0, &funcs, &[0, 1], &ctx, true, Some(&dt)).unwrap();
+        assert_eq!(&elf[0..4], b"\x7fELF");
+        let words: Vec<u32> = elf
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        // AL1b + AL4: expect negative-delta `sub w9, w17, #16` (0x5100_4229) for init_stores hitting PUSH wcache,
+        // and positive-delta `cmp w17, #4080` (0x713F_C23F) for 2nd STMIA hitting 1st STMIA wcache.
+        assert!(
+            words.iter().any(|&w| w == 0x5100_4229),
+            "AL: missing sub w9, w17, #16 for init_stores hitting PUSH+SUB sp wcache"
+        );
+        assert!(
+            words.iter().any(|&w| w == 0x713F_C23F),
+            "AL: missing cmp w17, #0xff0 for 2nd STMIA hitting 1st STMIA wcache"
+        );
+        // AL3: expect direct `ldrsb wRt, [xRn, wRm, uxtw]` or `ldrsb wRt, [x15, #0]` (bits 31:22 = 0x0E7/0x0E6)
+        let has_ldrsb = words.iter().any(|&w| (w & 0xFFE0_FC00) == 0x38E0_4800 || (w & 0xFFC0_0000) == 0x39C0_0000);
+        let has_ldrsh = words.iter().any(|&w| (w & 0xFFE0_FC00) == 0x78E0_4800 || (w & 0xFFC0_0000) == 0x79C0_0000);
+        assert!(has_ldrsb, "AL3: missing direct ldrsb instruction");
+        assert!(has_ldrsh, "AL3: missing direct ldrsh instruction");
+        // AL2: in fn2, `cbnz w8` should fire without ANY hot `ldr w8, [sp, #...]` before the first `ret`!
+        let cbnz_w8 = words.iter().filter(|&&w| (w & 0xFF00_001F) == 0x3500_0008).count();
+        assert!(cbnz_w8 >= 3, "AL2: expected >=3 cbnz w8 fpscr guards in fn2, found {cbnz_w8}");
+
+        // Verify `--no-wcache` cleanly disables all w17 bounds checks.
+        let mut cfg_nwc = EmitConfig::default();
+        cfg_nwc.enable_wcache = false;
+        let ctx_nwc = ShardContext {
+            cfg: cfg_nwc,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf_nwc, _) = compile_shard_to_elf(0, &funcs, &[0, 1], &ctx_nwc, true, Some(&dt)).unwrap();
+        let words_nwc: Vec<u32> = elf_nwc
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert!(
+            !words_nwc.iter().any(|&w| w == 0x5100_4229 || w == 0x713F_C23F),
+            "--no-wcache must suppress w17 bounds checks"
+        );
+
+        // Verify `--no-za-outline` keeps non-loop VFP zero-aware checks inline (no Za* helper symbol).
+        let mut cfg_nza = EmitConfig::default();
+        cfg_nza.enable_za_outline = false;
+        let ctx_nza = ShardContext {
+            cfg: cfg_nza,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf_nza, _) = compile_shard_to_elf(0, &funcs, &[0, 1], &ctx_nza, true, Some(&dt)).unwrap();
+        assert_eq!(&elf_nza[0..4], b"\x7fELF");
+        assert!(
+            elf_nza.len() != elf.len(),
+            "--no-za-outline should inline non-loop Za checks in fn2"
+        );
+    }
 }

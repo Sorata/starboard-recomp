@@ -433,7 +433,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                 } else if load {
                     let dst_s = self.plan.vfp_map[lane].map_or(0u32, |s| s as u32);
-                    self.emit_fast_read(4, pc, addr_w, 0, Some(dst_s), seed_rcache);
+                    self.emit_fast_read(4, pc, addr_w, 0, Some(dst_s), seed_rcache, false);
                     if self.plan.vfp_map[lane].is_none() {
                         self.hot().str_s(0, 23, lane_off);
                     }
@@ -470,7 +470,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if valid {
                 debug_assert!(self.needs_memory_reg);
                 self.clear_mem_caches();
-                self.w8_has_fpscr_bad = false;
+                let had_w8 = self.w8_has_fpscr_bad;
                 let load = is_vpop || is_vldm;
                 let writeback = is_vpush || is_vpop || (raw & (1 << 21)) != 0;
                 let byte_count = (words * 4) as u32;
@@ -682,6 +682,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
                 } else {
                     self.emit_csvfp_reload_call_to(true);
+                }
+                if had_w8 {
+                    self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
                 }
                 self.scratch.cold.tst_w_imm(0, 0xFF);
                 self.emit_cold_b_to_cold(CC_EQ, done_lbl);
@@ -924,7 +927,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         // matrix loops (`mat34`) avoid jumping out past `ret` and back into the middle
                         // of the loop (preserving single-header loop CFG and Cortex-A57 I-cache).
                         let ok_lbl = self.new_label();
-                        if self.cur_in_loop && !self.ctx.cfg.sample_profile {
+                        if (self.cur_in_loop || !self.ctx.cfg.enable_za_outline) && !self.ctx.cfg.sample_profile {
                             self.hot().b_cond_lbl(CC_NE, ok_lbl);
                             self.hot().tst_w_imm(9, 0x7FFF_FFFF);
                             self.emit_cold_b(CC_NE, slow_lbl);

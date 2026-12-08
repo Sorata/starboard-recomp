@@ -201,7 +201,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         };
         let _ = self.scratch.helpers.get_or_alloc(self.obj, sh);
         let rc_lbl = self.scratch.helpers.get_or_alloc(self.obj, rc_sh);
-        self.w8_has_fpscr_bad = false;
+        let had_w8 = self.w8_has_fpscr_bad;
         let done_lbl = self.new_label();
         let miss_lbl = self.new_label();
         let finish_lbl = self.new_label();
@@ -269,6 +269,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else if size < 8 && dst_w != 0 {
             self.scratch.cold.mov_w(dst_w, 0);
         }
+        if had_w8 {
+            self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+        }
         self.scratch.cold.b_lbl(done_lbl);
         true
     }
@@ -313,7 +316,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.emit_materialize_nzcv();
         self.hw_nzcv_valid = false;
         self.hw_nz_valid = false;
-        self.w8_has_fpscr_bad = false;
+        let had_w8 = self.w8_has_fpscr_bad;
         let miss_lbl = self.new_label();
         let done_lbl = self.new_label();
         let fault_epi = self.fault_epilogue_label();
@@ -393,6 +396,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         self.append_shard_mem_call(cold_sh, pc, true);
         self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+        if had_w8 {
+            self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+        }
         self.scratch.cold.b_lbl(done_lbl);
         true
     }
@@ -405,6 +411,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         dst_w: u32,
         dst_s: Option<u32>,
         seed_rcache: Option<(u8, i32)>,
+        signed: bool,
     ) {
         debug_assert!(self.plan.needs_mem_reads);
         let sh = match size {
@@ -414,7 +421,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             _ => unreachable!(),
         };
         let _ = self.scratch.helpers.get_or_alloc(self.obj, sh);
-        self.w8_has_fpscr_bad = false;
+        let had_w8 = self.w8_has_fpscr_bad;
         let slow_lbl = self.new_label();
         let done_lbl = self.new_label();
         let seed = if self.in_cond_depth == 0 { seed_rcache } else { None };
@@ -428,9 +435,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if let Some(sr) = dst_s {
                 self.hot().ldr_s(sr, 15, 0);
             } else {
-                match size {
-                    1 => self.hot().ldrb(dst_w, 15, 0),
-                    2 => self.hot().ldrh(dst_w, 15, 0),
+                match (size, signed) {
+                    (1, true) => self.hot().ldrsb_w(dst_w, 15, 0),
+                    (1, false) => self.hot().ldrb(dst_w, 15, 0),
+                    (2, true) => self.hot().ldrsh_w(dst_w, 15, 0),
+                    (2, false) => self.hot().ldrh(dst_w, 15, 0),
                     _ => self.hot().ldr_w(dst_w, 15, 0),
                 }
             }
@@ -440,9 +449,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if let Some(sr) = dst_s {
                 self.hot().ldr_s_uxtw(sr, 11, addr_w);
             } else {
-                match size {
-                    1 => self.hot().ldrb_uxtw(dst_w, 11, addr_w),
-                    2 => self.hot().ldrh_uxtw(dst_w, 11, addr_w),
+                match (size, signed) {
+                    (1, true) => self.hot().ldrsb_w_uxtw(dst_w, 11, addr_w),
+                    (1, false) => self.hot().ldrb_uxtw(dst_w, 11, addr_w),
+                    (2, true) => self.hot().ldrsh_w_uxtw(dst_w, 11, addr_w),
+                    (2, false) => self.hot().ldrh_uxtw(dst_w, 11, addr_w),
                     _ => self.hot().ldr_w_uxtw(dst_w, 11, addr_w),
                 }
             }
@@ -457,8 +468,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
         if let Some(sr) = dst_s {
             self.scratch.cold.fmov_s_w(sr, 0);
+        } else if signed {
+            if size == 1 {
+                self.scratch.cold.sxtb_w(dst_w, 0);
+            } else {
+                self.scratch.cold.sxth_w(dst_w, 0);
+            }
         } else if dst_w != 0 {
             self.scratch.cold.mov_w(dst_w, 0);
+        }
+        if had_w8 {
+            self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
         }
         self.scratch.cold.b_lbl(done_lbl);
     }
@@ -480,7 +500,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             _ => unreachable!(),
         };
         let _ = self.scratch.helpers.get_or_alloc(self.obj, sh);
-        self.w8_has_fpscr_bad = false;
+        let had_w8 = self.w8_has_fpscr_bad;
         let slow_lbl = self.new_label();
         let done_lbl = self.new_label();
         let seed = if self.in_cond_depth == 0 && self.plan.wcache_fp_reg.is_some() {
@@ -542,6 +562,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         self.append_shard_mem_call(sh, pc, true);
         self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+        if had_w8 {
+            self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+        }
         self.scratch.cold.b_lbl(done_lbl);
     }
 
@@ -553,7 +576,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     ) {
         debug_assert!(self.plan.needs_mem_reads);
         let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Rd64);
-        self.w8_has_fpscr_bad = false;
+        let had_w8 = self.w8_has_fpscr_bad;
         let slow_lbl = self.new_label();
         let done_lbl = self.new_label();
         let seed = if self.in_cond_depth == 0 { seed_rcache } else { None };
@@ -575,6 +598,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         self.append_shard_mem_call(ShardHelper::Rd64, pc, true);
         self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+        if had_w8 {
+            self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+        }
         self.scratch.cold.b_lbl(done_lbl);
     }
 
@@ -586,7 +612,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     ) {
         debug_assert!(self.plan.needs_mem_writes);
         let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Wr64);
-        self.w8_has_fpscr_bad = false;
+        let had_w8 = self.w8_has_fpscr_bad;
         let slow_lbl = self.new_label();
         let done_lbl = self.new_label();
         let seed = if self.in_cond_depth == 0 && self.plan.wcache_fp_reg.is_some() {
@@ -621,6 +647,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         self.append_shard_mem_call(ShardHelper::Wr64, pc, true);
         self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+        if had_w8 {
+            self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+        }
         self.scratch.cold.b_lbl(done_lbl);
     }
 
@@ -903,7 +932,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         if load {
             let dst_w = if rd != 15 { self.dst_reg(0, rd) } else { 0 };
-            self.emit_fast_read(if byte_xfer { 1 } else { 4 }, pc, addr_w, dst_w, None, seed_rcache);
+            self.emit_fast_read(if byte_xfer { 1 } else { 4 }, pc, addr_w, dst_w, None, seed_rcache, false);
             if rd != 15 {
                 self.commit_dst(dst_w, rd);
                 if writeback {
@@ -1117,21 +1146,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().orr_x_lsl(2, lo_w, hi_w, 32);
             self.emit_fast_write64(pc, addr_w, seed_wcache);
         } else if load {
-            if op == 1 {
-                let dst_w = self.dst_reg(0, rd);
-                self.emit_fast_read(2, pc, addr_w, dst_w, None, seed_rcache);
-                self.commit_dst(dst_w, rd);
-            } else if op == 2 {
-                self.emit_fast_read(1, pc, addr_w, 0, None, seed_rcache);
-                let dst_w = self.dst_reg(0, rd);
-                self.hot().sxtb_w(dst_w, 0);
-                self.commit_dst(dst_w, rd);
-            } else {
-                self.emit_fast_read(2, pc, addr_w, 0, None, seed_rcache);
-                let dst_w = self.dst_reg(0, rd);
-                self.hot().sxth_w(dst_w, 0);
-                self.commit_dst(dst_w, rd);
-            }
+            let dst_w = self.dst_reg(0, rd);
+            let (sz, signed) = match op {
+                1 => (2u32, false),
+                2 => (1u32, true),
+                _ => (2u32, true),
+            };
+            self.emit_fast_read(sz, pc, addr_w, dst_w, None, seed_rcache, signed);
+            self.commit_dst(dst_w, rd);
         } else {
             let src_w = self.reg_or_load(2, rd, pc);
             self.emit_fast_write(2, pc, addr_w, src_w, None, seed_wcache);
@@ -1156,8 +1178,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         pre_add_sp: u32,
         post_sub_sp: u32,
     ) {
-        self.clear_mem_caches();
-        self.w8_has_fpscr_bad = false;
+        let had_w8 = self.w8_has_fpscr_bad;
         let pre_index = (raw & (1 << 24)) != 0;
         let add_offset = (raw & (1 << 23)) != 0;
         let writeback = (raw & (1 << 21)) != 0;
@@ -1173,6 +1194,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
         let byte_count = (count * 4) as u32;
+        if count == 0 || (load && (reg_mask & (1 << 15)) != 0) {
+            self.clear_mem_caches();
+        }
 
         let addr_w = if pre_add_sp > 0 {
             debug_assert!(
@@ -1307,6 +1331,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         i += 1;
                     }
                 }
+                for &r in &registers[..count] {
+                    if r < 15 {
+                        self.invalidate_rcache_reg(r);
+                    }
+                }
                 if writeback {
                     self.emit_store_guest_reg(14, rn);
                 }
@@ -1350,13 +1379,121 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.scratch.cold.mov_x(1, XZR);
                     self.scratch.cold.b_lbl(re);
                 } else {
+                    if had_w8 {
+                        self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+                    }
                     self.scratch.cold.b_lbl(done_lbl);
                 }
             } else {
                 debug_assert!(self.plan.needs_mem_writes);
                 let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Stm);
-                let (fp_reg, ptr_reg) = self.emit_write_page_resolve(addr_w, byte_count, slow_lbl, 0);
-                self.hot().add_x_uxtw(12, ptr_reg, 10, 0);
+                let start_off = if add_offset && !pre_index {
+                    0i32
+                } else if add_offset {
+                    4i32
+                } else if pre_index {
+                    -(byte_count as i32)
+                } else {
+                    -(byte_count as i32) + 4
+                };
+                let stm_wc_eligible = self.in_cond_depth == 0
+                    && self.plan.wcache_fp_reg.is_some()
+                    && rn != 15
+                    && (reg_mask & (1 << 15)) == 0
+                    && (!writeback || (reg_mask & (1 << rn)) == 0);
+                let mut reuse_wcache = false;
+                let mut wcache_base_off = start_off;
+                if stm_wc_eligible && post_sub_sp == 0 {
+                    if let Some((wc_rn, c_off)) = self.wcache {
+                        if wc_rn == rn {
+                            let d_min = start_off - c_off;
+                            let d_max = (start_off + byte_count as i32) - c_off;
+                            let pos_ok = d_min >= 0 && d_max <= 4096 && d_min <= 512;
+                            let neg_ok = d_min < 0 && (-d_min) <= 512 && byte_count <= 4096;
+                            if pos_ok || neg_ok {
+                                reuse_wcache = true;
+                                wcache_base_off = c_off;
+                            }
+                        }
+                    }
+                }
+                let post_wcache_off = if post_sub_sp > 0 {
+                    post_sub_sp as i32
+                } else if !writeback {
+                    start_off
+                } else if add_offset {
+                    start_off - (byte_count as i32)
+                } else {
+                    start_off + (byte_count as i32)
+                };
+                let seed_wcache = !reuse_wcache
+                    && stm_wc_eligible
+                    && post_sub_sp <= 512
+                    && (-512..=512).contains(&post_wcache_off)
+                    && self.wcache_seed_pcs.contains(&pc);
+                let (fp_reg, base_ptr) = if reuse_wcache {
+                    self.emit_materialize_nzcv();
+                    self.hw_nzcv_valid = false;
+                    self.hw_nz_valid = false;
+                    let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
+                    let d_min_i = start_off - wcache_base_off;
+                    let bp = if d_min_i >= 0 {
+                        let d_min = d_min_i as u32;
+                        let d_max = ((start_off + byte_count as i32) - wcache_base_off) as u32;
+                        self.hot().cmp_w_imm(17, 4096 - d_max);
+                        self.emit_cold_b(CC_HI, slow_lbl);
+                        if let Some(ptr_c) = self.plan.wcache_ptr_reg {
+                            if d_min == 0 {
+                                ptr_c as u32
+                            } else {
+                                self.hot().add_x_imm(12, ptr_c as u32, d_min);
+                                12u32
+                            }
+                        } else {
+                            self.hot().ldr_x(12, fp_c, 8);
+                            if d_min == 0 {
+                                self.hot().add_x_uxtw(12, 12, 17, 0);
+                            } else {
+                                self.hot().add_w_imm(9, 17, d_min);
+                                self.hot().add_x_uxtw(12, 12, 9, 0);
+                            }
+                            12u32
+                        }
+                    } else {
+                        let lo = (-d_min_i) as u32;
+                        self.hot().sub_w_imm(9, 17, lo);
+                        self.hot().cmp_w_imm(9, 4096 - byte_count);
+                        self.emit_cold_b(CC_HI, slow_lbl);
+                        if let Some(ptr_c) = self.plan.wcache_ptr_reg {
+                            self.hot().sub_x_imm(12, ptr_c as u32, lo);
+                            12u32
+                        } else {
+                            self.hot().ldr_x(12, fp_c, 8);
+                            self.hot().add_x_uxtw(12, 12, 9, 0);
+                            12u32
+                        }
+                    };
+                    if !self.x3_gen_valid {
+                        self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+                        self.x3_gen_valid = true;
+                    }
+                    (fp_c, bp)
+                } else if seed_wcache {
+                    let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
+                    let (fp_r, ptr_r) = self.emit_write_page_resolve_into(addr_w, byte_count, slow_lbl, fp_c, 17);
+                    let bp = if let Some(ptr_c) = self.plan.wcache_ptr_reg {
+                        self.hot().add_x_uxtw(ptr_c as u32, ptr_r, 17, 0);
+                        ptr_c as u32
+                    } else {
+                        self.hot().add_x_uxtw(12, ptr_r, 17, 0);
+                        12u32
+                    };
+                    (fp_r, bp)
+                } else {
+                    let (fp_r, ptr_r) = self.emit_write_page_resolve(addr_w, byte_count, slow_lbl, 0);
+                    self.hot().add_x_uxtw(12, ptr_r, 10, 0);
+                    (fp_r, 12u32)
+                };
                 let mut i = 0usize;
                 while i < count {
                     let r0 = registers[i];
@@ -1371,7 +1508,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         })
                     {
                         self.hot().ldp_q(0, 1, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
-                        self.hot().stp_q(0, 1, 12, off);
+                        self.hot().stp_q(0, 1, base_ptr, off);
                         i += 8;
                         continue;
                     }
@@ -1388,7 +1525,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         && self.plan.reg_map[(r0 + 3) as usize].is_none()
                     {
                         self.hot().ldp_x(9, 10, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
-                        self.hot().stp_x(9, 10, 12, off);
+                        self.hot().stp_x(9, 10, base_ptr, off);
                         i += 4;
                         continue;
                     }
@@ -1400,7 +1537,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             && r1 == r0 + 1
                         {
                             self.hot().ldp_w(9, 10, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
-                            self.hot().stp_w(9, 10, 12, off);
+                            self.hot().stp_w(9, 10, base_ptr, off);
                         } else {
                             let s0 = if let Some(h) = self.plan.reg_map[r0 as usize] {
                                 h as u32
@@ -1417,25 +1554,39 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 self.hot().ldr_w(10, 21, OFF_STATE_R + (r1 as u32) * 4);
                                 10
                             };
-                            self.hot().stp_w(s0, s1, 12, off);
+                            self.hot().stp_w(s0, s1, base_ptr, off);
                         }
                         i += 2;
                     } else if r0 == 15 {
                         self.hot().load_u32(9, pc.wrapping_add(8));
-                        self.hot().str_w(9, 12, off as u32);
+                        self.hot().str_w(9, base_ptr, off as u32);
                         i += 1;
                     } else if let Some(h) = self.plan.reg_map[r0 as usize] {
-                        self.hot().str_w(h as u32, 12, off as u32);
+                        self.hot().str_w(h as u32, base_ptr, off as u32);
                         i += 1;
                     } else {
                         self.hot().ldr_w(9, 21, OFF_STATE_R + (r0 as u32) * 4);
-                        self.hot().str_w(9, 12, off as u32);
+                        self.hot().str_w(9, base_ptr, off as u32);
                         i += 1;
                     }
                 }
                 self.emit_write_gen_update(fp_reg, count as u32, done_lbl, true);
                 if writeback {
                     self.emit_store_guest_reg(14, rn);
+                }
+                if seed_wcache {
+                    self.wcache = Some((rn, post_wcache_off));
+                } else if reuse_wcache && writeback {
+                    let noff = if add_offset {
+                        wcache_base_off - (byte_count as i32)
+                    } else {
+                        wcache_base_off + (byte_count as i32)
+                    };
+                    self.wcache = if (-512..=512).contains(&noff) {
+                        Some((rn, noff))
+                    } else {
+                        None
+                    };
                 }
 
                 let fault_epi = self.fault_epilogue_label();
@@ -1446,12 +1597,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.scratch.cold.load_u32(2, reg_mask);
                 self.append_shard_mem_call(ShardHelper::Stm, pc, true);
                 self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+                if seed_wcache || reuse_wcache {
+                    self.scratch.cold.movz_w(17, 0x2000, 0);
+                }
+                if had_w8 {
+                    self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+                }
                 self.scratch.cold.b_lbl(done_lbl);
             }
             return;
         }
 
         // Empty reg_mask fallback (count == 0)
+        self.w8_has_fpscr_bad = false;
         let restore_x3 = self.hoist_x3_gen && self.x3_gen_valid;
         if !restore_x3 {
             self.x3_gen_valid = false;

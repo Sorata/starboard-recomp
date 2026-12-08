@@ -70,6 +70,8 @@ fn print_usage() {
          \x20 --no-fast-indirect          Disable fast-ABI indirect dispatch\n\
          \x20 --no-literal-folding        Disable immutable PC-relative literal folding\n\
          \x20 --aot-sample-profile        Emit opt-in 500us sampling profiler + slow-path counters (also via SM3DL_AOT_SAMPLE_PROFILE=1)\n\
+         \x20 --no-wcache                 Disable write-page cache registers (also via SM3DL_AOT_NO_WCACHE=1)\n\
+         \x20 --no-za-outline             Keep non-loop zero-aware VFP checks inline instead of cold Za* helpers (also via SM3DL_AOT_NO_ZA_OUTLINE=1)\n\
          \x20 --no-sm3dl-defaults         Disable built-in SM3DL external access & excluded literal ranges\n\
          \x20 --code-base ADDR            Guest code base address (default: 0x00100000)\n\
          \x20 --exclude-literal START:LEN Exclude host-written text range from literal folding\n\
@@ -98,6 +100,8 @@ fn run() -> Result<(), String> {
     let mut cpp_opts = CppCompileOptions::default();
     let mut explicit_block_entry_hooks: Option<bool> = None;
     let mut explicit_sample_profile: Option<bool> = None;
+    let mut explicit_wcache: Option<bool> = None;
+    let mut explicit_za_outline: Option<bool> = None;
     let mut use_sm3dl_defaults = true;
     let mut extra_excluded_literals: Vec<(u32, u32)> = Vec::new();
     let mut explicit_code_base: Option<u32> = None;
@@ -167,6 +171,10 @@ fn run() -> Result<(), String> {
             }
             "--aot-sample-profile" => explicit_sample_profile = Some(true),
             "--no-aot-sample-profile" => explicit_sample_profile = Some(false),
+            "--wcache" => explicit_wcache = Some(true),
+            "--no-wcache" => explicit_wcache = Some(false),
+            "--za-outline" => explicit_za_outline = Some(true),
+            "--no-za-outline" => explicit_za_outline = Some(false),
             "--no-sm3dl-defaults" | "--no-sm3dl-ext-access" => use_sm3dl_defaults = false,
             "--code-base" => explicit_code_base = Some(parse_u32_hex_or_dec(&next(&mut i, a)?)?),
             "--exclude-literal" => {
@@ -181,12 +189,14 @@ fn run() -> Result<(), String> {
         opts.emit.block_entry_hooks = hooks;
         cpp_opts.block_entry_hooks = hooks;
     }
-    opts.emit.sample_profile = match explicit_sample_profile {
-        Some(v) => v,
-        None => env::var("SM3DL_AOT_SAMPLE_PROFILE")
+    let env_flag = |name: &str| -> bool {
+        env::var(name)
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-            .unwrap_or(false),
+            .unwrap_or(false)
     };
+    opts.emit.sample_profile = explicit_sample_profile.unwrap_or_else(|| env_flag("SM3DL_AOT_SAMPLE_PROFILE"));
+    opts.emit.enable_wcache = explicit_wcache.unwrap_or_else(|| !env_flag("SM3DL_AOT_NO_WCACHE"));
+    opts.emit.enable_za_outline = explicit_za_outline.unwrap_or_else(|| !env_flag("SM3DL_AOT_NO_ZA_OUTLINE"));
 
     if use_sm3dl_defaults {
         opts.external_access = sm3dl_default_external_access();
@@ -336,13 +346,15 @@ fn run() -> Result<(), String> {
         let t_total = t0.elapsed();
 
         eprintln!(
-            "sm3dl-aot-gen: compiled {} functions ({} ARM32 insns) -> {} ELF64 .o shards ({:.2} MB, {} folded literals, fast_dispatch={}) in {:.3}s (load/discover={:.3}s, codegen={:.3}s)",
+            "sm3dl-aot-gen: compiled {} functions ({} ARM32 insns) -> {} ELF64 .o shards ({:.2} MB, {} folded literals, fast_dispatch={}, wcache={}, za_outline={}) in {:.3}s (load/discover={:.3}s, codegen={:.3}s)",
             result.total_functions,
             result.total_instructions,
             result.shard_files.len(),
             result.total_elf_bytes as f64 / (1024.0 * 1024.0),
             result.folded_literals,
             result.fast_dispatch,
+            opts.emit.enable_wcache,
+            opts.emit.enable_za_outline,
             t_total.as_secs_f64(),
             t_load.as_secs_f64(),
             (t_total - t_load).as_secs_f64(),
