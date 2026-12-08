@@ -191,6 +191,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let bad_pc_lbl = self.new_label();
 
         self.scratch.cold.bind(resume_lbl);
+        if self.main_entry_flags_dead && !self.entry_flags_dead {
+            self.emit_reload_flags(true);
+        }
         if self.plan.needs_mem_reads {
             self.scratch.cold.movz_w(16, 0x2000, 0);
         }

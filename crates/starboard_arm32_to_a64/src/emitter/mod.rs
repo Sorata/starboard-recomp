@@ -722,6 +722,7 @@ pub struct FnEmitter<'a, 'b> {
     pub dirty_in: HashMap<u32, bool>,
     pub clean_passthrough: HashSet<u32>,
     pub entry_flags_dead: bool,
+    pub main_entry_flags_dead: bool,
     pub entry_not_reentered: bool,
     pub single_pred_blocks: HashSet<u32>,
     pub rcache_single_pred: HashMap<u32, u32>,
@@ -893,6 +894,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mut dirty_in: HashMap<u32, bool> = HashMap::new();
         let mut clean_passthrough: HashSet<u32> = HashSet::new();
         let mut entry_flags_dead = false;
+        let mut main_entry_flags_dead = false;
         if uses_flags && !cfg.block_entry_hooks {
             let mut b_reads: HashMap<u32, bool> = HashMap::with_capacity(blocks.len());
             let mut b_writes: HashMap<u32, bool> = HashMap::with_capacity(blocks.len());
@@ -972,6 +974,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     liveness.block_live_in.get(&e).copied().unwrap_or(0xF) == 0
                         || clean_passthrough.contains(&e)
                 });
+            main_entry_flags_dead = entry_flags_dead
+                || (!dirty_in.get(&fn_entry).copied().unwrap_or(true)
+                    && (liveness.block_live_in.get(&fn_entry).copied().unwrap_or(0xF) == 0
+                        || clean_passthrough.contains(&fn_entry)));
         }
 
         // HW backedge-safe blocks
@@ -1263,6 +1269,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             dirty_in,
             clean_passthrough,
             entry_flags_dead,
+            main_entry_flags_dead,
             entry_not_reentered,
             single_pred_blocks,
             rcache_single_pred,
@@ -2391,7 +2398,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let vfp_items = self.flush_promoted_vfp_items(0xFFFF_FFFF);
             Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_items, true);
         }
-        if !self.entry_flags_dead {
+        if !self.main_entry_flags_dead {
             self.emit_reload_flags(false);
         }
         let gpr_items = self.reload_promoted_gpr_items(0x7FFF);
@@ -2437,6 +2444,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.scratch.body.b_cond_lbl(CC_NE, skip);
             self.scratch.body.b_lbl(entry_lbl);
             self.scratch.body.bind(skip);
+            if self.main_entry_flags_dead && !self.entry_flags_dead {
+                self.emit_reload_flags(false);
+            }
             if self.plan.needs_mem_reads {
                 self.scratch.body.movz_w(16, 0x2000, 0);
             }
@@ -2675,6 +2685,37 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     bi += 2;
                     continue;
                 }
+                // AG1: Coalesced PUSH {gpr} + VPUSH {vfp} prologue
+                if self.plan.needs_mem_writes
+                    && self.plan.needs_guest
+                    && bi + 1 < coal_limit
+                    && (raw & 0xFFFF_0000) == 0xE92D_0000
+                    && (insns[bi + 1].raw & 0xFFBF_0E00) == 0xED2D_0A00
+                    && self.try_emit_coalesced_push_vpush(insns[bi], insns[bi + 1])
+                {
+                    bi += 2;
+                    continue;
+                }
+                // AG1: Coalesced VPOP {vfp} + POP {gpr[, pc]} epilogue
+                if self.plan.needs_mem_reads
+                    && self.plan.needs_guest
+                    && (raw & 0xFFBF_0E00) == 0xECBD_0A00
+                {
+                    if bi + 1 == n_body
+                        && (insns[n_body].raw & 0xFFFF_8000) == 0xE8BD_8000
+                        && self.try_emit_coalesced_vpop_pop(insns[bi], insns[n_body], true)
+                    {
+                        bi = n_insns + 1;
+                        break;
+                    }
+                    if bi + 1 < coal_limit
+                        && (insns[bi + 1].raw & 0xFFFF_8000) == 0xE8BD_0000
+                        && self.try_emit_coalesced_vpop_pop(insns[bi], insns[bi + 1], false)
+                    {
+                        bi += 2;
+                        continue;
+                    }
+                }
                 // Coalesced LDM/STM / VLDM/VSTM block copy
                 if bi + 1 < coal_limit
                     && ((raw & 0xFFD0_0000) == 0xE890_0000 || (raw & 0xFF90_0E00) == 0xEC90_0A00)
@@ -2697,12 +2738,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         continue;
                     }
                 }
-                // Coalesced init stores / Batch AE generalized RW/RMW coalescing
+                // Coalesced init stores / Batch AE generalized RW/RMW + AG2 post-inc STR coalescing
                 if self.plan.needs_mem_writes
                     && bi + 1 < coal_limit
                     && ((raw & 0xFF20_0000) == 0xE500_0000
                         || (raw & 0xFF60_0090) == 0xE140_0090
-                        || (raw & 0xFF20_0F00) == 0xED00_0A00)
+                        || (raw & 0xFF20_0F00) == 0xED00_0A00
+                        || (raw & 0xFFF0_0FFF) == 0xE480_0004)
                 {
                     let consumed = self.try_emit_coalesced_init_stores(insns, bi, coal_limit);
                     if consumed > 0 {
@@ -2730,6 +2772,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         continue;
                     }
                 }
+                // AG3: Paired consecutive plain MOVs touching [x21] -> ldp/stp
+                if bi + 1 < coal_limit
+                    && ((raw & 0xFFFF_0FF0) == 0xE1A0_0000 || (raw & 0xFFFF_0FFF) == 0xE3A0_0000)
+                    && self.try_emit_paired_movs(insns[bi], insns[bi + 1])
+                {
+                    bi += 2;
+                    continue;
+                }
                 // AF3: Dead-flag compare/test + conditional branch fusion (CBZ/CBNZ & TBZ/TBNZ)
                 if bi + 1 == n_body
                     && !self.ctx.cfg.block_entry_hooks
@@ -2747,7 +2797,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
 
             if bi == n_insns + 1 {
-                // Terminal already emitted by AF3 compare-and-branch fusion.
+                // Terminal already emitted by AF3 compare-and-branch or AG1 VPOP+POP{pc} fusion.
             } else if bi == n_insns {
                 let ft = fallthrough_target.unwrap();
                 if self.nzcv_in_hw_only && !self.ctx.cfg.block_entry_hooks && live_out_flags == 0 {

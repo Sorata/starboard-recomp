@@ -2323,7 +2323,7 @@ pub fn render_shard_cpp(
     literal_image: Option<&LiteralImage<'_>>,
     callee_flags: Option<&InterproceduralFlags>,
     opts: &CppCompileOptions,
-) -> Result<(String, usize), String> {
+) -> Result<(String, HashSet<u32>), String> {
     let mut callees: BTreeSet<u32> = BTreeSet::new();
     let mut folded: HashSet<u32> = HashSet::new();
     let mut bodies: Vec<String> = Vec::with_capacity(indices.len());
@@ -2368,7 +2368,7 @@ pub fn render_shard_cpp(
         out.push_str(&b);
     }
     out.push_str("} // namespace Sm3dlNativeGame::GeneratedWholeAot\n");
-    Ok((out, folded.len()))
+    Ok((out, folded))
 }
 
 /// Render portable C++20 `sm3dl_whole_aot_generated.cpp` containing inline
@@ -2628,7 +2628,7 @@ pub fn compile_program_to_cpp_dir(
 
     let num_workers = opts.jobs.max(1).min(shard_count);
     let next_task = AtomicUsize::new(0);
-    let mut shard_results: Vec<Option<Result<(String, usize), String>>> =
+    let mut shard_results: Vec<Option<Result<(String, HashSet<u32>), String>>> =
         (0..shard_count).map(|_| None).collect();
 
     if num_workers == 1 {
@@ -2644,7 +2644,7 @@ pub fn compile_program_to_cpp_dir(
             ));
         }
     } else {
-        let slot_mutexes: Vec<std::sync::Mutex<Option<Result<(String, usize), String>>>> =
+        let slot_mutexes: Vec<std::sync::Mutex<Option<Result<(String, HashSet<u32>), String>>>> =
             (0..shard_count).map(|_| std::sync::Mutex::new(None)).collect();
         std::thread::scope(|scope| {
             let order_ref = &order;
@@ -2684,7 +2684,7 @@ pub fn compile_program_to_cpp_dir(
     let mut shard_records: Vec<ShardManifestRecord> = Vec::with_capacity(shard_count);
     let mut shard_files: Vec<PathBuf> = Vec::with_capacity(shard_count);
     let mut total_cpp_bytes = 0usize;
-    let mut folded_literals = 0usize;
+    let mut folded_set: HashSet<u32> = HashSet::new();
     let mut total_instructions = 0usize;
 
     let width = shard_count.saturating_sub(1).to_string().len().max(2);
@@ -2698,7 +2698,7 @@ pub fn compile_program_to_cpp_dir(
         written_names.insert(fname.clone());
         file_hashes.insert(fname.clone(), sha256_hex(cpp_text.as_bytes()));
         total_cpp_bytes += cpp_text.len();
-        folded_literals += folded;
+        folded_set.extend(folded);
 
         let entries: Vec<u32> = buckets[sidx].iter().map(|&i| functions[i].entry).collect();
         let insns: usize = buckets[sidx].iter().map(|&i| functions[i].insn_count()).sum();
@@ -2757,7 +2757,7 @@ pub fn compile_program_to_cpp_dir(
         total_functions: functions.len(),
         total_instructions,
         total_cpp_bytes,
-        folded_literals,
+        folded_literals: folded_set.len(),
     })
 }
 
@@ -2821,7 +2821,7 @@ mod tests {
             &CppCompileOptions::default(),
         )
         .unwrap();
-        assert_eq!(folded, 0);
+        assert!(folded.is_empty());
         assert!(cpp.contains("Sm3dlWholeAotFlow Execute_fn_00100000_00100000("));
         assert!(cpp.contains("Sm3dlAotSetAddFlags("));
         assert!(cpp.contains("Sm3dlAotReturned("));

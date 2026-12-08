@@ -88,7 +88,7 @@ pub fn compile_shard_to_elf(
     ctx: &ShardContext<'_>,
     emit_fast_dispatch: bool,
     dispatch_tables: Option<&DispatchTableData>,
-) -> Result<(Vec<u8>, usize), String> {
+) -> Result<(Vec<u8>, HashSet<u32>), String> {
     let mut obj = A64ObjectBuilder::new();
     obj.resolve_hidden_intra_section = true;
     let mut scratch = ShardScratch::new();
@@ -115,7 +115,7 @@ pub fn compile_shard_to_elf(
     }
 
     let bytes = obj.finish_elf64()?;
-    Ok((bytes, scratch.folded_literals.len()))
+    Ok((bytes, scratch.folded_literals))
 }
 
 /// Compile an entire program into `sm3dl_whole_aot_shard_XX.o` + C++ registry + manifest.
@@ -178,7 +178,7 @@ pub fn compile_program_to_dir(
 
     let num_workers = opts.jobs.max(1).min(shard_count);
     let next_task = AtomicUsize::new(0);
-    let mut shard_results: Vec<Option<Result<(Vec<u8>, usize), String>>> =
+    let mut shard_results: Vec<Option<Result<(Vec<u8>, HashSet<u32>), String>>> =
         (0..shard_count).map(|_| None).collect();
 
     if num_workers == 1 {
@@ -193,7 +193,7 @@ pub fn compile_program_to_dir(
             ));
         }
     } else {
-        let slot_mutexes: Vec<std::sync::Mutex<Option<Result<(Vec<u8>, usize), String>>>> =
+        let slot_mutexes: Vec<std::sync::Mutex<Option<Result<(Vec<u8>, HashSet<u32>), String>>>> =
             (0..shard_count).map(|_| std::sync::Mutex::new(None)).collect();
         std::thread::scope(|scope| {
             let order_ref = &order;
@@ -231,7 +231,7 @@ pub fn compile_program_to_dir(
     let mut shard_records: Vec<ShardManifestRecord> = Vec::with_capacity(shard_count);
     let mut shard_files: Vec<PathBuf> = Vec::with_capacity(shard_count);
     let mut total_elf_bytes = 0usize;
-    let mut folded_literals = 0usize;
+    let mut folded_set: HashSet<u32> = HashSet::new();
     let mut total_instructions = 0usize;
 
     let width = shard_count.saturating_sub(1).to_string().len().max(2);
@@ -248,7 +248,7 @@ pub fn compile_program_to_dir(
 
         file_hashes.insert(fname.clone(), sha256_hex(&elf_bytes));
         total_elf_bytes += elf_bytes.len();
-        folded_literals += folded;
+        folded_set.extend(folded);
 
         let entries: Vec<u32> = buckets[sidx].iter().map(|&i| functions[i].entry).collect();
         let insns: usize = buckets[sidx].iter().map(|&i| functions[i].insn_count()).sum();
@@ -312,7 +312,7 @@ pub fn compile_program_to_dir(
         total_functions: functions.len(),
         total_instructions,
         total_elf_bytes,
-        folded_literals,
+        folded_literals: folded_set.len(),
         fast_dispatch,
     })
 }
@@ -686,5 +686,118 @@ mod tests {
         assert!(!dir.join("sm3dl_whole_aot_shard_000.cpp").exists(), "stale .cpp must be cleaned");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_batch_ag_coalesced_push_vpush_postinc_movpair_flagskip_frameless() {
+        // 1. Frameless leaf (AG5): verify ZERO `mov x1, x20` (0xAA1403E1) or `mov x2, x21` (0xAA1503E2).
+        let base = 0x0010_0000u32;
+        let leaf_fn = IrFunction {
+            name: "fn_00100000".into(),
+            symbol: "ExecuteFunction_00100000".into(),
+            entry: base,
+            blocks: vec![IrBlock {
+                pc: base,
+                end_pc: base + 12,
+                insns: vec![
+                    IrInsn { pc: base, raw: 0xE590_1004 }, // ldr r1, [r0, #4]
+                    IrInsn { pc: base + 4, raw: 0xE281_0001 }, // add r0, r1, #1
+                    IrInsn { pc: base + 8, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: base + 8, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![base],
+            dispatch_entries: vec![base],
+            direct_calls: vec![],
+        };
+
+        // 2. Framed VFP function with:
+        //    - AG1: PUSH {r4-r7, lr} + VPUSH {d8-d11} and VPOP {d8-d11} + POP {r4-r7, pc}
+        //    - AG2: post-inc STR [r0], #4 interleaved with MOV/ADD/ORR
+        //    - AG3: paired MOV r4, r0; MOV r5, r1 and MOV r0, #0; MOV r1, #0
+        //    - AG4: dead entry flags at fn_entry with live-flag resume entry at base + 0x134
+        let f2 = base + 0x100;
+        let framed_fn = IrFunction {
+            name: "fn_00100100".into(),
+            symbol: "ExecuteFunction_00100100".into(),
+            entry: f2,
+            blocks: vec![
+                IrBlock {
+                    pc: f2,
+                    end_pc: f2 + 0x34,
+                    insns: vec![
+                        IrInsn { pc: f2 + 0x00, raw: 0xE92D_40F0 }, // push {r4-r7, lr}
+                        IrInsn { pc: f2 + 0x04, raw: 0xED2D_8B08 }, // vpush {d8-d11}
+                        IrInsn { pc: f2 + 0x08, raw: 0xE1A0_4000 }, // mov r4, r0
+                        IrInsn { pc: f2 + 0x0C, raw: 0xE1A0_5001 }, // mov r5, r1
+                        IrInsn { pc: f2 + 0x10, raw: 0xE3A0_2005 }, // mov r2, #5
+                        IrInsn { pc: f2 + 0x14, raw: 0xE484_2004 }, // str r2, [r4], #4
+                        IrInsn { pc: f2 + 0x18, raw: 0xE285_3007 }, // add r3, r5, #7
+                        IrInsn { pc: f2 + 0x1C, raw: 0xE484_3004 }, // str r3, [r4], #4
+                        IrInsn { pc: f2 + 0x20, raw: 0xE383_3010 }, // orr r3, r3, #16
+                        IrInsn { pc: f2 + 0x24, raw: 0xE484_3004 }, // str r3, [r4], #4
+                        IrInsn { pc: f2 + 0x28, raw: 0xE3A0_A000 }, // mov r10, #0 (1 use -> unpromoted)
+                        IrInsn { pc: f2 + 0x2C, raw: 0xE3A0_B000 }, // mov r11, #0 (1 use -> unpromoted)
+                        IrInsn { pc: f2 + 0x30, raw: 0xE355_0000 }, // cmp r5, #0
+                    ],
+                    successors: vec![IrEdge {
+                        kind: EdgeKind::Fallthrough,
+                        site: f2 + 0x30,
+                        target: Some(f2 + 0x34),
+                        has_cond: false,
+                    }],
+                },
+                IrBlock {
+                    pc: f2 + 0x34,
+                    end_pc: f2 + 0x44,
+                    insns: vec![
+                        IrInsn { pc: f2 + 0x34, raw: 0x0284_4001 }, // addeq r4, r4, #1 (reads Z -> live at resume!)
+                        IrInsn { pc: f2 + 0x38, raw: 0xE1A0_0004 }, // mov r0, r4
+                        IrInsn { pc: f2 + 0x3C, raw: 0xECBD_8B08 }, // vpop {d8-d11}
+                        IrInsn { pc: f2 + 0x40, raw: 0xE8BD_80F0 }, // pop {r4-r7, pc}
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f2 + 0x40, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f2, f2 + 0x34],
+            dispatch_entries: vec![f2, f2 + 0x34],
+            direct_calls: vec![],
+        };
+
+        let funcs = vec![leaf_fn, framed_fn];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let dt = build_dispatch_table_data(&funcs);
+        let (elf, _) = compile_shard_to_elf(0, &funcs, &[0, 1], &ctx, true, Some(&dt)).unwrap();
+        assert_eq!(&elf[0..4], b"\x7fELF");
+        // Verify AG5: zero `mov x1, x20` (0xAA1403E1) or `mov x2, x21` (0xAA1503E2) anywhere in shard.
+        let has_word = |needle: u32| {
+            let b = needle.to_le_bytes();
+            elf.chunks_exact(4).any(|c| c == b)
+        };
+        assert!(!has_word(0xAA14_03E1), "AG5: frameless fast-ABI leaf must not emit mov x1, x20");
+        assert!(!has_word(0xAA15_03E2), "AG5: frameless fast-ABI leaf must not emit mov x2, x21");
+        // Verify AG1: PUSH+VPUSH total_bytes = (5+8)*4 = 0x34 -> `adds x3, x3, #13` (0xB1003463)
+        assert!(has_word(0xB100_3463), "AG1: PUSH+VPUSH should coalesce range_gen adds x3, x3, #13");
+        // Verify AG2: 3 post-inc STR [r4], #4 with interleaved ALU -> `adds x3, x3, #3` (0xB1000C63)
+        assert!(has_word(0xB100_0C63), "AG2: post-inc STR+ALU should coalesce range_gen adds x3, x3, #3");
+        // Verify AG3: `mov r10, #0; mov r11, #0` -> `stp wzr, wzr, [x21, #40]` (0x29057EBF)
+        assert!(has_word(0x2905_7EBF), "AG3: paired MOV #0 should emit stp wzr, wzr, [x21, #40]");
     }
 }

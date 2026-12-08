@@ -1093,7 +1093,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let pc0 = run[0].0;
         let addr_w = if !reuse_rcache {
             if min_off == 0 {
-                self.reg_or_load(13, rn, pc0)
+                let aw = self.reg_or_load(13, rn, pc0);
+                if is_post_inc && self.plan.reg_map[rn as usize].is_none() && aw != 13 {
+                    self.hot().mov_w(13, aw);
+                    13
+                } else {
+                    aw
+                }
             } else {
                 let base = self.reg_or_load(9, rn, pc0);
                 if min_off > 0 {
@@ -1488,11 +1494,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             None
         };
 
-        let Some((it0, rn, mut min_off, mut max_end, is_st0)) =
-            decode_mem(insns[start].raw, insns[start].pc)
-        else {
-            return 0;
+        let is_post_inc = (insns[start].raw & 0xFFF0_0FFF) == 0xE480_0004;
+        let (it0, rn, mut min_off, mut max_end, is_st0) = if is_post_inc {
+            let raw0 = insns[start].raw;
+            let rn_s = ((raw0 >> 16) & 0xF) as u8;
+            let rt_s = ((raw0 >> 12) & 0xF) as u8;
+            if rn_s == 15 || rt_s == 15 || rt_s == rn_s {
+                return 0;
+            }
+            (InitItem::Str { pc: insns[start].pc, sz: 4, rt: rt_s, off: 0 }, rn_s, 0i32, 4i32, true)
+        } else {
+            let Some(decoded) = decode_mem(insns[start].raw, insns[start].pc) else {
+                return 0;
+            };
+            decoded
         };
+        let mut next_post_off = 4i32;
         let mut items = vec![it0];
         let mut mem_count = 1usize;
         let mut store_count = if is_st0 { 1usize } else { 0 };
@@ -1507,7 +1524,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         while idx < limit && mem_count < 16 {
             let rk = insns[idx].raw;
             let pc_k = insns[idx].pc;
-            if let Some((itk, rn_k, off_k, end_k, is_st)) = decode_mem(rk, pc_k) {
+            if is_post_inc {
+                if (rk & 0xFFF0_0FFF) == 0xE480_0004 && ((rk >> 16) & 0xF) as u8 == rn {
+                    let rt_k = ((rk >> 12) & 0xF) as u8;
+                    if rt_k != 15 && rt_k != rn && next_post_off + 4 <= 256 {
+                        items.push(InitItem::Str { pc: pc_k, sz: 4, rt: rt_k, off: next_post_off });
+                        next_post_off += 4;
+                        max_end = next_post_off;
+                        mem_count += 1;
+                        store_count += 1;
+                        last_mem_len = items.len();
+                        last_mem_alu_count = alu_count;
+                        alu_gap = 0;
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            } else if let Some((itk, rn_k, off_k, end_k, is_st)) = decode_mem(rk, pc_k) {
                 if rn_k == rn {
                     let new_min = min_off.min(off_k);
                     let new_end = max_end.max(end_k);
@@ -1544,7 +1578,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if matches!(opcode, 0x0 | 0x1 | 0x2 | 0x3 | 0x4 | 0xC | 0xD | 0xE | 0xF)
                     && rd != 15
                     && rd != rn
-                    && (matches!(opcode, 0xD | 0xF) || rn_a != 15)
+                    && (matches!(opcode, 0xD | 0xF) || (rn_a != 15 && (!is_post_inc || rn_a != rn)))
                 {
                     let imm = (rk & 0xFF).rotate_right(((rk >> 8) & 0xF) * 2);
                     Some(InitItem::DpImm { opcode, rd, rn: rn_a, imm })
@@ -1563,7 +1597,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     && rd != 15
                     && rd != rn
                     && rm_a != 15
-                    && (matches!(opcode, 0xD | 0xF) || rn_a != 15)
+                    && (!is_post_inc || rm_a != rn)
+                    && (matches!(opcode, 0xD | 0xF) || (rn_a != 15 && (!is_post_inc || rn_a != rn)))
                 {
                     Some(InitItem::DpReg { opcode, rd, rn: rn_a, rm: rm_a, stype, amount })
                 } else {
@@ -1601,6 +1636,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         items.truncate(last_mem_len);
         if load_count == 0 && last_mem_alu_count == 0 {
+            if is_post_inc {
+                return 0;
+            }
             if items.iter().all(|it| matches!(it, InitItem::Vstr { .. })) {
                 return 0;
             }
@@ -1611,6 +1649,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         debug_assert!(self.needs_memory_reg && self.plan.needs_mem_writes);
         let had_w8 = self.w8_has_fpscr_bad;
+        if is_post_inc {
+            self.invalidate_rcache_reg(rn);
+        }
         for &it in &items {
             match it {
                 InitItem::Lit { rd, addr, .. } => {
@@ -1631,7 +1672,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let span = (max_end - min_off) as u32;
         let pc0 = insns[start].pc;
         let addr_w = if min_off == 0 {
-            self.reg_or_load(13, rn, pc0)
+            let aw = self.reg_or_load(13, rn, pc0);
+            if is_post_inc && self.plan.reg_map[rn as usize].is_none() && aw != 13 {
+                self.hot().mov_w(13, aw);
+                13
+            } else {
+                aw
+            }
         } else {
             let base = self.reg_or_load(9, rn, pc0);
             if min_off > 0 {
@@ -1800,7 +1847,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
-        self.emit_write_gen_update(fp_reg, store_count as u32, done_lbl, true);
+        let wrap_done_lbl = if is_post_inc { self.new_label() } else { done_lbl };
+        self.emit_write_gen_update(fp_reg, store_count as u32, wrap_done_lbl, true);
+        if is_post_inc {
+            if let Some(h) = reg_map[rn as usize] {
+                self.hot().add_w_imm(h as u32, h as u32, span);
+            } else {
+                self.hot().add_w_imm(14, addr_w, span);
+                self.hot().str_w(14, 21, OFF_STATE_R + (rn as u32) * 4);
+            }
+            self.hot().bind(done_lbl);
+        }
 
         // Cold fallback
         let fault_epi = self.fault_epilogue_label();
@@ -1823,10 +1880,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 self.scratch.cold.ldr_w(1, 21, OFF_STATE_R + (rn as u32) * 4);
             }
-            if off_k > 0 {
-                self.scratch.cold.add_w_imm(1, 1, off_k as u32);
-            } else if off_k < 0 {
-                self.scratch.cold.sub_w_imm(1, 1, (-off_k) as u32);
+            if !is_post_inc {
+                if off_k > 0 {
+                    self.scratch.cold.add_w_imm(1, 1, off_k as u32);
+                } else if off_k < 0 {
+                    self.scratch.cold.sub_w_imm(1, 1, (-off_k) as u32);
+                }
             }
             match it {
                 InitItem::Ldr { pc: pc_k, sz: sz_k, rt: rt_k, signed: signed_k, .. } => {
@@ -1882,6 +1941,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     self.append_shard_mem_call(sh, pc_k, true);
                     self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+                    if is_post_inc {
+                        if let Some(h) = reg_map[rn as usize] {
+                            self.scratch.cold.add_w_imm(h as u32, h as u32, 4);
+                        } else {
+                            self.scratch.cold.ldr_w(9, 21, OFF_STATE_R + (rn as u32) * 4);
+                            self.scratch.cold.add_w_imm(9, 9, 4);
+                            self.scratch.cold.str_w(9, 21, OFF_STATE_R + (rn as u32) * 4);
+                        }
+                    }
                 }
                 _ => unreachable!(),
             }
@@ -1893,5 +1961,601 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
         self.scratch.cold.b_lbl(done_lbl);
         n_items
+    }
+
+    /// AG1: Coalesce `PUSH {gprs}` (`STMDB sp!, {regs}`) immediately followed by `VPUSH {vfp}`
+    /// into 1 write-page lookup, 1 `sp` update, and 1 `RangeGeneration` update.
+    pub fn try_emit_coalesced_push_vpush(&mut self, push_insn: IrInsn, vpush_insn: IrInsn) -> bool {
+        if self.in_cond_depth != 0 || !self.plan.needs_mem_writes || !self.plan.needs_guest {
+            return false;
+        }
+        let raw0 = push_insn.raw;
+        let raw1 = vpush_insn.raw;
+        if (raw0 & 0xFFFF_0000) != 0xE92D_0000 || (raw1 & 0xFFBF_0E00) != 0xED2D_0A00 {
+            return false;
+        }
+        let gpr_mask = raw0 & 0xFFFF;
+        if gpr_mask == 0 || (gpr_mask & ((1 << 13) | (1 << 15))) != 0 {
+            return false;
+        }
+        let mut gprs = [0u8; 16];
+        let mut gpr_count = 0usize;
+        for r in 0..15u8 {
+            if (gpr_mask & (1 << r)) != 0 {
+                gprs[gpr_count] = r;
+                gpr_count += 1;
+            }
+        }
+        let vfp_words = (raw1 & 0xFF) as usize;
+        let is_double = (raw1 & (1 << 8)) != 0;
+        let high_bit = (raw1 & (1 << 22)) != 0;
+        let first = (((raw1 >> 12) & 0xF) * 2
+            + if is_double { 0 } else if high_bit { 1 } else { 0 }) as usize;
+        if vfp_words == 0
+            || (is_double && (high_bit || (vfp_words & 1) != 0))
+            || first + vfp_words > 32
+        {
+            return false;
+        }
+
+        let gpr_bytes = (gpr_count * 4) as u32;
+        let vfp_bytes = (vfp_words * 4) as u32;
+        let total_bytes = gpr_bytes + vfp_bytes;
+        debug_assert!(total_bytes <= 256 && self.needs_memory_reg);
+
+        self.rcache = None;
+        self.w8_has_fpscr_bad = false;
+        let slow_lbl = self.new_label();
+        let done_lbl = self.new_label();
+        let fail_lbl = self.new_label();
+
+        let base = self.reg_or_load(9, 13, push_insn.pc);
+        self.hot().sub_w_imm(14, base, total_bytes);
+        let (fp_reg, ptr_reg) = self.emit_write_page_resolve(14, total_bytes, slow_lbl, 0);
+        self.hot().add_x_uxtw(12, ptr_reg, 10, 0);
+
+        let vfp_map = self.plan.vfp_map;
+        let reg_map = self.plan.reg_map;
+        let has_q = vfp_words >= 4
+            && (0..=vfp_words - 4)
+                .step_by(4)
+                .any(|k| (0..4).all(|j| vfp_map[first + k + j].is_none()));
+        if has_q {
+            self.hot().add_x_imm(10, 23, OFF_GUEST_VFP + (first as u32) * 4);
+        }
+        let mut idx = 0usize;
+        while idx + 1 < vfp_words {
+            if has_q
+                && (idx & 3) == 0
+                && idx + 7 < vfp_words
+                && (0..8).all(|j| vfp_map[first + idx + j].is_none())
+            {
+                self.hot().ldp_q(0, 1, 10, (idx * 4) as i32);
+                self.hot().stp_q(0, 1, 12, (idx * 4) as i32);
+                idx += 8;
+                continue;
+            }
+            if has_q
+                && (idx & 3) == 0
+                && idx + 3 < vfp_words
+                && (0..4).all(|j| vfp_map[first + idx + j].is_none())
+            {
+                self.hot().ldr_q(0, 10, (idx * 4) as u32);
+                self.hot().str_q(0, 12, (idx * 4) as u32);
+                idx += 4;
+                continue;
+            }
+            let l0 = first + idx;
+            let l1 = l0 + 1;
+            if vfp_map[l0].is_none() && vfp_map[l1].is_none() {
+                self.hot().ldp_s(0, 1, 23, (OFF_GUEST_VFP + (l0 as u32) * 4) as i32);
+                self.hot().stp_s(0, 1, 12, (idx * 4) as i32);
+            } else {
+                let s0 = if let Some(s) = vfp_map[l0] {
+                    s as u32
+                } else {
+                    self.hot().ldr_s(0, 23, OFF_GUEST_VFP + (l0 as u32) * 4);
+                    0
+                };
+                let s1 = if let Some(s) = vfp_map[l1] {
+                    s as u32
+                } else {
+                    self.hot().ldr_s(1, 23, OFF_GUEST_VFP + (l1 as u32) * 4);
+                    1
+                };
+                self.hot().stp_s(s0, s1, 12, (idx * 4) as i32);
+            }
+            idx += 2;
+        }
+        if idx < vfp_words {
+            let l0 = first + idx;
+            let s0 = if let Some(s) = vfp_map[l0] {
+                s as u32
+            } else {
+                self.hot().ldr_s(0, 23, OFF_GUEST_VFP + (l0 as u32) * 4);
+                0
+            };
+            self.hot().str_s(s0, 12, (idx * 4) as u32);
+        }
+
+        let mut i = 0usize;
+        while i < gpr_count {
+            let r0 = gprs[i];
+            let off = (vfp_bytes as i32) + (i * 4) as i32;
+            if i + 7 < gpr_count
+                && (off & 15) == 0
+                && (r0 & 3) == 0
+                && r0 + 7 < 15
+                && (0..8).all(|k| {
+                    gprs[i + k] == r0 + k as u8 && reg_map[(r0 + k as u8) as usize].is_none()
+                })
+            {
+                self.hot().ldp_q(0, 1, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
+                self.hot().stp_q(0, 1, 12, off);
+                i += 8;
+                continue;
+            }
+            if i + 3 < gpr_count
+                && (off & 7) == 0
+                && (r0 & 1) == 0
+                && r0 + 3 < 15
+                && gprs[i + 1] == r0 + 1
+                && gprs[i + 2] == r0 + 2
+                && gprs[i + 3] == r0 + 3
+                && reg_map[r0 as usize].is_none()
+                && reg_map[(r0 + 1) as usize].is_none()
+                && reg_map[(r0 + 2) as usize].is_none()
+                && reg_map[(r0 + 3) as usize].is_none()
+            {
+                self.hot().ldp_x(9, 10, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
+                self.hot().stp_x(9, 10, 12, off);
+                i += 4;
+                continue;
+            }
+            if i + 1 < gpr_count {
+                let r1 = gprs[i + 1];
+                if reg_map[r0 as usize].is_none()
+                    && reg_map[r1 as usize].is_none()
+                    && r1 == r0 + 1
+                {
+                    self.hot().ldp_w(9, 10, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
+                    self.hot().stp_w(9, 10, 12, off);
+                } else {
+                    let s0 = if let Some(h) = reg_map[r0 as usize] {
+                        h as u32
+                    } else {
+                        self.hot().ldr_w(9, 21, OFF_STATE_R + (r0 as u32) * 4);
+                        9
+                    };
+                    let s1 = if let Some(h) = reg_map[r1 as usize] {
+                        h as u32
+                    } else {
+                        self.hot().ldr_w(10, 21, OFF_STATE_R + (r1 as u32) * 4);
+                        10
+                    };
+                    self.hot().stp_w(s0, s1, 12, off);
+                }
+                i += 2;
+            } else if let Some(h) = reg_map[r0 as usize] {
+                self.hot().str_w(h as u32, 12, off as u32);
+                i += 1;
+            } else {
+                self.hot().ldr_w(9, 21, OFF_STATE_R + (r0 as u32) * 4);
+                self.hot().str_w(9, 12, off as u32);
+                i += 1;
+            }
+        }
+
+        self.emit_store_guest_reg(14, 13);
+        self.emit_write_gen_update(fp_reg, (gpr_count + vfp_words) as u32, done_lbl, true);
+
+        // Cold slow fallback: exact sequential PUSH then VPUSH replay
+        let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Stm);
+        let vfp_h = match self.ctx.cfg.vfp_mode {
+            0 => ShardHelper::Vfp0,
+            1 => ShardHelper::Vfp1,
+            _ => ShardHelper::Vfp2,
+        };
+        let sh_vfp_lbl = self.scratch.helpers.get_or_alloc(self.obj, vfp_h);
+        let fault_epi = self.fault_epilogue_label();
+        let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs);
+        let vfp_f = self.flush_promoted_vfp_items(self.written_promoted_vfp);
+        let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
+        let vfp_r = self.flush_promoted_vfp_items(0xFFFF_FFFF);
+
+        self.scratch.cold.bind(slow_lbl);
+        Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_f, false);
+        Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_f, false);
+        self.scratch.cold.ldr_w(1, 21, OFF_STATE_R + 13 * 4);
+        self.scratch.cold.sub_w_imm(1, 1, gpr_bytes);
+        self.scratch.cold.mov_w(14, 1);
+        self.scratch.cold.load_u32(2, gpr_mask);
+        self.append_shard_mem_call(ShardHelper::Stm, push_insn.pc, false);
+        self.emit_cold_cbnz_to_cold(0, 12, fail_lbl);
+        self.scratch.cold.str_w(14, 21, OFF_STATE_R + 13 * 4);
+        self.scratch.cold.load_u32(0, raw1);
+        self.scratch.cold.load_u32(1, vpush_insn.pc);
+        self.scratch.cold.ldr_x(2, SP, self.frame_spill_off);
+        self.scratch.cold.bl_lbl(sh_vfp_lbl);
+        self.scratch.cold.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+        if self.plan.needs_mem_reads {
+            self.scratch.cold.movz_w(16, 0x2000, 0);
+        }
+        Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
+        Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
+        self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+        self.scratch.cold.tst_w_imm(0, 0xFF);
+        self.emit_cold_b_to_cold(CC_EQ, done_lbl);
+        self.scratch.cold.b_lbl(fault_epi);
+        self.scratch.cold.bind(fail_lbl);
+        Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
+        Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
+        self.scratch.cold.b_lbl(fault_epi);
+        true
+    }
+
+    /// AG1: Coalesce `VPOP {vfp}` immediately followed by `POP {gprs[, pc]}`
+    /// into 1 read-page check and 1 `sp` update.
+    pub fn try_emit_coalesced_vpop_pop(
+        &mut self,
+        vpop_insn: IrInsn,
+        pop_insn: IrInsn,
+        expect_pc: bool,
+    ) -> bool {
+        if self.in_cond_depth != 0 || !self.plan.needs_mem_reads || !self.plan.needs_guest {
+            return false;
+        }
+        let raw0 = vpop_insn.raw;
+        let raw1 = pop_insn.raw;
+        if (raw0 & 0xFFBF_0E00) != 0xECBD_0A00 || (raw1 & 0xFFFF_0000) != 0xE8BD_0000 {
+            return false;
+        }
+        let gpr_mask = raw1 & 0xFFFF;
+        let has_pc = (gpr_mask & (1 << 15)) != 0;
+        if gpr_mask == 0 || (gpr_mask & (1 << 13)) != 0 || has_pc != expect_pc {
+            return false;
+        }
+        let mut gprs = [0u8; 16];
+        let mut gpr_count = 0usize;
+        for r in 0..16u8 {
+            if (gpr_mask & (1 << r)) != 0 {
+                gprs[gpr_count] = r;
+                gpr_count += 1;
+            }
+        }
+        let vfp_words = (raw0 & 0xFF) as usize;
+        let is_double = (raw0 & (1 << 8)) != 0;
+        let high_bit = (raw0 & (1 << 22)) != 0;
+        let first = (((raw0 >> 12) & 0xF) * 2
+            + if is_double { 0 } else if high_bit { 1 } else { 0 }) as usize;
+        if vfp_words == 0
+            || (is_double && (high_bit || (vfp_words & 1) != 0))
+            || first + vfp_words > 32
+        {
+            return false;
+        }
+
+        let gpr_bytes = (gpr_count * 4) as u32;
+        let vfp_bytes = (vfp_words * 4) as u32;
+        let total_bytes = gpr_bytes + vfp_bytes;
+        debug_assert!(total_bytes <= 256 && self.needs_memory_reg);
+
+        let ret_epi = if has_pc { Some(self.return_epilogue_label(0)) } else { None };
+        if let Some(re) = ret_epi {
+            if re == self.epi_nf_lbl && self.in_cond_depth == 0 {
+                self.nzcv_in_hw_only = false;
+                self.hw_nzcv_valid = false;
+                self.hw_nz_valid = false;
+            }
+        }
+
+        self.rcache = None;
+        self.w8_has_fpscr_bad = false;
+        let slow_lbl = self.new_label();
+        let done_lbl = self.new_label();
+        let fail_lbl = self.new_label();
+
+        let base = self.reg_or_load(13, 13, vpop_insn.pc);
+        if base != 13 {
+            self.hot().mov_w(13, base);
+        }
+        self.hot().add_w_imm(14, 13, total_bytes);
+        self.emit_fast_read_check(13, total_bytes, slow_lbl, 12);
+        self.hot().add_x_uxtw(12, 11, 13, 0);
+
+        let vfp_map = self.plan.vfp_map;
+        let reg_map = self.plan.reg_map;
+        let has_q = vfp_words >= 4
+            && (0..=vfp_words - 4)
+                .step_by(4)
+                .any(|k| (0..4).all(|j| vfp_map[first + k + j].is_none()));
+        if has_q {
+            self.hot().add_x_imm(10, 23, OFF_GUEST_VFP + (first as u32) * 4);
+        }
+        let mut idx = 0usize;
+        while idx + 1 < vfp_words {
+            if has_q
+                && (idx & 3) == 0
+                && idx + 7 < vfp_words
+                && (0..8).all(|j| vfp_map[first + idx + j].is_none())
+            {
+                self.hot().ldp_q(0, 1, 12, (idx * 4) as i32);
+                self.hot().stp_q(0, 1, 10, (idx * 4) as i32);
+                idx += 8;
+                continue;
+            }
+            if has_q
+                && (idx & 3) == 0
+                && idx + 3 < vfp_words
+                && (0..4).all(|j| vfp_map[first + idx + j].is_none())
+            {
+                self.hot().ldr_q(0, 12, (idx * 4) as u32);
+                self.hot().str_q(0, 10, (idx * 4) as u32);
+                idx += 4;
+                continue;
+            }
+            let l0 = first + idx;
+            let l1 = l0 + 1;
+            let d0 = vfp_map[l0].map_or(0u32, |s| s as u32);
+            let d1 = vfp_map[l1].map_or(1u32, |s| s as u32);
+            self.hot().ldp_s(d0, d1, 12, (idx * 4) as i32);
+            if vfp_map[l0].is_none() && vfp_map[l1].is_none() {
+                self.hot().stp_s(0, 1, 23, (OFF_GUEST_VFP + (l0 as u32) * 4) as i32);
+            } else {
+                if vfp_map[l0].is_none() {
+                    self.hot().str_s(0, 23, OFF_GUEST_VFP + (l0 as u32) * 4);
+                }
+                if vfp_map[l1].is_none() {
+                    self.hot().str_s(1, 23, OFF_GUEST_VFP + (l1 as u32) * 4);
+                }
+            }
+            idx += 2;
+        }
+        if idx < vfp_words {
+            let l0 = first + idx;
+            let d0 = vfp_map[l0].map_or(0u32, |s| s as u32);
+            self.hot().ldr_s(d0, 12, (idx * 4) as u32);
+            if vfp_map[l0].is_none() {
+                self.hot().str_s(0, 23, OFF_GUEST_VFP + (l0 as u32) * 4);
+            }
+        }
+
+        let mut i = 0usize;
+        while i < gpr_count {
+            let r0 = gprs[i];
+            let off = (vfp_bytes as i32) + (i * 4) as i32;
+            if i + 7 < gpr_count
+                && (off & 15) == 0
+                && (r0 & 3) == 0
+                && r0 + 7 < 15
+                && (0..8).all(|k| {
+                    gprs[i + k] == r0 + k as u8 && reg_map[(r0 + k as u8) as usize].is_none()
+                })
+            {
+                self.hot().ldp_q(0, 1, 12, off);
+                self.hot().stp_q(0, 1, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
+                i += 8;
+                continue;
+            }
+            if i + 3 < gpr_count
+                && (off & 7) == 0
+                && (r0 & 1) == 0
+                && r0 + 3 < 15
+                && gprs[i + 1] == r0 + 1
+                && gprs[i + 2] == r0 + 2
+                && gprs[i + 3] == r0 + 3
+                && reg_map[r0 as usize].is_none()
+                && reg_map[(r0 + 1) as usize].is_none()
+                && reg_map[(r0 + 2) as usize].is_none()
+                && reg_map[(r0 + 3) as usize].is_none()
+            {
+                self.hot().ldp_x(9, 10, 12, off);
+                self.hot().stp_x(9, 10, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
+                i += 4;
+                continue;
+            }
+            if i + 1 < gpr_count {
+                let r1 = gprs[i + 1];
+                let d0 = reg_map[r0 as usize].map_or(9u32, |h| h as u32);
+                let d1 = if r1 == 15 {
+                    0u32
+                } else {
+                    reg_map[r1 as usize].map_or(10u32, |h| h as u32)
+                };
+                self.hot().ldp_w(d0, d1, 12, off);
+                if d0 == 9 && d1 == 10 && r1 == r0 + 1 {
+                    self.hot().stp_w(9, 10, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
+                } else {
+                    if d0 == 9 {
+                        self.hot().str_w(9, 21, OFF_STATE_R + (r0 as u32) * 4);
+                    }
+                    if d1 == 10 {
+                        self.hot().str_w(10, 21, OFF_STATE_R + (r1 as u32) * 4);
+                    }
+                }
+                i += 2;
+            } else if r0 == 15 {
+                self.hot().ldr_w(0, 12, off as u32);
+                i += 1;
+            } else if let Some(h) = reg_map[r0 as usize] {
+                self.hot().ldr_w(h as u32, 12, off as u32);
+                i += 1;
+            } else {
+                self.hot().ldr_w(9, 12, off as u32);
+                self.hot().str_w(9, 21, OFF_STATE_R + (r0 as u32) * 4);
+                i += 1;
+            }
+        }
+
+        self.emit_store_guest_reg(14, 13);
+        if let Some(re) = ret_epi {
+            self.hot().lsl_x_imm(0, 0, 32);
+            self.hot().mov_x(1, XZR);
+            self.hot().b_lbl(re);
+        } else {
+            self.hot().bind(done_lbl);
+        }
+
+        // Cold slow fallback: exact sequential VPOP then POP replay
+        let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Ldm);
+        let vfp_h = match self.ctx.cfg.vfp_mode {
+            0 => ShardHelper::Vfp0,
+            1 => ShardHelper::Vfp1,
+            _ => ShardHelper::Vfp2,
+        };
+        let sh_vfp_lbl = self.scratch.helpers.get_or_alloc(self.obj, vfp_h);
+        let fault_epi = self.fault_epilogue_label();
+        let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs);
+        let vfp_f = self.flush_promoted_vfp_items(self.written_promoted_vfp);
+        let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
+        let vfp_r = self.flush_promoted_vfp_items(0xFFFF_FFFF);
+
+        self.scratch.cold.bind(slow_lbl);
+        Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_f, false);
+        Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_f, false);
+        self.scratch.cold.load_u32(0, raw0);
+        self.scratch.cold.load_u32(1, vpop_insn.pc);
+        self.scratch.cold.ldr_x(2, SP, self.frame_spill_off);
+        self.scratch.cold.bl_lbl(sh_vfp_lbl);
+        self.scratch.cold.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+        self.scratch.cold.tst_w_imm(0, 0xFF);
+        self.emit_cold_b_to_cold(CC_NE, fail_lbl);
+        self.scratch.cold.ldr_w(1, 21, OFF_STATE_R + 13 * 4);
+        self.scratch.cold.add_w_imm(14, 1, gpr_bytes);
+        self.scratch.cold.load_u32(2, gpr_mask);
+        self.append_shard_mem_call(ShardHelper::Ldm, pop_insn.pc, false);
+        self.emit_cold_cbnz_to_cold(0, 12, fail_lbl);
+        self.scratch.cold.str_w(14, 21, OFF_STATE_R + 13 * 4);
+        Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
+        Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
+        if let Some(re) = ret_epi {
+            self.scratch.cold.mov_w(9, 0);
+            self.scratch.cold.lsl_x_imm(0, 9, 32);
+            self.scratch.cold.mov_x(1, XZR);
+            self.scratch.cold.b_lbl(re);
+        } else {
+            if self.x3_gen_valid {
+                self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+            }
+            self.scratch.cold.b_lbl(done_lbl);
+        }
+        self.scratch.cold.bind(fail_lbl);
+        Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
+        Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
+        self.scratch.cold.b_lbl(fault_epi);
+        true
+    }
+
+    /// AG3: Pair two consecutive unconditional plain `MOV rd, rm` / `MOV rd, #0`
+    /// instructions that touch adjacent `[x21]` guest-register slots into `ldp`/`stp`.
+    pub fn try_emit_paired_movs(&mut self, insn0: IrInsn, insn1: IrInsn) -> bool {
+        if self.in_cond_depth != 0 {
+            return false;
+        }
+        #[derive(Clone, Copy)]
+        enum PlainMov {
+            Reg { rd: u8, rm: u8, pc: u32 },
+            Zero { rd: u8 },
+        }
+        let decode = |insn: IrInsn| -> Option<PlainMov> {
+            let raw = insn.raw;
+            if (raw & 0xFFFF_0FF0) == 0xE1A0_0000 {
+                let rd = ((raw >> 12) & 0xF) as u8;
+                let rm = (raw & 0xF) as u8;
+                if rd < 15 && rm < 15 && rd != rm {
+                    return Some(PlainMov::Reg { rd, rm, pc: insn.pc });
+                }
+            } else if (raw & 0xFFFF_0FFF) == 0xE3A0_0000 {
+                let rd = ((raw >> 12) & 0xF) as u8;
+                if rd < 15 {
+                    return Some(PlainMov::Zero { rd });
+                }
+            }
+            None
+        };
+        let (Some(m0), Some(m1)) = (decode(insn0), decode(insn1)) else {
+            return false;
+        };
+        let rd0 = match m0 { PlainMov::Reg { rd, .. } | PlainMov::Zero { rd } => rd };
+        let rd1 = match m1 { PlainMov::Reg { rd, .. } | PlainMov::Zero { rd } => rd };
+        if rd0 == rd1 {
+            return false;
+        }
+        if let PlainMov::Reg { rm: rm1, .. } = m1 {
+            if rm1 == rd0 {
+                return false;
+            }
+        }
+        let reg_map = self.plan.reg_map;
+        // Case A: Both destinations promoted, both sources unpromoted adjacent [x21] -> single ldp!
+        if let (
+            PlainMov::Reg { rm: rm0, .. },
+            PlainMov::Reg { rm: rm1, .. },
+            Some(h0),
+            Some(h1),
+        ) = (m0, m1, reg_map[rd0 as usize], reg_map[rd1 as usize])
+        {
+            if reg_map[rm0 as usize].is_none() && reg_map[rm1 as usize].is_none() {
+                if rm1 == rm0 + 1 {
+                    self.hot().ldp_w(h0 as u32, h1 as u32, 21, (OFF_STATE_R + (rm0 as u32) * 4) as i32);
+                    self.invalidate_rcache_reg(rd0);
+                    self.invalidate_rcache_reg(rd1);
+                    return true;
+                }
+                if rm0 == rm1 + 1 {
+                    self.hot().ldp_w(h1 as u32, h0 as u32, 21, (OFF_STATE_R + (rm1 as u32) * 4) as i32);
+                    self.invalidate_rcache_reg(rd0);
+                    self.invalidate_rcache_reg(rd1);
+                    return true;
+                }
+            }
+            return false;
+        }
+        // Case B: Both destinations unpromoted & adjacent in [x21] -> single stp!
+        if reg_map[rd0 as usize].is_none()
+            && reg_map[rd1 as usize].is_none()
+            && (rd1 == rd0 + 1 || rd0 == rd1 + 1)
+        {
+            let (first_rd, lo_m, hi_m) = if rd1 == rd0 + 1 {
+                (rd0, m0, m1)
+            } else {
+                (rd1, m1, m0)
+            };
+            let (lo_w, hi_w) = match (lo_m, hi_m) {
+                (PlainMov::Reg { rm: lrm, .. }, PlainMov::Reg { rm: hrm, .. })
+                    if reg_map[lrm as usize].is_none() && reg_map[hrm as usize].is_none() =>
+                {
+                    if hrm == lrm + 1 {
+                        self.hot().ldp_w(9, 10, 21, (OFF_STATE_R + (lrm as u32) * 4) as i32);
+                        (9u32, 10u32)
+                    } else if lrm == hrm + 1 {
+                        self.hot().ldp_w(10, 9, 21, (OFF_STATE_R + (hrm as u32) * 4) as i32);
+                        (9u32, 10u32)
+                    } else {
+                        let a = self.reg_or_load(9, lrm, insn0.pc);
+                        let sc = if a == 10 { 9 } else { 10 };
+                        let b = self.reg_or_load(sc, hrm, insn1.pc);
+                        (a, b)
+                    }
+                }
+                _ => {
+                    let a = match lo_m {
+                        PlainMov::Zero { .. } => WZR,
+                        PlainMov::Reg { rm, pc, .. } => self.reg_or_load(9, rm, pc),
+                    };
+                    let sc = if a == 10 { 9 } else { 10 };
+                    let b = match hi_m {
+                        PlainMov::Zero { .. } => WZR,
+                        PlainMov::Reg { rm, pc, .. } => self.reg_or_load(sc, rm, pc),
+                    };
+                    (a, b)
+                }
+            };
+            self.hot().stp_w(lo_w, hi_w, 21, (OFF_STATE_R + (first_rd as u32) * 4) as i32);
+            self.invalidate_rcache_reg(rd0);
+            self.invalidate_rcache_reg(rd1);
+            return true;
+        }
+        false
     }
 }

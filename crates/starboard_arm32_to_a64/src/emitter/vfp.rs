@@ -444,11 +444,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let load = is_vpop || is_vldm;
                 let writeback = is_vpush || is_vpop || (raw & (1 << 21)) != 0;
                 let byte_count = (words * 4) as u32;
-                let base = self.reg_or_load(9, rn, pc);
                 let (addr_w, upd_w) = if is_vpush {
+                    let base = self.reg_or_load(9, rn, pc);
                     self.hot().sub_w_imm(13, base, byte_count);
                     (13u32, 13u32)
                 } else {
+                    let base = self.reg_or_load(13, rn, pc);
                     let aw = if base == 9 {
                         self.hot().mov_w(13, 9);
                         13

@@ -1,6 +1,6 @@
 //! Direct AArch64 machine-code emitters for:
 //! 1. Shard-local cold helpers (`rc_rd8/16/32/64`, `rd8/16/32/64`, `wr8/16/32/64`,
-//!    `ldm`, `stm`, `vfp0/1/2`, `za_sqrt/mul/add/sub/div/vmla/vmls`) + hi16 trampolines.
+//!    `ldm`, `stm`, `vfp0/1/2`) + hi16 trampolines.
 //! 2. Fast-ABI indirect dispatch & outer-loop helpers (`sm3dl_afast_indirect`,
 //!    `sm3dl_afast_tail_indirect`, `sm3dl_afast_run_loop`, `sm3dl_afast_call_one`).
 //!
@@ -34,13 +34,6 @@ pub enum ShardHelper {
     Vfp0,
     Vfp1,
     Vfp2,
-    ZaSqrt,
-    ZaMul,
-    ZaAdd,
-    ZaSub,
-    ZaDiv,
-    ZaVmla,
-    ZaVmls,
 }
 
 /// Tracks which shard-local helpers (and `(helper, hi16)` PC-prefix stubs) are
@@ -151,13 +144,6 @@ impl ShardHelperTable {
                     let s = self.sym(b, "sm3dl_asm_exec_vfp");
                     emit_vfp_helper(b, lbl, s, 2);
                 }
-                ShardHelper::ZaSqrt => emit_za_sqrt(b, lbl),
-                ShardHelper::ZaMul => emit_za_mul(b, lbl),
-                ShardHelper::ZaAdd => emit_za_add_sub(b, lbl, true),
-                ShardHelper::ZaSub => emit_za_add_sub(b, lbl, false),
-                ShardHelper::ZaDiv => emit_za_div(b, lbl),
-                ShardHelper::ZaVmla => emit_za_vmla_vmls(b, lbl, true),
-                ShardHelper::ZaVmls => emit_za_vmla_vmls(b, lbl, false),
             }
         }
     }
@@ -417,184 +403,6 @@ fn emit_vfp_helper(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, mode: u
     b.bl_sym(c_sym);
     b.ldp_x_post(FP, LR, SP, 16);
     b.cfi_def_cfa_offset(0);
-    b.ret();
-    b.cfi_endproc();
-}
-
-fn emit_za_sqrt(b: &mut A64ObjectBuilder, lbl: LabelId) {
-    let slow = b.new_label();
-    b.bind(lbl);
-    b.cfi_startproc();
-    b.tst_w_imm(9, 0x7FFF_FFFF);
-    b.b_cond_lbl(CC_NE, slow);
-    b.fmov_w_s(10, 0);
-    b.tst_w_imm(10, 0x7FFF_FFFF);
-    b.b_cond_lbl(CC_NE, slow);
-    b.mov_w(12, WZR);
-    b.ret();
-    b.bind(slow);
-    b.movz_w(12, 1, 0);
-    b.ret();
-    b.cfi_endproc();
-}
-
-fn emit_za_mul(b: &mut A64ObjectBuilder, lbl: LabelId) {
-    let l1 = b.new_label();
-    let l2 = b.new_label();
-    let slow = b.new_label();
-    b.bind(lbl);
-    b.cfi_startproc();
-    b.tst_w_imm(9, 0x7FFF_FFFF);
-    b.b_cond_lbl(CC_NE, slow);
-    b.fmov_w_s(10, 0);
-    b.fmov_w_s(11, 1);
-    b.and_w_imm(12, 10, 0x7FFF_FFFF);
-    b.and_w_imm(13, 11, 0x7FFF_FFFF);
-    b.cbz_lbl(0, 12, l1);
-    b.cbnz_lbl(0, 13, slow);
-    b.sub_w_imm(12, 12, 0x0080_0000);
-    b.movz_w(14, 0x7F00, 16);
-    b.cmp_w(12, 14);
-    b.b_cond_lbl(CC_HS, slow);
-    b.mov_w(12, WZR);
-    b.ret();
-    b.bind(l1);
-    b.cbz_lbl(0, 13, l2);
-    b.sub_w_imm(13, 13, 0x0080_0000);
-    b.movz_w(14, 0x7F00, 16);
-    b.cmp_w(13, 14);
-    b.b_cond_lbl(CC_HS, slow);
-    b.bind(l2);
-    b.mov_w(12, WZR);
-    b.ret();
-    b.bind(slow);
-    b.movz_w(12, 1, 0);
-    b.ret();
-    b.cfi_endproc();
-}
-
-fn emit_za_add_sub(b: &mut A64ObjectBuilder, lbl: LabelId, is_add: bool) {
-    let l1 = b.new_label();
-    let l2 = b.new_label();
-    let slow = b.new_label();
-    b.bind(lbl);
-    b.cfi_startproc();
-    b.tst_w_imm(9, 0x7FFF_FFFF);
-    b.b_cond_lbl(CC_NE, slow);
-    b.fmov_w_s(10, 0);
-    b.fmov_w_s(11, 1);
-    b.eor_w(12, 10, 11);
-    if is_add {
-        b.eor_w_imm(12, 12, 0x8000_0000);
-    }
-    b.cbz_lbl(0, 12, l1);
-    b.orr_w(12, 10, 11);
-    b.tst_w_imm(12, 0x7FFF_FFFF);
-    b.b_cond_lbl(CC_NE, slow);
-    b.mov_w(12, WZR);
-    b.ret();
-    b.bind(l1);
-    b.and_w_imm(12, 10, 0x7FFF_FFFF);
-    b.cbz_lbl(0, 12, l2);
-    b.sub_w_imm(12, 12, 0x0080_0000);
-    b.movz_w(14, 0x7F00, 16);
-    b.cmp_w(12, 14);
-    b.b_cond_lbl(CC_HS, slow);
-    b.bind(l2);
-    b.mov_w(12, WZR);
-    b.ret();
-    b.bind(slow);
-    b.movz_w(12, 1, 0);
-    b.ret();
-    b.cfi_endproc();
-}
-
-fn emit_za_div(b: &mut A64ObjectBuilder, lbl: LabelId) {
-    let l1 = b.new_label();
-    let slow = b.new_label();
-    b.bind(lbl);
-    b.cfi_startproc();
-    b.tst_w_imm(9, 0x7FFF_FFFF);
-    b.b_cond_lbl(CC_NE, slow);
-    b.fmov_w_s(10, 0);
-    b.fmov_w_s(11, 1);
-    b.and_w_imm(12, 10, 0x7FFF_FFFF);
-    b.and_w_imm(13, 11, 0x7FFF_FFFF);
-    b.cbz_lbl(0, 12, l1);
-    b.movz_w(14, 0x7F80, 16);
-    b.cmp_w(13, 14);
-    b.b_cond_lbl(CC_NE, slow);
-    b.sub_w_imm(12, 12, 0x0080_0000);
-    b.movz_w(14, 0x7F00, 16);
-    b.cmp_w(12, 14);
-    b.b_cond_lbl(CC_HS, slow);
-    b.mov_w(12, WZR);
-    b.ret();
-    b.bind(l1);
-    b.cmp_w_imm(13, 0x0080_0000);
-    b.b_cond_lbl(CC_LO, slow);
-    b.mov_w(12, WZR);
-    b.ret();
-    b.bind(slow);
-    b.movz_w(12, 1, 0);
-    b.ret();
-    b.cfi_endproc();
-}
-
-fn emit_za_vmla_vmls(b: &mut A64ObjectBuilder, lbl: LabelId, is_vmla: bool) {
-    let l1 = b.new_label();
-    let l3 = b.new_label();
-    let l4 = b.new_label();
-    let l5 = b.new_label();
-    let slow = b.new_label();
-    b.bind(lbl);
-    b.cfi_startproc();
-    b.tst_w_imm(9, 0x7FFF_FFFF);
-    b.b_cond_lbl(CC_NE, slow);
-    b.fmov_w_s(10, 2);
-    b.fmov_w_s(11, 3);
-    b.and_w_imm(12, 11, 0x7FFF_FFFF);
-    b.cbnz_lbl(0, 12, l3);
-    b.fmov_w_s(13, 0);
-    b.fmov_w_s(14, 1);
-    b.and_w_imm(13, 13, 0x7FFF_FFFF);
-    b.and_w_imm(14, 14, 0x7FFF_FFFF);
-    b.cbz_lbl(0, 13, l1);
-    b.cbnz_lbl(0, 14, slow);
-    b.sub_w_imm(13, 13, 0x0080_0000);
-    b.movz_w(12, 0x7F00, 16);
-    b.cmp_w(13, 12);
-    b.b_cond_lbl(CC_HS, slow);
-    b.b_lbl(l3);
-    b.bind(l1);
-    b.cbz_lbl(0, 14, l3);
-    b.sub_w_imm(14, 14, 0x0080_0000);
-    b.movz_w(12, 0x7F00, 16);
-    b.cmp_w(14, 12);
-    b.b_cond_lbl(CC_HS, slow);
-    b.bind(l3);
-    b.eor_w(12, 10, 11);
-    if is_vmla {
-        b.eor_w_imm(12, 12, 0x8000_0000);
-    }
-    b.cbz_lbl(0, 12, l4);
-    b.orr_w(12, 10, 11);
-    b.tst_w_imm(12, 0x7FFF_FFFF);
-    b.b_cond_lbl(CC_NE, slow);
-    b.mov_w(12, WZR);
-    b.ret();
-    b.bind(l4);
-    b.and_w_imm(12, 10, 0x7FFF_FFFF);
-    b.cbz_lbl(0, 12, l5);
-    b.sub_w_imm(12, 12, 0x0080_0000);
-    b.movz_w(14, 0x7F00, 16);
-    b.cmp_w(12, 14);
-    b.b_cond_lbl(CC_HS, slow);
-    b.bind(l5);
-    b.mov_w(12, WZR);
-    b.ret();
-    b.bind(slow);
-    b.movz_w(12, 1, 0);
     b.ret();
     b.cfi_endproc();
 }

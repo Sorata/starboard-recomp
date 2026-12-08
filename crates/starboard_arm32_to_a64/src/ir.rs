@@ -161,7 +161,7 @@ impl<'a> LiteralImage<'a> {
 /// Sanitize a discovered function name + entry into a unique C++ symbol suffix
 /// matching `whole_aot_cpp.py`'s `_symbol(name, entry)`.
 pub fn sanitize_symbol(entry: u32, name: &str) -> String {
-    let mut s = String::with_capacity(name.len() + 12);
+    let mut s = String::with_capacity(name.len() + 18);
     for ch in name.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
             s.push(ch);
@@ -170,13 +170,9 @@ pub fn sanitize_symbol(entry: u32, name: &str) -> String {
         }
     }
     if s.is_empty() || s.as_bytes()[0].is_ascii_digit() {
-        s.insert(0, '_');
+        s.insert_str(0, "Function_");
     }
-    let hex_lo = format!("{entry:08x}");
-    let hex_hi = format!("{entry:08X}");
-    if !s.contains(&hex_lo) && !s.contains(&hex_hi) {
-        s.push_str(&format!("_{entry:08x}"));
-    }
+    s.push_str(&format!("_{entry:08X}"));
     s
 }
 
