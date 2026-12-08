@@ -1,1 +1,3 @@
 /target/
+!crates/*/src/bin/
+!crates/*/src/bin/**
