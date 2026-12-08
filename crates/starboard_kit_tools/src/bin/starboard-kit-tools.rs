@@ -163,6 +163,7 @@ fn cmd_process_manifest(args: &[String]) -> Result<i32, String> {
 
 fn cmd_extract_dump(args: &[String]) -> Result<i32, String> {
     let mut check_only = false;
+    let mut allow_any = false;
     let mut supported: Option<PathBuf> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0;
@@ -170,6 +171,7 @@ fn cmd_extract_dump(args: &[String]) -> Result<i32, String> {
         let a = args[i].as_str();
         match a {
             "--check-only" => check_only = true,
+            "--allow-any" => allow_any = true,
             "--supported" => {
                 i += 1;
                 supported = Some(PathBuf::from(
@@ -189,12 +191,18 @@ fn cmd_extract_dump(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
     if positional.len() != 2 {
-        return Err("usage: extract-dump [--supported PATH] <DUMP> <OUT_DIR>".into());
+        return Err(
+            "usage: extract-dump [--supported PATH | --allow-any] <DUMP> <OUT_DIR>".into(),
+        );
     }
-    ctr_extract::extract_dump(
+    ctr_extract::extract_dump_opt(
         Path::new(&positional[0]),
         Path::new(&positional[1]),
-        &supported_path,
+        if allow_any {
+            None
+        } else {
+            Some(supported_path.as_path())
+        },
     )?;
     Ok(0)
 }

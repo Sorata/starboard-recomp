@@ -825,7 +825,7 @@ fn dump_fingerprint_token(dump: &Path) -> Result<String, String> {
 fn try_reuse_extraction(
     out: &Path,
     fp: &str,
-    supported: &[SupportedVersion],
+    supported: Option<&[SupportedVersion]>,
 ) -> Option<(String, String)> {
     let stamp_path = out.join(".extract-stamp.rust");
     let stamp = fs::read_to_string(&stamp_path).ok()?;
@@ -841,7 +841,10 @@ fn try_reuse_extraction(
     if s_fp != fp {
         return None;
     }
-    let name = verify_supported(supported, s_code, s_exh, "").ok()?;
+    let name = match supported {
+        Some(list) => verify_supported(list, s_code, s_exh, "").ok()?,
+        None => "any-title".to_string(),
+    };
     if sha256_file(&out.join("code.bin")).ok()? != s_code {
         return None;
     }
@@ -853,6 +856,14 @@ fn try_reuse_extraction(
 }
 
 pub fn extract_dump(dump: &Path, out: &Path, supported_path: &Path) -> Result<(), String> {
+    extract_dump_opt(dump, out, Some(supported_path))
+}
+
+pub fn extract_dump_opt(
+    dump: &Path,
+    out: &Path,
+    supported_path: Option<&Path>,
+) -> Result<(), String> {
     if !dump.exists() {
         return Err(format!("no such file or folder: {}", dump.display()));
     }
@@ -871,9 +882,12 @@ pub fn extract_dump(dump: &Path, out: &Path, supported_path: &Path) -> Result<()
         ));
     }
 
-    let supported = load_supported_versions(supported_path)?;
+    let supported = match supported_path {
+        Some(p) => Some(load_supported_versions(p)?),
+        None => None,
+    };
     let fp = dump_fingerprint_token(dump)?;
-    if let Some((name, title)) = try_reuse_extraction(out, &fp, &supported) {
+    if let Some((name, title)) = try_reuse_extraction(out, &fp, supported.as_deref()) {
         println!("dump: {name}, title '{title}' (reused)");
         return Ok(());
     }
@@ -944,11 +958,20 @@ pub fn extract_dump(dump: &Path, out: &Path, supported_path: &Path) -> Result<()
     let regions = fs::read(out.join("exefs").join("icon"))
         .map(|b| release_regions_from_smdh(&b))
         .unwrap_or_default();
-    let name = match verify_supported(&supported, &code_hash, &exheader_hash, &regions) {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = fs::remove_dir_all(out);
-            return Err(e);
+    let name = match supported.as_deref() {
+        Some(list) => match verify_supported(list, &code_hash, &exheader_hash, &regions) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = fs::remove_dir_all(out);
+                return Err(e);
+            }
+        },
+        None => {
+            if regions.is_empty() {
+                "any-title".to_string()
+            } else {
+                format!("any-title ({regions})")
+            }
         }
     };
     let title = match write_icon_and_title(out) {

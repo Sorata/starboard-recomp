@@ -160,6 +160,14 @@ mod tests {
         fs::write(&good_path, &good_elf).unwrap();
         assert!(unwind::check_elf_file(&good_path).is_ok());
 
+        // Universal future-port extraction (--allow-any, no supported.json allowlist).
+        let out_any = dir.join("out_any");
+        ctr_extract::extract_dump_opt(&cxi_path, &out_any, None).expect("extract_dump_opt any");
+        assert!(out_any.join("code.bin").is_file());
+        assert!(out_any.join("icon.jpg").is_file());
+        // Second call hits the reuse stamp cleanly.
+        ctr_extract::extract_dump_opt(&cxi_path, &out_any, None).expect("extract_dump_opt reuse");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
