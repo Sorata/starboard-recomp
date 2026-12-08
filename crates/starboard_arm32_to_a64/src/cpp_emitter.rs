@@ -2749,6 +2749,7 @@ pub fn compile_program_to_cpp_dir(
         external_entries,
         &file_hashes,
         false,
+        false,
     );
     write_if_changed(&out_dir.join(MANIFEST_NAME), manifest_json.as_bytes())?;
 

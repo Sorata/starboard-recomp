@@ -1074,10 +1074,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.clear_recent();
         if load {
             self.hot().mov_x(3, 21);
+            self.emit_sample_helper_enter(5);
             self.emit_csvfp_flush_call_to(false);
             let sym = self.intern_sym("sm3dl_asm_ldm");
             self.hot().bl_sym(sym);
             self.emit_csvfp_reload_call_to(false);
+            self.emit_sample_helper_leave();
             self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
             let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
             Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_r, true);
@@ -1100,10 +1102,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else {
             self.hot().load_u32(3, pc.wrapping_add(8));
             self.hot().mov_x(4, 21);
+            self.emit_sample_helper_enter(6);
             self.emit_csvfp_flush_call_to(false);
             let sym = self.intern_sym("sm3dl_asm_stm");
             self.hot().bl_sym(sym);
             self.emit_cs_reload_call_to(false);
+            self.emit_sample_helper_leave();
             self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
             let ok_lbl = self.new_label();
             self.hot().tbnz_lbl(0, 32, ok_lbl);

@@ -69,6 +69,7 @@ fn print_usage() {
          \x20 --no-lean-stats             Emit per-call stats counters\n\
          \x20 --no-fast-indirect          Disable fast-ABI indirect dispatch\n\
          \x20 --no-literal-folding        Disable immutable PC-relative literal folding\n\
+         \x20 --aot-sample-profile        Emit opt-in 500us sampling profiler + slow-path counters (also via SM3DL_AOT_SAMPLE_PROFILE=1)\n\
          \x20 --no-sm3dl-defaults         Disable built-in SM3DL external access & excluded literal ranges\n\
          \x20 --code-base ADDR            Guest code base address (default: 0x00100000)\n\
          \x20 --exclude-literal START:LEN Exclude host-written text range from literal folding\n\
@@ -96,6 +97,7 @@ fn run() -> Result<(), String> {
     let mut opts = CompileOptions::default();
     let mut cpp_opts = CppCompileOptions::default();
     let mut explicit_block_entry_hooks: Option<bool> = None;
+    let mut explicit_sample_profile: Option<bool> = None;
     let mut use_sm3dl_defaults = true;
     let mut extra_excluded_literals: Vec<(u32, u32)> = Vec::new();
     let mut explicit_code_base: Option<u32> = None;
@@ -163,6 +165,8 @@ fn run() -> Result<(), String> {
                 opts.emit.fold_literals = false;
                 cpp_opts.fold_literals = false;
             }
+            "--aot-sample-profile" => explicit_sample_profile = Some(true),
+            "--no-aot-sample-profile" => explicit_sample_profile = Some(false),
             "--no-sm3dl-defaults" | "--no-sm3dl-ext-access" => use_sm3dl_defaults = false,
             "--code-base" => explicit_code_base = Some(parse_u32_hex_or_dec(&next(&mut i, a)?)?),
             "--exclude-literal" => {
@@ -177,6 +181,12 @@ fn run() -> Result<(), String> {
         opts.emit.block_entry_hooks = hooks;
         cpp_opts.block_entry_hooks = hooks;
     }
+    opts.emit.sample_profile = match explicit_sample_profile {
+        Some(v) => v,
+        None => env::var("SM3DL_AOT_SAMPLE_PROFILE")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false),
+    };
 
     if use_sm3dl_defaults {
         opts.external_access = sm3dl_default_external_access();

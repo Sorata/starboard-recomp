@@ -51,8 +51,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else {
             self.emit_csvfp_flush_call_to(false);
         }
+        let sample_slot = if helper == "sm3dl_asm_exec_vfp" { 14 } else { 9 };
+        self.emit_sample_helper_enter(sample_slot);
         let sym = self.intern_sym(helper);
         self.hot().bl_sym(sym);
+        self.emit_sample_helper_leave();
         self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
         let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
         Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_r, true);
@@ -473,12 +476,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.hot().load_u32(3, target);
                         self.hot().bl_sym(sym);
                     } else {
+                        self.emit_sample_helper_enter(12);
                         let sym = self.intern_sym("sm3dl_asm_call_external");
                         self.hot().mov_x(0, 20);
                         self.hot().load_u32(1, target);
                         self.hot().ldr_x(2, SP, frame_off);
                         self.hot().mov_x(3, 21);
                         self.hot().bl_sym(sym);
+                        self.emit_sample_helper_leave();
                     }
                 }
 

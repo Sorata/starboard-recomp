@@ -100,14 +100,14 @@ pub fn compile_shard_to_elf(
     }
 
     // Emit shard-local cold helpers & hi16 trampolines in the same `.text` section.
-    scratch.helpers.emit_all(&mut obj);
+    scratch.helpers.emit_all(&mut obj, ctx.cfg.sample_profile);
 
     // On shard 0, emit fast-ABI indirect dispatch & outer-loop helpers when enabled,
     // plus the binary dispatch tables (.data.rel.ro + .rodata) so sm3dl_whole_aot_generated.cpp
     // stays ~4 KB regardless of function count.
     if shard_idx == 0 {
         if emit_fast_dispatch {
-            emit_fast_dispatch_helpers(&mut obj);
+            emit_fast_dispatch_helpers(&mut obj, ctx.cfg.sample_profile);
         }
         if let Some(dt) = dispatch_tables {
             emit_dispatch_tables_elf(&mut obj, functions, dt, emit_fast_dispatch);
@@ -275,7 +275,13 @@ pub fn compile_program_to_dir(
     // Emit C++ header, internal header, and constant-size dispatch registry source.
     let header_src = render_header();
     let internal_src = render_internal_header();
-    let registry_src = render_registry_source(&dispatch_data, fast_dispatch, cfg.vfp_mode != 0);
+    let registry_src = render_registry_source(
+        functions,
+        &dispatch_data,
+        fast_dispatch,
+        cfg.vfp_mode != 0,
+        cfg.sample_profile,
+    );
 
     write_if_changed(&out_dir.join(HEADER_NAME), header_src.as_bytes())?;
     write_if_changed(&out_dir.join(INTERNAL_HEADER_NAME), internal_src.as_bytes())?;
@@ -304,6 +310,7 @@ pub fn compile_program_to_dir(
         external_entries,
         &file_hashes,
         true,
+        cfg.sample_profile,
     );
     write_if_changed(&out_dir.join(MANIFEST_NAME), manifest_json.as_bytes())?;
 
@@ -443,8 +450,8 @@ mod tests {
         assert!(elf.windows(24).any(|w| w == b"gSm3dlAotDispatchEntries"));
         assert!(elf.windows(28).any(|w| w == b"gSm3dlAotDispatchPageOffsets"));
         assert!(elf.windows(20).any(|w| w == b"gSm3dlAotEntryPoints"));
-        let reg_fast = render_registry_source(&dt, true, true);
-        let reg_wrap = render_registry_source(&dt, false, true);
+        let reg_fast = render_registry_source(&funcs, &dt, true, true, false);
+        let reg_wrap = render_registry_source(&funcs, &dt, false, true, false);
         assert!(reg_fast.len() < 12288 && reg_wrap.len() < 12288, "len fast={} wrap={}", reg_fast.len(), reg_wrap.len());
         assert!(reg_fast.contains("extern const DispatchEntry gSm3dlAotDispatchEntries[];"));
         assert!(reg_wrap.contains("extern const DispatchEntry gSm3dlAotDispatchEntries[];"));
@@ -591,7 +598,7 @@ mod tests {
         assert_eq!(&elf[0..4], b"\x7fELF");
         // AF1: shard 0 references gSm3dlAotFastEntryCache in .text.sm3dl_afast_dispatch
         assert!(elf.windows(23).any(|w| w == b"gSm3dlAotFastEntryCache"));
-        let reg_fast = render_registry_source(&dt, true, true);
+        let reg_fast = render_registry_source(&funcs, &dt, true, true, false);
         assert!(reg_fast.contains("gSm3dlAotFastEntryCache"));
         assert!(reg_fast.contains("sm3dl_afast_find_entry"));
     }
@@ -902,5 +909,81 @@ mod tests {
         // In this 3-block 5-store function, hot body has ONLY 1 ldur x3 (prologue) instead of 5.
         let ldur_x3_cnt = count_word(0xF85E_02C3);
         assert!(ldur_x3_cnt <= 8, "AH3: unexpected excess ldur x3 reloads ({ldur_x3_cnt})");
+    }
+
+    #[test]
+    fn test_aot_sample_profile_opt_in_and_default_off() {
+        let base = 0x0010_0000u32;
+        let func = IrFunction {
+            name: "fn_prof".into(),
+            symbol: "ExecuteFnProf_00100000".into(),
+            entry: base,
+            blocks: vec![IrBlock {
+                pc: base,
+                end_pc: base + 12,
+                insns: vec![
+                    IrInsn { pc: base, raw: 0xE590_1000 },     // ldr r1, [r0]
+                    IrInsn { pc: base + 4, raw: 0xE580_1004 }, // str r1, [r0, #4]
+                    IrInsn { pc: base + 8, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge {
+                    kind: EdgeKind::Return,
+                    site: base + 8,
+                    target: None,
+                    has_cond: false,
+                }],
+            }],
+            resume_entries: vec![base],
+            dispatch_entries: vec![base],
+            direct_calls: vec![],
+        };
+        let funcs = vec![func];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+        let dt = build_dispatch_table_data(&funcs);
+
+        // 1. Default (sample_profile=false): ZERO profiler symbols in ELF or C++ registry.
+        let ctx_off = ShardContext {
+            cfg: EmitConfig::default(),
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf_off, _) = compile_shard_to_elf(0, &funcs, &[0], &ctx_off, true, Some(&dt)).unwrap();
+        assert!(!elf_off.windows(17).any(|w| w == b"gSm3dlAotSamplePc"));
+        let reg_off = render_registry_source(&funcs, &dt, true, true, false);
+        assert!(!reg_off.contains("gSm3dlAotSamplePc"));
+        assert!(!reg_off.contains("AotSamplerState"));
+
+        // 2. Opt-in (sample_profile=true): emits all profiler symbols in ELF & C++ registry.
+        let mut cfg_on = EmitConfig::default();
+        cfg_on.sample_profile = true;
+        let ctx_on = ShardContext {
+            cfg: cfg_on,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf_on, _) = compile_shard_to_elf(0, &funcs, &[0], &ctx_on, true, Some(&dt)).unwrap();
+        assert!(elf_on.windows(17).any(|w| w == b"gSm3dlAotSamplePc"));
+        assert!(elf_on.windows(21).any(|w| w == b"gSm3dlAotHelperCounts"));
+        assert!(elf_on.windows(15).any(|w| w == b"gSm3dlAotFnSlow"));
+        let reg_on = render_registry_source(&funcs, &dt, true, true, true);
+        assert!(reg_on.contains("gSm3dlAotSamplePc"));
+        assert!(reg_on.contains("AotSamplerState"));
+        assert!(reg_on.contains("# aot_sample_profile v1 mode=all"));
+        assert!(reg_on.contains("0x00100000U, \"fn_prof\""));
     }
 }

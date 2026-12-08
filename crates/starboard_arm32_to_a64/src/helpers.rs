@@ -91,11 +91,21 @@ impl ShardHelperTable {
     }
 
     /// Emit all referenced shard-local helpers directly into the current `.text` section.
-    pub fn emit_all(&mut self, b: &mut A64ObjectBuilder) {
+    pub fn emit_all(&mut self, b: &mut A64ObjectBuilder, sample_profile: bool) {
         if self.labels.is_empty() {
             return;
         }
         b.align(4);
+
+        let sp = if sample_profile {
+            Some(SampleSyms {
+                pc: self.sym(b, "gSm3dlAotSamplePc"),
+                counts: self.sym(b, "gSm3dlAotHelperCounts"),
+                fn_slow: self.sym(b, "gSm3dlAotFnSlow"),
+            })
+        } else {
+            None
+        };
 
         let keys: Vec<(ShardHelper, LabelId)> = self.labels.iter().map(|(&k, &v)| (k, v)).collect();
         let hi16_all: Vec<((ShardHelper, u16), LabelId)> =
@@ -111,10 +121,10 @@ impl ShardHelperTable {
                 }
             }
             match h {
-                ShardHelper::RcRd8 => emit_rc_rd(b, lbl, 1),
-                ShardHelper::RcRd16 => emit_rc_rd(b, lbl, 2),
-                ShardHelper::RcRd32 => emit_rc_rd(b, lbl, 4),
-                ShardHelper::RcRd64 => emit_rc_rd(b, lbl, 8),
+                ShardHelper::RcRd8 => emit_rc_rd(b, lbl, 1, sp),
+                ShardHelper::RcRd16 => emit_rc_rd(b, lbl, 2, sp),
+                ShardHelper::RcRd32 => emit_rc_rd(b, lbl, 4, sp),
+                ShardHelper::RcRd64 => emit_rc_rd(b, lbl, 8, sp),
                 ShardHelper::TryRd8 => emit_try_rd(b, lbl, 1, self.labels[&ShardHelper::Rd8]),
                 ShardHelper::TryRd16 => emit_try_rd(b, lbl, 2, self.labels[&ShardHelper::Rd16]),
                 ShardHelper::TryRd32 => emit_try_rd(b, lbl, 4, self.labels[&ShardHelper::Rd32]),
@@ -123,59 +133,131 @@ impl ShardHelperTable {
                 ShardHelper::TryWr32 => emit_try_wr(b, lbl, 4, self.labels[&ShardHelper::Wr32]),
                 ShardHelper::Rd8 => {
                     let s = self.sym(b, "sm3dl_asm_read8");
-                    emit_rd_n(b, lbl, s);
+                    emit_rd_n(b, lbl, s, sp);
                 }
                 ShardHelper::Rd16 => {
                     let s = self.sym(b, "sm3dl_asm_read16");
-                    emit_rd_n(b, lbl, s);
+                    emit_rd_n(b, lbl, s, sp);
                 }
                 ShardHelper::Rd32 => {
                     let s = self.sym(b, "sm3dl_asm_read32");
-                    emit_rd_n(b, lbl, s);
+                    emit_rd_n(b, lbl, s, sp);
                 }
                 ShardHelper::Rd64 => {
                     let s = self.sym(b, "sm3dl_asm_read64");
-                    emit_rd64(b, lbl, s);
+                    emit_rd64(b, lbl, s, sp);
                 }
                 ShardHelper::Wr8 => {
                     let s = self.sym(b, "sm3dl_asm_write8");
-                    emit_wr_n(b, lbl, s);
+                    emit_wr_n(b, lbl, s, sp);
                 }
                 ShardHelper::Wr16 => {
                     let s = self.sym(b, "sm3dl_asm_write16");
-                    emit_wr_n(b, lbl, s);
+                    emit_wr_n(b, lbl, s, sp);
                 }
                 ShardHelper::Wr32 => {
                     let s = self.sym(b, "sm3dl_asm_write32");
-                    emit_wr_n(b, lbl, s);
+                    emit_wr_n(b, lbl, s, sp);
                 }
                 ShardHelper::Wr64 => {
                     let s = self.sym(b, "sm3dl_asm_write64");
-                    emit_wr64(b, lbl, s);
+                    emit_wr64(b, lbl, s, sp);
                 }
                 ShardHelper::Ldm => {
                     let s = self.sym(b, "sm3dl_asm_ldm");
-                    emit_ldm(b, lbl, s);
+                    emit_ldm(b, lbl, s, sp);
                 }
                 ShardHelper::Stm => {
                     let s = self.sym(b, "sm3dl_asm_stm");
-                    emit_stm(b, lbl, s);
+                    emit_stm(b, lbl, s, sp);
                 }
                 ShardHelper::Vfp0 => {
                     let s = self.sym(b, "sm3dl_asm_exec_vfp");
-                    emit_vfp_helper(b, lbl, s, 0);
+                    emit_vfp_helper(b, lbl, s, 0, sp);
                 }
                 ShardHelper::Vfp1 => {
                     let s = self.sym(b, "sm3dl_asm_exec_vfp");
-                    emit_vfp_helper(b, lbl, s, 1);
+                    emit_vfp_helper(b, lbl, s, 1, sp);
                 }
                 ShardHelper::Vfp2 => {
                     let s = self.sym(b, "sm3dl_asm_exec_vfp");
-                    emit_vfp_helper(b, lbl, s, 2);
+                    emit_vfp_helper(b, lbl, s, 2, sp);
                 }
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct SampleSyms {
+    pc: SymId,
+    counts: SymId,
+    fn_slow: SymId,
+}
+
+fn emit_sp_inc(b: &mut A64ObjectBuilder, counts: SymId, slot: u32, rx: u32, ry: u32) {
+    b.adrp_sym(rx, counts);
+    b.add_lo12_sym(rx, rx, counts);
+    b.ldr_x(ry, rx, slot * 8);
+    b.add_x_imm(ry, ry, 1);
+    b.str_x(ry, rx, slot * 8);
+}
+
+/// Increment `gSm3dlAotFnSlow[(w10 >> 2) & 0x3FFF].Counts[fn_slot]`.
+/// Input: `w10` = caller entry PC (zero-extended in `x10`). Clobbers `x9, x11`.
+fn emit_sp_fn_inc(b: &mut A64ObjectBuilder, fn_slow: SymId, fn_slot: u32) {
+    let hit = b.new_label();
+    let skip = b.new_label();
+    b.ubfx_x(11, 10, 2, 14);
+    b.adrp_sym(9, fn_slow);
+    b.add_lo12_sym(9, 9, fn_slow);
+    b.add_x_lsl(9, 9, 11, 6);
+    b.ldr_w(11, 9, 0);
+    b.cbz_lbl(0, 11, hit);
+    b.cmp_w(11, 10);
+    b.b_cond_lbl(CC_NE, skip);
+    b.bind(hit);
+    b.str_w(10, 9, 0);
+    b.ldr_x(11, 9, 8 + fn_slot * 8);
+    b.add_x_imm(11, 11, 1);
+    b.str_x(11, 9, 8 + fn_slot * 8);
+    b.bind(skip);
+}
+
+/// Record slow helper entry: increment global count, save previous `gSm3dlAotSamplePc`
+/// to `[sp, #save_off]`, write helper tag, and optionally increment per-function slow count.
+/// Clobbers `x9, x10, x11`.
+fn emit_sp_enter(
+    b: &mut A64ObjectBuilder,
+    sp: Option<SampleSyms>,
+    slot: u32,
+    fn_slot: Option<u32>,
+    save_off: u32,
+) {
+    let Some(s) = sp else {
+        return;
+    };
+    emit_sp_inc(b, s.counts, slot, 9, 10);
+    b.adrp_sym(9, s.pc);
+    b.add_lo12_sym(9, 9, s.pc);
+    b.ldr_w(10, 9, 0);
+    b.str_w(10, SP, save_off);
+    b.load_u32(11, 0xF000_0000 | (slot + 1));
+    b.str_w(11, 9, 0);
+    if let Some(fs) = fn_slot {
+        emit_sp_fn_inc(b, s.fn_slow, fs);
+    }
+}
+
+/// Restore previous `gSm3dlAotSamplePc` from `[sp, #save_off]`. Clobbers `x9, x10`.
+fn emit_sp_leave(b: &mut A64ObjectBuilder, sp: Option<SampleSyms>, save_off: u32) {
+    let Some(s) = sp else {
+        return;
+    };
+    b.adrp_sym(9, s.pc);
+    b.add_lo12_sym(9, 9, s.pc);
+    b.ldr_w(10, SP, save_off);
+    b.str_w(10, 9, 0);
 }
 
 /// AH2b: Fast single-page flat-read probe used by coalesced cold fallbacks.
@@ -252,10 +334,17 @@ fn emit_try_wr(b: &mut A64ObjectBuilder, lbl: LabelId, size: u32, fallback_lbl: 
     b.cfi_endproc();
 }
 
-fn emit_rc_rd(b: &mut A64ObjectBuilder, lbl: LabelId, size: u32) {
+fn emit_rc_rd(b: &mut A64ObjectBuilder, lbl: LabelId, size: u32, sp: Option<SampleSyms>) {
     let miss = b.new_label();
     b.bind(lbl);
     b.cfi_startproc();
+    if let Some(s) = sp {
+        emit_sp_inc(b, s.counts, 4, 9, 10);
+        b.adrp_sym(9, s.pc);
+        b.add_lo12_sym(9, 9, s.pc);
+        b.ldr_w(10, 9, 0);
+        emit_sp_fn_inc(b, s.fn_slow, 5);
+    }
     b.ldr_x(9, 20, OFF_CTX_MEMORY);
     b.lsr_w_imm(10, 1, 12);
     b.ldr_x(9, 9, OFF_MEM_FLAT_READ as u32);
@@ -296,16 +385,18 @@ fn emit_fault_epilogue_block(b: &mut A64ObjectBuilder, done_lbl: LabelId) {
     b.b_lbl(done_lbl);
 }
 
-fn emit_rd_n(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
+fn emit_rd_n(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<SampleSyms>) {
+    let sh_fs: i32 = if sp.is_some() { 48 } else { 32 };
     let ok = b.new_label();
     let done = b.new_label();
     b.bind(lbl);
     b.cfi_startproc();
-    b.stp_x_pre(FP, LR, SP, -32);
-    b.cfi_def_cfa_offset(32);
-    b.cfi_offset(FP, -32);
-    b.cfi_offset(LR, -24);
+    b.stp_x_pre(FP, LR, SP, -sh_fs);
+    b.cfi_def_cfa_offset(sh_fs as u32);
+    b.cfi_offset(FP, -sh_fs);
+    b.cfi_offset(LR, -(sh_fs - 8));
     b.mov_sp(FP, SP);
+    emit_sp_enter(b, sp, 2, Some(0), 32);
     b.stp_w(14, 4, SP, 16);
     b.stp_w(1, 3, SP, 24);
     b.ldr_x(0, 20, OFF_CTX_MEMORY);
@@ -322,22 +413,25 @@ fn emit_rd_n(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
     b.bind(done);
-    b.ldp_x_post(FP, LR, SP, 32);
+    emit_sp_leave(b, sp, 32);
+    b.ldp_x_post(FP, LR, SP, sh_fs);
     b.cfi_def_cfa_offset(0);
     b.ret();
     b.cfi_endproc();
 }
 
-fn emit_rd64(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
+fn emit_rd64(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<SampleSyms>) {
+    let sh_fs: i32 = if sp.is_some() { 48 } else { 32 };
     let ok = b.new_label();
     let done = b.new_label();
     b.bind(lbl);
     b.cfi_startproc();
-    b.stp_x_pre(FP, LR, SP, -32);
-    b.cfi_def_cfa_offset(32);
-    b.cfi_offset(FP, -32);
-    b.cfi_offset(LR, -24);
+    b.stp_x_pre(FP, LR, SP, -sh_fs);
+    b.cfi_def_cfa_offset(sh_fs as u32);
+    b.cfi_offset(FP, -sh_fs);
+    b.cfi_offset(LR, -(sh_fs - 8));
     b.mov_sp(FP, SP);
+    emit_sp_enter(b, sp, 2, Some(0), 32);
     b.stp_w(14, 3, SP, 16);
     b.str_w(4, SP, 24);
     b.ldr_x(0, 20, OFF_CTX_MEMORY);
@@ -356,22 +450,25 @@ fn emit_rd64(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
     b.bind(done);
-    b.ldp_x_post(FP, LR, SP, 32);
+    emit_sp_leave(b, sp, 32);
+    b.ldp_x_post(FP, LR, SP, sh_fs);
     b.cfi_def_cfa_offset(0);
     b.ret();
     b.cfi_endproc();
 }
 
-fn emit_wr_n(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
+fn emit_wr_n(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<SampleSyms>) {
+    let sh_fs: i32 = if sp.is_some() { 48 } else { 32 };
     let ok = b.new_label();
     let done = b.new_label();
     b.bind(lbl);
     b.cfi_startproc();
-    b.stp_x_pre(FP, LR, SP, -32);
-    b.cfi_def_cfa_offset(32);
-    b.cfi_offset(FP, -32);
-    b.cfi_offset(LR, -24);
+    b.stp_x_pre(FP, LR, SP, -sh_fs);
+    b.cfi_def_cfa_offset(sh_fs as u32);
+    b.cfi_offset(FP, -sh_fs);
+    b.cfi_offset(LR, -(sh_fs - 8));
     b.mov_sp(FP, SP);
+    emit_sp_enter(b, sp, 3, Some(1), 32);
     b.stp_w(14, 4, SP, 16);
     b.stp_w(1, 3, SP, 24);
     b.ldr_x(0, 20, OFF_CTX_MEMORY);
@@ -388,22 +485,25 @@ fn emit_wr_n(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
     b.bind(done);
-    b.ldp_x_post(FP, LR, SP, 32);
+    emit_sp_leave(b, sp, 32);
+    b.ldp_x_post(FP, LR, SP, sh_fs);
     b.cfi_def_cfa_offset(0);
     b.ret();
     b.cfi_endproc();
 }
 
-fn emit_wr64(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
+fn emit_wr64(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<SampleSyms>) {
+    let sh_fs: i32 = if sp.is_some() { 48 } else { 32 };
     let ok = b.new_label();
     let done = b.new_label();
     b.bind(lbl);
     b.cfi_startproc();
-    b.stp_x_pre(FP, LR, SP, -32);
-    b.cfi_def_cfa_offset(32);
-    b.cfi_offset(FP, -32);
-    b.cfi_offset(LR, -24);
+    b.stp_x_pre(FP, LR, SP, -sh_fs);
+    b.cfi_def_cfa_offset(sh_fs as u32);
+    b.cfi_offset(FP, -sh_fs);
+    b.cfi_offset(LR, -(sh_fs - 8));
     b.mov_sp(FP, SP);
+    emit_sp_enter(b, sp, 3, Some(1), 32);
     b.stp_w(14, 3, SP, 16);
     b.str_w(4, SP, 24);
     b.ldr_x(0, 20, OFF_CTX_MEMORY);
@@ -422,13 +522,15 @@ fn emit_wr64(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
     b.bind(done);
-    b.ldp_x_post(FP, LR, SP, 32);
+    emit_sp_leave(b, sp, 32);
+    b.ldp_x_post(FP, LR, SP, sh_fs);
     b.cfi_def_cfa_offset(0);
     b.ret();
     b.cfi_endproc();
 }
 
-fn emit_ldm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
+fn emit_ldm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<SampleSyms>) {
+    let sh_fs: i32 = if sp.is_some() { 48 } else { 32 };
     let cpp = b.new_label();
     let loop_lbl = b.new_label();
     let is_pc = b.new_label();
@@ -480,11 +582,12 @@ fn emit_ldm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
     b.ret();
 
     b.bind(cpp);
-    b.stp_x_pre(FP, LR, SP, -32);
-    b.cfi_def_cfa_offset(32);
-    b.cfi_offset(FP, -32);
-    b.cfi_offset(LR, -24);
+    b.stp_x_pre(FP, LR, SP, -sh_fs);
+    b.cfi_def_cfa_offset(sh_fs as u32);
+    b.cfi_offset(FP, -sh_fs);
+    b.cfi_offset(LR, -(sh_fs - 8));
     b.mov_sp(FP, SP);
+    emit_sp_enter(b, sp, 5, Some(2), 32);
     b.stp_w(14, 3, SP, 16);
     b.str_w(4, SP, 24);
     b.ldr_x(0, 20, OFF_CTX_MEMORY);
@@ -504,13 +607,15 @@ fn emit_ldm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
     b.bind(done);
-    b.ldp_x_post(FP, LR, SP, 32);
+    emit_sp_leave(b, sp, 32);
+    b.ldp_x_post(FP, LR, SP, sh_fs);
     b.cfi_def_cfa_offset(0);
     b.ret();
     b.cfi_endproc();
 }
 
-fn emit_stm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
+fn emit_stm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<SampleSyms>) {
+    let sh_fs: i32 = if sp.is_some() { 48 } else { 32 };
     let cpp = b.new_label();
     let loop_lbl = b.new_label();
     let p1_lbl = b.new_label();
@@ -601,11 +706,12 @@ fn emit_stm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
     b.b_lbl(gen_done);
 
     b.bind(cpp);
-    b.stp_x_pre(FP, LR, SP, -32);
-    b.cfi_def_cfa_offset(32);
-    b.cfi_offset(FP, -32);
-    b.cfi_offset(LR, -24);
+    b.stp_x_pre(FP, LR, SP, -sh_fs);
+    b.cfi_def_cfa_offset(sh_fs as u32);
+    b.cfi_offset(FP, -sh_fs);
+    b.cfi_offset(LR, -(sh_fs - 8));
     b.mov_sp(FP, SP);
+    emit_sp_enter(b, sp, 6, Some(3), 32);
     b.stp_w(14, 3, SP, 16);
     b.str_w(4, SP, 24);
     b.ldr_x(0, 20, OFF_CTX_MEMORY);
@@ -626,20 +732,29 @@ fn emit_stm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
     b.bind(done);
-    b.ldp_x_post(FP, LR, SP, 32);
+    emit_sp_leave(b, sp, 32);
+    b.ldp_x_post(FP, LR, SP, sh_fs);
     b.cfi_def_cfa_offset(0);
     b.ret();
     b.cfi_endproc();
 }
 
-fn emit_vfp_helper(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, mode: u32) {
+fn emit_vfp_helper(
+    b: &mut A64ObjectBuilder,
+    lbl: LabelId,
+    c_sym: SymId,
+    mode: u32,
+    sp: Option<SampleSyms>,
+) {
+    let vfp_fs: i32 = if sp.is_some() { 32 } else { 16 };
     b.bind(lbl);
     b.cfi_startproc();
-    b.stp_x_pre(FP, LR, SP, -16);
-    b.cfi_def_cfa_offset(16);
-    b.cfi_offset(FP, -16);
-    b.cfi_offset(LR, -8);
+    b.stp_x_pre(FP, LR, SP, -vfp_fs);
+    b.cfi_def_cfa_offset(vfp_fs as u32);
+    b.cfi_offset(FP, -vfp_fs);
+    b.cfi_offset(LR, -(vfp_fs - 8));
     b.mov_sp(FP, SP);
+    emit_sp_enter(b, sp, 0, Some(4), 16);
     b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
     b.mov_x(3, 20);
     b.mov_x(4, 21);
@@ -651,7 +766,8 @@ fn emit_vfp_helper(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, mode: u
     b.bl_sym(c_sym);
     b.ldr_x(9, 20, OFF_CTX_MEMORY);
     b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
-    b.ldp_x_post(FP, LR, SP, 16);
+    emit_sp_leave(b, sp, 16);
+    b.ldp_x_post(FP, LR, SP, vfp_fs);
     b.cfi_def_cfa_offset(0);
     b.ret();
     b.cfi_endproc();
@@ -659,10 +775,19 @@ fn emit_vfp_helper(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, mode: u
 
 /// Emit shard-0 fast-ABI indirect dispatch & outer-loop helpers:
 /// `sm3dl_afast_indirect`, `sm3dl_afast_tail_indirect`, `sm3dl_afast_run_loop`, `sm3dl_afast_call_one`.
-pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder) {
+pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool) {
     let sym_fcache = b.intern_sym("gSm3dlAotFastEntryCache");
     let sym_find = b.intern_sym("sm3dl_afast_find_entry");
     let sym_ext = b.intern_sym("sm3dl_asm_call_external");
+    let sp = if sample_profile {
+        Some(SampleSyms {
+            pc: b.intern_sym("gSm3dlAotSamplePc"),
+            counts: b.intern_sym("gSm3dlAotHelperCounts"),
+            fn_slow: b.intern_sym("gSm3dlAotFnSlow"),
+        })
+    } else {
+        None
+    };
 
     b.switch_section(".text.sm3dl_afast_dispatch", SHF_ALLOC | SHF_EXECINSTR, 4);
 
@@ -675,6 +800,9 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder) {
         b.align(4);
         let sym = b.define_func_sym("sm3dl_afast_indirect", true);
         b.cfi_startproc();
+        if let Some(s) = sp {
+            emit_sp_inc(b, s.counts, 7, 9, 10);
+        }
         b.cbz_lbl(0, 3, miss);
         b.eor_w_sh(9, 3, 3, ShiftKind::Lsr, 11);
         b.ubfx_w(9, 9, 2, 11);
@@ -722,12 +850,14 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder) {
         b.cbnz_lbl(1, 11, dispatch);
         b.cfi_restore_state();
         b.bind(ext);
+        let ext_fs: i32 = if sp.is_some() { 32 } else { 16 };
         b.cfi_remember_state();
-        b.stp_x_pre(FP, LR, SP, -16);
-        b.cfi_def_cfa_offset(16);
-        b.cfi_offset(FP, -16);
-        b.cfi_offset(LR, -8);
+        b.stp_x_pre(FP, LR, SP, -ext_fs);
+        b.cfi_def_cfa_offset(ext_fs as u32);
+        b.cfi_offset(FP, -ext_fs);
+        b.cfi_offset(LR, -(ext_fs - 8));
         b.mov_sp(FP, SP);
+        emit_sp_enter(b, sp, 12, None, 16);
         b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
         b.mov_x(2, 0);
         b.mov_w(1, 3);
@@ -735,7 +865,8 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder) {
         b.mov_x(3, 21);
         b.bl_sym(sym_ext);
         b.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
-        b.ldp_x_post(FP, LR, SP, 16);
+        emit_sp_leave(b, sp, 16);
+        b.ldp_x_post(FP, LR, SP, ext_fs);
         b.cfi_def_cfa_offset(0);
         b.ret();
         b.cfi_restore_state();
@@ -752,6 +883,9 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder) {
         b.align(4);
         let sym = b.define_func_sym("sm3dl_afast_tail_indirect", true);
         b.cfi_startproc();
+        if let Some(s) = sp {
+            emit_sp_inc(b, s.counts, 8, 9, 10);
+        }
         b.cbz_lbl(0, 3, miss);
         b.eor_w_sh(9, 3, 3, ShiftKind::Lsr, 11);
         b.ubfx_w(9, 9, 2, 11);
@@ -848,6 +982,9 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder) {
         b.cmp_w(9, 22);
         b.b_cond_lbl(CC_EQ, done);
         b.mov_w(3, 9);
+        if let Some(s) = sp {
+            emit_sp_inc(b, s.counts, 13, 9, 10);
+        }
         b.cbz_lbl(0, 3, miss);
         b.eor_w_sh(9, 3, 3, ShiftKind::Lsr, 11);
         b.ubfx_w(9, 9, 2, 11);
@@ -879,6 +1016,11 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder) {
         b.ldp_w(3, 4, SP, 64);
         b.cbnz_lbl(1, 11, run_call_entry);
         b.bind(done);
+        if let Some(s) = sp {
+            b.adrp_sym(9, s.pc);
+            b.add_lo12_sym(9, 9, s.pc);
+            b.str_w(WZR, 9, 0);
+        }
         b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
         b.ldp_x(21, 22, SP, 32);
         b.ldp_x(19, 20, SP, 16);

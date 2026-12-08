@@ -36,6 +36,8 @@ pub struct EmitConfig {
     pub fast_indirect: bool,
     pub omit_cpp_wrapper: bool,
     pub fold_literals: bool,
+    /// Opt-in 500us guest-PC sampling profiler + per-function slow counters (off by default).
+    pub sample_profile: bool,
 }
 
 impl Default for EmitConfig {
@@ -47,6 +49,7 @@ impl Default for EmitConfig {
             fast_indirect: true,
             omit_cpp_wrapper: true,
             fold_literals: true,
+            sample_profile: false,
         }
     }
 }
@@ -756,6 +759,7 @@ pub struct FnEmitter<'a, 'b> {
     pub spill0_off: u32,
     pub spill1_off: u32,
     pub fpscr_spill_off: i32,
+    pub sample_prev_off: i32,
     pub saved_regs_base_off: u32,
 
     // Promoted GPR / VFP subsets
@@ -1250,6 +1254,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             fpscr_spill_off = 32;
             spill_end = 40;
         }
+        let mut sample_prev_off = -1i32;
+        if ctx.cfg.sample_profile {
+            sample_prev_off = spill_end as i32;
+            spill_end += 8;
+        }
         let saved_regs_base_off = spill_end;
 
         let mut written_promoted_gprs = 0u16;
@@ -1368,6 +1377,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             spill0_off,
             spill1_off,
             fpscr_spill_off,
+            sample_prev_off,
             saved_regs_base_off,
             written_promoted_gprs,
             written_promoted_vfp,
@@ -2432,13 +2442,55 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.body.clear();
         self.scratch.cold.clear();
 
-        self.in_frameless = true;
-        let did_frameless = self.try_emit_frameless_leaf();
-        self.in_frameless = false;
-        if did_frameless {
-            return;
+        if !self.ctx.cfg.sample_profile {
+            self.in_frameless = true;
+            let did_frameless = self.try_emit_frameless_leaf();
+            self.in_frameless = false;
+            if did_frameless {
+                return;
+            }
         }
         self.emit_framed_function();
+    }
+
+    /// Increment `gSm3dlAotHelperCounts[slot]` and tag `gSm3dlAotSamplePc = 0xF000_0000 | (slot + 1)`
+    /// in the hot stream (clobbers `x9, x10` only; no-op when `!sample_profile`).
+    pub fn emit_sample_helper_enter(&mut self, slot: u32) {
+        if !self.ctx.cfg.sample_profile {
+            return;
+        }
+        let sym_counts = self.intern_sym("gSm3dlAotHelperCounts");
+        let sym_pc = self.intern_sym("gSm3dlAotSamplePc");
+        self.hot().adrp_sym(9, sym_counts);
+        self.hot().add_lo12_sym(9, 9, sym_counts);
+        self.hot().ldr_x(10, 9, slot * 8);
+        self.hot().add_x_imm(10, 10, 1);
+        self.hot().str_x(10, 9, slot * 8);
+        self.hot().adrp_sym(9, sym_pc);
+        self.hot().add_lo12_sym(9, 9, sym_pc);
+        self.hot().load_u32(10, 0xF000_0000 | (slot + 1));
+        self.hot().str_w(10, 9, 0);
+    }
+
+    /// Restore `gSm3dlAotSamplePc = self.func.entry` after an inline C++ helper call
+    /// (clobbers `x9, x10` only; no-op when `!sample_profile`).
+    pub fn emit_sample_helper_leave(&mut self) {
+        if !self.ctx.cfg.sample_profile {
+            return;
+        }
+        let sym_pc = self.intern_sym("gSm3dlAotSamplePc");
+        let entry = self.func.entry;
+        self.hot().adrp_sym(9, sym_pc);
+        self.hot().add_lo12_sym(9, 9, sym_pc);
+        self.hot().load_u32(10, entry);
+        self.hot().str_w(10, 9, 0);
+    }
+
+    fn emit_sample_restore_raw(obj: &mut A64ObjectBuilder, sym_pc: SymId, sample_prev_off: u32) {
+        obj.adrp_sym(9, sym_pc);
+        obj.add_lo12_sym(9, 9, sym_pc);
+        obj.ldr_w(10, SP, sample_prev_off);
+        obj.str_w(10, 9, 0);
     }
 
     fn emit_framed_function(mut self) {
@@ -2465,6 +2517,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.scratch.body.mov_x(20, 1);
             self.scratch.body.mov_x(21, 2);
             self.scratch.body.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+        }
+
+        if self.ctx.cfg.sample_profile {
+            let sym_pc = self.scratch.intern_sym(self.obj, "gSm3dlAotSamplePc");
+            let prev_off = self.sample_prev_off as u32;
+            self.scratch.body.adrp_sym(9, sym_pc);
+            self.scratch.body.add_lo12_sym(9, 9, sym_pc);
+            self.scratch.body.ldr_w(10, 9, 0);
+            self.scratch.body.str_w(10, SP, prev_off);
+            self.scratch.body.load_u32(10, fn_entry);
+            self.scratch.body.str_w(10, 9, 0);
         }
 
         if self.needs_memory_reg {
@@ -3254,7 +3317,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         Self::emit_paired_gpr_ops(self.obj, &gpr_flush_all, false);
         Self::emit_paired_vfp_ops(self.obj, &vfp_flush_all, false);
 
+        let sample_sym_pc = if self.ctx.cfg.sample_profile {
+            Some((
+                self.scratch.intern_sym(self.obj, "gSm3dlAotSamplePc"),
+                self.sample_prev_off as u32,
+            ))
+        } else {
+            None
+        };
+
         self.obj.bind(self.epi_raw_lbl);
+        if let Some((sym_pc, prev_off)) = sample_sym_pc {
+            Self::emit_sample_restore_raw(self.obj, sym_pc, prev_off);
+        }
         Self::emit_restore_frame(self.obj, &save_pairs, fs);
         self.obj.ret();
 
@@ -3293,6 +3368,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let fast_tgt_name = fast_execute_symbol(tpc);
                 let tgt_sym = self.scratch.intern_sym(self.obj, &fast_tgt_name);
                 self.obj.ldr_x(0, SP, self.frame_spill_off);
+                if let Some((sym_pc, prev_off)) = sample_sym_pc {
+                    Self::emit_sample_restore_raw(self.obj, sym_pc, prev_off);
+                }
                 self.obj.cfi_remember_state();
                 Self::emit_restore_frame(self.obj, &save_pairs, fs);
                 self.obj.cfi_def_cfa_offset(0);
@@ -3316,6 +3394,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.obj.mov_x(1, 20);
                 self.obj.mov_x(2, 21);
                 self.obj.load_u32(3, tpc);
+                if let Some((sym_pc, prev_off)) = sample_sym_pc {
+                    Self::emit_sample_restore_raw(self.obj, sym_pc, prev_off);
+                }
                 self.obj.cfi_remember_state();
                 Self::emit_restore_frame(self.obj, &save_pairs, fs);
                 self.obj.cfi_def_cfa_offset(0);
@@ -3346,6 +3427,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let tgt_sym = self.scratch.intern_sym(self.obj, "sm3dl_afast_tail_indirect");
                 self.obj.mov_w(3, 9);
                 self.obj.ldr_x(0, SP, self.frame_spill_off);
+                if let Some((sym_pc, prev_off)) = sample_sym_pc {
+                    Self::emit_sample_restore_raw(self.obj, sym_pc, prev_off);
+                }
                 self.obj.cfi_remember_state();
                 Self::emit_restore_frame(self.obj, &save_pairs, fs);
                 self.obj.cfi_def_cfa_offset(0);
@@ -3366,6 +3450,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.obj.ldr_x(1, SP, self.frame_spill_off);
                 self.obj.mov_x(2, 20);
                 self.obj.mov_x(3, 21);
+                if let Some((sym_pc, prev_off)) = sample_sym_pc {
+                    Self::emit_sample_restore_raw(self.obj, sym_pc, prev_off);
+                }
                 self.obj.cfi_remember_state();
                 Self::emit_restore_frame(self.obj, &save_pairs, fs);
                 self.obj.cfi_def_cfa_offset(0);

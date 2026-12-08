@@ -224,15 +224,25 @@ Sm3dlWholeAotFlow ExecuteSm3dlWholeAotTailIndirect(
 }
 
 pub fn render_registry_source(
+    functions: &[IrFunction],
     data: &DispatchTableData,
     fast_dispatch: bool,
     native_vfp: bool,
+    sample_profile: bool,
 ) -> String {
-    let mut out = String::with_capacity(6144);
+    let mut out = String::with_capacity(if sample_profile {
+        functions.len() * 48 + 16384
+    } else {
+        6144
+    });
     out.push_str("#include \"sm3dl_whole_aot_generated.h\"\n");
     out.push_str("#include \"sm3dl_whole_aot_generated_internal.h\"\n");
     out.push_str("#include \"sm3dl_native_a32_memory.h\"\n\n");
-    out.push_str("#include <algorithm>\n#include <atomic>\n#include <cstddef>\n#include <cstdint>\n\n");
+    out.push_str("#include <algorithm>\n#include <atomic>\n#include <cstddef>\n#include <cstdint>\n");
+    if sample_profile {
+        out.push_str("#include <array>\n#include <chrono>\n#include <cstdio>\n#include <cstdlib>\n#include <inttypes.h>\n#include <mutex>\n#include <thread>\n#include <vector>\n");
+    }
+    out.push('\n');
 
     if fast_dispatch {
         out.push_str(
@@ -454,7 +464,234 @@ Sm3dlWholeAotFlow ExecuteSm3dlWholeAotTailIndirect(
     out.push_str(
         r#"} // namespace GeneratedWholeAot
 
-std::span<const uint32_t> Sm3dlWholeAotEntryPoints() noexcept {
+"#,
+    );
+    if sample_profile {
+        let mut sorted_fns: Vec<(u32, &str)> =
+            functions.iter().map(|f| (f.entry, f.name.as_str())).collect();
+        sorted_fns.sort_unstable_by_key(|&(e, _)| e);
+        out.push_str(
+            r#"struct Sm3dlAotFnSlowEntry {
+    uint32_t Pc;
+    uint32_t Pad;
+    uint64_t Counts[7]; // 0=rd, 1=wr, 2=ldm, 3=stm, 4=vfp, 5=rc, 6=blim
+};
+static_assert(sizeof(Sm3dlAotFnSlowEntry) == 64U);
+extern "C" {
+__attribute__((visibility("hidden"))) volatile uint32_t gSm3dlAotSamplePc = 0U;
+__attribute__((visibility("hidden"))) uint64_t gSm3dlAotHelperCounts[16]{};
+__attribute__((visibility("hidden"))) Sm3dlAotFnSlowEntry gSm3dlAotFnSlow[16384]{};
+}
+
+namespace {
+struct Sm3dlAotSampleGuard {
+    uint32_t Prev;
+    explicit Sm3dlAotSampleGuard(uint32_t pc) noexcept : Prev(gSm3dlAotSamplePc) {
+        gSm3dlAotSamplePc = pc;
+    }
+    ~Sm3dlAotSampleGuard() noexcept { gSm3dlAotSamplePc = Prev; }
+    Sm3dlAotSampleGuard(const Sm3dlAotSampleGuard&) = delete;
+    Sm3dlAotSampleGuard& operator=(const Sm3dlAotSampleGuard&) = delete;
+};
+
+struct AotSampleFnInfo {
+    uint32_t Entry;
+    const char* Name;
+};
+"#,
+        );
+        let _ = writeln!(
+            out,
+            "constexpr std::array<AotSampleFnInfo, {}> kAotSampleFns{{{{",
+            sorted_fns.len()
+        );
+        for (entry, name) in &sorted_fns {
+            let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(out, "    {{0x{entry:08X}U, \"{escaped}\"}},");
+        }
+        out.push_str(
+            r##"}};
+constexpr std::array<const char*, 16> kAotSampleHelperNames{{
+    "vfp_slow", "za_hit", "rd_slow", "wr_slow",
+    "rc_miss", "ldm_slow", "stm_slow", "indirect",
+    "tail_ind", "exec_misc", "shift_reg", "block_limit",
+    "external", "outer_loop", "exec_vfp_dir", "aot_calls",
+}};
+std::atomic<uint64_t> gAotSampleActiveNs{0U};
+std::atomic<uint64_t> gAotSampleBlocks{0U};
+
+inline void AotSampleRecordFnSlow(uint32_t entryPc, size_t slot) noexcept {
+    auto& e = gSm3dlAotFnSlow[(entryPc >> 2U) & 0x3FFFU];
+    if (e.Pc == 0U || e.Pc == entryPc) {
+        e.Pc = entryPc;
+        ++e.Counts[slot];
+    }
+}
+
+const char* AotSampleLogPath() noexcept {
+    if (const char* env = std::getenv("SM3DL_AOT_SAMPLE_LOG"); env != nullptr && env[0] != '\0') {
+        return env;
+    }
+#if defined(__SWITCH__)
+    return "sdmc:/switch/sm3dl/logs/aot_sample_profile.txt";
+#else
+    return "aot_sample_profile.txt";
+#endif
+}
+
+struct AotSamplerState {
+    std::atomic<bool> Stop{false};
+    std::atomic<bool> Started{false};
+    std::mutex StartMu;
+    std::thread Thread;
+    std::vector<uint64_t> FnSamples;
+    std::array<uint64_t, 16> HelperSamples{};
+    uint64_t ActiveSamples = 0U;
+    uint64_t IdleSamples = 0U;
+    uint64_t UnknownSamples = 0U;
+
+    void WriteReport() const {
+        if (ActiveSamples == 0U) return;
+        FILE* fp = std::fopen(AotSampleLogPath(), "wb");
+        if (fp == nullptr) return;
+        const uint64_t activeNs = gAotSampleActiveNs.load(std::memory_order_relaxed);
+        const uint64_t blocks = gAotSampleBlocks.load(std::memory_order_relaxed);
+        const double activeMs = static_cast<double>(activeNs) / 1e6;
+        const double nsPerBlock = blocks ? static_cast<double>(activeNs) / static_cast<double>(blocks) : 0.0;
+        std::fprintf(fp, "# aot_sample_profile v1 mode=all active_samples=%" PRIu64 " idle_samples=%" PRIu64 " unknown=%" PRIu64 " active_ms=%.2f blocks=%" PRIu64 " ns_per_block=%.2f\n",
+                     ActiveSamples, IdleSamples, UnknownSamples, activeMs, blocks, nsPerBlock);
+        std::fprintf(fp, "# helpers: name calls samples pct%% est_ms\n");
+        for (size_t i = 0; i < 16U; ++i) {
+            const uint64_t calls = gSm3dlAotHelperCounts[i];
+            const uint64_t hs = HelperSamples[i];
+            if (calls == 0U && hs == 0U) continue;
+            const double pct = 100.0 * static_cast<double>(hs) / static_cast<double>(ActiveSamples);
+            const double estMs = activeMs * static_cast<double>(hs) / static_cast<double>(ActiveSamples);
+            std::fprintf(fp, "HELPER %-14s calls=%12" PRIu64 " samples=%8" PRIu64 " pct=%6.2f%% est_ms=%8.2f\n",
+                         kAotSampleHelperNames[i], calls, hs, pct, estMs);
+        }
+        std::fprintf(fp, "# top_functions: rank pct%% samples est_ms pc name [slow[rd wr ldm stm vfp rc blim]]\n");
+        std::vector<size_t> order;
+        order.reserve(FnSamples.size());
+        for (size_t i = 0; i < FnSamples.size(); ++i) {
+            if (FnSamples[i] != 0U) order.push_back(i);
+        }
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return FnSamples[a] != FnSamples[b] ? FnSamples[a] > FnSamples[b] : a < b;
+        });
+        auto printSlow = [&](uint32_t entryPc) {
+            const auto& e = gSm3dlAotFnSlow[(entryPc >> 2U) & 0x3FFFU];
+            if (e.Pc != entryPc) return;
+            const uint64_t tot = e.Counts[0] + e.Counts[1] + e.Counts[2] + e.Counts[3] + e.Counts[4] + e.Counts[5] + e.Counts[6];
+            if (tot == 0U) return;
+            static constexpr const char* kSlowLbl[7] = {"rd", "wr", "ldm", "stm", "vfp", "rc", "blim"};
+            std::fputs(" slow[", fp);
+            bool first = true;
+            for (size_t k = 0; k < 7U; ++k) {
+                if (e.Counts[k] == 0U) continue;
+                std::fprintf(fp, "%s%s=%" PRIu64, first ? "" : " ", kSlowLbl[k], e.Counts[k]);
+                first = false;
+            }
+            std::fputc(']', fp);
+        };
+        const size_t limit = std::min<size_t>(order.size(), 80U);
+        for (size_t r = 0; r < limit; ++r) {
+            const size_t idx = order[r];
+            const uint64_t s = FnSamples[idx];
+            const double pct = 100.0 * static_cast<double>(s) / static_cast<double>(ActiveSamples);
+            const double estMs = activeMs * static_cast<double>(s) / static_cast<double>(ActiveSamples);
+            std::fprintf(fp, "%3zu %6.2f%% %8" PRIu64 " %8.2f 0x%08X %s",
+                         r + 1U, pct, s, estMs, kAotSampleFns[idx].Entry, kAotSampleFns[idx].Name);
+            printSlow(kAotSampleFns[idx].Entry);
+            std::fputc('\n', fp);
+        }
+        std::fprintf(fp, "# top_slow_functions: rank total pc rd wr ldm stm vfp rc blim\n");
+        std::vector<std::pair<uint64_t, size_t>> slowOrder;
+        for (size_t i = 0; i < 16384U; ++i) {
+            const auto& e = gSm3dlAotFnSlow[i];
+            if (e.Pc == 0U) continue;
+            const uint64_t tot = e.Counts[0] + e.Counts[1] + e.Counts[2] + e.Counts[3] + e.Counts[4] + e.Counts[5] + e.Counts[6];
+            if (tot != 0U) slowOrder.emplace_back(tot, i);
+        }
+        std::sort(slowOrder.begin(), slowOrder.end(), [](const auto& a, const auto& b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+        const size_t slowLim = std::min<size_t>(slowOrder.size(), 25U);
+        for (size_t r = 0; r < slowLim; ++r) {
+            const auto& e = gSm3dlAotFnSlow[slowOrder[r].second];
+            std::fprintf(fp, "SLOW %2zu %10" PRIu64 " 0x%08X rd=%" PRIu64 " wr=%" PRIu64 " ldm=%" PRIu64 " stm=%" PRIu64 " vfp=%" PRIu64 " rc=%" PRIu64 " blim=%" PRIu64 "\n",
+                         r + 1U, slowOrder[r].first, e.Pc, e.Counts[0], e.Counts[1], e.Counts[2], e.Counts[3], e.Counts[4], e.Counts[5], e.Counts[6]);
+        }
+        std::fclose(fp);
+    }
+
+    void Loop() {
+        FnSamples.assign(kAotSampleFns.size(), 0U);
+        auto lastFlush = std::chrono::steady_clock::now();
+        uint64_t lastFlushedSamples = 0U;
+        bool wroteInitial = false;
+        while (!Stop.load(std::memory_order_relaxed)) {
+            std::this_thread::sleep_for(std::chrono::microseconds(500));
+            const uint32_t pc = gSm3dlAotSamplePc;
+            if (pc == 0U) {
+                ++IdleSamples;
+            } else {
+                ++ActiveSamples;
+                if ((pc & 0xFFFFFFF0U) == 0xF0000000U) {
+                    const uint32_t slot = (pc & 0xFU) - 1U;
+                    if (slot < 16U) ++HelperSamples[slot];
+                    else ++UnknownSamples;
+                } else {
+                    const auto it = std::lower_bound(
+                        kAotSampleFns.begin(), kAotSampleFns.end(), pc,
+                        [](const AotSampleFnInfo& info, uint32_t target) {
+                            return info.Entry < target;
+                        });
+                    if (it != kAotSampleFns.end() && it->Entry == pc) {
+                        ++FnSamples[static_cast<size_t>(it - kAotSampleFns.begin())];
+                    } else {
+                        ++UnknownSamples;
+                    }
+                }
+            }
+            const auto now = std::chrono::steady_clock::now();
+            const bool due = (!wroteInitial && ActiveSamples >= 100U) ||
+                (ActiveSamples > lastFlushedSamples &&
+                 (now - lastFlush) >= std::chrono::seconds(2));
+            if (due) {
+                WriteReport();
+                lastFlushedSamples = ActiveSamples;
+                lastFlush = now;
+                wroteInitial = true;
+            }
+        }
+        if (ActiveSamples > lastFlushedSamples) {
+            WriteReport();
+        }
+    }
+
+    void EnsureStarted() {
+        if (Started.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lock(StartMu);
+        if (Started.load(std::memory_order_relaxed)) return;
+        Thread = std::thread([this]() { Loop(); });
+        Started.store(true, std::memory_order_release);
+    }
+
+    ~AotSamplerState() {
+        Stop.store(true, std::memory_order_relaxed);
+        if (Thread.joinable()) Thread.join();
+    }
+};
+
+AotSamplerState gAotSampler{};
+} // namespace
+
+"##,
+        );
+    }
+    out.push_str(
+        r#"std::span<const uint32_t> Sm3dlWholeAotEntryPoints() noexcept {
     return std::span<const uint32_t>(
         GeneratedWholeAot::gSm3dlAotEntryPoints,
         GeneratedWholeAot::kDispatchEntryCount);
@@ -471,10 +708,24 @@ bool ExecuteSm3dlWholeAotFunction(
     bool skipFirstBlockEntry, uint32_t stopPc) {
     if (result == nullptr || stats == nullptr || blockBudget == 0U) return false;
     if (blocksConsumed != nullptr) *blocksConsumed = 0U;
-    const GeneratedWholeAot::DispatchEntry* entry =
+"#,
+    );
+    if sample_profile {
+        out.push_str(
+            "    gAotSampler.EnsureStarted();\n    ++gSm3dlAotHelperCounts[15];\n",
+        );
+    }
+    out.push_str(
+        r#"    const GeneratedWholeAot::DispatchEntry* entry =
         GeneratedWholeAot::FindDispatchEntry(pc);
     if (entry == nullptr) return false;
-    Sm3dlWholeAotFrame frame(state);
+"#,
+    );
+    if sample_profile {
+        out.push_str("    const auto _sampleStart = std::chrono::steady_clock::now();\n");
+    }
+    out.push_str(
+        r#"    Sm3dlWholeAotFrame frame(state);
     Sm3dlAotArchitecturalState promotedState(state);
     Sm3dlWholeAotContext context{
         memory, memory, *stats, externalCall, blockEntry, blockEntryUser,
@@ -492,7 +743,27 @@ bool ExecuteSm3dlWholeAotFunction(
         out.push_str("        Sm3dlGuestFpScope guestFpScope(state.fpscr);\n");
     }
     if fast_dispatch {
+        if sample_profile {
+            out.push_str("        Sm3dlAotSampleGuard _sg_top(entry->OwnerEntry);\n");
+        }
         out.push_str("        flow = sm3dl_afast_run_loop(&frame, &context, &promotedState, pc, stopPc, entry);\n");
+    } else if sample_profile {
+        out.push_str(
+            r#"        Sm3dlAotSampleGuard _sg_top(entry->OwnerEntry);
+        flow = entry->Execute(frame, context, promotedState, pc);
+        while ((flow.Kind == Sm3dlWholeAotFlowKind::Returned ||
+                flow.Kind == Sm3dlWholeAotFlowKind::Branch) &&
+               flow.Pc != stopPc && context.BlocksRemaining != 0U) {
+            ++gSm3dlAotHelperCounts[13];
+            gSm3dlAotSamplePc = 0xF000000EU;
+            entry = GeneratedWholeAot::FindDispatchEntry(flow.Pc);
+            if (entry == nullptr) break;
+            gSm3dlAotSamplePc = entry->OwnerEntry;
+            flow = entry->Execute(
+                frame, context, promotedState, flow.Pc);
+        }
+"#,
+        );
     } else {
         out.push_str(
             r#"        flow = entry->Execute(frame, context, promotedState, pc);
@@ -522,7 +793,30 @@ bool ExecuteSm3dlWholeAotFunction(
         *blocksConsumed = context.BlocksConsumed() != 0U
                               ? context.BlocksConsumed() : 1U;
     }
-    switch (flow.Kind) {
+"#,
+    );
+    if sample_profile {
+        out.push_str(
+            r#"    const auto _sampleElapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - _sampleStart).count();
+    if (_sampleElapsed > 0) {
+        gAotSampleActiveNs.fetch_add(static_cast<uint64_t>(_sampleElapsed), std::memory_order_relaxed);
+    }
+    gAotSampleBlocks.fetch_add(
+        context.BlocksConsumed() != 0U ? context.BlocksConsumed() : 1U,
+        std::memory_order_relaxed);
+    if (flow.Kind == Sm3dlWholeAotFlowKind::BlockLimit) {
+        ++gSm3dlAotHelperCounts[11];
+        const auto it = std::upper_bound(kAotSampleFns.begin(), kAotSampleFns.end(), flow.Pc,
+            [](uint32_t target, const AotSampleFnInfo& info) { return target < info.Entry; });
+        const uint32_t ownerPc = (it != kAotSampleFns.begin()) ? (it - 1)->Entry : flow.Pc;
+        AotSampleRecordFnSlow(ownerPc, 6U);
+    }
+"#,
+        );
+    }
+    out.push_str(
+        r#"    switch (flow.Kind) {
     case Sm3dlWholeAotFlowKind::Returned:
     case Sm3dlWholeAotFlowKind::Branch:
         *result = {a32::ExitKind::Branch, flow.Pc,
@@ -571,10 +865,14 @@ pub fn render_manifest_json(
     external_entries: &[u32],
     file_hashes: &BTreeMap<String, String>,
     direct_elf_objects: bool,
+    sample_profile: bool,
 ) -> String {
     let mut s = String::with_capacity(functions.len() * 96 + 4096);
     s.push_str("{\n");
     let _ = writeln!(s, "  \"aarch64_asm_mode\": \"all\",");
+    if sample_profile {
+        let _ = writeln!(s, "  \"aot_sample_profile\": true,");
+    }
     let _ = writeln!(s, "  \"code_sha256\": \"{code_sha256}\",");
     if direct_elf_objects {
         let _ = writeln!(s, "  \"direct_elf_objects\": true,");
