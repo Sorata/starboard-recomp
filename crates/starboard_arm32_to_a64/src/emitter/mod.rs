@@ -385,13 +385,30 @@ impl<'a> EmitA64 for HotStream<'a> {
 
 #[inline]
 pub fn rcache_delta_ok(size: u32, delta: i32) -> bool {
-    if delta < -256 || delta + size as i32 > 0xFFF {
+    if delta < -256 || delta + size as i32 > 512 {
         return false;
     }
     if delta < 0 || size == 1 {
         return true;
     }
     ((delta as u32) & (size - 1)) == 0 || delta <= 255
+}
+
+/// AH3: Conservative detector for ARM32 instructions that may execute a guest memory write
+/// (used to compute the `x3_need` backward fixed-point for hoisted `mRangeGeneration`).
+#[inline]
+fn is_store_insn(raw: u32) -> bool {
+    let top = (raw >> 26) & 3;
+    match top {
+        // STR / STRB (imm or reg), excluding media insns (bit25=1 & bit4=1)
+        1 => (raw & (1 << 20)) == 0 && (raw & 0x0200_0010) != 0x0200_0010,
+        // STM / PUSH (bit25=0, bit20=0)
+        2 => (raw & 0x0210_0000) == 0,
+        // VSTR / VSTM / VPUSH (coproc 10/11, bit25=0, bit20=0)
+        3 => (raw & 0x0210_0E00) == 0x0000_0A00,
+        // STRH (op=1), STRD (op=3), STREX* / SWP* (bit24=1); excludes MUL and LDRD
+        _ => (raw & 0x0210_0090) == 0x0000_0090 && ((raw & 0x20) != 0 || (raw & 0x0100_0000) != 0),
+    }
 }
 
 pub fn emit_a64_ldr_imm<E: EmitA64 + ?Sized>(
@@ -710,6 +727,8 @@ pub struct FnEmitter<'a, 'b> {
     pub has_pc_switches: bool,
     pub uses_flags: bool,
     pub return_flags_dead: bool,
+    pub hoist_x3_gen: bool,
+    pub x3_need: HashSet<u32>,
 
     // Liveness & resource plan
     pub plan: FunctionPlan,
@@ -889,6 +908,71 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
         let entry_not_reentered = !pred_non_resume.contains(&fn_entry);
+
+        // AH3: Backward fixed-point of blocks that may reach a memory store (or inlined store
+        // leaf or internal PC switch) before an unconditional call or function exit.
+        let hoist_x3_gen = plan.needs_mem_writes
+            && !cfg.block_entry_hooks
+            && (fast_abi || blocks.first().map_or(false, |b| b.pc == fn_entry));
+        let mut x3_need: HashSet<u32> = HashSet::new();
+        if hoist_x3_gen {
+            let mut x3_succs: HashMap<u32, Vec<u32>> = HashMap::with_capacity(blocks.len());
+            for blk in blocks {
+                let bpc = blk.pc;
+                let mut writes = blk.insns.iter().any(|i| is_store_insn(i.raw));
+                if !writes {
+                    if let Some(&tgt) = plan.inlined_bl_targets.get(&bpc) {
+                        if let Some(leaf) = ctx.program_info.and_then(|p| p.inline_leaves.get(&tgt)) {
+                            writes = leaf.blocks.iter().any(|lb| {
+                                lb.insns.iter().any(|li| is_store_insn(li.raw))
+                            });
+                        }
+                    }
+                }
+                if !writes {
+                    if let Some(last) = blk.insns.last() {
+                        let r = last.raw;
+                        let is_ldr_pc = (r & 0x0C00_0000) == 0x0400_0000 && ((r >> 12) & 0xF) == 15;
+                        let is_add_pc_sw = (r & 0x0C00_0000) == 0
+                            && ((r >> 21) & 0xF) == 0x4
+                            && ((r >> 12) & 0xF) == 15
+                            && !blk.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall);
+                        if is_ldr_pc || is_add_pc_sw {
+                            writes = true;
+                        }
+                    }
+                }
+                if writes {
+                    x3_need.insert(bpc);
+                }
+                let is_uc = uncond_call_blocks.contains(&bpc);
+                let mut succs = Vec::new();
+                for e in &blk.successors {
+                    let Some(ti) = e.target else { continue };
+                    if !block_pcs.contains(&ti) || e.kind == EdgeKind::DirectCall {
+                        continue;
+                    }
+                    if e.kind == EdgeKind::Resume && is_uc {
+                        continue;
+                    }
+                    succs.push(ti);
+                }
+                x3_succs.insert(bpc, succs);
+            }
+            let mut changed_x3 = true;
+            while changed_x3 {
+                changed_x3 = false;
+                for blk in blocks {
+                    let bpc = blk.pc;
+                    if !x3_need.contains(&bpc)
+                        && x3_succs[&bpc].iter().any(|s| x3_need.contains(s))
+                    {
+                        x3_need.insert(bpc);
+                        changed_x3 = true;
+                    }
+                }
+            }
+        }
 
         // Dirty-flags & clean-passthrough analysis
         let mut dirty_in: HashMap<u32, bool> = HashMap::new();
@@ -1259,6 +1343,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             has_pc_switches,
             uses_flags,
             return_flags_dead,
+            hoist_x3_gen,
+            x3_need,
             plan,
             block_pcs,
             direct_calls,
@@ -2413,6 +2499,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 Self::append_cold_cbnz_to(&mut self.scratch.body, self.obj, self.small_function, 0, 12, resume_lbl);
                 self.emit_cold_resume_switch(resume_lbl, fn_entry, &extra_entries, true);
             }
+            if self.hoist_x3_gen && self.x3_need.contains(&fn_entry) {
+                self.scratch.body.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+            }
             if !(blocks.first().map_or(false, |b| b.pc == fn_entry)) {
                 let lbl = self.blk_label(fn_entry);
                 self.scratch.body.b_lbl(lbl);
@@ -2435,6 +2524,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.scratch.body.cmp_w(3, 9);
                 Self::append_cold_b_to(&mut self.scratch.body, self.obj, self.small_function, CC_NE, resume_lbl);
                 self.emit_cold_resume_switch(resume_lbl, fn_entry, &extra_entries, false);
+            }
+            if self.hoist_x3_gen && self.x3_need.contains(&fn_entry) {
+                self.scratch.body.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
             }
         } else {
             let skip = self.new_label();
@@ -2479,7 +2571,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.next_block_pc = blocks.get(idx + 1).map(|b| b.pc);
             self.rcache = if use_fn_rcache { in_rcache.get(&bpc).copied() } else { None };
             self.w8_has_fpscr_bad = false;
-            self.x3_gen_valid = false;
+            self.x3_gen_valid = self.hoist_x3_gen && self.x3_need.contains(&bpc);
             self.cur_in_loop = self.plan.loop_pcs.contains(&bpc);
             self.flags_dirty_in_block = if self.ctx.cfg.block_entry_hooks || !self.uses_flags {
                 true

@@ -800,4 +800,107 @@ mod tests {
         // Verify AG3: `mov r10, #0; mov r11, #0` -> `stp wzr, wzr, [x21, #40]` (0x29057EBF)
         assert!(has_word(0x2905_7EBF), "AG3: paired MOV #0 should emit stp wzr, wzr, [x21, #40]");
     }
+
+    #[test]
+    fn test_batch_ah_try_helpers_two_page_ldm_stm_rcache_x3_hoist() {
+        // AH1b: rcache positive delta capped at 512 bytes.
+        assert!(crate::emitter::rcache_delta_ok(4, 508));
+        assert!(!crate::emitter::rcache_delta_ok(4, 512));
+        assert!(crate::emitter::rcache_delta_ok(1, 511));
+        assert!(!crate::emitter::rcache_delta_ok(1, 512));
+        assert!(crate::emitter::rcache_delta_ok(4, -256));
+
+        // AH2a + AH2b + AH3: Multi-block store loop + coalesced copy run + LDM/STM.
+        let base = 0x0010_0000u32;
+        let loop_fn = IrFunction {
+            name: "fn_00100000".into(),
+            symbol: "ExecuteFunction_00100000".into(),
+            entry: base,
+            blocks: vec![
+                IrBlock {
+                    pc: base,
+                    end_pc: base + 12,
+                    insns: vec![
+                        IrInsn { pc: base + 0x00, raw: 0xE92D_4030 }, // push {r4, r5, lr}
+                        IrInsn { pc: base + 0x04, raw: 0xE580_1000 }, // str r1, [r0, #0]
+                        IrInsn { pc: base + 0x08, raw: 0xE352_0000 }, // cmp r2, #0
+                    ],
+                    successors: vec![IrEdge {
+                        kind: EdgeKind::Fallthrough,
+                        site: base + 0x08,
+                        target: Some(base + 0x0C),
+                        has_cond: false,
+                    }],
+                },
+                IrBlock {
+                    pc: base + 0x0C,
+                    end_pc: base + 0x28,
+                    insns: vec![
+                        // Coalesced copy run (triggers TryRd32 + TryWr32 in cold fallback)
+                        IrInsn { pc: base + 0x0C, raw: 0xE591_3000 }, // ldr r3, [r1, #0]
+                        IrInsn { pc: base + 0x10, raw: 0xE580_3000 }, // str r3, [r0, #0]
+                        IrInsn { pc: base + 0x14, raw: 0xE591_3004 }, // ldr r3, [r1, #4]
+                        IrInsn { pc: base + 0x18, raw: 0xE580_3004 }, // str r3, [r0, #4]
+                        IrInsn { pc: base + 0x1C, raw: 0xE280_0008 }, // add r0, r0, #8
+                        IrInsn { pc: base + 0x20, raw: 0xE252_2001 }, // subs r2, r2, #1
+                        IrInsn { pc: base + 0x24, raw: 0x1AFF_FFF8 }, // bne base+0x0C
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: base + 0x24, target: Some(base + 0x0C), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: base + 0x24, target: Some(base + 0x28), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: base + 0x28,
+                    end_pc: base + 0x38,
+                    insns: vec![
+                        IrInsn { pc: base + 0x28, raw: 0xE580_2000 }, // str r2, [r0, #0]
+                        IrInsn { pc: base + 0x2C, raw: 0x1580_1004 }, // strne r1, [r0, #4]
+                        IrInsn { pc: base + 0x30, raw: 0xE8BD_8030 }, // pop {r4, r5, pc}
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: base + 0x30, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![base],
+            dispatch_entries: vec![base],
+            direct_calls: vec![],
+        };
+
+        let funcs = vec![loop_fn];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let dt = build_dispatch_table_data(&funcs);
+        let (elf, _) = compile_shard_to_elf(0, &funcs, &[0], &ctx, true, Some(&dt)).unwrap();
+        assert_eq!(&elf[0..4], b"\x7fELF");
+        let count_word = |needle: u32| -> usize {
+            let b = needle.to_le_bytes();
+            elf.chunks_exact(4).filter(|&c| c == b).count()
+        };
+        // AH2a: `tbnz w11, #20, cpp` (0x37A0xxxx) appears in both emit_ldm and emit_stm two-page guards.
+        let tbnz_w11_20 = elf
+            .chunks_exact(4)
+            .filter(|c| (u32::from_le_bytes([c[0], c[1], c[2], c[3]]) & 0xFFF8_001F) == 0x37A0_000B)
+            .count();
+        assert!(tbnz_w11_20 >= 2, "AH2a: expected two-page LDM and STM guards, found {tbnz_w11_20}");
+        // AH3: `ldur x3, [x22, #-32]` (0xF85E02C3): 1 in prologue + cold slow-path reloads (NOT 1 per block/store!)
+        // In this 3-block 5-store function, hot body has ONLY 1 ldur x3 (prologue) instead of 5.
+        let ldur_x3_cnt = count_word(0xF85E_02C3);
+        assert!(ldur_x3_cnt <= 8, "AH3: unexpected excess ldur x3 reloads ({ldur_x3_cnt})");
+    }
 }

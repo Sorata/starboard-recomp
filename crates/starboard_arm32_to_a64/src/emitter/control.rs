@@ -34,7 +34,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         self.rcache = None;
         self.w8_has_fpscr_bad = false;
-        self.x3_gen_valid = false;
+        let restore_x3 = self.hoist_x3_gen && self.x3_gen_valid;
+        if !restore_x3 {
+            self.x3_gen_valid = false;
+        }
         let frame_off = self.frame_spill_off;
         let vfp_mode = self.ctx.cfg.vfp_mode as u32;
         self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
@@ -75,6 +78,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hot().b_cond_lbl(CC_EQ, ok_lbl);
         self.hot().b_lbl(err_epi);
         self.hot().bind(ok_lbl);
+        if restore_x3 {
+            self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+        }
     }
 
     pub fn emit_direct_branch(&mut self, target: u32) {
@@ -125,7 +131,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.emit_materialize_nzcv();
             self.hw_nzcv_valid = false;
             self.hw_nz_valid = false;
-            self.x3_gen_valid = false;
+            if !self.hoist_x3_gen {
+                self.x3_gen_valid = false;
+            }
             let tab_lbl = self.new_label();
             let loop_lbl = self.new_label();
             let hit_lbl = self.new_label();
@@ -189,6 +197,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             .collect();
         pairs.sort_unstable();
         let bad_pc_lbl = self.new_label();
+        let need_resume_x3 = self.hoist_x3_gen
+            && extra_entries.iter().any(|e| self.x3_need.contains(e));
 
         self.scratch.cold.bind(resume_lbl);
         if self.main_entry_flags_dead && !self.entry_flags_dead {
@@ -223,6 +233,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.scratch.cold.b_lbl(loop_lbl);
             self.scratch.cold.bind(hit_lbl);
             self.scratch.cold.add_x_asr(12, 12, 14, 32);
+            if need_resume_x3 {
+                self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+            }
             self.scratch.cold.br(12);
             self.scratch.cold.bind(bad_pc_lbl);
             self.scratch.cold.mov_w(9, 3);
@@ -240,6 +253,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return;
         }
 
+        if need_resume_x3 {
+            self.scratch.cold.mov_w(11, 3);
+            self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+        }
         for (delta, t) in pairs {
             let blbl = self.blk_label(t);
             if delta <= 4095 {
@@ -251,7 +268,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.emit_cold_b_to_cold(CC_EQ, blbl);
         }
         self.scratch.cold.bind(bad_pc_lbl);
-        self.scratch.cold.mov_w(9, 3);
+        self.scratch.cold.mov_w(9, if need_resume_x3 { 11 } else { 3 });
         self.scratch.cold.movz_x(0, 5, 0);
         self.scratch.cold.orr_x_lsl(0, 0, 9, 32);
         self.scratch.cold.mov_x(1, XZR);
@@ -549,6 +566,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else {
                     self.w8_has_fpscr_bad = false;
                 }
+                if self.hoist_x3_gen && self.x3_need.contains(&return_pc) {
+                    self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+                }
                 self.end_cond(skip);
                 self.emit_goto_or_branch(return_pc);
                 return;
@@ -837,6 +857,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.emit_reload_flags(false);
             }
             self.emit_refresh_fpscr_cache(false);
+            if self.hoist_x3_gen && self.x3_need.contains(&return_pc) {
+                self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+            }
             self.end_cond(skip);
             self.emit_goto_or_branch(return_pc);
             return;
@@ -922,6 +945,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.emit_reload_flags(false);
                 }
                 self.emit_refresh_fpscr_cache(false);
+                if self.hoist_x3_gen && self.x3_need.contains(&return_pc) {
+                    self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+                }
                 self.emit_goto_or_branch(return_pc);
             } else {
                 self.emit_return_flow_reg(1, 14);
@@ -1057,7 +1083,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.nzcv_in_hw_only = false;
             self.rcache = None;
             self.w8_has_fpscr_bad = false;
-            self.x3_gen_valid = false;
+            if !self.hoist_x3_gen {
+                self.x3_gen_valid = false;
+            }
             if lb_idx > 0 {
                 self.hot().bind(lb_labels[&lb_pc]);
             }
@@ -1165,7 +1193,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.nzcv_in_hw_only = false;
         self.rcache = None;
         self.w8_has_fpscr_bad = false;
-        self.x3_gen_valid = false;
+        if !self.hoist_x3_gen {
+            self.x3_gen_valid = false;
+        }
         self.emit_goto_or_branch(return_pc);
     }
 
@@ -1214,7 +1244,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.emit_materialize_nzcv();
         self.hw_nzcv_valid = false;
         self.hw_nz_valid = false;
-        self.x3_gen_valid = false;
+        if !self.hoist_x3_gen {
+            self.x3_gen_valid = false;
+        }
         let mut rm_w = self.reg_or_load(9, rm, pc);
         if rm_w == 12 {
             self.hot().mov_w(9, 12);
@@ -1270,7 +1302,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.emit_materialize_nzcv();
         self.hw_nzcv_valid = false;
         self.hw_nz_valid = false;
-        self.x3_gen_valid = false;
+        if !self.hoist_x3_gen {
+            self.x3_gen_valid = false;
+        }
         let mut rm_w = self.reg_or_load(9, rm, pc);
         if rm_w == 12 {
             self.hot().mov_w(9, 12);

@@ -21,6 +21,12 @@ pub enum ShardHelper {
     RcRd16,
     RcRd32,
     RcRd64,
+    TryRd8,
+    TryRd16,
+    TryRd32,
+    TryWr8,
+    TryWr16,
+    TryWr32,
     Rd8,
     Rd16,
     Rd32,
@@ -34,6 +40,20 @@ pub enum ShardHelper {
     Vfp0,
     Vfp1,
     Vfp2,
+}
+
+impl ShardHelper {
+    fn try_fallback(self) -> Option<ShardHelper> {
+        match self {
+            Self::TryRd8 => Some(Self::Rd8),
+            Self::TryRd16 => Some(Self::Rd16),
+            Self::TryRd32 => Some(Self::Rd32),
+            Self::TryWr8 => Some(Self::Wr8),
+            Self::TryWr16 => Some(Self::Wr16),
+            Self::TryWr32 => Some(Self::Wr32),
+            _ => None,
+        }
+    }
 }
 
 /// Tracks which shard-local helpers (and `(helper, hi16)` PC-prefix stubs) are
@@ -55,6 +75,9 @@ impl ShardHelperTable {
     }
 
     pub fn get_or_alloc(&mut self, b: &mut A64ObjectBuilder, h: ShardHelper) -> LabelId {
+        if let Some(fb) = h.try_fallback() {
+            let _ = self.labels.entry(fb).or_insert_with(|| b.new_label());
+        }
         *self.labels.entry(h).or_insert_with(|| b.new_label())
     }
 
@@ -92,6 +115,12 @@ impl ShardHelperTable {
                 ShardHelper::RcRd16 => emit_rc_rd(b, lbl, 2),
                 ShardHelper::RcRd32 => emit_rc_rd(b, lbl, 4),
                 ShardHelper::RcRd64 => emit_rc_rd(b, lbl, 8),
+                ShardHelper::TryRd8 => emit_try_rd(b, lbl, 1, self.labels[&ShardHelper::Rd8]),
+                ShardHelper::TryRd16 => emit_try_rd(b, lbl, 2, self.labels[&ShardHelper::Rd16]),
+                ShardHelper::TryRd32 => emit_try_rd(b, lbl, 4, self.labels[&ShardHelper::Rd32]),
+                ShardHelper::TryWr8 => emit_try_wr(b, lbl, 1, self.labels[&ShardHelper::Wr8]),
+                ShardHelper::TryWr16 => emit_try_wr(b, lbl, 2, self.labels[&ShardHelper::Wr16]),
+                ShardHelper::TryWr32 => emit_try_wr(b, lbl, 4, self.labels[&ShardHelper::Wr32]),
                 ShardHelper::Rd8 => {
                     let s = self.sym(b, "sm3dl_asm_read8");
                     emit_rd_n(b, lbl, s);
@@ -147,6 +176,80 @@ impl ShardHelperTable {
             }
         }
     }
+}
+
+/// AH2b: Fast single-page flat-read probe used by coalesced cold fallbacks.
+/// Preserves w1/w3/w4/w14 untouched when tail-branching to the C++ Rd* helper.
+fn emit_try_rd(b: &mut A64ObjectBuilder, lbl: LabelId, size: u32, fallback_lbl: LabelId) {
+    b.bind(lbl);
+    b.cfi_startproc();
+    b.ldr_x(13, 20, OFF_CTX_MEMORY);
+    b.lsr_w_imm(10, 1, 12);
+    b.ldr_x(9, 13, OFF_MEM_FLAT_READ as u32);
+    if size == 1 {
+        b.ldr_x_reg_lsl3(11, 9, 10);
+        b.cbz_lbl(1, 11, fallback_lbl);
+        b.ldrb_uxtw(0, 11, 1);
+    } else {
+        b.and_w_imm(12, 1, 0xFFF);
+        b.ldr_x_reg_lsl3(11, 9, 10);
+        b.cmp_w_imm(12, 4096 - size);
+        b.ccmp_x_imm(11, 0, 4, CC_LS);
+        b.b_cond_lbl(CC_EQ, fallback_lbl);
+        match size {
+            2 => b.ldrh_uxtw(0, 11, 1),
+            4 => b.ldr_w_uxtw(0, 11, 1),
+            _ => unreachable!(),
+        }
+    }
+    b.ldr_x(3, 13, OFF_MEM_RANGE_GEN as u32);
+    b.mov_w(12, WZR);
+    b.movz_w(16, 0x2000, 0);
+    b.ret();
+    b.cfi_endproc();
+}
+
+/// AH2b: Fast single-page writable-page probe used by coalesced cold fallbacks
+/// (only called from functions with needs_mem_writes, so x22 == &mFastPageGroups[0]).
+/// Preserves w1/w2/w3/w4/w14 untouched when tail-branching to the C++ Wr* helper.
+fn emit_try_wr(b: &mut A64ObjectBuilder, lbl: LabelId, size: u32, fallback_lbl: LabelId) {
+    let wrap = b.new_label();
+    b.bind(lbl);
+    b.cfi_startproc();
+    b.lsr_w_imm(11, 1, 20);
+    b.ldr_x_reg_lsl3(0, 22, 11);
+    b.and_w_imm(10, 1, 0xFFF);
+    if size > 1 {
+        b.cmp_w_imm(10, 4096 - size);
+        b.ccmp_x_imm(0, 0, 4, CC_LS);
+        b.b_cond_lbl(CC_EQ, fallback_lbl);
+    } else {
+        b.cbz_lbl(1, 0, fallback_lbl);
+    }
+    b.ubfx_x(11, 1, 12, 8);
+    b.add_x_lsl(0, 0, 11, 5);
+    b.ldr_x(12, 0, 8);
+    b.cbz_lbl(1, 12, fallback_lbl);
+    match size {
+        1 => b.strb_uxtw(2, 12, 10),
+        2 => b.strh_uxtw(2, 12, 10),
+        4 => b.str_w_uxtw(2, 12, 10),
+        _ => unreachable!(),
+    }
+    b.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+    b.add_x_imm(3, 3, 1);
+    b.stur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+    b.str_x(3, 0, 16);
+    b.cbz_lbl(1, 3, wrap);
+    b.mov_w(12, WZR);
+    b.movz_w(16, 0x2000, 0);
+    b.ret();
+    b.bind(wrap);
+    b.stur_b(WZR, 22, OFF_MEM_REL_VERSIONS_VALID);
+    b.mov_w(12, WZR);
+    b.movz_w(16, 0x2000, 0);
+    b.ret();
+    b.cfi_endproc();
 }
 
 fn emit_rc_rd(b: &mut A64ObjectBuilder, lbl: LabelId, size: u32) {
@@ -214,6 +317,8 @@ fn emit_rd_n(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
     emit_fault_epilogue_block(b, done);
     b.bind(ok);
     b.ldp_w(14, 4, SP, 16);
+    b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
     b.bind(done);
@@ -246,6 +351,8 @@ fn emit_rd64(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
     b.bind(ok);
     b.ldr_w(14, SP, 16);
     b.ldr_w(4, SP, 24);
+    b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
     b.bind(done);
@@ -276,6 +383,8 @@ fn emit_wr_n(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
     emit_fault_epilogue_block(b, done);
     b.bind(ok);
     b.ldp_w(14, 4, SP, 16);
+    b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
     b.bind(done);
@@ -308,6 +417,8 @@ fn emit_wr64(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
     b.bind(ok);
     b.ldr_w(14, SP, 16);
     b.ldr_w(4, SP, 24);
+    b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
     b.bind(done);
@@ -318,10 +429,57 @@ fn emit_wr64(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
 }
 
 fn emit_ldm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
+    let cpp = b.new_label();
+    let loop_lbl = b.new_label();
+    let is_pc = b.new_label();
+    let next_lbl = b.new_label();
     let ok = b.new_label();
     let done = b.new_label();
     b.bind(lbl);
     b.cfi_startproc();
+    // AH2a: Aligned two-page fast path (zero stack frame, zero C++ call on page-straddle LDM!).
+    // Preserves w1/w2/w3/w4/w14 untouched when branching to `cpp`.
+    b.tst_w_imm(1, 3);
+    b.b_cond_lbl(CC_NE, cpp);
+    b.cbz_lbl(0, 2, cpp);
+    b.lsr_w_imm(10, 1, 12);
+    b.add_w_imm(11, 10, 1);
+    b.tbnz_lbl(11, 20, cpp); // p0 == 0xFFFFF => p1 out of bounds / 32-bit wrap
+    b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    b.ldr_x(9, 9, OFF_MEM_FLAT_READ as u32);
+    b.ldr_x_reg_lsl3(12, 9, 10);
+    b.cbz_lbl(1, 12, cpp);
+    b.ldr_x_reg_lsl3(13, 9, 11);
+    b.cbz_lbl(1, 13, cpp);
+    // Both p0 and p1 are fast-readable; zero faults possible.
+    b.lsl_w_imm(11, 11, 12); // w11 = page1_va
+    b.mov_w(15, 1);          // w15 = cur_va
+    b.mov_w(16, 2);          // w16 = remaining regMask
+    b.mov_w(0, WZR);         // w0 = loadedPc
+    b.bind(loop_lbl);
+    b.cmp_w(15, 11);
+    b.csel_x(9, 12, 13, CC_LO);
+    b.ldr_w_uxtw(10, 9, 15);
+    b.rbit_w(9, 16);
+    b.clz_w(9, 9);
+    b.cmp_w_imm(9, 15);
+    b.b_cond_lbl(CC_EQ, is_pc);
+    b.str_w_uxtw_lsl2(10, 21, 9);
+    b.b_lbl(next_lbl);
+    b.bind(is_pc);
+    b.mov_w(0, 10);
+    b.bind(next_lbl);
+    b.add_w_imm(15, 15, 4);
+    b.sub_w_imm(9, 16, 1);
+    b.and_w(16, 16, 9);
+    b.cbnz_lbl(0, 16, loop_lbl);
+    b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
+    b.mov_w(12, WZR);
+    b.movz_w(16, 0x2000, 0);
+    b.ret();
+
+    b.bind(cpp);
     b.stp_x_pre(FP, LR, SP, -32);
     b.cfi_def_cfa_offset(32);
     b.cfi_offset(FP, -32);
@@ -341,6 +499,8 @@ fn emit_ldm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
     b.bind(ok);
     b.ldr_w(14, SP, 16);
     b.ldr_w(4, SP, 24);
+    b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
     b.bind(done);
@@ -351,10 +511,96 @@ fn emit_ldm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
 }
 
 fn emit_stm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
+    let cpp = b.new_label();
+    let loop_lbl = b.new_label();
+    let p1_lbl = b.new_label();
+    let next_lbl = b.new_label();
+    let gen_done = b.new_label();
+    let wrap1 = b.new_label();
+    let wrap2 = b.new_label();
     let ok = b.new_label();
     let done = b.new_label();
     b.bind(lbl);
     b.cfi_startproc();
+    // AH2a: Aligned two-page fast path (zero stack frame, zero C++ call on page-straddle STM!).
+    // Only called from functions with needs_mem_writes, so x22 == &mFastPageGroups[0].
+    // Preserves w1/w2/w3/w4/w14 untouched when branching to `cpp`.
+    b.tst_w_imm(1, 3);
+    b.b_cond_lbl(CC_NE, cpp);
+    b.cbz_lbl(0, 2, cpp);
+    b.tbnz_lbl(2, 15, cpp); // rare STM storing PC -> C++
+    b.lsr_w_imm(10, 1, 12);
+    b.add_w_imm(11, 10, 1);
+    b.tbnz_lbl(11, 20, cpp); // p0 == 0xFFFFF => p1 out of bounds / 32-bit wrap
+    // Lookup fp0 (x12) and Write ptr0 (x13) for p0
+    b.lsr_w_imm(9, 1, 20);
+    b.ldr_x_reg_lsl3(12, 22, 9);
+    b.cbz_lbl(1, 12, cpp);
+    b.ubfx_x(9, 1, 12, 8);
+    b.add_x_lsl(12, 12, 9, 5);
+    b.ldr_x(13, 12, 8);
+    b.cbz_lbl(1, 13, cpp);
+    // Lookup fp1 (x15) and Write ptr1 (x16) for p1 = p0 + 1 (w11)
+    b.lsr_w_imm(9, 11, 8);
+    b.ldr_x_reg_lsl3(15, 22, 9);
+    b.cbz_lbl(1, 15, cpp);
+    b.and_w_imm(9, 11, 0xFF);
+    b.add_x_lsl(15, 15, 9, 5);
+    b.ldr_x(16, 15, 8);
+    b.cbz_lbl(1, 16, cpp);
+    // Both p0 and p1 are fast-writable (not RO, observed, trapped, or deferred); zero faults possible!
+    b.and_w_imm(9, 1, 0xFFF);
+    b.add_x_uxtw(13, 13, 9, 0); // x13 = ptr into p0
+    b.movz_w(11, 4096, 0);
+    b.sub_w(11, 11, 9);
+    b.lsr_w_imm(11, 11, 2);     // w11 = words remaining on p0 (1..1024)
+    b.mov_w(0, WZR);            // w0 (x0) = k1 words written to p0
+    b.mov_w(10, WZR);           // w10 (x10) = k2 words written to p1
+    b.bind(loop_lbl);
+    b.rbit_w(9, 2);
+    b.clz_w(9, 9);
+    b.ldr_w_uxtw_lsl2(9, 21, 9);
+    b.cbz_lbl(0, 11, p1_lbl);
+    b.str_w(9, 13, 0);
+    b.add_x_imm(13, 13, 4);
+    b.sub_w_imm(11, 11, 1);
+    b.add_w_imm(0, 0, 1);
+    b.b_lbl(next_lbl);
+    b.bind(p1_lbl);
+    b.str_w(9, 16, 0);
+    b.add_x_imm(16, 16, 4);
+    b.add_w_imm(10, 10, 1);
+    b.bind(next_lbl);
+    b.sub_w_imm(9, 2, 1);
+    b.and_w(2, 2, 9);
+    b.cbnz_lbl(0, 2, loop_lbl);
+    // Update mRangeGeneration & per-page WriteGeneration in x3 (restores hoisted x3 for free!).
+    b.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+    b.adds_x(3, 3, 0);
+    b.b_cond_lbl(CC_CS, wrap1);
+    b.str_x(3, 12, 16);
+    b.cbz_lbl(0, 10, gen_done);
+    b.adds_x(3, 3, 10);
+    b.b_cond_lbl(CC_CS, wrap2);
+    b.str_x(3, 15, 16);
+    b.bind(gen_done);
+    b.stur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+    b.mov_w(12, WZR);
+    b.movz_w(16, 0x2000, 0);
+    b.ret();
+    b.bind(wrap1);
+    b.str_x(3, 12, 16);
+    b.stur_b(WZR, 22, OFF_MEM_REL_VERSIONS_VALID);
+    b.cbz_lbl(0, 10, gen_done);
+    b.add_x(3, 3, 10);
+    b.str_x(3, 15, 16);
+    b.b_lbl(gen_done);
+    b.bind(wrap2);
+    b.str_x(3, 15, 16);
+    b.stur_b(WZR, 22, OFF_MEM_REL_VERSIONS_VALID);
+    b.b_lbl(gen_done);
+
+    b.bind(cpp);
     b.stp_x_pre(FP, LR, SP, -32);
     b.cfi_def_cfa_offset(32);
     b.cfi_offset(FP, -32);
@@ -375,6 +621,8 @@ fn emit_stm(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId) {
     b.bind(ok);
     b.ldr_w(14, SP, 16);
     b.ldr_w(4, SP, 24);
+    b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
     b.bind(done);
@@ -401,6 +649,8 @@ fn emit_vfp_helper(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, mode: u
         b.movz_w(5, mode, 0);
     }
     b.bl_sym(c_sym);
+    b.ldr_x(9, 20, OFF_CTX_MEMORY);
+    b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.ldp_x_post(FP, LR, SP, 16);
     b.cfi_def_cfa_offset(0);
     b.ret();

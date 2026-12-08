@@ -459,6 +459,7 @@ pub trait A64EmitExt: EmitA64 {
     #[inline] fn ldr_w_uxtw(&mut self, rt: u32, rn: u32, rm: u32) { self.word(enc_ldst_reg(2, false, 1, rt, rn, rm, 0b010, false)); }
     #[inline] fn ldr_w_uxtw_lsl2(&mut self, rt: u32, rn: u32, rm: u32) { self.word(enc_ldst_reg(2, false, 1, rt, rn, rm, 0b010, true)); }
     #[inline] fn str_w_uxtw(&mut self, rt: u32, rn: u32, rm: u32) { self.word(enc_ldst_reg(2, false, 0, rt, rn, rm, 0b010, false)); }
+    #[inline] fn str_w_uxtw_lsl2(&mut self, rt: u32, rn: u32, rm: u32) { self.word(enc_ldst_reg(2, false, 0, rt, rn, rm, 0b010, true)); }
     #[inline] fn ldrb_uxtw(&mut self, rt: u32, rn: u32, rm: u32) { self.word(enc_ldst_reg(0, false, 1, rt, rn, rm, 0b010, false)); }
     #[inline] fn strb_uxtw(&mut self, rt: u32, rn: u32, rm: u32) { self.word(enc_ldst_reg(0, false, 0, rt, rn, rm, 0b010, false)); }
     #[inline] fn ldrh_uxtw(&mut self, rt: u32, rn: u32, rm: u32) { self.word(enc_ldst_reg(1, false, 1, rt, rn, rm, 0b010, false)); }

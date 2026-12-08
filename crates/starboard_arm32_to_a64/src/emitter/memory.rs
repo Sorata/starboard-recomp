@@ -75,7 +75,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hot().add_x_lsl(fp_reg, fp_reg, 11, 5);
         self.hot().ldr_x(ptr_reg, fp_reg, 8);
         self.emit_cold_cbz(1, ptr_reg, slow_lbl);
-        if !self.x3_gen_valid || self.in_cond_depth > 0 {
+        if !self.x3_gen_valid || (self.in_cond_depth > 0 && !self.hoist_x3_gen) {
             self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
         }
         if self.in_cond_depth == 0 {
@@ -267,9 +267,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else if size < 8 && dst_w != 0 {
             self.scratch.cold.mov_w(dst_w, 0);
         }
-        if self.x3_gen_valid {
-            self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
-        }
         self.scratch.cold.b_lbl(done_lbl);
         true
     }
@@ -337,9 +334,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else if dst_w != 0 {
             self.scratch.cold.mov_w(dst_w, 0);
         }
-        if self.x3_gen_valid {
-            self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
-        }
         self.scratch.cold.b_lbl(done_lbl);
     }
 
@@ -386,7 +380,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         self.append_shard_mem_call(sh, pc, true);
         self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
-        self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
         self.scratch.cold.b_lbl(done_lbl);
     }
 
@@ -420,9 +413,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         self.append_shard_mem_call(ShardHelper::Rd64, pc, true);
         self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
-        if self.x3_gen_valid {
-            self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
-        }
         self.scratch.cold.b_lbl(done_lbl);
     }
 
@@ -442,7 +432,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         self.append_shard_mem_call(ShardHelper::Wr64, pc, true);
         self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
-        self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
         self.scratch.cold.b_lbl(done_lbl);
     }
 
@@ -966,9 +955,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.scratch.cold.mov_x(1, XZR);
                     self.scratch.cold.b_lbl(ret_epi);
                 } else {
-                    if self.x3_gen_valid {
-                        self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
-                    }
                     self.scratch.cold.b_lbl(done_lbl);
                 }
             } else {
@@ -1065,14 +1051,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.scratch.cold.load_u32(2, reg_mask);
                 self.append_shard_mem_call(ShardHelper::Stm, pc, true);
                 self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
-                self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
                 self.scratch.cold.b_lbl(done_lbl);
             }
             return;
         }
 
         // Empty reg_mask fallback (count == 0)
-        self.x3_gen_valid = false;
+        let restore_x3 = self.hoist_x3_gen && self.x3_gen_valid;
+        if !restore_x3 {
+            self.x3_gen_valid = false;
+        }
         let spill0_off = self.spill0_off;
         if writeback {
             self.hot().str_w(14, SP, spill0_off);
@@ -1098,6 +1086,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().tbnz_lbl(0, 32, ok_lbl);
             self.emit_memory_fault(pc, 0);
             self.hot().bind(ok_lbl);
+            if restore_x3 {
+                self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+            }
             if writeback {
                 self.hot().ldr_w(14, SP, spill0_off);
                 self.emit_store_guest_reg(14, rn);
@@ -1118,6 +1109,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().tbnz_lbl(0, 32, ok_lbl);
             self.emit_memory_fault(pc, 0);
             self.hot().bind(ok_lbl);
+            if restore_x3 {
+                self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+            }
             if writeback {
                 self.hot().ldr_w(14, SP, spill0_off);
                 self.emit_store_guest_reg(14, rn);

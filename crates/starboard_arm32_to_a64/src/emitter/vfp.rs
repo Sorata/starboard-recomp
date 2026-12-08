@@ -149,7 +149,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     }
 
     pub fn emit_vfp_slow_tail(&mut self, slow_lbl: LabelId, done_lbl: LabelId, raw: u32, pc: u32) {
-        self.x3_gen_valid = false;
         self.hot().bind(done_lbl);
         self.scratch.cold.bind(slow_lbl);
         self.emit_vfp_slow_call(raw, pc);
@@ -615,12 +614,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
                 if load {
                     Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
-                    if self.x3_gen_valid {
-                        self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
-                    }
                 } else {
                     self.emit_csvfp_reload_call_to(true);
-                    self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
                 }
                 self.scratch.cold.tst_w_imm(0, 0xFF);
                 self.emit_cold_b_to_cold(CC_EQ, done_lbl);
@@ -1083,7 +1078,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hw_nz_valid = false;
             self.nzcv_in_hw_only = true;
         }
-        self.x3_gen_valid = false;
     }
 
     pub fn try_emit_coalesced_vfp_run(
@@ -1128,7 +1122,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.emit_vfp(insn.raw, insn.pc);
         }
         self.skip_vfp_fpscr_guard = false;
-        self.x3_gen_valid = false;
         self.hot().bind(run_done);
         self.scratch.cold.bind(run_slow);
         for insn in &insns[start..end] {

@@ -41,7 +41,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let rm = (raw & 0xF) as u8;
         let shift_type = (raw >> 5) & 0x3;
         if (raw & (1 << 4)) != 0 {
-            self.rcache = None;
             let rs = ((raw >> 8) & 0xF) as u8;
             if let Some(cw) = carry_w {
                 self.emit_materialize_nzcv();
@@ -339,7 +338,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         self.rcache = None;
         self.w8_has_fpscr_bad = false;
-        self.x3_gen_valid = false;
+        if !self.hoist_x3_gen {
+            self.x3_gen_valid = false;
+        }
         let skip = self.new_label();
         if cond == 0xF {
             self.hot().b_lbl(skip);
@@ -1222,7 +1223,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let rd = ((raw >> 12) & 0xF) as u8;
                     let rt = (raw & 0xF) as u8;
                     self.rcache = None;
-                    self.x3_gen_valid = false;
+                    if !self.hoist_x3_gen {
+                        self.x3_gen_valid = false;
+                    }
                     self.emit_load_guest_reg(13, rn, pc);
                     self.emit_load_guest_reg(2, rt, pc);
                     self.hot().ldrh(9, 23, OFF_GUEST_EXCL_SIZE);
@@ -1242,7 +1245,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().bind(fail_lbl);
                     self.hot().movz_w(9, 1, 0);
                     self.hot().bind(done_lbl);
-                    self.x3_gen_valid = false;
+                    if !self.hoist_x3_gen {
+                        self.x3_gen_valid = false;
+                    }
                     self.hot().str_w(WZR, 23, OFF_GUEST_EXCL_ADDR);
                     self.hot().str_x(XZR, 23, OFF_GUEST_EXCL_TOKEN);
                     self.hot().strh(WZR, 23, OFF_GUEST_EXCL_SIZE);

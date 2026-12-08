@@ -1,6 +1,8 @@
 //! Coalesced block-copy, word-copy, same-base load/store run, and Batch AE
 //! generalized RW/RMW + pure-ALU coalescing emitters.
 
+use starboard_a64_elf::builder::LabelId;
+
 use crate::abi::*;
 use crate::emit_ops::*;
 use crate::emitter::FnEmitter;
@@ -640,7 +642,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
         Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
-        self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
         self.scratch.cold.b_lbl(done_lbl);
         self.scratch.cold.bind(fail_lbl);
         Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
@@ -783,8 +784,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         let span = (count * 4) as u32;
         debug_assert!(self.plan.needs_mem_reads && self.plan.needs_mem_writes);
-        let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Rd32);
-        let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Wr32);
+        let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::TryRd32);
+        let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::TryWr32);
         self.rcache = None;
         self.w8_has_fpscr_bad = false;
 
@@ -898,7 +899,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if !is_post && sk != 0 {
                 self.scratch.cold.add_w_imm(1, 1, sk);
             }
-            self.append_shard_mem_call(ShardHelper::Rd32, ld_pc, true);
+            self.append_shard_mem_call(ShardHelper::TryRd32, ld_pc, true);
             self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
             if is_vfp {
                 if let Some(s) = vfp_map[rtk as usize] {
@@ -929,7 +930,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if !is_post && dk != 0 {
                 self.scratch.cold.add_w_imm(1, 1, dk);
             }
-            self.append_shard_mem_call(ShardHelper::Wr32, st_pc, true);
+            self.append_shard_mem_call(ShardHelper::TryWr32, st_pc, true);
             self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
             if is_post {
                 if let Some(h) = reg_map[rd as usize] {
@@ -941,7 +942,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
         }
-        self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
         self.scratch.cold.b_lbl(done_lbl);
         count * 2
     }
@@ -1126,11 +1126,23 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 && min_off >= 0
                 && self.in_cond_depth == 0
                 && run.iter().any(|&(pc_k, _, _)| self.rcache_seed_pcs.contains(&pc_k));
+            let mut rc_miss_info: Option<(LabelId, LabelId, bool)> = None;
             let base_ptr = if reuse_rcache {
+                let d_min = (min_off - cache_base_off) as u32;
                 let d_max = ((max_off + 4) - cache_base_off) as u32;
+                let rc_miss_lbl = self.new_label();
+                let load_lbl = self.new_label();
                 self.hot().cmp_w_imm(16, 4096 - d_max);
-                self.emit_cold_b(CC_HI, slow_lbl);
-                15u32
+                self.emit_cold_b(CC_HI, rc_miss_lbl);
+                let bp = if d_min == 0 {
+                    15u32
+                } else {
+                    self.hot().add_x_imm(12, 15, d_min);
+                    12u32
+                };
+                self.hot().bind(load_lbl);
+                rc_miss_info = Some((rc_miss_lbl, load_lbl, d_min == 0));
+                bp
             } else {
                 let off_reg = if seed_rcache { 16 } else { 12 };
                 let bp = if seed_rcache { 15u32 } else { 12u32 };
@@ -1141,11 +1153,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let mut k = 0usize;
             while k < count {
                 let (_, off0, reg0) = run[k];
-                let rel0 = (off0 - cache_base_off) as i32;
+                let rel0 = (off0 - min_off) as i32;
                 let mut paired = false;
                 if k + 1 < count {
                     let (_, off1, reg1) = run[k + 1];
-                    let rel1 = (off1 - cache_base_off) as i32;
+                    let rel1 = (off1 - min_off) as i32;
                     if rel1 == rel0 + 4 {
                         if is_vfp {
                             let d0 = vfp_map[reg0 as usize].map_or(0u32, |s| s as u32);
@@ -1224,7 +1236,49 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.rcache = None;
             }
 
-            let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Rd32);
+            // AH1c: Cold single-page flat-read recovery on reuse_rcache misses
+            // (avoids N x C++ Rd32 calls and preserves/reseeds x15/w16 on cross-page runs).
+            if let Some((rc_miss_lbl, load_lbl, reseed_x15)) = rc_miss_info {
+                self.scratch.cold.bind(rc_miss_lbl);
+                if let Some(h) = reg_map[rn as usize] {
+                    if min_off == 0 {
+                        self.scratch.cold.mov_w(13, h as u32);
+                    } else if min_off > 0 {
+                        self.scratch.cold.add_w_imm(13, h as u32, min_off as u32);
+                    } else {
+                        self.scratch.cold.sub_w_imm(13, h as u32, (-min_off) as u32);
+                    }
+                } else {
+                    self.scratch.cold.ldr_w(13, 21, OFF_STATE_R + (rn as u32) * 4);
+                    if min_off > 0 {
+                        self.scratch.cold.add_w_imm(13, 13, min_off as u32);
+                    } else if min_off < 0 {
+                        self.scratch.cold.sub_w_imm(13, 13, (-min_off) as u32);
+                    }
+                }
+                if let Some(rt) = self.plan.rtab_reg {
+                    self.scratch.cold.lsr_w_imm(10, 13, 12);
+                    self.scratch.cold.and_w_imm(12, 13, 0xFFF);
+                    self.scratch.cold.ldr_x_reg_lsl3(11, rt as u32, 10);
+                } else {
+                    self.scratch.cold.ldur_x(9, 22, OFF_MEM_REL_FLAT_READ);
+                    self.scratch.cold.lsr_w_imm(10, 13, 12);
+                    self.scratch.cold.and_w_imm(12, 13, 0xFFF);
+                    self.scratch.cold.ldr_x_reg_lsl3(11, 9, 10);
+                }
+                self.scratch.cold.cmp_w_imm(12, 4096 - span);
+                self.scratch.cold.ccmp_x_imm(11, 0, 4, CC_LS);
+                self.scratch.cold.b_cond_lbl(CC_EQ, slow_lbl);
+                if reseed_x15 {
+                    self.scratch.cold.mov_w(16, 12);
+                    self.scratch.cold.add_x_uxtw(15, 11, 13, 0);
+                } else {
+                    self.scratch.cold.add_x_uxtw(12, 11, 13, 0);
+                }
+                self.scratch.cold.b_lbl(load_lbl);
+            }
+
+            let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::TryRd32);
             let fault_epi = self.fault_epilogue_label();
             self.scratch.cold.bind(slow_lbl);
             if kind == Kind::Ldr {
@@ -1250,7 +1304,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.scratch.cold.sub_w_imm(1, 1, (-off_k) as u32);
                     }
                 }
-                self.append_shard_mem_call(ShardHelper::Rd32, pc_k, true);
+                self.append_shard_mem_call(ShardHelper::TryRd32, pc_k, true);
                 self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
                 if is_vfp {
                     if let Some(s) = vfp_map[reg_k as usize] {
@@ -1276,16 +1330,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if had_w8 {
                 self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
             }
-            if self.x3_gen_valid {
-                self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
-            }
             self.scratch.cold.b_lbl(done_lbl);
             return count;
         }
 
         // Coalesced store run
         debug_assert!(self.plan.needs_mem_writes);
-        let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Wr32);
+        let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::TryWr32);
         let (fp_reg, ptr_reg) = self.emit_write_page_resolve(addr_w, span, slow_lbl, 0);
         self.hot().add_x_uxtw(12, ptr_reg, 10, 0);
         let mut k = 0usize;
@@ -1399,7 +1450,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 self.scratch.cold.ldr_w(2, 21, OFF_STATE_R + (reg_k as u32) * 4);
             }
-            self.append_shard_mem_call(ShardHelper::Wr32, pc_k, true);
+            self.append_shard_mem_call(ShardHelper::TryWr32, pc_k, true);
             self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
             if is_post_inc {
                 if let Some(h) = reg_map[rn as usize] {
@@ -1414,7 +1465,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if had_w8 {
             self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
         }
-        self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
         self.scratch.cold.b_lbl(done_lbl);
         count
     }
@@ -1890,9 +1940,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             match it {
                 InitItem::Ldr { pc: pc_k, sz: sz_k, rt: rt_k, signed: signed_k, .. } => {
                     let sh = match sz_k {
-                        1 => ShardHelper::Rd8,
-                        2 => ShardHelper::Rd16,
-                        _ => ShardHelper::Rd32,
+                        1 => ShardHelper::TryRd8,
+                        2 => ShardHelper::TryRd16,
+                        _ => ShardHelper::TryRd32,
                     };
                     self.append_shard_mem_call(sh, pc_k, true);
                     self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
@@ -1907,7 +1957,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                 }
                 InitItem::Vldr { pc: pc_k, vt: rt_k, .. } => {
-                    self.append_shard_mem_call(ShardHelper::Rd32, pc_k, true);
+                    self.append_shard_mem_call(ShardHelper::TryRd32, pc_k, true);
                     self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
                     if let Some(s) = vfp_map[rt_k as usize] {
                         self.scratch.cold.fmov_s_w(s as u32, 0);
@@ -1921,14 +1971,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     } else {
                         self.scratch.cold.ldr_w(2, 23, OFF_GUEST_VFP + (rt_k as u32) * 4);
                     }
-                    self.append_shard_mem_call(ShardHelper::Wr32, pc_k, true);
+                    self.append_shard_mem_call(ShardHelper::TryWr32, pc_k, true);
                     self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
                 }
                 InitItem::Str { pc: pc_k, sz: sz_k, rt: rt_k, .. } => {
                     let sh = match sz_k {
-                        1 => ShardHelper::Wr8,
-                        2 => ShardHelper::Wr16,
-                        _ => ShardHelper::Wr32,
+                        1 => ShardHelper::TryWr8,
+                        2 => ShardHelper::TryWr16,
+                        _ => ShardHelper::TryWr32,
                     };
                     if let Some(h) = reg_map[rt_k as usize] {
                         self.scratch.cold.mov_w(2, h as u32);
@@ -1958,7 +2008,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if had_w8 {
             self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
         }
-        self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
         self.scratch.cold.b_lbl(done_lbl);
         n_items
     }
@@ -2183,7 +2232,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
         Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
-        self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
         self.scratch.cold.tst_w_imm(0, 0xFF);
         self.emit_cold_b_to_cold(CC_EQ, done_lbl);
         self.scratch.cold.b_lbl(fault_epi);
@@ -2434,9 +2482,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.scratch.cold.mov_x(1, XZR);
             self.scratch.cold.b_lbl(re);
         } else {
-            if self.x3_gen_valid {
-                self.scratch.cold.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
-            }
             self.scratch.cold.b_lbl(done_lbl);
         }
         self.scratch.cold.bind(fail_lbl);
