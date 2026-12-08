@@ -5,6 +5,7 @@ members = [
     "crates/starboard_arm32",
     "crates/starboard_ctr_discover",
     "crates/starboard_arm32_to_a64",
+    "crates/starboard_kit_tools",
 ]
 
 [profile.release]

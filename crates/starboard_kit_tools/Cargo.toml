@@ -1,0 +1,12 @@
+[package]
+name = "starboard_kit_tools"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Rust build-kit & Switch toolchain utilities (check-elf, patch-unwind, runtime-fingerprint, generated-digest, process-manifest, extract-dump, ninja-progress)"
+
+[dependencies]
+starboard_arm32 = { path = "../starboard_arm32" }
+
+[[bin]]
+name = "starboard-kit-tools"
+path = "src/bin/starboard-kit-tools.rs"

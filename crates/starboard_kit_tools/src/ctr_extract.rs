@@ -1,0 +1,965 @@
+//! Zero-dependency decrypted 3DS ROM/dump extractor (`extract-dump`).
+//!
+//! Pure-Rust drop-in replacement for `kit/extract_dump.py` + `tools/sm3dl_release/ctr_rom.py`
+//! + Pillow. Handles decrypted `.3ds`/`.cci` (NCSD), `.cxi` (NCCH), `.cia` (first content),
+//! and extracted folders. Contains NO keys or decryption code: encrypted images are refused.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+use starboard_arm32::sha256::{sha256_hex, Sha256};
+
+use crate::jpeg::{encode_rgb_jpeg, resize_rgb_lanczos3};
+
+const MEDIA_UNIT: u64 = 0x200;
+const NCSD_HEADER_SIZE: usize = 0x200;
+const NCCH_HEADER_SIZE: usize = 0x200;
+const EXHEADER_SIZE: usize = 0x800;
+const EXEFS_HEADER_SIZE: usize = 0x200;
+const EXEFS_SECTION_COUNT: usize = 8;
+const COPY_CHUNK_SIZE: usize = 4 * 1024 * 1024;
+const MAX_DECOMPRESSED_CODE_SIZE: usize = 512 * 1024 * 1024;
+
+#[inline]
+fn u16_le(d: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([d[o], d[o + 1]])
+}
+#[inline]
+fn u32_le(d: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
+}
+#[inline]
+fn u32_be(d: &[u8], o: usize) -> u32 {
+    u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
+}
+#[inline]
+fn u16_be(d: &[u8], o: usize) -> u16 {
+    u16::from_be_bytes([d[o], d[o + 1]])
+}
+#[inline]
+fn u64_be(d: &[u8], o: usize) -> u64 {
+    u64::from_be_bytes([
+        d[o], d[o + 1], d[o + 2], d[o + 3], d[o + 4], d[o + 5], d[o + 6], d[o + 7],
+    ])
+}
+#[inline]
+fn u64_le(d: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes([
+        d[o], d[o + 1], d[o + 2], d[o + 3], d[o + 4], d[o + 5], d[o + 6], d[o + 7],
+    ])
+}
+
+fn to_hex(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(64);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0xF) as usize] as char);
+    }
+    s
+}
+
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(to_hex(&hasher.finalize()))
+}
+
+struct WindowReader<'a> {
+    file: &'a mut File,
+    base: u64,
+    size: u64,
+}
+
+impl<'a> WindowReader<'a> {
+    fn read_exact_at(&mut self, offset: u64, len: usize, label: &str) -> Result<Vec<u8>, String> {
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or_else(|| format!("overflow reading {label}"))?;
+        if end > self.size {
+            return Err(format!("the ROM is truncated while reading {label}"));
+        }
+        self.file
+            .seek(SeekFrom::Start(self.base + offset))
+            .map_err(|e| format!("seek {label}: {e}"))?;
+        let mut buf = vec![0u8; len];
+        self.file
+            .read_exact(&mut buf)
+            .map_err(|_| format!("the ROM is truncated while reading {label}"))?;
+        Ok(buf)
+    }
+
+    fn copy_region(&mut self, offset: u64, size: u64, dest: &Path) -> Result<(), String> {
+        self.file
+            .seek(SeekFrom::Start(self.base + offset))
+            .map_err(|e| format!("seek RomFS: {e}"))?;
+        let mut out = File::create(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
+        let mut buf = vec![0u8; COPY_CHUNK_SIZE];
+        let mut rem = size;
+        while rem > 0 {
+            let chunk = (rem as usize).min(buf.len());
+            let n = self
+                .file
+                .read(&mut buf[..chunk])
+                .map_err(|e| format!("read RomFS: {e}"))?;
+            if n == 0 {
+                return Err("the ROM ended while extracting RomFS".into());
+            }
+            out.write_all(&buf[..n])
+                .map_err(|e| format!("write {}: {e}", dest.display()))?;
+            rem -= n as u64;
+        }
+        Ok(())
+    }
+}
+
+struct NcchLayout {
+    partition_base: u64,
+    compressed_code: bool,
+    code_offset: u64,
+    code_size: u64,
+    exheader_offset: u64,
+    romfs_offset: u64,
+    romfs_size: u64,
+}
+
+fn checked_region(offset: u64, size: u64, lower: u64, upper: u64, label: &str) -> Result<(u64, u64), String> {
+    if offset < lower || size == 0 || offset > upper || size > upper - offset {
+        return Err(format!("{label} lies outside the selected title partition"));
+    }
+    Ok((offset, offset + size))
+}
+
+fn parse_ncch(
+    r: &mut WindowReader<'_>,
+    partition_base: u64,
+    partition_size: u64,
+    partition_index: usize,
+) -> Result<NcchLayout, String> {
+    let file_size = r.size;
+    let partition_end = partition_base
+        .checked_add(partition_size)
+        .ok_or_else(|| format!("partition {partition_index} overflow"))?;
+    checked_region(
+        partition_base,
+        NCCH_HEADER_SIZE as u64,
+        0,
+        file_size,
+        &format!("partition {partition_index} NCCH header"),
+    )?;
+    if partition_end > file_size {
+        return Err(format!("partition {partition_index} exceeds the ROM size"));
+    }
+    let header = r.read_exact_at(
+        partition_base,
+        NCCH_HEADER_SIZE,
+        &format!("partition {partition_index} NCCH header"),
+    )?;
+    if &header[0x100..0x104] != b"NCCH" {
+        return Err(format!("partition {partition_index} is not an NCCH title"));
+    }
+    if (header[0x18D] & 0x02) == 0 {
+        return Err(format!("partition {partition_index} is not executable"));
+    }
+    if u32_le(&header, 0x180) == 0 {
+        return Err(format!("partition {partition_index} has no ExHeader"));
+    }
+
+    let exheader_offset = partition_base + NCCH_HEADER_SIZE as u64;
+    checked_region(
+        exheader_offset,
+        EXHEADER_SIZE as u64,
+        partition_base,
+        partition_end,
+        "ExHeader",
+    )?;
+    let exheader = r.read_exact_at(exheader_offset, EXHEADER_SIZE, "ExHeader")?;
+
+    let exefs_units = u32_le(&header, 0x1A0) as u64;
+    let exefs_size_units = u32_le(&header, 0x1A4) as u64;
+    if exefs_units == 0 || exefs_size_units == 0 {
+        return Err(format!("partition {partition_index} has no ExeFS"));
+    }
+    let exefs_offset = partition_base + exefs_units * MEDIA_UNIT;
+    let exefs_size = exefs_size_units * MEDIA_UNIT;
+    let (_, exefs_end) = checked_region(exefs_offset, exefs_size, partition_base, partition_end, "ExeFS")?;
+    let exefs_header = r.read_exact_at(exefs_offset, EXEFS_HEADER_SIZE, "ExeFS")?;
+
+    let mut code_offset: Option<u64> = None;
+    let mut code_size = 0u64;
+    for sidx in 0..EXEFS_SECTION_COUNT {
+        let entry = sidx * 0x10;
+        let raw_name = &exefs_header[entry..entry + 8];
+        let nul = raw_name.iter().position(|&b| b == 0).unwrap_or(8);
+        if &raw_name[..nul] != b".code" {
+            continue;
+        }
+        let rel_off = u32_le(&exefs_header, entry + 8) as u64;
+        let sz = u32_le(&exefs_header, entry + 12) as u64;
+        let off = exefs_offset + EXEFS_HEADER_SIZE as u64 + rel_off;
+        checked_region(off, sz, exefs_offset + EXEFS_HEADER_SIZE as u64, exefs_end, "ExeFS .code")?;
+        code_offset = Some(off);
+        code_size = sz;
+        break;
+    }
+    let Some(code_offset) = code_offset else {
+        return Err(format!(
+            "partition {partition_index} has no readable ExeFS .code section; the ROM may still be encrypted"
+        ));
+    };
+
+    let romfs_units = u32_le(&header, 0x1B0) as u64;
+    let romfs_size_units = u32_le(&header, 0x1B4) as u64;
+    if romfs_units == 0 || romfs_size_units == 0 {
+        return Err(format!("partition {partition_index} has no RomFS"));
+    }
+    let romfs_offset = partition_base + romfs_units * MEDIA_UNIT;
+    let romfs_size = romfs_size_units * MEDIA_UNIT;
+    checked_region(romfs_offset, romfs_size, partition_base, partition_end, "RomFS")?;
+    let ivfc = r.read_exact_at(romfs_offset, 4, "RomFS header")?;
+    if &ivfc != b"IVFC" {
+        return Err("the selected title RomFS is not decrypted or has an invalid IVFC header".into());
+    }
+
+    Ok(NcchLayout {
+        partition_base,
+        compressed_code: (exheader[0x0D] & 1) != 0,
+        code_offset,
+        code_size,
+        exheader_offset,
+        romfs_offset,
+        romfs_size,
+    })
+}
+
+fn find_title_layout(r: &mut WindowReader<'_>) -> Result<NcchLayout, String> {
+    let header = r.read_exact_at(0, NCSD_HEADER_SIZE, "container header")?;
+    let magic = &header[0x100..0x104];
+    if magic == b"NCCH" {
+        return parse_ncch(r, 0, r.size, 0);
+    }
+    if magic != b"NCSD" {
+        return Err("the selected file is not a Nintendo 3DS NCSD/NCCH image".into());
+    }
+    let mut failures = Vec::new();
+    for pidx in 0..8usize {
+        let entry = 0x120 + pidx * 8;
+        let base = u32_le(&header, entry) as u64 * MEDIA_UNIT;
+        let sz = u32_le(&header, entry + 4) as u64 * MEDIA_UNIT;
+        if base == 0 || sz == 0 {
+            continue;
+        }
+        match parse_ncch(r, base, sz, pidx) {
+            Ok(layout) => return Ok(layout),
+            Err(e) => failures.push(e),
+        }
+    }
+    let detail = if failures.is_empty() {
+        "the partition table is empty".to_string()
+    } else {
+        failures.join("; ")
+    };
+    Err(format!("no usable decrypted application partition was found: {detail}"))
+}
+
+fn cia_first_content(file: &mut File, file_size: u64) -> Result<(u64, u64), String> {
+    if file_size < 0x20 {
+        return Err("the .cia file is truncated (smaller than a CIA header)".into());
+    }
+    file.seek(SeekFrom::Start(0)).map_err(|e| format!("seek cia: {e}"))?;
+    let mut header = [0u8; 0x20];
+    file.read_exact(&mut header)
+        .map_err(|_| "the .cia file is truncated (smaller than a CIA header)".to_string())?;
+    let header_size = u32_le(&header, 0) as u64;
+    let cert_size = u32_le(&header, 8) as u64;
+    let ticket_size = u32_le(&header, 12) as u64;
+    let tmd_size = u32_le(&header, 16) as u64;
+    let content_size = u64_le(&header, 24);
+    if header_size < 0x20 {
+        return Err("the .cia has an invalid header size".into());
+    }
+    let align64 = |v: u64| (v + 63) & !63;
+    let tmd_offset = align64(align64(align64(header_size) + cert_size) + ticket_size);
+    let content_offset = align64(tmd_offset + tmd_size);
+    if tmd_offset + 4 > file_size {
+        return Err("the .cia is shorter than its title metadata".into());
+    }
+    file.seek(SeekFrom::Start(tmd_offset))
+        .map_err(|e| format!("seek cia tmd: {e}"))?;
+    let mut sig_buf = [0u8; 4];
+    file.read_exact(&mut sig_buf)
+        .map_err(|_| "the .cia is shorter than its title metadata".to_string())?;
+    let sig_type = u32_be(&sig_buf, 0);
+    let sig_size: u64 = match sig_type {
+        0x10000 | 0x10003 => 0x200 + 0x3C,
+        0x10001 | 0x10004 => 0x100 + 0x3C,
+        0x10002 | 0x10005 => 0x3C + 0x40,
+        _ => return Err("the .cia has no readable title metadata".into()),
+    };
+    let header_offset = tmd_offset + 4 + sig_size;
+    let chunks = header_offset + 0xC4 + 64 * 0x24;
+    if chunks + 16 > file_size {
+        return Err("the .cia is shorter than its content table".into());
+    }
+    file.seek(SeekFrom::Start(chunks))
+        .map_err(|e| format!("seek cia chunks: {e}"))?;
+    let mut chunk_buf = [0u8; 16];
+    file.read_exact(&mut chunk_buf)
+        .map_err(|_| "the .cia is shorter than its content table".to_string())?;
+    let content_type = u16_be(&chunk_buf, 6);
+    let size = u64_be(&chunk_buf, 8);
+    if (content_type & 1) != 0 {
+        return Err("this .cia is encrypted; the kit needs a decrypted dump (see kit/README.md)".into());
+    }
+    if size == 0 || content_offset + size > file_size || size > content_size {
+        return Err("the .cia is shorter than its first content".into());
+    }
+    Ok((content_offset, size))
+}
+
+/// Decode CTR backwards-LZSS compressed ExeFS `.code` (exact port of `ctr_rom.decompress_exefs_code`).
+pub fn decompress_exefs_code(compressed: &[u8]) -> Result<Vec<u8>, String> {
+    if compressed.len() < 8 {
+        return Err("compressed ExeFS .code is too small".into());
+    }
+    let buffer_top_and_bottom = u32_le(compressed, compressed.len() - 8);
+    let additional_size = u32_le(compressed, compressed.len() - 4) as usize;
+    let decompressed_size = compressed
+        .len()
+        .checked_add(additional_size)
+        .ok_or("compressed ExeFS .code declares an invalid output size")?;
+    if decompressed_size < compressed.len() || decompressed_size > MAX_DECOMPRESSED_CODE_SIZE {
+        return Err("compressed ExeFS .code declares an invalid output size".into());
+    }
+    let footer_size = ((buffer_top_and_bottom >> 24) & 0xFF) as usize;
+    let encoded_size = (buffer_top_and_bottom & 0x00FF_FFFF) as usize;
+    if footer_size < 8
+        || footer_size > compressed.len()
+        || encoded_size < footer_size
+        || encoded_size > compressed.len()
+    {
+        return Err("compressed ExeFS .code has an invalid footer".into());
+    }
+
+    let mut index = compressed.len() - footer_size;
+    let stop_index = compressed.len() - encoded_size;
+    let mut output_index = decompressed_size;
+    let mut output = vec![0u8; decompressed_size];
+    output[..compressed.len()].copy_from_slice(compressed);
+
+    while index > stop_index {
+        index -= 1;
+        let mut control = compressed[index];
+        if control == 0 && index >= stop_index + 8 && output_index >= 8 {
+            let next_index = index - 8;
+            let next_out = output_index - 8;
+            output[next_out..output_index].copy_from_slice(&compressed[next_index..index]);
+            index = next_index;
+            output_index = next_out;
+            continue;
+        }
+        for _ in 0..8 {
+            if index <= stop_index || output_index == 0 {
+                break;
+            }
+            if (control & 0x80) != 0 {
+                if index < 2 {
+                    return Err("compressed ExeFS .code back-reference is truncated".into());
+                }
+                index -= 2;
+                let segment = (compressed[index] as usize) | ((compressed[index + 1] as usize) << 8);
+                let segment_size = ((segment >> 12) & 0xF) + 3;
+                let segment_offset = (segment & 0xFFF) + 2;
+                if output_index < segment_size {
+                    return Err("compressed ExeFS .code output underflow".into());
+                }
+                if output_index + segment_offset >= decompressed_size {
+                    return Err("compressed ExeFS .code back-reference is out of range".into());
+                }
+                let delta = segment_offset + 1;
+                let next_out = output_index - segment_size;
+                if delta >= segment_size {
+                    output.copy_within(next_out + delta..output_index + delta, next_out);
+                    output_index = next_out;
+                } else {
+                    for _ in 0..segment_size {
+                        let source = output_index + segment_offset;
+                        output_index -= 1;
+                        output[output_index] = output[source];
+                    }
+                }
+            } else {
+                if index <= stop_index || output_index == 0 {
+                    return Err("compressed ExeFS .code literal is truncated".into());
+                }
+                index -= 1;
+                output_index -= 1;
+                output[output_index] = compressed[index];
+            }
+            control <<= 1;
+        }
+    }
+    Ok(output)
+}
+
+fn check_icon_smdh(smdh: &[u8]) -> Result<(), String> {
+    if smdh.len() < 0x24C0 + 48 * 48 * 2 || &smdh[0..4] != b"SMDH" {
+        return Err("the dump's icon has no valid SMDH header".into());
+    }
+    Ok(())
+}
+
+fn release_regions_from_smdh(smdh: &[u8]) -> String {
+    if smdh.len() < 0x201C || &smdh[0..4] != b"SMDH" {
+        return String::new();
+    }
+    let flags = u32_le(smdh, 0x2018);
+    if flags == 0x7FFF_FFFF {
+        return "region free".into();
+    }
+    const REGIONS: &[(u32, &str)] = &[
+        (0, "Japan"),
+        (1, "North America"),
+        (2, "Europe"),
+        (3, "Australia"),
+        (4, "China"),
+        (5, "Korea"),
+        (6, "Taiwan"),
+    ];
+    let names: Vec<&str> = REGIONS
+        .iter()
+        .filter(|&&(bit, _)| (flags & (1u32 << bit)) != 0)
+        .map(|&(_, name)| name)
+        .collect();
+    names.join(", ")
+}
+
+fn python_title_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_cased = false;
+    for ch in s.chars() {
+        if ch.is_alphabetic() {
+            if prev_cased {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            } else {
+                for uc in ch.to_uppercase() {
+                    out.push(uc);
+                }
+            }
+            prev_cased = true;
+        } else {
+            out.push(ch);
+            prev_cased = false;
+        }
+    }
+    out
+}
+
+fn extract_smdh_title(smdh: &[u8]) -> String {
+    let slice = &smdh[8 + 0x200..8 + 0x200 + 0x80];
+    let mut units = Vec::with_capacity(64);
+    for pair in slice.chunks_exact(2) {
+        let u = u16::from_le_bytes([pair[0], pair[1]]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    let title = String::from_utf16_lossy(&units).trim().to_string();
+    let has_alpha = title.chars().any(|c| c.is_alphabetic());
+    let is_upper = has_alpha && title.chars().all(|c| !c.is_lowercase());
+    if is_upper {
+        python_title_case(&title)
+    } else {
+        title
+    }
+}
+
+fn write_icon_and_title(out: &Path) -> Result<String, String> {
+    let icon_path = out.join("exefs").join("icon");
+    if !icon_path.is_file() {
+        return Err("the dump has no ExeFS icon file (exefs/icon)".into());
+    }
+    let smdh = fs::read(&icon_path).map_err(|e| format!("read {}: {e}", icon_path.display()))?;
+    check_icon_smdh(&smdh)?;
+    let title = extract_smdh_title(&smdh);
+    fs::write(out.join("title.txt"), title.as_bytes())
+        .map_err(|e| format!("write title.txt: {e}"))?;
+
+    // Decode 48x48 RGB565 in 8x8 Morton tiles.
+    let data = &smdh[0x24C0..0x24C0 + 48 * 48 * 2];
+    let mut rgb48 = vec![0u8; 48 * 48 * 3];
+    let mut idx = 0usize;
+    for tile_y in (0..48usize).step_by(8) {
+        for tile_x in (0..48usize).step_by(8) {
+            for morton in 0..64usize {
+                let x = (morton & 1) | ((morton >> 1) & 2) | ((morton >> 2) & 4);
+                let y = ((morton >> 1) & 1) | ((morton >> 2) & 2) | ((morton >> 3) & 4);
+                let val = u16_le(data, idx * 2);
+                idx += 1;
+                let r = ((val >> 11) & 31) as u32;
+                let g = ((val >> 5) & 63) as u32;
+                let b = (val & 31) as u32;
+                let p = ((tile_y + y) * 48 + (tile_x + x)) * 3;
+                rgb48[p] = ((r * 255) / 31) as u8;
+                rgb48[p + 1] = ((g * 255) / 63) as u8;
+                rgb48[p + 2] = ((b * 255) / 31) as u8;
+            }
+        }
+    }
+    let rgb256 = resize_rgb_lanczos3(&rgb48, 48, 48, 256, 256);
+    let jpg = encode_rgb_jpeg(&rgb256, 256, 256, 92);
+    fs::write(out.join("icon.jpg"), &jpg).map_err(|e| format!("write icon.jpg: {e}"))?;
+    Ok(title)
+}
+
+#[derive(Debug, Clone)]
+pub struct SupportedVersion {
+    pub name: String,
+    pub code_sha256: String,
+    pub exheader_sha256: String,
+}
+
+/// Minimal zero-dep parser for `kit/supported.json`.
+pub fn load_supported_versions(path: &Path) -> Result<Vec<SupportedVersion>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    let mut rest = text.as_str();
+    let Some(vpos) = rest.find("\"versions\"") else {
+        return Err(format!("missing 'versions' array in {}", path.display()));
+    };
+    rest = &rest[vpos..];
+    while let Some(obj_start) = rest.find('{') {
+        rest = &rest[obj_start + 1..];
+        let Some(obj_end) = rest.find('}') else { break };
+        let body = &rest[..obj_end];
+        rest = &rest[obj_end + 1..];
+        let extract_str = |key: &str| -> Option<String> {
+            let pat = format!("\"{key}\"");
+            let kpos = body.find(&pat)?;
+            let after_k = &body[kpos + pat.len()..];
+            let colon = after_k.find(':')?;
+            let after_c = after_k[colon + 1..].trim_start();
+            if !after_c.starts_with('"') {
+                return None;
+            }
+            let mut s = String::new();
+            let mut chars = after_c[1..].chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(esc) = chars.next() {
+                        s.push(esc);
+                    }
+                } else if c == '"' {
+                    return Some(s);
+                } else {
+                    s.push(c);
+                }
+            }
+            None
+        };
+        if let (Some(name), Some(code_sha256), Some(exheader_sha256)) = (
+            extract_str("name"),
+            extract_str("code_sha256"),
+            extract_str("exheader_sha256"),
+        ) {
+            out.push(SupportedVersion {
+                name,
+                code_sha256,
+                exheader_sha256,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn verify_supported(
+    supported: &[SupportedVersion],
+    code_hash: &str,
+    exheader_hash: &str,
+    regions: &str,
+) -> Result<String, String> {
+    if let Some(v) = supported
+        .iter()
+        .find(|v| v.code_sha256 == code_hash && v.exheader_sha256 == exheader_hash)
+    {
+        return Ok(v.name.clone());
+    }
+    let which = if regions.is_empty() {
+        "this release".to_string()
+    } else {
+        format!("the release for {regions}")
+    };
+    let sup_names: Vec<&str> = supported.iter().map(|v| v.name.as_str()).collect();
+    Err(format!(
+        "this copy of the game is {which}, which is not supported yet (code.bin sha256 {code_hash});\nsupported: {}",
+        sup_names.join("; ")
+    ))
+}
+
+fn is_archive_suffix(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "zip" | "7z" | "rar" | "gz" | "tar" | "xz"
+    )
+}
+
+fn extract_from_window(r: &mut WindowReader<'_>, out: &Path) -> Result<(), String> {
+    fs::create_dir_all(out).map_err(|e| format!("mkdir {}: {e}", out.display()))?;
+    let layout = find_title_layout(r)?;
+    let exheader = r.read_exact_at(layout.exheader_offset, EXHEADER_SIZE, "ExHeader")?;
+    fs::write(out.join("exheader.bin"), &exheader)
+        .map_err(|e| format!("write exheader.bin: {e}"))?;
+    let raw_code = r.read_exact_at(layout.code_offset, layout.code_size as usize, "ExeFS .code")?;
+    let code = if layout.compressed_code {
+        decompress_exefs_code(&raw_code)?
+    } else {
+        raw_code
+    };
+    fs::write(out.join("code.bin"), &code).map_err(|e| format!("write code.bin: {e}"))?;
+    r.copy_region(layout.romfs_offset, layout.romfs_size, &out.join("romfs.bin"))?;
+
+    let ncch = r.read_exact_at(layout.partition_base, NCCH_HEADER_SIZE, "NCCH header")?;
+    let exefs_offset = layout.partition_base + u32_le(&ncch, 0x1A0) as u64 * MEDIA_UNIT;
+    let exefs_header = r.read_exact_at(exefs_offset, EXEFS_HEADER_SIZE, "ExeFS header")?;
+    let exefs_out = out.join("exefs");
+    fs::create_dir_all(&exefs_out).map_err(|e| format!("mkdir exefs: {e}"))?;
+    for idx in 0..10usize {
+        let entry = idx * 16;
+        let raw_name = &exefs_header[entry..entry + 8];
+        let nul = raw_name.iter().position(|&b| b == 0).unwrap_or(8);
+        let name = String::from_utf8_lossy(&raw_name[..nul]).into_owned();
+        let off = u32_le(&exefs_header, entry + 8) as u64;
+        let len = u32_le(&exefs_header, entry + 12) as u64;
+        if name.is_empty()
+            || len == 0
+            || name == ".code"
+            || name.contains('/')
+            || name.contains('\\')
+            || name == "."
+            || name == ".."
+        {
+            continue;
+        }
+        let abs = exefs_offset + 0x200 + off;
+        if abs + len > r.size {
+            return Err(format!("ExeFS section '{name}' extends past the end of the image"));
+        }
+        let sec = r.read_exact_at(abs, len as usize, &format!("ExeFS '{name}'"))?;
+        fs::write(exefs_out.join(&name), &sec)
+            .map_err(|e| format!("write exefs/{name}: {e}"))?;
+    }
+    Ok(())
+}
+
+pub fn check_only_dump(dump: &Path, supported_path: &Path) -> Result<String, String> {
+    if !dump.exists() {
+        return Err(format!("no such file or folder: {}", dump.display()));
+    }
+    if dump.is_file() && is_archive_suffix(dump) {
+        let fname = dump.file_name().unwrap_or_default().to_string_lossy();
+        return Err(format!(
+            "{fname} is a compressed archive; extract it first (the kit needs a decrypted .3ds, .cci, .cia, .cxi, or folder)"
+        ));
+    }
+    let supported = load_supported_versions(supported_path)?;
+    let (code_hash, exheader_hash, regions) = if dump.is_dir() {
+        for req in ["code.bin", "exheader.bin", "romfs.bin"] {
+            if !dump.join(req).is_file() {
+                return Err(format!("{} has no {req}", dump.display()));
+            }
+        }
+        if !dump.join("exefs").is_dir() {
+            return Err(format!("{} has no exefs/ folder", dump.display()));
+        }
+        let icon_path = dump.join("exefs").join("icon");
+        if !icon_path.is_file() {
+            return Err("the dump has no ExeFS icon file (exefs/icon)".into());
+        }
+        let icon_bytes = fs::read(&icon_path).map_err(|e| format!("read icon: {e}"))?;
+        check_icon_smdh(&icon_bytes)?;
+        let regions = release_regions_from_smdh(&icon_bytes);
+        (
+            sha256_file(&dump.join("code.bin"))?,
+            sha256_file(&dump.join("exheader.bin"))?,
+            regions,
+        )
+    } else {
+        let mut f = File::open(dump).map_err(|e| format!("open {}: {e}", dump.display()))?;
+        let file_size = f.metadata().map_err(|e| format!("stat: {e}"))?.len();
+        let is_cia = dump
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cia"));
+        let (base, size) = if is_cia {
+            cia_first_content(&mut f, file_size)?
+        } else {
+            (0, file_size)
+        };
+        let mut r = WindowReader {
+            file: &mut f,
+            base,
+            size,
+        };
+        let layout = find_title_layout(&mut r).map_err(|e| {
+            format!(
+                "cannot read {}: {e}\n(the kit needs a decrypted .3ds, .cci, .cia or .cxi; see kit/README.md)",
+                dump.display()
+            )
+        })?;
+        let exheader = r.read_exact_at(layout.exheader_offset, EXHEADER_SIZE, "ExHeader")?;
+        let raw_code = r.read_exact_at(layout.code_offset, layout.code_size as usize, "ExeFS .code")?;
+        let code = if layout.compressed_code {
+            decompress_exefs_code(&raw_code)?
+        } else {
+            raw_code
+        };
+        let ncch = r.read_exact_at(layout.partition_base, NCCH_HEADER_SIZE, "NCCH header")?;
+        let exefs_offset = layout.partition_base + u32_le(&ncch, 0x1A0) as u64 * MEDIA_UNIT;
+        let exefs_header = r.read_exact_at(exefs_offset, EXEFS_HEADER_SIZE, "ExeFS header")?;
+        let mut icon_bytes: Option<Vec<u8>> = None;
+        for idx in 0..10usize {
+            let entry = idx * 16;
+            let raw_name = &exefs_header[entry..entry + 8];
+            let nul = raw_name.iter().position(|&b| b == 0).unwrap_or(8);
+            let off = u32_le(&exefs_header, entry + 8) as u64;
+            let len = u32_le(&exefs_header, entry + 12) as u64;
+            if &raw_name[..nul] == b"icon" && len > 0 {
+                let abs = exefs_offset + 0x200 + off;
+                if abs + len > r.size {
+                    return Err("ExeFS icon extends past the end of the image".into());
+                }
+                icon_bytes = Some(r.read_exact_at(abs, len as usize, "ExeFS icon")?);
+                break;
+            }
+        }
+        let icon_bytes = icon_bytes.ok_or("the dump has no ExeFS icon file (exefs/icon)")?;
+        check_icon_smdh(&icon_bytes)?;
+        let regions = release_regions_from_smdh(&icon_bytes);
+        (sha256_hex(&code), sha256_hex(&exheader), regions)
+    };
+    let name = verify_supported(&supported, &code_hash, &exheader_hash, &regions)?;
+    println!("dump check ok: {name}");
+    Ok(name)
+}
+
+fn mtime_ns(path: &Path) -> Result<(u64, u128), String> {
+    let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    let ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Ok((meta.len(), ns))
+}
+
+fn dump_fingerprint_token(dump: &Path) -> Result<String, String> {
+    if dump.is_dir() {
+        let mut entries: BTreeMap<String, (u64, u128)> = BTreeMap::new();
+        for rel in ["code.bin", "exheader.bin", "romfs.bin"] {
+            let p = dump.join(rel);
+            if !p.is_file() {
+                return Ok("invalid".into());
+            }
+            entries.insert(rel.to_string(), mtime_ns(&p)?);
+        }
+        let exefs_dir = dump.join("exefs");
+        if !exefs_dir.is_dir() {
+            return Ok("invalid".into());
+        }
+        for ent in fs::read_dir(&exefs_dir).map_err(|e| format!("read_dir exefs: {e}"))? {
+            let ent = ent.map_err(|e| format!("exefs entry: {e}"))?;
+            let p = ent.path();
+            if p.is_file() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                entries.insert(format!("exefs/{name}"), mtime_ns(&p)?);
+            }
+        }
+        if !entries.contains_key("exefs/icon") {
+            return Ok("invalid".into());
+        }
+        let mut s = String::from("dir:");
+        for (k, (sz, mt)) in entries {
+            s.push_str(&format!("{k}={sz}:{mt};"));
+        }
+        Ok(s)
+    } else {
+        let (size, mt) = mtime_ns(dump)?;
+        let mut f = File::open(dump).map_err(|e| format!("open {}: {e}", dump.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 65536];
+        let n1 = f.read(&mut buf).map_err(|e| format!("read sample: {e}"))?;
+        hasher.update(&buf[..n1]);
+        if size > 65536 {
+            f.seek(SeekFrom::Start(size.saturating_sub(65536)))
+                .map_err(|e| format!("seek sample tail: {e}"))?;
+            let n2 = f.read(&mut buf).map_err(|e| format!("read sample tail: {e}"))?;
+            hasher.update(&buf[..n2]);
+        }
+        let suffix = dump
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| format!(".{}", s.to_ascii_lowercase()))
+            .unwrap_or_default();
+        Ok(format!("file:{suffix}:{size}:{mt}:{}", to_hex(&hasher.finalize())))
+    }
+}
+
+fn try_reuse_extraction(
+    out: &Path,
+    fp: &str,
+    supported: &[SupportedVersion],
+) -> Option<(String, String)> {
+    let stamp_path = out.join(".extract-stamp.rust");
+    let stamp = fs::read_to_string(&stamp_path).ok()?;
+    for req in ["code.bin", "exheader.bin", "romfs.bin", "exefs/icon", "icon.jpg", "title.txt"] {
+        if !out.join(req).is_file() {
+            return None;
+        }
+    }
+    let mut lines = stamp.lines();
+    let s_fp = lines.next()?;
+    let s_code = lines.next()?;
+    let s_exh = lines.next()?;
+    if s_fp != fp {
+        return None;
+    }
+    let name = verify_supported(supported, s_code, s_exh, "").ok()?;
+    if sha256_file(&out.join("code.bin")).ok()? != s_code {
+        return None;
+    }
+    if sha256_file(&out.join("exheader.bin")).ok()? != s_exh {
+        return None;
+    }
+    let title = fs::read_to_string(out.join("title.txt")).ok()?;
+    Some((name, title))
+}
+
+pub fn extract_dump(dump: &Path, out: &Path, supported_path: &Path) -> Result<(), String> {
+    if !dump.exists() {
+        return Err(format!("no such file or folder: {}", dump.display()));
+    }
+    if let (Ok(cd), Ok(co)) = (fs::canonicalize(dump), fs::canonicalize(out)) {
+        if cd == co {
+            return Err(format!(
+                "output directory cannot be the same as the input dump: {}",
+                dump.display()
+            ));
+        }
+    }
+    if dump.is_file() && is_archive_suffix(dump) {
+        let fname = dump.file_name().unwrap_or_default().to_string_lossy();
+        return Err(format!(
+            "{fname} is a compressed archive; extract it first (the kit needs a decrypted .3ds, .cci, .cia, .cxi, or folder)"
+        ));
+    }
+
+    let supported = load_supported_versions(supported_path)?;
+    let fp = dump_fingerprint_token(dump)?;
+    if let Some((name, title)) = try_reuse_extraction(out, &fp, &supported) {
+        println!("dump: {name}, title '{title}' (reused)");
+        return Ok(());
+    }
+
+    if out.exists() {
+        fs::remove_dir_all(out).map_err(|e| format!("remove {}: {e}", out.display()))?;
+    }
+
+    let res: Result<(), String> = if dump.is_dir() {
+        (|| {
+            for req in ["code.bin", "exheader.bin", "romfs.bin"] {
+                if !dump.join(req).is_file() {
+                    return Err(format!("{} has no {req}", dump.display()));
+                }
+            }
+            if !dump.join("exefs").is_dir() {
+                return Err(format!("{} has no exefs/ folder", dump.display()));
+            }
+            fs::create_dir_all(out.join("exefs")).map_err(|e| format!("mkdir out: {e}"))?;
+            for req in ["code.bin", "exheader.bin", "romfs.bin"] {
+                fs::copy(dump.join(req), out.join(req))
+                    .map_err(|e| format!("copy {req}: {e}"))?;
+            }
+            for ent in fs::read_dir(dump.join("exefs")).map_err(|e| format!("read exefs: {e}"))? {
+                let ent = ent.map_err(|e| format!("exefs ent: {e}"))?;
+                let p = ent.path();
+                if p.is_file() {
+                    fs::copy(&p, out.join("exefs").join(ent.file_name()))
+                        .map_err(|e| format!("copy exefs file: {e}"))?;
+                }
+            }
+            Ok(())
+        })()
+    } else {
+        (|| {
+            let mut f = File::open(dump).map_err(|e| format!("open {}: {e}", dump.display()))?;
+            let file_size = f.metadata().map_err(|e| format!("stat: {e}"))?.len();
+            let is_cia = dump
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("cia"));
+            let (base, size) = if is_cia {
+                cia_first_content(&mut f, file_size)?
+            } else {
+                (0, file_size)
+            };
+            let mut r = WindowReader {
+                file: &mut f,
+                base,
+                size,
+            };
+            extract_from_window(&mut r, out).map_err(|e| {
+                format!(
+                    "cannot read {}: {e}\n(the kit needs a decrypted .3ds, .cci, .cia or .cxi; see kit/README.md)",
+                    dump.display()
+                )
+            })
+        })()
+    };
+
+    if let Err(e) = res {
+        let _ = fs::remove_dir_all(out);
+        return Err(e);
+    }
+
+    let code_hash = sha256_file(&out.join("code.bin"))?;
+    let exheader_hash = sha256_file(&out.join("exheader.bin"))?;
+    let regions = fs::read(out.join("exefs").join("icon"))
+        .map(|b| release_regions_from_smdh(&b))
+        .unwrap_or_default();
+    let name = match verify_supported(&supported, &code_hash, &exheader_hash, &regions) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = fs::remove_dir_all(out);
+            return Err(e);
+        }
+    };
+    let title = match write_icon_and_title(out) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = fs::remove_dir_all(out);
+            return Err(e);
+        }
+    };
+    let stamp = format!("{fp}\n{code_hash}\n{exheader_hash}\n");
+    let _ = fs::write(out.join(".extract-stamp.rust"), stamp.as_bytes());
+    println!("dump: {name}, title '{title}'");
+    Ok(())
+}

@@ -5,6 +5,7 @@
 //! under `starboard-nx`.
 
 pub mod abi;
+pub mod cpp_emitter;
 pub mod emit_ops;
 pub mod emitter;
 pub mod helpers;

@@ -25,3 +25,10 @@ version = "0.1.0"
 dependencies = [
  "starboard_arm32",
 ]
+
+[[package]]
+name = "starboard_kit_tools"
+version = "0.1.0"
+dependencies = [
+ "starboard_arm32",
+]

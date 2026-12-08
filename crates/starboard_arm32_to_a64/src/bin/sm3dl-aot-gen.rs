@@ -23,6 +23,7 @@ use starboard_arm32::sha256::sha256_hex;
 use starboard_arm32_to_a64::abi::{
     sm3dl_default_excluded_literal_ranges, sm3dl_default_external_access,
 };
+use starboard_arm32_to_a64::cpp_emitter::{compile_program_to_cpp_dir, CppCompileOptions};
 use starboard_arm32_to_a64::ir::build_ir_from_program;
 use starboard_arm32_to_a64::json_loader::{load_program_and_selection, load_selection_only};
 use starboard_arm32_to_a64::shard::{compile_program_to_dir, CompileOptions};
@@ -53,11 +54,17 @@ fn print_usage() {
          \x20 Mode 1 (JSON): sm3dl-aot-gen --program <json> --selection <json> --code <bin> --out-dir <dir> [opts]\n\
          \x20 Mode 2 (ROM):  sm3dl-aot-gen --code <bin> --exheader <bin> [--selection <json>] --out-dir <dir> [opts]\n\
          Options:\n\
-         \x20 --shards N                  Number of ELF64 .o shards (default: 16)\n\
+         \x20 --emit-cpp                  Emit portable C++20 shards (.cpp) instead of AArch64 ELF64 .o\n\
+         \x20 --shards N                  Number of output shards (default: 16)\n\
          \x20 --jobs N                    Parallel worker threads (default: available CPUs)\n\
-         \x20 --vfp-mode 0|1|2            0=soft, 1=native, 2=native+zero-aware (default: 2)\n\
-         \x20 --block-entry-hooks         Enable block entry hook checks (disables fast ABI)\n\
-         \x20 --no-block-entry-hooks      Disable block entry hooks (default)\n\
+         \x20 --vfp-mode 0|1|2            ELF64 .o VFP mode: 0=soft, 1=native, 2=native+zero-aware (default: 2)\n\
+         \x20 --native-vfp-aarch64        In --emit-cpp mode, emit AArch64 native VFP fast paths\n\
+         \x20 --vfp-zero-aware            In --emit-cpp mode, guard native VFP ops on +/-0.0\n\
+         \x20 --no-tail-calls             In --emit-cpp mode, disable direct tail calls\n\
+         \x20 --huge-function-instructions N   In --emit-cpp mode, no-O2 threshold (default: 4000)\n\
+         \x20 --giant-function-instructions N  In --emit-cpp mode, separate-TU threshold (default: 0)\n\
+         \x20 --block-entry-hooks         Enable block entry hook checks (default in --emit-cpp; disables fast ABI in .o)\n\
+         \x20 --no-block-entry-hooks      Disable block entry hooks (default in .o mode)\n\
          \x20 --lean-stats                Omit per-call stats counters (default)\n\
          \x20 --no-lean-stats             Emit per-call stats counters\n\
          \x20 --no-fast-indirect          Disable fast-ABI indirect dispatch\n\
@@ -85,7 +92,10 @@ fn run() -> Result<(), String> {
     let mut write_program_dir: Option<PathBuf> = None;
     let mut profile = String::from("ctr");
 
+    let mut emit_cpp = false;
     let mut opts = CompileOptions::default();
+    let mut cpp_opts = CppCompileOptions::default();
+    let mut explicit_block_entry_hooks: Option<bool> = None;
     let mut use_sm3dl_defaults = true;
     let mut extra_excluded_literals: Vec<(u32, u32)> = Vec::new();
     let mut explicit_code_base: Option<u32> = None;
@@ -107,15 +117,20 @@ fn run() -> Result<(), String> {
             "--out-dir" => out_dir = Some(PathBuf::from(next(&mut i, a)?)),
             "--write-program-dir" => write_program_dir = Some(PathBuf::from(next(&mut i, a)?)),
             "--profile" => profile = next(&mut i, a)?,
+            "--emit-cpp" => emit_cpp = true,
             "--shards" => {
-                opts.shard_count = next(&mut i, a)?
+                let n = next(&mut i, a)?
                     .parse::<usize>()
                     .map_err(|e| format!("bad --shards: {e}"))?;
+                opts.shard_count = n;
+                cpp_opts.shard_count = n;
             }
             "--jobs" | "-j" => {
-                opts.jobs = next(&mut i, a)?
+                let n = next(&mut i, a)?
                     .parse::<usize>()
                     .map_err(|e| format!("bad --jobs: {e}"))?;
+                opts.jobs = n;
+                cpp_opts.jobs = n;
             }
             "--vfp-mode" => {
                 let m = next(&mut i, a)?
@@ -126,12 +141,28 @@ fn run() -> Result<(), String> {
                 }
                 opts.emit.vfp_mode = m;
             }
-            "--block-entry-hooks" => opts.emit.block_entry_hooks = true,
-            "--no-block-entry-hooks" => opts.emit.block_entry_hooks = false,
+            "--native-vfp-aarch64" => cpp_opts.native_vfp_aarch64 = true,
+            "--vfp-zero-aware" => cpp_opts.vfp_zero_aware = true,
+            "--no-tail-calls" => cpp_opts.allow_tail_calls = false,
+            "--huge-function-instructions" => {
+                cpp_opts.huge_function_instructions = next(&mut i, a)?
+                    .parse::<usize>()
+                    .map_err(|e| format!("bad --huge-function-instructions: {e}"))?;
+            }
+            "--giant-function-instructions" => {
+                cpp_opts.giant_function_instructions = next(&mut i, a)?
+                    .parse::<usize>()
+                    .map_err(|e| format!("bad --giant-function-instructions: {e}"))?;
+            }
+            "--block-entry-hooks" => explicit_block_entry_hooks = Some(true),
+            "--no-block-entry-hooks" => explicit_block_entry_hooks = Some(false),
             "--lean-stats" => opts.emit.lean_stats = true,
             "--no-lean-stats" => opts.emit.lean_stats = false,
             "--no-fast-indirect" => opts.emit.fast_indirect = false,
-            "--no-literal-folding" => opts.emit.fold_literals = false,
+            "--no-literal-folding" => {
+                opts.emit.fold_literals = false;
+                cpp_opts.fold_literals = false;
+            }
             "--no-sm3dl-defaults" | "--no-sm3dl-ext-access" => use_sm3dl_defaults = false,
             "--code-base" => explicit_code_base = Some(parse_u32_hex_or_dec(&next(&mut i, a)?)?),
             "--exclude-literal" => {
@@ -142,6 +173,11 @@ fn run() -> Result<(), String> {
         i += 1;
     }
 
+    if let Some(hooks) = explicit_block_entry_hooks {
+        opts.emit.block_entry_hooks = hooks;
+        cpp_opts.block_entry_hooks = hooks;
+    }
+
     if use_sm3dl_defaults {
         opts.external_access = sm3dl_default_external_access();
         opts.excluded_literal_ranges = sm3dl_default_excluded_literal_ranges();
@@ -150,6 +186,7 @@ fn run() -> Result<(), String> {
         opts.excluded_literal_ranges.clear();
     }
     opts.excluded_literal_ranges.extend(extra_excluded_literals);
+    cpp_opts.excluded_literal_ranges = opts.excluded_literal_ranges.clone();
 
     let out_dir = out_dir.ok_or("missing required --out-dir")?;
     let t0 = Instant::now();
@@ -243,6 +280,8 @@ fn run() -> Result<(), String> {
             return Err("must provide either --program <json> or --exheader <bin>".into());
         };
 
+    cpp_opts.code_base = opts.code_base;
+
     // Match whole_aot_cpp.py: only fold literals from the immutable executable text slice
     // when executable_size / text_size is known.
     let literal_bytes: &[u8] = match literal_text_size {
@@ -251,29 +290,54 @@ fn run() -> Result<(), String> {
     };
 
     let t_load = t0.elapsed();
-    let result = compile_program_to_dir(
-        &functions,
-        &external_entries,
-        literal_bytes,
-        &program_sha256,
-        &selection_sha256,
-        Path::new(&out_dir),
-        &opts,
-    )?;
-    let t_total = t0.elapsed();
+    if emit_cpp {
+        let result = compile_program_to_cpp_dir(
+            &functions,
+            &external_entries,
+            literal_bytes,
+            &program_sha256,
+            &selection_sha256,
+            Path::new(&out_dir),
+            &cpp_opts,
+        )?;
+        let t_total = t0.elapsed();
+        eprintln!(
+            "sm3dl-aot-gen: compiled {} functions ({} ARM32 insns) -> {} C++20 shards ({:.2} MB, {} folded literals, hooks={}) in {:.3}s (load/discover={:.3}s, codegen={:.3}s)",
+            result.total_functions,
+            result.total_instructions,
+            result.shard_files.len(),
+            result.total_cpp_bytes as f64 / (1024.0 * 1024.0),
+            result.folded_literals,
+            cpp_opts.block_entry_hooks,
+            t_total.as_secs_f64(),
+            t_load.as_secs_f64(),
+            (t_total - t_load).as_secs_f64(),
+        );
+    } else {
+        let result = compile_program_to_dir(
+            &functions,
+            &external_entries,
+            literal_bytes,
+            &program_sha256,
+            &selection_sha256,
+            Path::new(&out_dir),
+            &opts,
+        )?;
+        let t_total = t0.elapsed();
 
-    eprintln!(
-        "sm3dl-aot-gen: compiled {} functions ({} ARM32 insns) -> {} ELF64 .o shards ({:.2} MB, {} folded literals, fast_dispatch={}) in {:.3}s (load/discover={:.3}s, codegen={:.3}s)",
-        result.total_functions,
-        result.total_instructions,
-        result.shard_files.len(),
-        result.total_elf_bytes as f64 / (1024.0 * 1024.0),
-        result.folded_literals,
-        result.fast_dispatch,
-        t_total.as_secs_f64(),
-        t_load.as_secs_f64(),
-        (t_total - t_load).as_secs_f64(),
-    );
+        eprintln!(
+            "sm3dl-aot-gen: compiled {} functions ({} ARM32 insns) -> {} ELF64 .o shards ({:.2} MB, {} folded literals, fast_dispatch={}) in {:.3}s (load/discover={:.3}s, codegen={:.3}s)",
+            result.total_functions,
+            result.total_instructions,
+            result.shard_files.len(),
+            result.total_elf_bytes as f64 / (1024.0 * 1024.0),
+            result.folded_literals,
+            result.fast_dispatch,
+            t_total.as_secs_f64(),
+            t_load.as_secs_f64(),
+            (t_total - t_load).as_secs_f64(),
+        );
+    }
 
     Ok(())
 }
