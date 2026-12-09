@@ -3876,6 +3876,28 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         scratch_w
     }
 
+    /// BD1: Like `reg_or_load_ro`, returning `w14` directly without `mov` (never `w0`, for
+    /// uncached writes where `emit_write_page_resolve` uses `x0` as `fp_scratch`).
+    pub fn reg_or_load_ro_w14(&mut self, scratch_w: u32, index: u8, pc: u32) -> u32 {
+        if index < 15 {
+            if let Some(h) = self.plan.reg_map[index as usize] {
+                return h as u32;
+            }
+            let prev = self.recent_gpr[index as usize];
+            if prev == 14 {
+                return 14;
+            }
+            if prev != 0xFF {
+                if prev as u32 != scratch_w {
+                    self.hot().mov_w(scratch_w, prev as u32);
+                }
+                return scratch_w;
+            }
+        }
+        self.emit_load_guest_reg(scratch_w, index, pc);
+        scratch_w
+    }
+
     /// BC2: Like `reg_or_load_ro`, also returning `w12` directly without `mov` for single-op
     /// consumers that read all operands before writing `w12` (eliminating `mov w9, w12` on
     /// chained unpromoted ALU ops).

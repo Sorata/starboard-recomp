@@ -4732,4 +4732,229 @@ mod tests {
         );
         assert!(w3.contains(&0x1AC0_29CC), "BC2: missing direct `asr w12, w14, w0` consuming both dual slots");
     }
+
+    #[test]
+    fn test_batch_bd_zero_copy_stores_and_coalesced_ldm_recent_gpr() {
+        // External callee so non-leaf test functions restrict promoted GPRs to callee-saved regs
+        // (keeping r9, r10, r11 unpromoted, while promoting r0, r1, r2, r3 and reserving wcache_ptr_reg).
+        let f_cal_pc = 0x0014_3000u32;
+
+        // BD1: Uncached/seeding STR consumes w14 directly (zero `mov w2, w14`) & preserves w14 into
+        // following ADD; cached STR consumes w12 directly (zero `mov w2, w12`).
+        let f1_pc = 0x0014_3100u32;
+        let bl1 = (((f_cal_pc.wrapping_sub(f1_pc + 4 + 8)) >> 2) & 0x00FF_FFFF) | 0xEB00_0000;
+        let f1_b1_pc = f1_pc + 8;
+        let f1_b1: Vec<u32> = vec![
+            0xE350_0000, 0x1283_3001, // cmp r0, #0; addne r3, r3, #1 (uses_flags=true)
+            0xE280_0000, 0xE280_0000, 0xE280_0000, 0xE280_0000,
+            0xE281_1000, 0xE281_1000, 0xE281_1000, 0xE281_1000,
+            0xE282_2000, 0xE282_2000, 0xE282_2000, 0xE282_2000,
+            0xE283_3001, 0xE283_3001, 0xE283_3001, 0xE283_3001,
+            0xE590_9000, // ldr r9, [r0, #0]     -> w14
+            0xE582_9000, // str r9, [r2, #0]     -> seeds wcache, stores w14 directly, preserves w14!
+            0xE16F_3F13, // clz r3, r3           (promoted r3, breaks init-run coalescing, preserves w14!)
+            0xE289_A001, // add r10, r9, #1      -> reads w14 directly into w12!
+            0xE582_A004, // str r10, [r2, #4]    -> wcache hit, stores w12 directly!
+            0xE581_9000, // str r9, [r1, #0]     -> uncached non-seeding write, stores w14 directly!
+            0xE1A0_0003, // mov r0, r3
+            0xE8BD_8010, // pop {r4, pc}
+        ];
+        let f1_b1_end = f1_b1_pc + (f1_b1.len() as u32) * 4;
+        let f_bd1 = IrFunction {
+            name: "bd1_zero_copy_str".into(),
+            symbol: "ExecuteFunction_00143100".into(),
+            entry: f1_pc,
+            blocks: vec![
+                IrBlock {
+                    pc: f1_pc,
+                    end_pc: f1_b1_pc,
+                    insns: vec![
+                        IrInsn { pc: f1_pc, raw: 0xE92D_4010 }, // push {r4, lr}
+                        IrInsn { pc: f1_pc + 4, raw: bl1 },     // bl ext_callee
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: f1_pc + 4, target: Some(f_cal_pc), has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: f1_pc + 4, target: Some(f1_b1_pc), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: f1_b1_pc,
+                    end_pc: f1_b1_end,
+                    insns: f1_b1.iter().enumerate().map(|(i, &raw)| IrInsn { pc: f1_b1_pc + (i as u32) * 4, raw }).collect(),
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f1_b1_end - 4, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f1_pc, f1_b1_pc],
+            dispatch_entries: vec![f1_pc, f1_b1_pc],
+            direct_calls: vec![(f1_pc + 4, f_cal_pc)],
+        };
+
+        // BD2a + BD2b: Coalesced load run loads (r9, r10) directly into (w14, w0), feeding a
+        // coalesced store run directly from (w14, w0) with zero state reloads of r9/r10!
+        let f2_pc = 0x0014_3200u32;
+        let bl2 = (((f_cal_pc.wrapping_sub(f2_pc + 4 + 8)) >> 2) & 0x00FF_FFFF) | 0xEB00_0000;
+        let f2_b1_pc = f2_pc + 8;
+        let f2_b1: Vec<u32> = vec![
+            0xE350_0000, 0x1283_3001, // cmp r0, #0; addne r3, r3, #1
+            0xE280_0000, 0xE280_0000, 0xE280_0000, 0xE280_0000,
+            0xE281_1000, 0xE281_1000, 0xE281_1000, 0xE281_1000,
+            0xE282_2000, 0xE282_2000, 0xE282_2000, 0xE282_2000,
+            0xE283_3001, 0xE283_3001, 0xE283_3001, 0xE283_3001,
+            0xE590_9000, // ldr r9, [r0, #0]
+            0xE590_A004, // ldr r10, [r0, #4]  -> coalesced load run keeps (r9->w14, r10->w0)!
+            0xE582_9000, // str r9, [r2, #0]
+            0xE582_A004, // str r10, [r2, #4]  -> coalesced store run stores (w14, w0) directly!
+            0xE1A0_0003, // mov r0, r3
+            0xE8BD_8010, // pop {r4, pc}
+        ];
+        let f2_b1_end = f2_b1_pc + (f2_b1.len() as u32) * 4;
+        let f_bd2 = IrFunction {
+            name: "bd2_coalesced_rw".into(),
+            symbol: "ExecuteFunction_00143200".into(),
+            entry: f2_pc,
+            blocks: vec![
+                IrBlock {
+                    pc: f2_pc,
+                    end_pc: f2_b1_pc,
+                    insns: vec![
+                        IrInsn { pc: f2_pc, raw: 0xE92D_4010 },
+                        IrInsn { pc: f2_pc + 4, raw: bl2 },
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: f2_pc + 4, target: Some(f_cal_pc), has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: f2_pc + 4, target: Some(f2_b1_pc), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: f2_b1_pc,
+                    end_pc: f2_b1_end,
+                    insns: f2_b1.iter().enumerate().map(|(i, &raw)| IrInsn { pc: f2_b1_pc + (i as u32) * 4, raw }).collect(),
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f2_b1_end - 4, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f2_pc, f2_b1_pc],
+            dispatch_entries: vec![f2_pc, f2_b1_pc],
+            direct_calls: vec![(f2_pc + 4, f_cal_pc)],
+        };
+
+        // BD3: Non-PC LDMIA r0, {r9, r10} loads directly into (w14, w0), feeding SMLABB with
+        // zero hot-path state reloads!
+        let f3_pc = 0x0014_3300u32;
+        let bl3 = (((f_cal_pc.wrapping_sub(f3_pc + 4 + 8)) >> 2) & 0x00FF_FFFF) | 0xEB00_0000;
+        let f3_b1_pc = f3_pc + 8;
+        let f3_b1: Vec<u32> = vec![
+            0xE350_0000, 0x1283_3001, // cmp r0, #0; addne r3, r3, #1
+            0xE280_0000, 0xE280_0000, 0xE280_0000, 0xE280_0000,
+            0xE281_1000, 0xE281_1000, 0xE281_1000, 0xE281_1000,
+            0xE282_2000, 0xE282_2000, 0xE282_2000, 0xE282_2000,
+            0xE283_3001, 0xE283_3001, 0xE283_3001, 0xE283_3001,
+            0xE890_0600, // ldmia r0, {r9, r10} -> loads directly into (w14, w0)!
+            0xE103_3A89, // smlabb r3, r9, r10, r3 -> reads w14 & w0 directly!
+            0xE1A0_0003, // mov r0, r3
+            0xE8BD_8010, // pop {r4, pc}
+        ];
+        let f3_b1_end = f3_b1_pc + (f3_b1.len() as u32) * 4;
+        let f_bd3 = IrFunction {
+            name: "bd3_ldm_recent_gpr".into(),
+            symbol: "ExecuteFunction_00143300".into(),
+            entry: f3_pc,
+            blocks: vec![
+                IrBlock {
+                    pc: f3_pc,
+                    end_pc: f3_b1_pc,
+                    insns: vec![
+                        IrInsn { pc: f3_pc, raw: 0xE92D_4010 },
+                        IrInsn { pc: f3_pc + 4, raw: bl3 },
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: f3_pc + 4, target: Some(f_cal_pc), has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: f3_pc + 4, target: Some(f3_b1_pc), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: f3_b1_pc,
+                    end_pc: f3_b1_end,
+                    insns: f3_b1.iter().enumerate().map(|(i, &raw)| IrInsn { pc: f3_b1_pc + (i as u32) * 4, raw }).collect(),
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f3_b1_end - 4, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f3_pc, f3_b1_pc],
+            dispatch_entries: vec![f3_pc, f3_b1_pc],
+            direct_calls: vec![(f3_pc + 4, f_cal_pc)],
+        };
+
+        let funcs = vec![f_bd1, f_bd2, f_bd3];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let mut ext_set = HashSet::new();
+        ext_set.insert(f_cal_pc);
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        for f in &funcs {
+            let plan = crate::planner::plan_function_resources(
+                f, true, 2, Some(&pinfo), false, &fn_entries, &ext_access, true,
+            );
+            assert!(plan.reg_map[9].is_none() && plan.reg_map[10].is_none(),
+                "BD test requires r9 and r10 unpromoted in {}", f.name);
+        }
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // BD1 checks:
+        let (elf1, _) = compile_shard_to_elf(1, &funcs, &[0], &ctx, true, None).unwrap();
+        let w1: Vec<u32> = elf1.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // Zero state reloads of r9 ([x21, #36]) or r10 ([x21, #40]) in BD1!
+        assert!(!w1.iter().any(|&w| (w & 0xFFFF_FFE0) == 0xB940_26A0), "BD1: r9 reloaded from [x21, #36]!");
+        assert!(!w1.iter().any(|&w| (w & 0xFFFF_FFE0) == 0xB940_2AA0), "BD1: r10 reloaded from [x21, #40]!");
+        // Uncached non-seeding store uses `str w14, [x12, w10, uxtw]` (0xB82A_498E) directly!
+        assert!(w1.contains(&0xB82A_498E), "BD1: missing direct `str w14, [x12, w10, uxtw]`");
+        // ADD r10, r9, #1 directly reads preserved w14 (`add w12, w14, #1` = 0x1100_05CC)!
+        assert!(w1.contains(&0x1100_05CC), "BD1: missing `add w12, w14, #1` proving w14 survived seeding store");
+        // Cached STR r10, [r2, #4] directly stores w12 (`str w12, [x<ptr_c>, #4]`, (w & 0xFFFF_FC1F) == 0xB900_040C)!
+        assert!(
+            w1.iter().any(|&w| (w & 0xFFFF_FC1F) == 0xB900_040C),
+            "BD1: missing direct `str w12, [x<ptr_c>, #4]` on cached write"
+        );
+
+        // BD2a + BD2b checks:
+        let (elf2, _) = compile_shard_to_elf(1, &funcs, &[1], &ctx, true, None).unwrap();
+        let w2: Vec<u32> = elf2.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // Coalesced load run stores directly via `stp w14, w0, [x21, #36]` (0x2904_82AE)!
+        assert!(w2.contains(&0x2904_82AE), "BD2a: missing `stp w14, w0, [x21, #36]` in coalesced load run");
+        // Coalesced store run stores directly via `stp w14, w0, [x<base>, #0]` (Rn != 21)!
+        assert!(
+            w2.iter().any(|&w| (w & 0xFFFF_FC1F) == 0x2900_000E && ((w >> 5) & 31) != 21),
+            "BD2b: missing direct `stp w14, w0, [x<base>, #0]` in coalesced store run"
+        );
+        // Zero hot-path state reloads into w9/w10 (`ldr w9/w10, [x21, #36/#40]`)!
+        assert!(
+            !w2.iter().any(|&w| matches!(w, 0xB940_26A9 | 0xB940_26AA | 0xB940_2AA9 | 0xB940_2AAA)),
+            "BD2: unexpected hot state reload of r9/r10 into w9/w10!"
+        );
+
+        // BD3 checks:
+        let (elf3, _) = compile_shard_to_elf(1, &funcs, &[2], &ctx, true, None).unwrap();
+        let w3: Vec<u32> = elf3.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // LDMIA r0, {r9, r10} stores directly via `stp w14, w0, [x21, #36]` (0x2904_82AE)!
+        assert!(w3.contains(&0x2904_82AE), "BD3: missing `stp w14, w0, [x21, #36]` in LDMIA");
+        // SMLABB consumes w14 (`sxth w9, w14` = 0x1300_3DC9) and w0 (`sxth w10, w0` = 0x1300_3C0A) directly!
+        assert!(w3.contains(&0x1300_3DC9), "BD3: missing `sxth w9, w14` consuming LDM w14 directly");
+        assert!(w3.contains(&0x1300_3C0A), "BD3: missing `sxth w10, w0` consuming LDM w0 directly");
+        assert!(
+            !w3.iter().any(|&w| matches!(w, 0xB940_26A9 | 0xB940_26AA | 0xB940_2AA9 | 0xB940_2AAA)),
+            "BD3: unexpected hot state reload of r9/r10 after LDMIA!"
+        );
+    }
 }

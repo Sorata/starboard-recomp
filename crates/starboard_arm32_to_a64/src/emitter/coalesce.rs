@@ -1457,6 +1457,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             is_vfp64: bool,
             reg_map: &[Option<u8>; 15],
             vfp_map: &[Option<u8>; 32],
+            keep_w14_idx: Option<usize>,
+            keep_w0_idx: Option<usize>,
         ) {
             let count = run.len();
             let mut k = 0usize;
@@ -1512,21 +1514,35 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 paired = true;
                             }
                         } else {
-                            let d0 = reg_map[reg0 as usize].map_or(9u32, |h| h as u32);
-                            let d1 = reg_map[reg1 as usize].map_or(10u32, |h| h as u32);
+                            let s0 = if keep_w14_idx == Some(k) {
+                                14u32
+                            } else if keep_w0_idx == Some(k) {
+                                0u32
+                            } else {
+                                9u32
+                            };
+                            let s1 = if keep_w14_idx == Some(k + 1) {
+                                14u32
+                            } else if keep_w0_idx == Some(k + 1) {
+                                0u32
+                            } else {
+                                10u32
+                            };
+                            let d0 = reg_map[reg0 as usize].map_or(s0, |h| h as u32);
+                            let d1 = reg_map[reg1 as usize].map_or(s1, |h| h as u32);
                             if d0 != d1 {
                                 out.ldp_w(d0, d1, base_ptr, rel0);
                                 if reg_map[reg0 as usize].is_none()
                                     && reg_map[reg1 as usize].is_none()
                                     && reg1 == reg0 + 1
                                 {
-                                    out.stp_w(9, 10, 21, (OFF_STATE_R + (reg0 as u32) * 4) as i32);
+                                    out.stp_w(s0, s1, 21, (OFF_STATE_R + (reg0 as u32) * 4) as i32);
                                 } else {
                                     if reg_map[reg0 as usize].is_none() {
-                                        out.str_w(9, 21, OFF_STATE_R + (reg0 as u32) * 4);
+                                        out.str_w(s0, 21, OFF_STATE_R + (reg0 as u32) * 4);
                                     }
                                     if reg_map[reg1 as usize].is_none() {
-                                        out.str_w(10, 21, OFF_STATE_R + (reg1 as u32) * 4);
+                                        out.str_w(s1, 21, OFF_STATE_R + (reg1 as u32) * 4);
                                     }
                                 }
                                 paired = true;
@@ -1544,10 +1560,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             out.str_s(0, 23, OFF_GUEST_VFP + (reg0 as u32) * 4);
                         }
                     } else {
-                        let d0 = reg_map[reg0 as usize].map_or(9u32, |h| h as u32);
+                        let s0 = if keep_w14_idx == Some(k) {
+                            14u32
+                        } else if keep_w0_idx == Some(k) {
+                            0u32
+                        } else {
+                            9u32
+                        };
+                        let d0 = reg_map[reg0 as usize].map_or(s0, |h| h as u32);
                         out.ldr_w(d0, base_ptr, rel0 as u32);
                         if reg_map[reg0 as usize].is_none() {
-                            out.str_w(9, 21, OFF_STATE_R + (reg0 as u32) * 4);
+                            out.str_w(s0, 21, OFF_STATE_R + (reg0 as u32) * 4);
                         }
                     }
                     k += 1;
@@ -1557,6 +1580,29 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         if is_load {
             debug_assert!(self.plan.needs_mem_reads);
+            // BD2a: Keep up to 2 final distinct unpromoted GPRs live in (w14, w0) across `done_lbl`
+            // so the consumer immediately after a coalesced load run avoids a store-to-load reload!
+            let post_inc_clobbers_w14 = is_post_inc && reg_map[rn as usize].is_none();
+            let mut keep_w0: Option<(usize, u8)> = None;
+            let mut keep_w14: Option<(usize, u8)> = None;
+            if !is_vfp && !is_vfp64 && self.in_cond_depth == 0 {
+                let mut seen = 0u16;
+                for idx in (0..count).rev() {
+                    let r = run[idx].2;
+                    if r < 15 && reg_map[r as usize].is_none() && (seen & (1u16 << r)) == 0 {
+                        seen |= 1u16 << r;
+                        if keep_w0.is_none() {
+                            keep_w0 = Some((idx, r));
+                        } else if !post_inc_clobbers_w14 && keep_w14.is_none() {
+                            keep_w14 = Some((idx, r));
+                            break;
+                        }
+                    }
+                }
+            }
+            let keep_w14_idx = keep_w14.map(|(i, _)| i);
+            let keep_w0_idx = keep_w0.map(|(i, _)| i);
+
             let post_rcache_off = if is_post_inc { -span_i } else { min_off };
             let seed_rcache = !reuse_rcache
                 && !rn_overwritten
@@ -1621,6 +1667,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 is_vfp64,
                 &reg_map,
                 &vfp_map,
+                keep_w14_idx,
+                keep_w0_idx,
             );
             if is_post_inc {
                 if let Some(h) = reg_map[rn as usize] {
@@ -1636,6 +1684,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
             self.hot().bind(done_lbl);
+            if let Some((_, r1)) = keep_w14 {
+                self.recent_gpr[r1 as usize] = 14;
+            } else if post_inc_clobbers_w14 && self.in_cond_depth == 0 {
+                self.recent_gpr[rn as usize] = 14;
+            }
+            if let Some((_, r0)) = keep_w0 {
+                self.recent_gpr[r0 as usize] = 0;
+            }
             if seed_rcache {
                 self.rcache = Some((rn, post_rcache_off));
             } else if reuse_rcache && rn_overwritten {
@@ -1691,6 +1747,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         is_vfp64,
                         &reg_map,
                         &vfp_map,
+                        keep_w14_idx,
+                        keep_w0_idx,
                     );
                 }
                 self.scratch.cold.b_lbl(rejoin_lbl);
@@ -1751,12 +1809,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if had_w8 {
                 self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
             }
+            if let Some((_, r1)) = keep_w14 {
+                self.scratch.cold.ldr_w(14, 21, OFF_STATE_R + (r1 as u32) * 4);
+            } else if post_inc_clobbers_w14 && self.in_cond_depth == 0 {
+                self.scratch.cold.ldr_w(14, 21, OFF_STATE_R + (rn as u32) * 4);
+            }
+            if let Some((_, r0)) = keep_w0 {
+                self.scratch.cold.ldr_w(0, 21, OFF_STATE_R + (r0 as u32) * 4);
+            }
             self.scratch.cold.b_lbl(done_lbl);
             return count;
         }
 
         // Coalesced store run
         debug_assert!(self.plan.needs_mem_writes);
+        let pre_recent = self.recent_gpr;
         let wr_sh = if is_vfp64 { ShardHelper::Wr64 } else { ShardHelper::TryWr32 };
         let _ = self.scratch.helpers.get_or_alloc(self.obj, wr_sh);
         let post_wcache_off = if is_post_inc { -span_i } else { min_off };
@@ -1847,6 +1914,26 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().add_x_uxtw(12, ptr_r, 10, 0);
             (fp_r, 12u32, min_off)
         };
+        // BD2b: Reuse surviving live recent_gpr registers (w14/w0/w12) directly in coalesced stores!
+        let can_use_14 = addr_w != 14;
+        let can_use_0 = reuse_wcache || seed_wcache;
+        let can_use_12 = reuse_wcache && base_ptr != 12 && wc_miss_info.is_none();
+        let live_recent = |r: u8| -> Option<u32> {
+            if r >= 15 || reg_map[r as usize].is_some() {
+                return None;
+            }
+            match pre_recent[r as usize] {
+                14 if can_use_14 => Some(14),
+                0 if can_use_0 => Some(0),
+                12 if can_use_12 => Some(12),
+                _ => None,
+            }
+        };
+        let saved_w14 = if can_use_14 && !is_post_inc && self.in_cond_depth == 0 {
+            pre_recent.iter().position(|&h| h == 14)
+        } else {
+            None
+        };
         let mut k = 0usize;
         while k < count {
             let (_, off0, reg0) = run[k];
@@ -1903,18 +1990,26 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else if reg_map[reg0 as usize].is_none()
                     && reg_map[reg1 as usize].is_none()
                     && reg1 == reg0 + 1
+                    && live_recent(reg0).is_none()
+                    && live_recent(reg1).is_none()
                 {
                     self.hot().ldp_w(9, 10, 21, (OFF_STATE_R + (reg0 as u32) * 4) as i32);
                     self.hot().stp_w(9, 10, base_ptr, rel0);
                 } else {
                     let s0 = if let Some(h) = reg_map[reg0 as usize] {
                         h as u32
+                    } else if let Some(lr) = live_recent(reg0) {
+                        lr
                     } else {
                         self.hot().ldr_w(9, 21, OFF_STATE_R + (reg0 as u32) * 4);
                         9
                     };
-                    let s1 = if let Some(h) = reg_map[reg1 as usize] {
+                    let s1 = if reg1 == reg0 {
+                        s0
+                    } else if let Some(h) = reg_map[reg1 as usize] {
                         h as u32
+                    } else if let Some(lr) = live_recent(reg1) {
+                        lr
                     } else {
                         self.hot().ldr_w(10, 21, OFF_STATE_R + (reg1 as u32) * 4);
                         10
@@ -1934,6 +2029,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else {
                     let s0 = if let Some(h) = reg_map[reg0 as usize] {
                         h as u32
+                    } else if let Some(lr) = live_recent(reg0) {
+                        lr
                     } else {
                         self.hot().ldr_w(9, 21, OFF_STATE_R + (reg0 as u32) * 4);
                         9
@@ -1958,6 +2055,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().str_w(14, 21, OFF_STATE_R + (rn as u32) * 4);
             }
             self.hot().bind(done_lbl);
+        } else if let Some(r_w14) = saved_w14 {
+            self.recent_gpr[r_w14] = 14;
         }
         if seed_wcache {
             self.wcache = Some((rn, post_wcache_off));
