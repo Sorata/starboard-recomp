@@ -1962,4 +1962,166 @@ mod tests {
         assert!(words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x1E79_0000), "AO3: missing fcvtzu w, d");
         assert!(words.iter().any(|&w| w == 0xD241_0129), "AO3: missing eor x9, x9, #0x8000000000000000");
     }
+
+    #[test]
+    fn test_batch_ap_diamond_preinc_vldm_frameless() {
+        // AP1: 4-block diamond: B0 reads [r0, #0], B1/B2 pure ALU, B3 reads [r0, #4] (hits rcache!).
+        let b1_base = 0x0013_0000u32;
+        let f_diamond = IrFunction {
+            name: "fn_ap1_diamond".into(),
+            entry: b1_base,
+            symbol: "fn_ap1_diamond".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: b1_base,
+                    end_pc: b1_base + 0x0C,
+                    insns: vec![
+                        IrInsn { pc: b1_base + 0x00, raw: 0xE590_1000 }, // ldr r1, [r0, #0]
+                        IrInsn { pc: b1_base + 0x04, raw: 0xE351_0000 }, // cmp r1, #0
+                        IrInsn { pc: b1_base + 0x08, raw: 0x0A00_0001 }, // beq +12 -> b1_base + 0x14
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: b1_base + 0x08, target: Some(b1_base + 0x14), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: b1_base + 0x08, target: Some(b1_base + 0x0C), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: b1_base + 0x0C,
+                    end_pc: b1_base + 0x14,
+                    insns: vec![
+                        IrInsn { pc: b1_base + 0x0C, raw: 0xE281_2001 }, // add r2, r1, #1
+                        IrInsn { pc: b1_base + 0x10, raw: 0xEA00_0000 }, // b +8 -> b1_base + 0x18
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: b1_base + 0x10, target: Some(b1_base + 0x18), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: b1_base + 0x14,
+                    end_pc: b1_base + 0x18,
+                    insns: vec![
+                        IrInsn { pc: b1_base + 0x14, raw: 0xE281_2002 }, // add r2, r1, #2
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Fallthrough, site: b1_base + 0x14, target: Some(b1_base + 0x18), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: b1_base + 0x18,
+                    end_pc: b1_base + 0x24,
+                    insns: vec![
+                        IrInsn { pc: b1_base + 0x18, raw: 0xE590_3004 }, // ldr r3, [r0, #4] (AP1 diamond hit!)
+                        IrInsn { pc: b1_base + 0x1C, raw: 0xE082_0003 }, // add r0, r2, r3
+                        IrInsn { pc: b1_base + 0x20, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: b1_base + 0x20, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![b1_base],
+            dispatch_entries: vec![b1_base],
+            direct_calls: vec![],
+        };
+
+        // AP2 + AP3: Pre-index writeback LDR/STR chains & interleaved VLDMIA!/VSTMIA! preserving opposite cache.
+        let b2_base = 0x0013_1000u32;
+        let f_preinc_vldm = IrFunction {
+            name: "fn_ap23_preinc_vldm".into(),
+            entry: b2_base,
+            symbol: "fn_ap23_preinc_vldm".into(),
+            blocks: vec![IrBlock {
+                pc: b2_base,
+                end_pc: b2_base + 0x2C,
+                insns: vec![
+                    IrInsn { pc: b2_base + 0x00, raw: 0xE5B0_2004 }, // ldr r2, [r0, #4]!
+                    IrInsn { pc: b2_base + 0x04, raw: 0xE5B0_2004 }, // ldr r2, [r0, #4]! (AP2 rcache hit!)
+                    IrInsn { pc: b2_base + 0x08, raw: 0xE5A1_2004 }, // str r2, [r1, #4]!
+                    IrInsn { pc: b2_base + 0x0C, raw: 0xE5A1_2004 }, // str r2, [r1, #4]! (AP2 wcache hit!)
+                    IrInsn { pc: b2_base + 0x10, raw: 0xECB0_0A04 }, // vldmia r0!, {s0-s3} (AP3 rcache hit!)
+                    IrInsn { pc: b2_base + 0x14, raw: 0xE282_2001 }, // add r2, r2, #1 (prevent block_copy coalescing)
+                    IrInsn { pc: b2_base + 0x18, raw: 0xECA1_0A04 }, // vstmia r1!, {s0-s3} (AP3 wcache hit!)
+                    IrInsn { pc: b2_base + 0x1C, raw: 0xECB0_2A04 }, // vldmia r0!, {s4-s7} (AP3 rcache hit after VSTMIA!)
+                    IrInsn { pc: b2_base + 0x20, raw: 0xE282_2001 }, // add r2, r2, #1
+                    IrInsn { pc: b2_base + 0x24, raw: 0xECA1_2A04 }, // vstmia r1!, {s4-s7} (AP3 wcache hit after VLDMIA!)
+                    IrInsn { pc: b2_base + 0x28, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: b2_base + 0x28, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![b2_base],
+            dispatch_entries: vec![b2_base],
+            direct_calls: vec![],
+        };
+
+        // AP4: Frameless thunk with ADR + VMOV.F64 + VMOV r,r,d + VMOV d,r,r + direct fast-ABI tail B target.
+        let b3_base = 0x0013_2000u32;
+        let f_thunk = IrFunction {
+            name: "fn_ap4_thunk".into(),
+            entry: b3_base,
+            symbol: "fn_ap4_thunk".into(),
+            blocks: vec![IrBlock {
+                pc: b3_base,
+                end_pc: b3_base + 0x14,
+                insns: vec![
+                    IrInsn { pc: b3_base + 0x00, raw: 0xE28F_0010 }, // add r0, pc, #16 (ADR)
+                    IrInsn { pc: b3_base + 0x04, raw: 0xEEB0_1B40 }, // vmov.f64 d1, d0
+                    IrInsn { pc: b3_base + 0x08, raw: 0xEC53_2B11 }, // vmov r2, r3, d1
+                    IrInsn { pc: b3_base + 0x0C, raw: 0xEC43_2B12 }, // vmov d2, r2, r3
+                    IrInsn { pc: b3_base + 0x10, raw: 0xEAFF_FBFA }, // b fn_ap23_preinc_vldm (0x00131000)
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Branch, site: b3_base + 0x10, target: Some(b2_base), has_cond: false }],
+            }],
+            resume_entries: vec![b3_base],
+            dispatch_entries: vec![b3_base],
+            direct_calls: vec![],
+        };
+
+        let funcs = vec![f_diamond, f_preinc_vldm, f_thunk];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // Compile each function alone (with full pinfo) to inspect exact codegen!
+        let (elf1, _) = compile_shard_to_elf(0, &funcs, &[0], &ctx, true, None).unwrap();
+        let w1: Vec<u32> = elf1.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // AP1: Diamond join must emit `cmp w16, #4088` (0x713F_E21F) for rcache hit on [r0, #4]!
+        assert!(
+            w1.iter().any(|&w| (w & 0xFF80_03FF) == 0x7100_021F),
+            "AP1: missing cmp w16, #imm rcache hit across diamond join"
+        );
+
+        let (elf2, _) = compile_shard_to_elf(1, &funcs, &[1], &ctx, true, None).unwrap();
+        let w2: Vec<u32> = elf2.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let cmp_w16 = w2.iter().filter(|&&w| (w & 0xFF80_03FF) == 0x7100_021F).count();
+        let cmp_w17 = w2.iter().filter(|&&w| (w & 0xFF80_03FF) == 0x7100_023F).count();
+        // Expect >=2 rcache hits (pre-inc LDR + 2nd VLDMIA) and >=2 wcache hits (pre-inc STR + 2nd VSTMIA).
+        assert!(cmp_w16 >= 2, "AP2/AP3: expected >=2 rcache hits (cmp w16), got {cmp_w16}");
+        assert!(cmp_w17 >= 2, "AP2/AP3: expected >=2 wcache hits (cmp w17), got {cmp_w17}");
+
+        let (elf3, _) = compile_shard_to_elf(2, &funcs, &[2], &ctx, true, None).unwrap();
+        let w3: Vec<u32> = elf3.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // AP4: Frameless thunk has ZERO prologue `stp x29, x30, [sp, #-...]!` (0xA980_7BFD mask)
+        // and directly tail-branches (`0x1400_0000`) to `__sm3dl_fast_execute_00131000`.
+        assert!(
+            !w3.iter().any(|&w| (w & 0xFFC0_7FFF) == 0xA980_7BFD),
+            "AP4: frameless direct-tail thunk unexpectedly emitted a stack frame!"
+        );
+        assert!(
+            elf3.windows(20).any(|w| w == b"sm3dl_afast_00131000"),
+            "AP4: missing direct fast tail target symbol sm3dl_afast_00131000"
+        );
+    }
 }

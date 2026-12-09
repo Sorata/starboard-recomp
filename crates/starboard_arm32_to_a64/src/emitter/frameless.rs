@@ -27,13 +27,23 @@ enum LeafOp {
     Load64 { is_vfp: bool, rd_or_lane: u8, rn: u8, off: i32, pc: u32 },
     Store64 { is_vfp: bool, rd_or_lane: u8, rn: u8, off: i32, pc: u32 },
     Vlit { lane: u8, val: u32 },
+    Vlit64 { lane: u8, val: u64 },
     Vload { lane: u8, rn: u8, off: i32, pc: u32 },
     Vstore { lane: u8, rn: u8, off: i32, pc: u32 },
     VmovToS { lane: u8, rt: u8 },
     VmovFromS { lane: u8, rt: u8 },
     VmovSs { dst: u8, src: u8 },
+    VmovDd { dst: u8, src: u8 },
+    VmovDrr { to_core: bool, dbl_lane: u8, r_lo: u8, r_hi: u8 },
     CLoad { is_vfp: bool, is_post: bool, rn: u8, min_off: i32, span: u32, items: Vec<(u32, i32, u8)> },
     CStore { is_vfp: bool, is_post: bool, rn: u8, min_off: i32, span: u32, items: Vec<(u32, i32, u8)> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeafTerm {
+    RetLr,
+    TailIndirect(u8),
+    DirectTail(u32),
 }
 
 impl LeafOp {
@@ -49,8 +59,9 @@ impl LeafOp {
     }
     fn is_vfp(&self) -> bool {
         match self {
-            Self::Vlit { .. } | Self::Vload { .. } | Self::Vstore { .. }
-            | Self::VmovToS { .. } | Self::VmovFromS { .. } | Self::VmovSs { .. } => true,
+            Self::Vlit { .. } | Self::Vlit64 { .. } | Self::Vload { .. } | Self::Vstore { .. }
+            | Self::VmovToS { .. } | Self::VmovFromS { .. } | Self::VmovSs { .. }
+            | Self::VmovDd { .. } | Self::VmovDrr { .. } => true,
             Self::Load64 { is_vfp, .. } | Self::Store64 { is_vfp, .. }
             | Self::CLoad { is_vfp, .. } | Self::CStore { is_vfp, .. } => *is_vfp,
             _ => false,
@@ -83,11 +94,26 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if insns.is_empty() || insns.len() > 18 {
             return false;
         }
-        let term_raw = insns.last().unwrap().raw;
-        let term_rm: u8 = if term_raw == 0xE12F_FF1E || term_raw == 0xE1A0_F00E {
-            14
+        let term_insn = insns.last().unwrap();
+        let term_raw = term_insn.raw;
+        let term = if term_raw == 0xE12F_FF1E || term_raw == 0xE1A0_F00E {
+            LeafTerm::RetLr
         } else if (term_raw & 0xFFFF_FFF0) == 0xE12F_FF10 && (term_raw & 0xF) != 15 {
-            (term_raw & 0xF) as u8
+            LeafTerm::TailIndirect((term_raw & 0xF) as u8)
+        } else if (term_raw & 0xFF00_0000) == 0xEA00_0000
+            && self.fast_abi
+            && self.omit_cpp_wrapper
+            && !self.ctx.cfg.block_entry_hooks
+            && self.ctx.cfg.lean_stats
+        {
+            let target = crate::emitter::branch_target(term_insn.pc, term_raw);
+            if target != fn_entry
+                && self.ctx.program_info.map_or(false, |p| p.asm_entries.contains(&target))
+            {
+                LeafTerm::DirectTail(target)
+            } else {
+                return false;
+            }
         } else {
             return false;
         };
@@ -117,9 +143,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let rd = ((raw >> 12) & 0xF) as u8;
                         let rn = ((raw >> 16) & 0xF) as u8;
                         if !is_leaf_alu_op(opcode) || rd == 15 { return false; }
-                        if !matches!(opcode, 0xD | 0xF) && rn == 15 { return false; }
                         let imm = ror32(raw & 0xFF, ((raw >> 8) & 0xF) * 2);
-                        decoded.push(LeafOp::DpImm { opcode, rd, rn, imm });
+                        if !matches!(opcode, 0xD | 0xF) && rn == 15 {
+                            // AP4: ADR (ADD/SUB Rd, pc, #imm)
+                            if opcode == 0x4 {
+                                decoded.push(LeafOp::Lit { rd, val: pc.wrapping_add(8).wrapping_add(imm) });
+                            } else if opcode == 0x2 {
+                                decoded.push(LeafOp::Lit { rd, val: pc.wrapping_add(8).wrapping_sub(imm) });
+                            } else {
+                                return false;
+                            }
+                        } else {
+                            decoded.push(LeafOp::DpImm { opcode, rd, rn, imm });
+                        }
                     } else if (raw & 0x90) == 0 && (raw & 0x0190_0000) != 0x0100_0000 {
                         if (raw & (1 << 20)) != 0 { return false; }
                         let opcode = ((raw >> 21) & 0xF) as u8;
@@ -332,13 +368,25 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         decoded.push(LeafOp::Vstore { lane, rn, off, pc });
                     } else if (raw & 0x0F30_0F00) == 0x0D10_0B00 && (raw & (1 << 22)) == 0 {
                         let rn = ((raw >> 16) & 0xF) as u8;
-                        if rn == 15 { return false; }
                         let lane = (((raw >> 12) & 0xF) * 2) as u8;
                         let imm = ((raw & 0xFF) * 4) as i32;
                         let off = if (raw & (1 << 23)) != 0 { imm } else { -imm };
-                        has_mem_read = true;
-                        has_vfp = true;
-                        decoded.push(LeafOp::Load64 { is_vfp: true, rd_or_lane: lane, rn, off, pc });
+                        if rn == 15 {
+                            // AP4: VLDR.64 Dd, [pc, #±imm] literal fold
+                            let Some(lit) = self.ctx.literal_image else { return false };
+                            let addr = (pc.wrapping_add(8) & !3).wrapping_add(off as u32);
+                            let Some(lo) = lit.word(addr, 4) else { return false };
+                            let Some(hi) = lit.word(addr.wrapping_add(4), 4) else { return false };
+                            let val = (lo & 0xFFFF_FFFF) | ((hi & 0xFFFF_FFFF) << 32);
+                            self.scratch.folded_literals.insert(addr);
+                            self.scratch.folded_literals.insert(addr.wrapping_add(4));
+                            has_vfp = true;
+                            decoded.push(LeafOp::Vlit64 { lane, val });
+                        } else {
+                            has_mem_read = true;
+                            has_vfp = true;
+                            decoded.push(LeafOp::Load64 { is_vfp: true, rd_or_lane: lane, rn, off, pc });
+                        }
                     } else if (raw & 0x0F30_0F00) == 0x0D00_0B00 && (raw & (1 << 22)) == 0 {
                         let rn = ((raw >> 16) & 0xF) as u8;
                         if rn == 15 { return false; }
@@ -365,6 +413,28 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let src = (((raw & 0xF) * 2) + ((raw >> 5) & 1)) as u8;
                         has_vfp = true;
                         decoded.push(LeafOp::VmovSs { dst, src });
+                    } else if (raw & 0x0FBF_0FD0) == 0x0EB0_0B40 && (raw & ((1 << 22) | (1 << 5))) == 0 {
+                        // AP4: VMOV.F64 Dd, Dm
+                        let dst = (((raw >> 12) & 0xF) * 2) as u8;
+                        let src = ((raw & 0xF) * 2) as u8;
+                        has_vfp = true;
+                        decoded.push(LeafOp::VmovDd { dst, src });
+                    } else if matches!(raw & 0x0FF0_0FD0, 0x0C40_0B10 | 0x0C50_0B10) {
+                        // AP4: VMOV Dm, Rt, Rt2 / VMOV Rt, Rt2, Dm
+                        let to_core = (raw & (1 << 20)) != 0;
+                        let r_lo = ((raw >> 12) & 0xF) as u8;
+                        let r_hi = ((raw >> 16) & 0xF) as u8;
+                        let dbl_reg = (raw & 0xF) + (((raw >> 5) & 1) * 16);
+                        if dbl_reg >= 16 || r_lo >= 15 || r_hi >= 15 || (to_core && r_lo == r_hi) {
+                            return false;
+                        }
+                        has_vfp = true;
+                        decoded.push(LeafOp::VmovDrr {
+                            to_core,
+                            dbl_lane: (dbl_reg * 2) as u8,
+                            r_lo,
+                            r_hi,
+                        });
                     } else {
                         return false;
                     }
@@ -451,7 +521,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             di += 1;
         }
 
-        let preserve_x0 = (term_rm != 14) || has_vfp;
+        let preserve_x0 = !matches!(term, LeafTerm::RetLr) || has_vfp;
         let mut leaf_pool: Vec<u8> = vec![15, 16, 17, 3];
         if !has_vfp {
             leaf_pool.push(8);
@@ -499,6 +569,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             match item {
                 LeafOp::Lit { rd, .. } | LeafOp::VmovFromS { rt: rd, .. } => wmask |= 1 << rd,
                 LeafOp::VmovToS { rt, .. } => rmask |= 1 << rt,
+                LeafOp::VmovDrr { to_core, r_lo, r_hi, .. } => {
+                    if *to_core {
+                        wmask |= (1 << r_lo) | (1 << r_hi);
+                    } else {
+                        rmask |= (1 << r_lo) | (1 << r_hi);
+                    }
+                }
                 LeafOp::MovWt { is_movt, rd, .. } => {
                     if *is_movt { rmask |= 1 << rd; }
                     wmask |= 1 << rd;
@@ -573,7 +650,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         for &(_, _, reg_k) in items { rmask |= 1 << reg_k; }
                     }
                 }
-                LeafOp::Vlit { .. } | LeafOp::VmovSs { .. } => {}
+                LeafOp::Vlit { .. } | LeafOp::Vlit64 { .. } | LeafOp::VmovSs { .. } | LeafOp::VmovDd { .. } => {}
             }
             for r in 0..15 {
                 if (rmask & (1 << r)) != 0 { gpr_access[r] += 1; }
@@ -581,8 +658,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             op_rw.push((rmask, wmask));
         }
-        if term_rm < 15 {
-            gpr_access[term_rm as usize] += 1;
+        let term_read_reg: Option<u8> = match term {
+            LeafTerm::RetLr => Some(14),
+            LeafTerm::TailIndirect(rm) => Some(rm),
+            LeafTerm::DirectTail(_) => None,
+        };
+        if let Some(tr) = term_read_reg {
+            gpr_access[tr as usize] += 1;
         }
 
         let mut ranked: Vec<(u32, u8)> = (0..15u8)
@@ -606,8 +688,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             first_written |= wmask;
         }
-        if term_rm < 15 && cache_map[term_rm as usize].is_some() && (first_written & (1 << term_rm)) == 0 {
-            entry_load_mask |= 1 << term_rm;
+        if let Some(tr) = term_read_reg {
+            if cache_map[tr as usize].is_some() && (first_written & (1 << tr)) == 0 {
+                entry_load_mask |= 1 << tr;
+            }
         }
         let mut all_cached_mask = 0u16;
         for r in 0..15u8 {
@@ -774,6 +858,26 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.obj.str_w(10, 8, OFF_GUEST_VFP + (*lane as u32) * 4);
                     }
                 }
+                LeafOp::Vlit64 { lane, val } => {
+                    let off = (OFF_GUEST_VFP + (*lane as u32) * 4) as i32;
+                    if *val == 0 {
+                        self.obj.stur_x(XZR, 8, off);
+                    } else {
+                        let mut first = true;
+                        for shift in [0u32, 16, 32, 48] {
+                            let chunk = ((*val >> shift) & 0xFFFF) as u32;
+                            if chunk != 0 {
+                                if first {
+                                    self.obj.movz_x(10, chunk, shift);
+                                    first = false;
+                                } else {
+                                    self.obj.movk_x(10, chunk, shift);
+                                }
+                            }
+                        }
+                        self.obj.stur_x(10, 8, off);
+                    }
+                }
                 LeafOp::VmovToS { lane, rt } => {
                     let sr = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 10, *rt);
                     self.obj.str_w(sr, 8, OFF_GUEST_VFP + (*lane as u32) * 4);
@@ -787,6 +891,31 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if dst != src {
                         self.obj.ldr_w(10, 8, OFF_GUEST_VFP + (*src as u32) * 4);
                         self.obj.str_w(10, 8, OFF_GUEST_VFP + (*dst as u32) * 4);
+                    }
+                }
+                LeafOp::VmovDd { dst, src } => {
+                    if dst != src {
+                        self.obj.ldur_x(10, 8, (OFF_GUEST_VFP + (*src as u32) * 4) as i32);
+                        self.obj.stur_x(10, 8, (OFF_GUEST_VFP + (*dst as u32) * 4) as i32);
+                    }
+                }
+                LeafOp::VmovDrr { to_core, dbl_lane, r_lo, r_hi } => {
+                    let voff = (OFF_GUEST_VFP + (*dbl_lane as u32) * 4) as i32;
+                    if *to_core {
+                        let d0 = cache_map[*r_lo as usize].map_or(9, |h| h as u32);
+                        let d1 = cache_map[*r_hi as usize].map_or(10, |h| h as u32);
+                        self.obj.ldp_w(d0, d1, 8, voff);
+                        if d0 == 9 && d1 == 10 && *r_hi == *r_lo + 1 {
+                            self.obj.stp_w(9, 10, state_reg, (OFF_STATE_R + (*r_lo as u32) * 4) as i32);
+                            last_reg = Some(*r_lo);
+                        } else {
+                            leaf_commit_reg(self.obj, state_reg, &cache_map, &mut dirty_cached, &mut last_reg, d0, *r_lo);
+                            leaf_commit_reg(self.obj, state_reg, &cache_map, &mut dirty_cached, &mut last_reg, d1, *r_hi);
+                        }
+                    } else {
+                        let s0 = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 10, *r_lo);
+                        let s1 = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 11, *r_hi);
+                        self.obj.stp_w(s0, s1, 8, voff);
                     }
                 }
                 LeafOp::MovWt { is_movt, rd, imm16 } => {
@@ -1651,41 +1780,51 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if !self.omit_cpp_wrapper {
             self.obj.str_w(4, 1, OFF_CTX_BLOCKS_REM);
         }
-        if term_rm == 14 {
-            leaf_load_reg(self.obj, state_reg, &cache_map, last_reg, 9, 14);
-            self.obj.lsl_x_imm(0, 9, 32);
-            self.obj.mov_x(1, XZR);
-            self.obj.ret();
-        } else if self.omit_cpp_wrapper && self.fast_indirect {
-            let tgt = self.scratch.intern_sym(self.obj, "sm3dl_afast_tail_indirect");
-            leaf_load_reg(self.obj, state_reg, &cache_map, last_reg, 3, term_rm);
-            self.obj.b_sym(tgt);
-        } else if self.omit_cpp_wrapper {
-            let tgt = self.scratch.intern_sym(self.obj, MANGLED_TAIL_INDIRECT);
-            leaf_load_reg(self.obj, state_reg, &cache_map, last_reg, 9, term_rm);
-            self.obj.str_w(4, 20, OFF_CTX_BLOCKS_REM);
-            self.obj.stp_x_pre(FP, LR, SP, -16);
-            self.obj.cfi_def_cfa_offset(16);
-            self.obj.cfi_offset(29, -16);
-            self.obj.cfi_offset(30, -8);
-            self.obj.mov_sp(FP, SP);
-            self.obj.mov_x(3, 21);
-            self.obj.mov_x(2, 20);
-            self.obj.mov_x(1, 0);
-            self.obj.mov_w(0, 9);
-            self.obj.bl_sym(tgt);
-            self.obj.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
-            self.obj.ldp_x_post(FP, LR, SP, 16);
-            self.obj.cfi_def_cfa_offset(0);
-            self.obj.ret();
-        } else {
-            let tgt = self.scratch.intern_sym(self.obj, MANGLED_TAIL_INDIRECT);
-            leaf_load_reg(self.obj, state_reg, &cache_map, last_reg, 9, term_rm);
-            self.obj.mov_x(3, 2);
-            self.obj.mov_x(2, 1);
-            self.obj.mov_x(1, 0);
-            self.obj.mov_w(0, 9);
-            self.obj.b_sym(tgt);
+        match term {
+            LeafTerm::RetLr => {
+                leaf_load_reg(self.obj, state_reg, &cache_map, last_reg, 9, 14);
+                self.obj.lsl_x_imm(0, 9, 32);
+                self.obj.mov_x(1, XZR);
+                self.obj.ret();
+            }
+            LeafTerm::DirectTail(target) => {
+                debug_assert!(self.omit_cpp_wrapper);
+                let tgt = self.scratch.intern_sym(self.obj, &fast_execute_symbol(target));
+                self.obj.b_sym(tgt);
+            }
+            LeafTerm::TailIndirect(term_rm) => {
+                if self.omit_cpp_wrapper && self.fast_indirect {
+                    let tgt = self.scratch.intern_sym(self.obj, "sm3dl_afast_tail_indirect");
+                    leaf_load_reg(self.obj, state_reg, &cache_map, last_reg, 3, term_rm);
+                    self.obj.b_sym(tgt);
+                } else if self.omit_cpp_wrapper {
+                    let tgt = self.scratch.intern_sym(self.obj, MANGLED_TAIL_INDIRECT);
+                    leaf_load_reg(self.obj, state_reg, &cache_map, last_reg, 9, term_rm);
+                    self.obj.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+                    self.obj.stp_x_pre(FP, LR, SP, -16);
+                    self.obj.cfi_def_cfa_offset(16);
+                    self.obj.cfi_offset(29, -16);
+                    self.obj.cfi_offset(30, -8);
+                    self.obj.mov_sp(FP, SP);
+                    self.obj.mov_x(3, 21);
+                    self.obj.mov_x(2, 20);
+                    self.obj.mov_x(1, 0);
+                    self.obj.mov_w(0, 9);
+                    self.obj.bl_sym(tgt);
+                    self.obj.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                    self.obj.ldp_x_post(FP, LR, SP, 16);
+                    self.obj.cfi_def_cfa_offset(0);
+                    self.obj.ret();
+                } else {
+                    let tgt = self.scratch.intern_sym(self.obj, MANGLED_TAIL_INDIRECT);
+                    leaf_load_reg(self.obj, state_reg, &cache_map, last_reg, 9, term_rm);
+                    self.obj.mov_x(3, 2);
+                    self.obj.mov_x(2, 1);
+                    self.obj.mov_x(1, 0);
+                    self.obj.mov_w(0, 9);
+                    self.obj.b_sym(tgt);
+                }
+            }
         }
 
         self.scratch.cold.flush_into(self.obj);
@@ -1696,7 +1835,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.obj.align(4);
             let fsym = self.obj.define_func_sym(&fast_sym_name, true);
             self.obj.cfi_startproc();
-            if term_rm == 14 {
+            if matches!(term, LeafTerm::RetLr) {
                 self.obj.mov_x(1, 20);
                 self.obj.mov_x(2, 21);
                 self.obj.b_lbl(blk_lbl);

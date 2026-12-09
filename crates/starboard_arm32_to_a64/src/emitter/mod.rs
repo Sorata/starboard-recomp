@@ -540,7 +540,6 @@ enum CacheEvent {
         delta: i32,
     },
     Clobber(u16),
-    KeepSpOnly,
     ClearAll,
 }
 
@@ -590,6 +589,26 @@ fn decode_cache_events(insns: &[IrInsn], is_write: bool) -> Vec<CacheEvent> {
                         post_shift: 0,
                         clobbers: 1u16 << rd,
                         allow_seed: rd != rn && (-512..=512).contains(&off),
+                        is_block_op: false,
+                    });
+                    continue;
+                }
+            } else if top == 1 && (raw & 0x0330_0000) == 0x0130_0000 {
+                // AP2: Pre-index writeback LDR/LDRB rd, [rn, #±imm]!
+                let rn = ((raw >> 16) & 0xF) as u8;
+                let rd = ((raw >> 12) & 0xF) as u8;
+                let imm = (raw & 0xFFF) as i32;
+                if rn != 15 && rd != 15 && rd != rn && imm <= 512 {
+                    let signed_imm = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                    let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
+                    out.push(CacheEvent::Access {
+                        pc: insn.pc,
+                        rn,
+                        off: signed_imm,
+                        sz,
+                        post_shift: signed_imm,
+                        clobbers: 1u16 << rd,
+                        allow_seed: true,
                         is_block_op: false,
                     });
                     continue;
@@ -673,6 +692,31 @@ fn decode_cache_events(insns: &[IrInsn], is_write: bool) -> Vec<CacheEvent> {
                     });
                     continue;
                 }
+            } else if top == 3 && ((raw & 0x0FBF_0E00) == 0x0CBD_0A00 || (raw & 0x0F90_0E00) == 0x0C90_0A00) {
+                // AP3: VPOP / VLDMIA rcache reuse & zero-cost seeding.
+                let is_vpop = (raw & 0x0FBF_0E00) == 0x0CBD_0A00;
+                let rn = if is_vpop { 13u8 } else { ((raw >> 16) & 0xF) as u8 };
+                let words = (raw & 0xFF) as usize;
+                let is_double = (raw & (1 << 8)) != 0;
+                let high_bit = (raw & (1 << 22)) != 0;
+                let first = (((raw >> 12) & 0xF) * 2 + if is_double { 0 } else if high_bit { 1 } else { 0 }) as usize;
+                if rn != 15 && words > 0 && (!is_double || (!high_bit && (words & 1) == 0)) && first + words <= 32 {
+                    let byte_count = (words * 4) as i32;
+                    let writeback = is_vpop || (raw & (1 << 21)) != 0;
+                    let post_shift = if writeback { byte_count } else { 0 };
+                    let post_off = -post_shift;
+                    out.push(CacheEvent::Access {
+                        pc: insn.pc,
+                        rn,
+                        off: 0,
+                        sz: byte_count as u32,
+                        post_shift,
+                        clobbers: 0,
+                        allow_seed: (-512..=512).contains(&post_off),
+                        is_block_op: true,
+                    });
+                    continue;
+                }
             } else if top == 2 && (raw & 0x0210_0000) == 0x0010_0000 {
                 // AM2: Non-PC LDM rcache reuse & zero-cost seeding.
                 let rn = ((raw >> 16) & 0xF) as u8;
@@ -714,7 +758,7 @@ fn decode_cache_events(insns: &[IrInsn], is_write: bool) -> Vec<CacheEvent> {
                 }
             }
         } else {
-            // Write accesses: STR/STRB, post-inc STR/STRB, STRH, STRD, VSTR.32/64, STM/PUSH.
+            // Write accesses: STR/STRB, pre-inc/post-inc STR/STRB, STRH, STRD, VSTR.32/64, VPUSH/VSTMIA, STM/PUSH.
             if top == 1 && (raw & 0x0330_0000) == 0x0100_0000 {
                 let rn = ((raw >> 16) & 0xF) as u8;
                 let rd = ((raw >> 12) & 0xF) as u8;
@@ -730,6 +774,26 @@ fn decode_cache_events(insns: &[IrInsn], is_write: bool) -> Vec<CacheEvent> {
                         post_shift: 0,
                         clobbers: 0,
                         allow_seed: (-512..=512).contains(&off),
+                        is_block_op: false,
+                    });
+                    continue;
+                }
+            } else if top == 1 && (raw & 0x0330_0000) == 0x0120_0000 {
+                // AP2: Pre-index writeback STR/STRB rd, [rn, #±imm]!
+                let rn = ((raw >> 16) & 0xF) as u8;
+                let rd = ((raw >> 12) & 0xF) as u8;
+                let imm = (raw & 0xFFF) as i32;
+                if rn != 15 && rd != 15 && rd != rn && imm <= 512 {
+                    let signed_imm = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                    let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
+                    out.push(CacheEvent::Access {
+                        pc: insn.pc,
+                        rn,
+                        off: signed_imm,
+                        sz,
+                        post_shift: signed_imm,
+                        clobbers: 0,
+                        allow_seed: true,
                         is_block_op: false,
                     });
                     continue;
@@ -846,14 +910,65 @@ fn decode_cache_events(insns: &[IrInsn], is_write: bool) -> Vec<CacheEvent> {
                     });
                     continue;
                 }
-            } else if (raw & 0xFFBF_0E00) == 0xED2D_0A00 {
-                // VPUSH: fused PUSH+VPUSH preserves r13 seed at offset 0.
-                out.push(CacheEvent::KeepSpOnly);
-                continue;
+            } else if top == 3 && ((raw & 0x0FBF_0E00) == 0x0D2D_0A00 || (raw & 0x0F90_0E00) == 0x0C80_0A00) {
+                // AP3: VPUSH / VSTMIA wcache reuse & zero-cost seeding (VPUSH after PUSH keeps sp seed).
+                let is_vpush = (raw & 0x0FBF_0E00) == 0x0D2D_0A00;
+                let rn = if is_vpush { 13u8 } else { ((raw >> 16) & 0xF) as u8 };
+                let words = (raw & 0xFF) as usize;
+                let is_double = (raw & (1 << 8)) != 0;
+                let high_bit = (raw & (1 << 22)) != 0;
+                let first = (((raw >> 12) & 0xF) * 2 + if is_double { 0 } else if high_bit { 1 } else { 0 }) as usize;
+                if rn != 15 && words > 0 && (!is_double || (!high_bit && (words & 1) == 0)) && first + words <= 32 {
+                    let byte_count = (words * 4) as i32;
+                    let writeback = is_vpush || (raw & (1 << 21)) != 0;
+                    let start_off = if is_vpush { -byte_count } else { 0 };
+                    let post_shift = if is_vpush {
+                        -byte_count
+                    } else if writeback {
+                        byte_count
+                    } else {
+                        0
+                    };
+                    let post_off = start_off - post_shift;
+                    out.push(CacheEvent::Access {
+                        pc: insn.pc,
+                        rn,
+                        off: start_off,
+                        sz: byte_count as u32,
+                        post_shift,
+                        clobbers: 0,
+                        allow_seed: (-512..=512).contains(&post_off),
+                        is_block_op: true,
+                    });
+                    continue;
+                }
             }
         }
 
         // Non-access instructions: selective clobbers, base shifts, or full barrier.
+        if top == 3
+            && ((raw & 0x0FBF_0E00) == 0x0D2D_0A00
+                || (raw & 0x0FBF_0E00) == 0x0CBD_0A00
+                || (raw & 0x0F90_0E00) == 0x0C90_0A00
+                || (raw & 0x0F90_0E00) == 0x0C80_0A00)
+        {
+            // AP3: Opposite-direction VPUSH/VPOP/VLDMIA/VSTMIA preserves the other cache (shifting rn if writeback).
+            let is_vpush = (raw & 0x0FBF_0E00) == 0x0D2D_0A00;
+            let is_vpop = (raw & 0x0FBF_0E00) == 0x0CBD_0A00;
+            let rn = if is_vpush || is_vpop { 13u8 } else { ((raw >> 16) & 0xF) as u8 };
+            let words = (raw & 0xFF) as usize;
+            let is_double = (raw & (1 << 8)) != 0;
+            let high_bit = (raw & (1 << 22)) != 0;
+            let first = (((raw >> 12) & 0xF) * 2 + if is_double { 0 } else if high_bit { 1 } else { 0 }) as usize;
+            if rn != 15 && words > 0 && (!is_double || (!high_bit && (words & 1) == 0)) && first + words <= 32 {
+                let writeback = is_vpush || is_vpop || (raw & (1 << 21)) != 0;
+                if writeback {
+                    let delta = if is_vpush { -((words * 4) as i32) } else { (words * 4) as i32 };
+                    out.push(CacheEvent::Shift { rn, delta });
+                }
+                continue;
+            }
+        }
         if top == 2 && (raw & 0x0200_0000) == 0 && (raw & 0xFFFF) != 0 && (raw & (1 << 15)) == 0 {
             let mut cmask = 0u16;
             if (raw & (1 << 20)) != 0 {
@@ -980,11 +1095,6 @@ fn count_future_cache_hits(
                         return false;
                     }
                 }
-                CacheEvent::KeepSpOnly => {
-                    if !(rn == 13 && cur_off == 0) {
-                        return false;
-                    }
-                }
                 CacheEvent::ClearAll => return false,
             }
         }
@@ -996,28 +1106,35 @@ fn count_future_cache_hits(
     hits
 }
 
-/// AM1b: Single-slot eviction-aware simulation over `events` (with optional single-pred `tail` lookahead).
-/// Keeps a hot multi-use base register resident across intervening 1-use accesses to another base.
+/// AM1b + AP1: Single-slot eviction-aware simulation over `events` (with optional forward-successor
+/// `tail` lookahead). Keeps a hot multi-use base register resident across intervening 1-use accesses
+/// to another base, tracking all contributing seed PCs across diamond joins.
 fn run_single_slot_cache_scan(
     events: &[CacheEvent],
     tail: &[CacheEvent],
-    slot: &mut Option<(u8, i32, u32)>,
+    can_export: bool,
+    slot: &mut Option<(u8, i32, Vec<u32>)>,
     seeds: &mut HashSet<u32>,
 ) {
     for (i, &ev) in events.iter().enumerate() {
         match ev {
             CacheEvent::Access { pc, rn, off, sz, post_shift, clobbers, allow_seed, is_block_op } => {
-                if let Some((cur_rn, cur_off, cur_pc)) = *slot {
+                let mut hit = false;
+                if let Some((cur_rn, cur_off, ref cur_pcs)) = *slot {
                     if cache_event_hits(cur_rn, cur_off, rn, off, sz, is_block_op) {
-                        seeds.insert(cur_pc);
-                        let new_off = cur_off - post_shift;
-                        if (clobbers & (1u16 << cur_rn)) != 0 || !(-512..=512).contains(&new_off) {
-                            *slot = None;
-                        } else {
-                            *slot = Some((cur_rn, new_off, cur_pc));
+                        for &cpc in cur_pcs {
+                            seeds.insert(cpc);
                         }
-                        continue;
+                        hit = true;
                     }
+                }
+                if hit {
+                    let (cur_rn, cur_off, cur_pcs) = slot.take().unwrap();
+                    let new_off = cur_off - post_shift;
+                    if (clobbers & (1u16 << cur_rn)) == 0 && (-512..=512).contains(&new_off) {
+                        *slot = Some((cur_rn, new_off, cur_pcs));
+                    }
+                    continue;
                 }
                 // Apply side effects of a non-hitting access to any currently cached base first.
                 if let Some((cur_rn, _, _)) = *slot {
@@ -1030,25 +1147,27 @@ fn run_single_slot_cache_scan(
                     if (-512..=512).contains(&post_off) {
                         let cand_rem = count_future_cache_hits(events, i + 1, tail, rn, post_off);
                         let should_evict = match *slot {
-                            None => cand_rem >= 1 || !tail.is_empty(),
+                            None => cand_rem >= 1 || can_export,
                             Some((cur_rn, cur_off, _)) => {
                                 let cur_rem = count_future_cache_hits(events, i + 1, tail, cur_rn, cur_off);
                                 (cand_rem >= 1 && (cur_rem == 0 || cand_rem > cur_rem))
-                                    || (cur_rem == 0 && !tail.is_empty())
+                                    || (cur_rem == 0 && can_export)
                             }
                         };
                         if should_evict {
-                            *slot = Some((rn, post_off, pc));
+                            *slot = Some((rn, post_off, vec![pc]));
                         }
                     }
                 }
             }
             CacheEvent::Shift { rn, delta } => {
-                if let Some((cur_rn, cur_off, cur_pc)) = *slot {
+                if let Some((cur_rn, cur_off, _)) = *slot {
                     if cur_rn == rn {
                         let new_off = cur_off - delta;
                         if (-512..=512).contains(&new_off) {
-                            *slot = Some((cur_rn, new_off, cur_pc));
+                            if let Some((_, ref mut off_ref, _)) = *slot {
+                                *off_ref = new_off;
+                            }
                         } else {
                             *slot = None;
                         }
@@ -1060,11 +1179,6 @@ fn run_single_slot_cache_scan(
                     if (mask & (1u16 << cur_rn)) != 0 {
                         *slot = None;
                     }
-                }
-            }
-            CacheEvent::KeepSpOnly => {
-                if !matches!(*slot, Some((13, 0, _))) {
-                    *slot = None;
                 }
             }
             CacheEvent::ClearAll => {
@@ -1081,7 +1195,7 @@ pub fn scan_block_rcache_seeds(insns: &[IrInsn]) -> HashSet<u32> {
     }
     let events = decode_cache_events(insns, false);
     let mut slot = None;
-    run_single_slot_cache_scan(&events, &[], &mut slot, &mut seeds);
+    run_single_slot_cache_scan(&events, &[], false, &mut slot, &mut seeds);
     seeds
 }
 
@@ -1102,7 +1216,7 @@ pub fn rcache_terminal_preserves_cache(block: &IrBlock) -> bool {
 
 fn scan_fn_cache_seeds(
     blocks: &[IrBlock],
-    rcache_single_pred: &HashMap<u32, u32>,
+    rcache_forward_preds: &HashMap<u32, Vec<u32>>,
     is_write: bool,
 ) -> HashSet<u32> {
     let mut seeds = HashSet::new();
@@ -1115,25 +1229,55 @@ fn scan_fn_cache_seeds(
         .enumerate()
         .map(|(i, b)| (b.pc, i))
         .collect();
-    let mut out_slot: HashMap<u32, (u8, i32, u32)> = HashMap::new();
+    let mut out_slot: HashMap<u32, (u8, i32, Vec<u32>)> = HashMap::new();
     for (bi, blk) in blocks.iter().enumerate() {
-        let mut slot = rcache_single_pred
+        let mut slot: Option<(u8, i32, Vec<u32>)> = rcache_forward_preds
             .get(&blk.pc)
-            .and_then(|p| out_slot.get(p))
-            .copied();
+            .and_then(|preds| {
+                let first = out_slot.get(&preds[0])?;
+                let (rn, off) = (first.0, first.1);
+                let mut pcs = first.2.clone();
+                for p in &preds[1..] {
+                    let s = out_slot.get(p)?;
+                    if s.0 != rn || s.1 != off {
+                        return None;
+                    }
+                    for &pc in &s.2 {
+                        if !pcs.contains(&pc) {
+                            pcs.push(pc);
+                        }
+                    }
+                }
+                Some((rn, off, pcs))
+            });
         let preserves = rcache_terminal_preserves_cache(blk);
-        let tail_slice: &[CacheEvent] = if preserves {
+        let forward_succs: Vec<u32> = if preserves {
             blk.successors
                 .iter()
                 .filter(|e| matches!(e.kind, EdgeKind::Fallthrough | EdgeKind::Branch))
                 .filter_map(|e| e.target)
-                .find(|t| rcache_single_pred.get(t) == Some(&blk.pc))
-                .and_then(|t| pc_to_idx.get(&t))
-                .map_or(&[], |&ti| decoded[ti].as_slice())
+                .filter(|t| rcache_forward_preds.get(t).map_or(false, |ps| ps.contains(&blk.pc)))
+                .collect()
         } else {
-            &[]
+            Vec::new()
         };
-        run_single_slot_cache_scan(&decoded[bi], tail_slice, &mut slot, &mut seeds);
+        let can_export = !forward_succs.is_empty();
+        let tail_slice: &[CacheEvent] = forward_succs
+            .iter()
+            .copied()
+            .find(|t| {
+                rcache_forward_preds.get(t).map_or(false, |ps| ps.len() == 1)
+                    && pc_to_idx.get(t).map_or(false, |&ti| !decoded[ti].is_empty())
+            })
+            .or_else(|| {
+                forward_succs
+                    .iter()
+                    .copied()
+                    .find(|t| pc_to_idx.get(t).map_or(false, |&ti| !decoded[ti].is_empty()))
+            })
+            .and_then(|t| pc_to_idx.get(&t))
+            .map_or(&[], |&ti| decoded[ti].as_slice());
+        run_single_slot_cache_scan(&decoded[bi], tail_slice, can_export, &mut slot, &mut seeds);
         if let Some(s) = slot {
             if preserves {
                 out_slot.insert(blk.pc, s);
@@ -1145,9 +1289,9 @@ fn scan_fn_cache_seeds(
 
 pub fn scan_fn_rcache_seeds(
     blocks: &[IrBlock],
-    rcache_single_pred: &HashMap<u32, u32>,
+    rcache_forward_preds: &HashMap<u32, Vec<u32>>,
 ) -> HashSet<u32> {
-    scan_fn_cache_seeds(blocks, rcache_single_pred, false)
+    scan_fn_cache_seeds(blocks, rcache_forward_preds, false)
 }
 
 pub fn scan_block_wcache_seeds(insns: &[IrInsn]) -> HashSet<u32> {
@@ -1157,15 +1301,15 @@ pub fn scan_block_wcache_seeds(insns: &[IrInsn]) -> HashSet<u32> {
     }
     let events = decode_cache_events(insns, true);
     let mut slot = None;
-    run_single_slot_cache_scan(&events, &[], &mut slot, &mut seeds);
+    run_single_slot_cache_scan(&events, &[], false, &mut slot, &mut seeds);
     seeds
 }
 
 pub fn scan_fn_wcache_seeds(
     blocks: &[IrBlock],
-    rcache_single_pred: &HashMap<u32, u32>,
+    rcache_forward_preds: &HashMap<u32, Vec<u32>>,
 ) -> HashSet<u32> {
-    scan_fn_cache_seeds(blocks, rcache_single_pred, true)
+    scan_fn_cache_seeds(blocks, rcache_forward_preds, true)
 }
 
 pub fn scan_block_nz_only_hw_pcs(
@@ -1310,7 +1454,7 @@ pub struct FnEmitter<'a, 'b> {
     pub main_entry_flags_dead: bool,
     pub entry_not_reentered: bool,
     pub single_pred_blocks: HashSet<u32>,
-    pub rcache_single_pred: HashMap<u32, u32>,
+    pub rcache_forward_preds: HashMap<u32, Vec<u32>>,
     pub block_order: HashMap<u32, usize>,
     pub direct_hw_blim_blocks: HashSet<u32>,
 
@@ -1751,11 +1895,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
-        // Single-predecessor maps
+        // Single-predecessor & forward-edge predecessor maps (AP1: diamond joins)
         let mut pred_counts: HashMap<u32, usize> = blocks.iter().map(|b| (b.pc, 0)).collect();
-        let mut pred_source: HashMap<u32, u32> = HashMap::new();
+        let mut pred_list: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut rcache_disallowed: HashSet<u32> = HashSet::new();
         rcache_disallowed.insert(fn_entry);
+        for &e in &func.dispatch_entries { rcache_disallowed.insert(e); }
+        for &e in &func.resume_entries { rcache_disallowed.insert(e); }
         let mut disallowed_single: HashSet<u32> = HashSet::new();
         disallowed_single.insert(fn_entry);
         for &e in &func.dispatch_entries { disallowed_single.insert(e); }
@@ -1766,10 +1912,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let Some(ti) = e.target else { continue };
                 if let Some(cnt) = pred_counts.get_mut(&ti) {
                     *cnt += 1;
-                    pred_source.insert(ti, blk.pc);
                     if !matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough) {
                         disallowed_single.insert(ti);
                         rcache_disallowed.insert(ti);
+                    } else {
+                        let v = pred_list.entry(ti).or_default();
+                        if !v.contains(&blk.pc) {
+                            v.push(blk.pc);
+                        }
                     }
                 }
             }
@@ -1780,14 +1930,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             .map(|(&bpc, _)| bpc)
             .collect();
         let block_order: HashMap<u32, usize> = blocks.iter().enumerate().map(|(i, b)| (b.pc, i)).collect();
-        let rcache_single_pred: HashMap<u32, u32> = pred_counts
-            .iter()
-            .filter(|(&bpc, &cnt)| {
-                cnt == 1
-                    && !rcache_disallowed.contains(&bpc)
-                    && block_order[&pred_source[&bpc]] < block_order[&bpc]
+        let rcache_forward_preds: HashMap<u32, Vec<u32>> = pred_list
+            .into_iter()
+            .filter(|(bpc, ps)| {
+                !ps.is_empty()
+                    && !rcache_disallowed.contains(bpc)
+                    && ps.iter().all(|p| block_order[p] < block_order[bpc])
             })
-            .map(|(&bpc, _)| (bpc, pred_source[&bpc]))
             .collect();
 
         // Callee-saved register list
@@ -1939,7 +2088,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             main_entry_flags_dead,
             entry_not_reentered,
             single_pred_blocks,
-            rcache_single_pred,
+            rcache_forward_preds,
             block_order,
             direct_hw_blim_blocks: HashSet::new(),
             needs_memory_reg,
@@ -3253,18 +3402,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let check_vcmp = self.ctx.cfg.vfp_mode != 0 && self.uses_flags;
         let use_fn_rcache = self.plan.needs_mem_reads && !self.has_pc_switches;
         let fn_rcache_seeds = if use_fn_rcache {
-            scan_fn_rcache_seeds(blocks, &self.rcache_single_pred)
+            scan_fn_rcache_seeds(blocks, &self.rcache_forward_preds)
         } else {
             HashSet::new()
         };
-        let mut in_rcache: HashMap<u32, (u8, i32)> = HashMap::new();
+        let mut out_rcache: HashMap<u32, (u8, i32)> = HashMap::new();
         let use_fn_wcache = self.plan.wcache_fp_reg.is_some() && !self.has_pc_switches;
         let fn_wcache_seeds = if use_fn_wcache {
-            scan_fn_wcache_seeds(blocks, &self.rcache_single_pred)
+            scan_fn_wcache_seeds(blocks, &self.rcache_forward_preds)
         } else {
             HashSet::new()
         };
-        let mut in_wcache: HashMap<u32, (u8, i32)> = HashMap::new();
+        let mut out_wcache: HashMap<u32, (u8, i32)> = HashMap::new();
         let can_prop_w8 = !self.ctx.cfg.block_entry_hooks
             && self.plan.use_fpscr_cache
             && self.plan.fpscr_bad_reg.is_none()
@@ -3291,8 +3440,30 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let block = &blocks[idx];
             let bpc = block.pc;
             self.next_block_pc = blocks.get(idx + 1).map(|b| b.pc);
-            self.rcache = if use_fn_rcache { in_rcache.get(&bpc).copied() } else { None };
-            self.wcache = if use_fn_wcache { in_wcache.get(&bpc).copied() } else { None };
+            self.rcache = if use_fn_rcache {
+                self.rcache_forward_preds.get(&bpc).and_then(|preds| {
+                    let first = *out_rcache.get(&preds[0])?;
+                    if preds[1..].iter().all(|p| out_rcache.get(p) == Some(&first)) {
+                        Some(first)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            self.wcache = if use_fn_wcache {
+                self.rcache_forward_preds.get(&bpc).and_then(|preds| {
+                    let first = *out_wcache.get(&preds[0])?;
+                    if preds[1..].iter().all(|p| out_wcache.get(p) == Some(&first)) {
+                        Some(first)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
             // Every entry path into a framed function (main entry, cold-resume switch, and
             // extra dispatch entries) executes the single prologue's emit_refresh_fpscr_cache
             // (which computes fresh fpscr_bad into w8), and neither emit_paired_vfp_ops,
@@ -3394,6 +3565,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.scratch.cold.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
                 if self.plan.needs_mem_reads {
                     self.scratch.cold.movz_w(16, 0x2000, 0);
+                }
+                if self.plan.wcache_fp_reg.is_some() {
+                    self.scratch.cold.movz_w(17, 0x2000, 0);
                 }
                 let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
                 Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
@@ -3738,28 +3912,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 self.nzcv_in_hw_only = false;
             }
-            if use_fn_rcache && self.rcache.is_some() && (bi == n_insns || rcache_terminal_preserves_cache(block)) {
-                let rc = self.rcache.unwrap();
-                for e in &block.successors {
-                    if matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough) {
-                        if let Some(ti) = e.target {
-                            if self.rcache_single_pred.get(&ti) == Some(&bpc) {
-                                in_rcache.insert(ti, rc);
-                            }
-                        }
-                    }
+            if use_fn_rcache && (bi == n_insns || rcache_terminal_preserves_cache(block)) {
+                if let Some(rc) = self.rcache {
+                    out_rcache.insert(bpc, rc);
                 }
             }
-            if use_fn_wcache && self.wcache.is_some() && (bi == n_insns || rcache_terminal_preserves_cache(block)) {
-                let wc = self.wcache.unwrap();
-                for e in &block.successors {
-                    if matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough) {
-                        if let Some(ti) = e.target {
-                            if self.rcache_single_pred.get(&ti) == Some(&bpc) {
-                                in_wcache.insert(ti, wc);
-                            }
-                        }
-                    }
+            if use_fn_wcache && (bi == n_insns || rcache_terminal_preserves_cache(block)) {
+                if let Some(wc) = self.wcache {
+                    out_wcache.insert(bpc, wc);
                 }
             }
             if can_prop_w8 {

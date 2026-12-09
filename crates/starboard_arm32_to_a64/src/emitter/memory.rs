@@ -724,24 +724,25 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
-        // AJ2d + AK2d: Post-increment `LDR/LDRB` and `STR/STRB rt, [rn], #±imm` cache hit + shift.
+        // AJ2d + AK2d + AP2: Post-index `[rn], #±imm` and pre-index writeback `[rn, #±imm]!`
+        // `LDR/LDRB` and `STR/STRB` rcache/wcache hit + shift.
         if !reg_offset
-            && !pre_index
             && writeback
             && rn != 15
             && rd != 15
-            && (!load || rd != rn)
+            && (rd != rn || (!pre_index && !load))
             && self.in_cond_depth == 0
         {
             let imm = raw & 0xFFF;
             if imm <= 512 {
                 let signed_imm = if add_offset { imm as i32 } else { -(imm as i32) };
+                let access_off = if pre_index { signed_imm } else { 0 };
                 let size = if byte_xfer { 1 } else { 4 };
                 if load {
                     let saved_rc = self.rcache;
                     let saved_wc = self.wcache;
                     let dst_w = self.dst_reg(0, rd);
-                    if self.try_emit_cached_read(size, pc, rn, 0, dst_w, None, false) {
+                    if self.try_emit_cached_read(size, pc, rn, access_off, dst_w, None, false) {
                         self.commit_dst(dst_w, rd);
                         let wc_after_rd = if let Some((w_rn, _)) = saved_wc {
                             if w_rn == rd { None } else { saved_wc }
@@ -771,11 +772,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.shift_caches_on_rn_delta(rn, signed_imm);
                         return;
                     }
-                } else if self.can_hit_wcache(size, rn, 0) {
+                } else if self.can_hit_wcache(size, rn, access_off) {
                     let saved_rc = self.rcache;
                     let saved_wc = self.wcache;
                     let src_w = self.reg_or_load(2, rd, pc);
-                    if self.try_emit_cached_write(size, pc, rn, 0, src_w, None) {
+                    if self.try_emit_cached_write(size, pc, rn, access_off, src_w, None) {
                         if imm != 0 {
                             if let Some(h) = self.plan.reg_map[rn as usize] {
                                 let h = h as u32;
@@ -841,6 +842,29 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     13
                 }
             } else if pre_index {
+                // AP2: Pre-index writeback seeding (`addr_w == w14 == new_rn + 0`).
+                if load
+                    && rn != 15
+                    && rd != 15
+                    && rd != rn
+                    && imm <= 512
+                    && self.in_cond_depth == 0
+                    && self.rcache_seed_pcs.contains(&pc)
+                {
+                    seed_rcache = Some((rn, 0));
+                    postinc_rcache_shift = Some((rn, 0));
+                } else if !load
+                    && rn != 15
+                    && rd != 15
+                    && rd != rn
+                    && imm <= 512
+                    && self.in_cond_depth == 0
+                    && self.plan.wcache_fp_reg.is_some()
+                    && self.wcache_seed_pcs.contains(&pc)
+                {
+                    seed_wcache = Some((rn, 0));
+                    postinc_wcache_shift = Some((rn, 0));
+                }
                 let base = self.reg_or_load(9, rn, pc);
                 if imm == 0 {
                     self.hot().mov_w(14, base);
