@@ -318,7 +318,7 @@ pub const fn cond_body_preserves_nzcv(raw: u32) -> bool {
         if (raw & 0x0FF0_0090) == 0x0160_0080 {
             return true; // SMULxy
         }
-        if matches!(raw & 0x0FF0_0090, 0x0100_0080 | 0x0140_0080) {
+        if matches!(raw & 0x0FF0_0090, 0x0100_0080 | 0x0120_0080 | 0x0140_0080) {
             return false;
         }
         if (raw & 0x0E00_0090) == 0x0000_0090 {

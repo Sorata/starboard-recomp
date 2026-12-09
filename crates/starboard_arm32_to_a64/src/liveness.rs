@@ -277,7 +277,7 @@ pub const fn instruction_effects_raw(raw: u32) -> InsnEffects {
             0x0100_0050 | 0x0120_0050 | 0x0140_0050 | 0x0160_0050 | 0x0040_0090 | 0x0060_0090
         )
         || (raw & 0x0FFF_0FF0) == 0x016F_0F10
-        || matches!(raw & 0x0FF0_0090, 0x0100_0080 | 0x0140_0080 | 0x0160_0080)
+        || matches!(raw & 0x0FF0_0090, 0x0100_0080 | 0x0120_0080 | 0x0140_0080 | 0x0160_0080)
         || (raw & 0x0E00_0090) == 0x0000_0090;
     if non_flag_misc {
         return InsnEffects {

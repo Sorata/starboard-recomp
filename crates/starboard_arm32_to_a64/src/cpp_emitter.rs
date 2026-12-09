@@ -475,11 +475,32 @@ impl<'a> FnCppCtx<'a> {
         let acc_lo = (raw >> 12) & 0xF;
         let rs = (raw >> 8) & 0xF;
         let rm = raw & 0xF;
-        if dst_hi == 15 || rs == 15 || rm == 15 || (form != 0x0160_0080 && acc_lo == 15) {
+        let is_smulw = form == 0x0120_0080 && (raw & (1 << 5)) != 0;
+        if dst_hi == 15 || rs == 15 || rm == 15 || (form != 0x0160_0080 && !is_smulw && acc_lo == 15) {
             return Err(format!("signed half multiply uses PC at 0x{pc:08X}"));
         }
         let lsh = if (raw & (1 << 5)) != 0 { 16 } else { 0 };
         let rsh = if (raw & (1 << 6)) != 0 { 16 } else { 0 };
+        if form == 0x0120_0080 {
+            let mut body = vec![
+                format!("const int64_t left = static_cast<int32_t>({});", self.reg(rm, Some(pc))?),
+                format!("const int64_t right = static_cast<int16_t>({} >> {rsh}U);", self.reg(rs, Some(pc))?),
+                "const int64_t product = (left * right) >> 16;".to_string(),
+            ];
+            if is_smulw {
+                body.push(format!("{} = static_cast<uint32_t>(product);", self.reg(dst_hi, None)?));
+            } else {
+                body.push(format!(
+                    "const int64_t value = product + static_cast<int32_t>({});",
+                    self.reg(acc_lo, None)?
+                ));
+                body.push("const bool saturated = value < -INT64_C(2147483648) || value > INT64_C(2147483647);".to_string());
+                body.push(format!("{} = static_cast<uint32_t>(value);", self.reg(dst_hi, None)?));
+                body.push("Sm3dlAotSetSaturationFlag(state, saturated);".to_string());
+            }
+            self.emit_cond(out, raw, &body);
+            return Ok(());
+        }
         let mut body = vec![
             format!("const int32_t left = static_cast<int16_t>({} >> {lsh}U);", self.reg(rm, Some(pc))?),
             format!("const int32_t right = static_cast<int16_t>({} >> {rsh}U);", self.reg(rs, Some(pc))?),
@@ -1873,7 +1894,7 @@ impl<'a> FnCppCtx<'a> {
                 if (raw & 0x0FC0_00F0) == 0x0000_0090 {
                     return self.emit_multiply(out, item, live_flags);
                 }
-                if matches!(raw & 0x0FF0_0090, 0x0100_0080 | 0x0140_0080 | 0x0160_0080) {
+                if matches!(raw & 0x0FF0_0090, 0x0100_0080 | 0x0120_0080 | 0x0140_0080 | 0x0160_0080) {
                     return self.emit_signed_half_multiply(out, item);
                 }
                 if (raw & 0x0E00_0090) == 0x0000_0090 {

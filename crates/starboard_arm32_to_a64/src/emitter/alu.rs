@@ -125,43 +125,50 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
 
         let amount = (raw >> 7) & 0x1F;
-        self.emit_load_guest_reg(dst_w, rm, pc);
+        if shift_type == 1 && amount == 0 && carry_w.is_none() {
+            self.hot().mov_w(dst_w, WZR);
+            return CarryMode::Old;
+        }
+        let src_w = self.reg_or_load_ro(dst_w, rm, pc);
         match shift_type {
             0 => {
                 if amount == 0 {
+                    if src_w != dst_w {
+                        self.hot().mov_w(dst_w, src_w);
+                    }
                     return CarryMode::Old;
                 }
                 if let Some(cw) = carry_w {
-                    self.hot().ubfx_w(cw, dst_w, 32 - amount, 1);
+                    self.hot().ubfx_w(cw, src_w, 32 - amount, 1);
                 }
-                self.hot().lsl_w_imm(dst_w, dst_w, amount);
+                self.hot().lsl_w_imm(dst_w, src_w, amount);
                 if carry_w.is_some() { CarryMode::Reg } else { CarryMode::Old }
             }
             1 => {
                 if amount == 0 {
                     if let Some(cw) = carry_w {
-                        self.hot().lsr_w_imm(cw, dst_w, 31);
+                        self.hot().lsr_w_imm(cw, src_w, 31);
                     }
                     self.hot().mov_w(dst_w, WZR);
                 } else {
                     if let Some(cw) = carry_w {
-                        self.hot().ubfx_w(cw, dst_w, amount - 1, 1);
+                        self.hot().ubfx_w(cw, src_w, amount - 1, 1);
                     }
-                    self.hot().lsr_w_imm(dst_w, dst_w, amount);
+                    self.hot().lsr_w_imm(dst_w, src_w, amount);
                 }
                 if carry_w.is_some() { CarryMode::Reg } else { CarryMode::Old }
             }
             2 => {
                 if amount == 0 {
                     if let Some(cw) = carry_w {
-                        self.hot().lsr_w_imm(cw, dst_w, 31);
+                        self.hot().lsr_w_imm(cw, src_w, 31);
                     }
-                    self.hot().asr_w_imm(dst_w, dst_w, 31);
+                    self.hot().asr_w_imm(dst_w, src_w, 31);
                 } else {
                     if let Some(cw) = carry_w {
-                        self.hot().ubfx_w(cw, dst_w, amount - 1, 1);
+                        self.hot().ubfx_w(cw, src_w, amount - 1, 1);
                     }
-                    self.hot().asr_w_imm(dst_w, dst_w, amount);
+                    self.hot().asr_w_imm(dst_w, src_w, amount);
                 }
                 if carry_w.is_some() { CarryMode::Reg } else { CarryMode::Old }
             }
@@ -169,9 +176,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if amount == 0 {
                     // RRX: reads C flag from w24
                     if let Some(cw) = carry_w {
-                        self.hot().and_w_imm(cw, dst_w, 1);
+                        self.hot().and_w_imm(cw, src_w, 1);
                     }
-                    self.hot().lsr_w_imm(dst_w, dst_w, 1);
+                    self.hot().lsr_w_imm(dst_w, src_w, 1);
                     self.emit_materialize_nzcv();
                     self.touched_w24 = true;
                     self.hw_nzcv_valid = false;
@@ -180,7 +187,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().orr_w_lsl(dst_w, dst_w, 13, 31);
                     if carry_w.is_some() { CarryMode::Reg } else { CarryMode::Old }
                 } else {
-                    self.hot().ror_w_imm(dst_w, dst_w, amount);
+                    self.hot().ror_w_imm(dst_w, src_w, amount);
                     if let Some(cw) = carry_w {
                         self.hot().lsr_w_imm(cw, dst_w, 31);
                         CarryMode::Reg
@@ -1935,6 +1942,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let subtract = matches!(form, 0x0120_0050 | 0x0160_0050);
                 let rm_w = self.reg_or_load_ro(9, rm, pc);
                 let rn_w = self.reg_or_load_ro(10, rn, pc);
+                let dst_w = self.dst_reg(11, rd);
                 if double_right {
                     let ok1 = self.new_label();
                     self.hot().adds_w(12, rn_w, rn_w);
@@ -1946,24 +1954,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().str_w(14, 21, OFF_STATE_PRESERVED_CPSR);
                     self.hot().bind(ok1);
                     if subtract {
-                        self.hot().subs_w(11, rm_w, 12);
+                        self.hot().subs_w(dst_w, rm_w, 12);
                     } else {
-                        self.hot().adds_w(11, rm_w, 12);
+                        self.hot().adds_w(dst_w, rm_w, 12);
                     }
                 } else if subtract {
-                    self.hot().subs_w(11, rm_w, rn_w);
+                    self.hot().subs_w(dst_w, rm_w, rn_w);
                 } else {
-                    self.hot().adds_w(11, rm_w, rn_w);
+                    self.hot().adds_w(dst_w, rm_w, rn_w);
                 }
                 let ok2 = self.new_label();
                 self.hot().b_cond_lbl(CC_VC, ok2);
-                self.hot().asr_w_imm(11, 11, 31);
-                self.hot().eor_w_imm(11, 11, 0x8000_0000);
+                self.hot().asr_w_imm(dst_w, dst_w, 31);
+                self.hot().eor_w_imm(dst_w, dst_w, 0x8000_0000);
                 self.hot().ldr_w(14, 21, OFF_STATE_PRESERVED_CPSR);
                 self.hot().orr_w_imm(14, 14, 0x0800_0000);
                 self.hot().str_w(14, 21, OFF_STATE_PRESERVED_CPSR);
                 self.hot().bind(ok2);
-                self.emit_store_guest_reg(11, rd);
+                self.commit_dst(dst_w, rd);
             } else if (raw & 0x0FFF_0FF0) == 0x016F_0F10 {
                 let rd = ((raw >> 12) & 0xF) as u8;
                 let rm = (raw & 0xF) as u8;
@@ -2083,13 +2091,41 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else {
                     self.hot().sxth_w(10, rs_w);
                 }
-                self.hot().smull_x(9, 9, 10);
-                self.hot().add_x_sxtw(9, 9, ra_w, 0);
+                // BA3: 16x16 signed product fits in [-0x3FFF_8000, +0x4000_0000] (exact i32),
+                // so `adds_w` sets hardware V iff the 64-bit sum overflows signed 32-bit!
+                self.hot().mul_w(9, 9, 10);
                 let dst_w = self.dst_reg(12, rd);
-                self.hot().mov_w(dst_w, 9);
+                self.hot().adds_w(dst_w, 9, ra_w);
                 self.commit_dst(dst_w, rd);
-                self.hot().cmp_x_sxtw(9, 9);
-                self.emit_set_q_flag_cold(CC_EQ);
+                self.emit_set_q_flag_cold(CC_VC);
+            } else if (raw & 0x0FF0_0090) == 0x0120_0080 {
+                // BA3: SMLAWy (bit 5 == 0) / SMULWy (bit 5 == 1)
+                let rd = ((raw >> 16) & 0xF) as u8;
+                let ra = ((raw >> 12) & 0xF) as u8;
+                let rs = ((raw >> 8) & 0xF) as u8;
+                let rm = (raw & 0xF) as u8;
+                let is_smulw = (raw & (1 << 5)) != 0;
+                let rm_w = self.reg_or_load_ro(9, rm, pc);
+                let rs_w = self.reg_or_load_ro(10, rs, pc);
+                let ra_w = if is_smulw { 0 } else { self.reg_or_load_ro(11, ra, pc) };
+                if (raw & (1 << 6)) != 0 {
+                    self.hot().asr_w_imm(10, rs_w, 16);
+                } else {
+                    self.hot().sxth_w(10, rs_w);
+                }
+                self.hot().smull_x(9, rm_w, 10);
+                let dst_w = self.dst_reg(12, rd);
+                if is_smulw {
+                    self.hot().ubfx_x(dst_w, 9, 16, 32);
+                    self.commit_dst(dst_w, rd);
+                } else {
+                    // `(i64(rm) * i64(rs_y)) >> 16` is in [-0x3FFF_8000, +0x4000_0000] (exact i32),
+                    // so 32-bit `adds_w` sets V iff the sum overflows signed 32-bit!
+                    self.hot().asr_x_imm(9, 9, 16);
+                    self.hot().adds_w(dst_w, 9, ra_w);
+                    self.commit_dst(dst_w, rd);
+                    self.emit_set_q_flag_cold(CC_VC);
+                }
             } else if (raw & 0x0FF0_0090) == 0x0140_0080 {
                 let rd_hi = ((raw >> 16) & 0xF) as u8;
                 let rd_lo = ((raw >> 12) & 0xF) as u8;

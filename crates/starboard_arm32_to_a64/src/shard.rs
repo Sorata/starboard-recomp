@@ -4235,6 +4235,121 @@ mod tests {
             "AZ3 negative: caller_bad must NOT emit `cbnz w0` for non-returns_entry_lr callee"
         );
     }
+
+    #[test]
+    fn test_batch_ba_frameless_rmw_shifted_ro_and_dsp() {
+        // BA1 positive: actor_tick_a pattern (LDR r1,[r0,#0]; LDR r2,[r0,#4]; ADD r1,r1,r2; STR r1,[r0,#0]; BX lr)
+        // Must share ONE write-page lookup (1 `ldr x7, [x22, x10, lsl #3]`) and downstream STR reuses `cbz x7`!
+        let f_ba1 = IrFunction {
+            name: "ba1_rmw".into(),
+            symbol: "ExecuteFunction_00140000".into(),
+            entry: 0x0014_0000,
+            blocks: vec![IrBlock {
+                pc: 0x0014_0000,
+                end_pc: 0x0014_0014,
+                insns: vec![
+                    IrInsn { pc: 0x0014_0000, raw: 0xE590_1000 }, // ldr r1, [r0, #0]
+                    IrInsn { pc: 0x0014_0004, raw: 0xE590_2004 }, // ldr r2, [r0, #4]
+                    IrInsn { pc: 0x0014_0008, raw: 0xE081_1002 }, // add r1, r1, r2
+                    IrInsn { pc: 0x0014_000C, raw: 0xE580_1000 }, // str r1, [r0, #0]
+                    IrInsn { pc: 0x0014_0010, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: 0x0014_0010, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![0x0014_0000],
+            dispatch_entries: vec![0x0014_0000],
+            direct_calls: vec![],
+        };
+
+        // BA2 + BA3 function (non-frameless because of QADD/SMLAxy/SMLAWy/SMULWy + conditional branch):
+        // Uses shifted-register DP (`add r0, r1, r2, lsl #3`, `orr r0, r0, r3, lsr #32`),
+        // `smlabb r0, r1, r2, r3`, `smlawb r0, r1, r2, r3`, `smulwt r1, r2, r3`, `qadd r0, r0, r1`.
+        let f_ba23 = IrFunction {
+            name: "ba23_dsp".into(),
+            symbol: "ExecuteFunction_00140100".into(),
+            entry: 0x0014_0100,
+            blocks: vec![IrBlock {
+                pc: 0x0014_0100,
+                end_pc: 0x0014_011C,
+                insns: vec![
+                    IrInsn { pc: 0x0014_0100, raw: 0xE081_0182 }, // add r0, r1, r2, lsl #3
+                    IrInsn { pc: 0x0014_0104, raw: 0xE180_0023 }, // orr r0, r0, r3, lsr #32
+                    IrInsn { pc: 0x0014_0108, raw: 0xE100_3281 }, // smlabb r0, r1, r2, r3
+                    IrInsn { pc: 0x0014_010C, raw: 0xE120_3281 }, // smlawb r0, r1, r2, r3
+                    IrInsn { pc: 0x0014_0110, raw: 0xE121_03E2 }, // smulwt r1, r2, r3
+                    IrInsn { pc: 0x0014_0114, raw: 0xE101_0050 }, // qadd r0, r0, r1
+                    IrInsn { pc: 0x0014_0118, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: 0x0014_0118, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![0x0014_0100],
+            dispatch_entries: vec![0x0014_0100],
+            direct_calls: vec![],
+        };
+
+        let funcs = vec![f_ba1, f_ba23];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // BA1 check: `ba1_rmw` must emit exactly ONE write-group lookup (`ldr x7, [x22, x10, lsl #3]` = 0xF86A_7AC7)
+        // and ZERO flat_read lookups (`ldr x11, [x19, x10, lsl #3]` = 0xF86A_7A6B), plus a `cbz x7` ((w & 0xFF00_001F) == 0xB400_0007)!
+        let (elf1, _) = compile_shard_to_elf(1, &funcs, &[0], &ctx, true, None).unwrap();
+        let w1: Vec<u32> = elf1.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let grp_lookups = w1.iter().filter(|&&w| w == 0xF86A_7AC7).count();
+        let read_lookups = w1.iter().filter(|&&w| w == 0xF86A_7A6B).count();
+        let cbz_x7 = w1.iter().filter(|&&w| (w & 0xFF00_001F) == 0xB400_0007).count();
+        assert_eq!(grp_lookups, 1, "BA1: actor_tick_a RMW chain must share 1 write-group lookup");
+        assert_eq!(read_lookups, 0, "BA1: actor_tick_a RMW chain must eliminate flat_read lookup");
+        assert_eq!(cbz_x7, 1, "BA1: coalesced CLoad seed + STR use must emit 1 downstream `cbz x7`");
+
+        // BA3 check: `ba23_dsp` must emit `mul w9, w9, w10` (0x1B0A_7D29) for SMLAxy,
+        // `smull x9, w<rm>, w10` ((w & 0xFFFF_FC1F) == 0x9B2A_7C09) for SMLAWy & SMULWy (>= 2),
+        // and `asr x9, x9, #16` (0x9350_FD29) for SMLAWy!
+        let (elf2, _) = compile_shard_to_elf(1, &funcs, &[1], &ctx, true, None).unwrap();
+        let w2: Vec<u32> = elf2.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(w2.contains(&0x1B0A_7D29), "BA3: SMLAxy must use 32-bit `mul w9, w9, w10`");
+        assert!(
+            w2.iter().filter(|&&w| (w & 0xFFFF_FC1F) == 0x9B2A_7C09).count() >= 2,
+            "BA3: SMLAWy + SMULWy must emit `smull x9, w<rm>, w10`"
+        );
+        assert!(w2.contains(&0x9350_FD29), "BA3: SMLAWy must emit `asr x9, x9, #16`");
+
+        // BA3 C++ reference check: cpp_emitter must also emit SMLAWy & SMULWy (not fall through to TEQ NOP!)
+        let mut callees_out = std::collections::BTreeSet::new();
+        let mut folded_out = HashSet::new();
+        let cpp_opts = crate::cpp_emitter::CppCompileOptions::default();
+        let cpp = crate::cpp_emitter::render_function_cpp(
+            &funcs[1],
+            &fn_syms,
+            &ext_set,
+            None,
+            Some(&cf),
+            &cpp_opts,
+            &mut callees_out,
+            &mut folded_out,
+        )
+        .unwrap();
+        assert!(cpp.contains("Sm3dlAotSetSaturationFlag"), "BA3 C++: SMLAWy/SMLAxy/QADD must update sticky Q flag");
+        assert!(cpp.contains(">> 16"), "BA3 C++: SMLAWy/SMULWy must shift 48-bit product by >> 16");
+    }
 }
+
 
 
