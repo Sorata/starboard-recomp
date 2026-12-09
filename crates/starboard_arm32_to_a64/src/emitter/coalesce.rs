@@ -2836,6 +2836,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let seed_wcache = self.plan.wcache_fp_reg.is_some()
             && sub_sp_imm <= 512
             && self.wcache_seed_pcs.contains(&push_insn.pc);
+        let seed_rcache = !seed_wcache
+            && self.plan.needs_mem_reads
+            && sub_sp_imm <= 512
+            && (self.rcache_seed_pcs.contains(&push_insn.pc)
+                || self.rcache_seed_pcs.contains(&vpush_insn.pc));
         let (fp_reg, base_ptr) = if seed_wcache {
             let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
             let (fp_r, ptr_r) = self.emit_write_page_resolve_into(addr_w, total_bytes, slow_lbl, fp_c, 17);
@@ -2847,6 +2852,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 12u32
             };
             (fp_r, bp)
+        } else if seed_rcache {
+            let (fp_r, ptr_r) = self.emit_write_page_resolve_into(addr_w, total_bytes, slow_lbl, 0, 16);
+            self.hot().add_x_uxtw(15, ptr_r, 16, 0);
+            (fp_r, 15u32)
         } else {
             let (fp_r, ptr_r) = self.emit_write_page_resolve(addr_w, total_bytes, slow_lbl, 0);
             self.hot().add_x_uxtw(12, ptr_r, 10, 0);
@@ -2989,6 +2998,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.emit_write_gen_update(fp_reg, (gpr_count + vfp_words) as u32, done_lbl, true);
         if seed_wcache {
             self.wcache = Some((13, sub_sp_imm as i32));
+        } else if seed_rcache {
+            self.rcache = Some((13, sub_sp_imm as i32));
         }
 
         // Cold slow fallback: exact sequential PUSH then VPUSH (+ optional SUB sp) replay
@@ -3128,6 +3139,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
+        let saved_rc = self.rcache;
+        let saved_wc = self.wcache;
         self.clear_mem_caches();
         let had_w8 = self.w8_has_fpscr_bad;
         let slow_lbl = self.new_label();
@@ -3145,8 +3158,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             self.hot().add_w_imm(14, 13, total_bytes);
         }
-        self.emit_fast_read_check(13, total_bytes, slow_lbl, 12);
-        self.hot().add_x_uxtw(12, 11, 13, 0);
 
         let vfp_map = self.plan.vfp_map;
         let reg_map = self.plan.reg_map;
@@ -3154,27 +3165,96 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && (0..=vfp_words - 4)
                 .step_by(4)
                 .any(|k| (0..4).all(|j| vfp_map[first + k + j].is_none()));
+        let start_off = pre_add_sp as i32;
+        let mut reuse_rcache = false;
+        let mut reuse_wcache = false;
+        let mut cache_base_off = start_off;
+        if let Some((13, c_off)) = saved_rc {
+            let d_min = start_off - c_off;
+            let d_max = (start_off + total_bytes as i32) - c_off;
+            let pos_ok = d_min >= 0 && d_max <= 4096 && d_min <= 512;
+            let neg_ok = d_min < 0 && (-d_min) <= 512 && total_bytes <= 4096;
+            if pos_ok || neg_ok {
+                reuse_rcache = true;
+                cache_base_off = c_off;
+            }
+        }
+        if !reuse_rcache && self.plan.wcache_ptr_reg.is_some() {
+            if let Some((13, c_off)) = saved_wc {
+                let d_min = start_off - c_off;
+                let d_max = (start_off + total_bytes as i32) - c_off;
+                let pos_ok = d_min >= 0 && d_max <= 4096 && d_min <= 512;
+                let neg_ok = d_min < 0 && (-d_min) <= 512 && total_bytes <= 4096;
+                if pos_ok || neg_ok {
+                    reuse_wcache = true;
+                    cache_base_off = c_off;
+                }
+            }
+        }
+        let (base_ptr, off_bias): (u32, i32) = if reuse_rcache || reuse_wcache {
+            self.emit_materialize_nzcv();
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+            let (off_reg, ptr_reg) = if reuse_rcache {
+                (16u32, 15u32)
+            } else {
+                (17u32, self.plan.wcache_ptr_reg.unwrap() as u32)
+            };
+            let d_min_i = start_off - cache_base_off;
+            if d_min_i >= 0 {
+                let d_min = d_min_i as u32;
+                let d_max = ((start_off + total_bytes as i32) - cache_base_off) as u32;
+                self.hot().cmp_w_imm(off_reg, 4096 - d_max);
+                self.emit_cold_b(CC_HI, slow_lbl);
+                if d_min == 0 {
+                    (ptr_reg, 0)
+                } else if (d_min & 3) == 0
+                    && d_min + total_bytes <= 256
+                    && (!has_q || (d_min & 15) == 0)
+                    && (gpr_count < 4 || (d_min & 7) == 0)
+                {
+                    (ptr_reg, d_min as i32)
+                } else {
+                    self.hot().add_x_imm(12, ptr_reg, d_min);
+                    (12u32, 0)
+                }
+            } else {
+                let lo = (-d_min_i) as u32;
+                self.hot().sub_w_imm(9, off_reg, lo);
+                self.hot().cmp_w_imm(9, 4096 - total_bytes);
+                self.emit_cold_b(CC_HI, slow_lbl);
+                self.hot().sub_x_imm(12, ptr_reg, lo);
+                (12u32, 0)
+            }
+        } else {
+            self.emit_fast_read_check(13, total_bytes, slow_lbl, 12);
+            self.hot().add_x_uxtw(12, 11, 13, 0);
+            (12u32, 0)
+        };
         if has_q {
             self.hot().add_x_imm(10, 23, OFF_GUEST_VFP + (first as u32) * 4);
         }
         let mut idx = 0usize;
         while idx + 1 < vfp_words {
+            let mem_off = off_bias + (idx * 4) as i32;
             if has_q
                 && (idx & 3) == 0
+                && (mem_off & 15) == 0
                 && idx + 7 < vfp_words
                 && (0..8).all(|j| vfp_map[first + idx + j].is_none())
             {
-                self.hot().ldp_q(0, 1, 12, (idx * 4) as i32);
+                self.hot().ldp_q(0, 1, base_ptr, mem_off);
                 self.hot().stp_q(0, 1, 10, (idx * 4) as i32);
                 idx += 8;
                 continue;
             }
             if has_q
                 && (idx & 3) == 0
+                && (mem_off & 15) == 0
                 && idx + 3 < vfp_words
                 && (0..4).all(|j| vfp_map[first + idx + j].is_none())
             {
-                self.hot().ldr_q(0, 12, (idx * 4) as u32);
+                self.hot().ldr_q(0, base_ptr, mem_off as u32);
                 self.hot().str_q(0, 10, (idx * 4) as u32);
                 idx += 4;
                 continue;
@@ -3183,7 +3263,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let l1 = l0 + 1;
             let d0 = vfp_map[l0].map_or(0u32, |s| s as u32);
             let d1 = vfp_map[l1].map_or(1u32, |s| s as u32);
-            self.hot().ldp_s(d0, d1, 12, (idx * 4) as i32);
+            self.hot().ldp_s(d0, d1, base_ptr, mem_off);
             if vfp_map[l0].is_none() && vfp_map[l1].is_none() {
                 self.hot().stp_s(0, 1, 23, (OFF_GUEST_VFP + (l0 as u32) * 4) as i32);
             } else {
@@ -3199,7 +3279,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if idx < vfp_words {
             let l0 = first + idx;
             let d0 = vfp_map[l0].map_or(0u32, |s| s as u32);
-            self.hot().ldr_s(d0, 12, (idx * 4) as u32);
+            self.hot().ldr_s(d0, base_ptr, (off_bias + (idx * 4) as i32) as u32);
             if vfp_map[l0].is_none() {
                 self.hot().str_s(0, 23, OFF_GUEST_VFP + (l0 as u32) * 4);
             }
@@ -3208,7 +3288,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mut i = 0usize;
         while i < gpr_count {
             let r0 = gprs[i];
-            let off = (vfp_bytes as i32) + (i * 4) as i32;
+            let off = off_bias + (vfp_bytes as i32) + (i * 4) as i32;
             if i + 7 < gpr_count
                 && (off & 15) == 0
                 && (r0 & 3) == 0
@@ -3217,7 +3297,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     gprs[i + k] == r0 + k as u8 && reg_map[(r0 + k as u8) as usize].is_none()
                 })
             {
-                self.hot().ldp_q(0, 1, 12, off);
+                self.hot().ldp_q(0, 1, base_ptr, off);
                 self.hot().stp_q(0, 1, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
                 i += 8;
                 continue;
@@ -3234,7 +3314,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 && reg_map[(r0 + 2) as usize].is_none()
                 && reg_map[(r0 + 3) as usize].is_none()
             {
-                self.hot().ldp_x(9, 10, 12, off);
+                self.hot().ldp_x(9, 10, base_ptr, off);
                 self.hot().stp_x(9, 10, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
                 i += 4;
                 continue;
@@ -3247,7 +3327,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else {
                     reg_map[r1 as usize].map_or(10u32, |h| h as u32)
                 };
-                self.hot().ldp_w(d0, d1, 12, off);
+                self.hot().ldp_w(d0, d1, base_ptr, off);
                 if d0 == 9 && d1 == 10 && r1 == r0 + 1 {
                     self.hot().stp_w(9, 10, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
                 } else {
@@ -3260,13 +3340,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 i += 2;
             } else if r0 == 15 {
-                self.hot().ldr_w(0, 12, off as u32);
+                self.hot().ldr_w(0, base_ptr, off as u32);
                 i += 1;
             } else if let Some(h) = reg_map[r0 as usize] {
-                self.hot().ldr_w(h as u32, 12, off as u32);
+                self.hot().ldr_w(h as u32, base_ptr, off as u32);
                 i += 1;
             } else {
-                self.hot().ldr_w(9, 12, off as u32);
+                self.hot().ldr_w(9, base_ptr, off as u32);
                 self.hot().str_w(9, 21, OFF_STATE_R + (r0 as u32) * 4);
                 i += 1;
             }

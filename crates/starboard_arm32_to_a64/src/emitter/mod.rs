@@ -540,6 +540,14 @@ enum CacheEvent {
         rn: u8,
         delta: i32,
     },
+    /// AW1c: Write block op (`STM`/`PUSH`/`VSTM`/`VPUSH`) that can seed `rcache` at zero extra
+    /// cost (`x15`/`w16`) without counting as a read hit for an earlier `LDR`.
+    SeedOnly {
+        pc: u32,
+        rn: u8,
+        post_off: i32,
+        post_shift: i32,
+    },
     Clobber(u16),
     ClearAll,
 }
@@ -565,7 +573,11 @@ fn cache_event_hits(cur_rn: u8, cur_off: i32, rn: u8, off: i32, sz: u32, is_bloc
     }
 }
 
-fn decode_cache_events(insns: &[IrInsn], is_write: bool) -> Vec<CacheEvent> {
+fn decode_cache_events(
+    insns: &[IrInsn],
+    is_write: bool,
+    wcache_claimed: Option<&HashSet<u32>>,
+) -> Vec<CacheEvent> {
     let mut out = Vec::with_capacity(insns.len());
     for insn in insns {
         let raw = insn.raw;
@@ -573,7 +585,14 @@ fn decode_cache_events(insns: &[IrInsn], is_write: bool) -> Vec<CacheEvent> {
             continue;
         }
         if (raw & 0xF000_0000) != 0xE000_0000 {
-            out.push(CacheEvent::ClearAll);
+            if cond_body_preserves_caches(raw) {
+                let (_, gw, _, _, _) = crate::program_info::insn_gpr_vfp_rw(raw);
+                if gw != 0 {
+                    out.push(CacheEvent::Clobber(gw));
+                }
+            } else {
+                out.push(CacheEvent::ClearAll);
+            }
             continue;
         }
         let top = (raw >> 26) & 3;
@@ -758,14 +777,15 @@ fn decode_cache_events(insns: &[IrInsn], is_write: bool) -> Vec<CacheEvent> {
                     continue;
                 }
             } else if top == 2 && (raw & 0x0210_0000) == 0x0010_0000 {
-                // AM2: Non-PC LDM rcache reuse & zero-cost seeding.
+                // AM2 + AW1b: LDM/POP rcache reuse (including POP {..., pc} followed by ClearAll).
                 let rn = ((raw >> 16) & 0xF) as u8;
                 let mask = raw & 0xFFFF;
                 let count = mask.count_ones() as i32;
                 let pre_index = (raw & (1 << 24)) != 0;
                 let add_offset = (raw & (1 << 23)) != 0;
                 let writeback = (raw & (1 << 21)) != 0;
-                if rn != 15 && count >= 1 && (mask & (1 << 15)) == 0 && (mask & (1 << rn)) == 0 {
+                let has_pc = (mask & (1 << 15)) != 0;
+                if rn != 15 && count >= 1 && (mask & (1 << rn)) == 0 {
                     let byte_count = count * 4;
                     let start_off = if add_offset && !pre_index {
                         0
@@ -791,9 +811,12 @@ fn decode_cache_events(insns: &[IrInsn], is_write: bool) -> Vec<CacheEvent> {
                         sz: byte_count as u32,
                         post_shift,
                         clobbers: (mask & 0x7FFF) as u16,
-                        allow_seed: (-512..=512).contains(&post_off),
+                        allow_seed: !has_pc && (-512..=512).contains(&post_off),
                         is_block_op: true,
                     });
+                    if has_pc {
+                        out.push(CacheEvent::ClearAll);
+                    }
                     continue;
                 }
             }
@@ -1040,9 +1063,11 @@ fn decode_cache_events(insns: &[IrInsn], is_write: bool) -> Vec<CacheEvent> {
                 || (raw & 0x0F90_0E00) == 0x0C90_0A00
                 || (raw & 0x0F90_0E00) == 0x0C80_0A00)
         {
-            // AP3: Opposite-direction VPUSH/VPOP/VLDMIA/VSTMIA preserves the other cache (shifting rn if writeback).
+            // AP3 + AW1c: Opposite-direction VPUSH/VPOP/VLDMIA/VSTMIA preserves the other cache;
+            // VPUSH/VSTMIA can also seed rcache at zero extra cost when `!is_write`.
             let is_vpush = (raw & 0x0FBF_0E00) == 0x0D2D_0A00;
             let is_vpop = (raw & 0x0FBF_0E00) == 0x0CBD_0A00;
+            let is_vstm = (raw & 0x0F90_0E00) == 0x0C80_0A00;
             let rn = if is_vpush || is_vpop { 13u8 } else { ((raw >> 16) & 0xF) as u8 };
             let words = (raw & 0xFF) as usize;
             let is_double = (raw & (1 << 8)) != 0;
@@ -1050,23 +1075,72 @@ fn decode_cache_events(insns: &[IrInsn], is_write: bool) -> Vec<CacheEvent> {
             let first = (((raw >> 12) & 0xF) * 2 + if is_double { 0 } else if high_bit { 1 } else { 0 }) as usize;
             if rn != 15 && words > 0 && (!is_double || (!high_bit && (words & 1) == 0)) && first + words <= 32 {
                 let writeback = is_vpush || is_vpop || (raw & (1 << 21)) != 0;
-                if writeback {
-                    let delta = if is_vpush { -((words * 4) as i32) } else { (words * 4) as i32 };
+                let byte_count = (words * 4) as i32;
+                let start_off = if is_vpush { -byte_count } else { 0 };
+                let delta = if is_vpush { -byte_count } else if writeback { byte_count } else { 0 };
+                if !is_write
+                    && (is_vpush || is_vstm)
+                    && !wcache_claimed.map_or(false, |s| s.contains(&insn.pc))
+                {
+                    let post_off = start_off - delta;
+                    out.push(CacheEvent::SeedOnly {
+                        pc: insn.pc,
+                        rn,
+                        post_off,
+                        post_shift: delta,
+                    });
+                } else if writeback {
                     out.push(CacheEvent::Shift { rn, delta });
                 }
                 continue;
             }
         }
         if top == 2 && (raw & 0x0200_0000) == 0 && (raw & 0xFFFF) != 0 && (raw & (1 << 15)) == 0 {
-            let mut cmask = 0u16;
-            if (raw & (1 << 20)) != 0 {
-                cmask |= (raw & 0x7FFF) as u16;
-            }
-            if (raw & (1 << 21)) != 0 {
-                let rn = ((raw >> 16) & 0xF) as u8;
-                if rn < 15 {
-                    cmask |= 1u16 << rn;
+            let is_ldm = (raw & (1 << 20)) != 0;
+            let rn = ((raw >> 16) & 0xF) as u8;
+            let mask = raw & 0xFFFF;
+            let writeback = (raw & (1 << 21)) != 0;
+            if !is_write && !is_ldm && rn != 15 && (!writeback || (mask & (1 << rn)) == 0) {
+                // AW1c: STM/PUSH can seed rcache (`x15`/`w16`) at zero extra cost when wcache does not claim it.
+                let count = mask.count_ones() as i32;
+                let byte_count = count * 4;
+                let pre_index = (raw & (1 << 24)) != 0;
+                let add_offset = (raw & (1 << 23)) != 0;
+                let start_off = if add_offset && !pre_index {
+                    0
+                } else if add_offset {
+                    4
+                } else if pre_index {
+                    -byte_count
+                } else {
+                    -byte_count + 4
+                };
+                let post_shift = if !writeback {
+                    0
+                } else if add_offset {
+                    byte_count
+                } else {
+                    -byte_count
+                };
+                if !wcache_claimed.map_or(false, |s| s.contains(&insn.pc)) {
+                    let post_off = start_off - post_shift;
+                    out.push(CacheEvent::SeedOnly {
+                        pc: insn.pc,
+                        rn,
+                        post_off,
+                        post_shift,
+                    });
+                } else if post_shift != 0 {
+                    out.push(CacheEvent::Shift { rn, delta: post_shift });
                 }
+                continue;
+            }
+            let mut cmask = 0u16;
+            if is_ldm {
+                cmask |= (mask & 0x7FFF) as u16;
+            }
+            if writeback && rn < 15 {
+                cmask |= 1u16 << rn;
             }
             if cmask != 0 {
                 out.push(CacheEvent::Clobber(cmask));
@@ -1197,6 +1271,14 @@ fn count_future_cache_hits(
                 CacheEvent::Shift { rn: srn, delta } => {
                     if srn == rn {
                         cur_off -= delta;
+                        if !(-512..=512).contains(&cur_off) {
+                            return false;
+                        }
+                    }
+                }
+                CacheEvent::SeedOnly { rn: srn, post_shift, .. } => {
+                    if srn == rn && post_shift != 0 {
+                        cur_off -= post_shift;
                         if !(-512..=512).contains(&cur_off) {
                             return false;
                         }
@@ -1443,6 +1525,71 @@ pub(crate) fn cond_body_preserves_w8(raw: u32, vfp_mode: u8) -> bool {
     loop_safe_insn_gpr_writes(uncond, vfp_mode).is_some()
 }
 
+/// AW1d: True iff executing predicated `raw` (`cond < 0xE`) performs ZERO memory ops and ZERO
+/// helper calls (never touches `x15`/`w16`/`w17`/`wcache_fp_reg`/`wcache_ptr_reg`, never branches
+/// or writes PC), so `rcache`/`wcache` remain valid for all non-written GPRs.
+pub(crate) fn cond_body_preserves_caches(raw: u32) -> bool {
+    let cond = (raw >> 28) & 0xF;
+    if cond >= 0xE {
+        return false;
+    }
+    if (raw & 0x0E00_0000) == 0x0A00_0000
+        || (raw & 0x0FFF_FFF0) == 0x012F_FF10
+        || (raw & 0x0FFF_FFF0) == 0x012F_FF30
+    {
+        return false; // B / BL / BX / BLX
+    }
+    let top = (raw >> 26) & 3;
+    match top {
+        0 => {
+            if (raw & 0x0FB0_F000) == 0x0320_F000
+                || (raw & 0x0FBF_0FFF) == 0x010F_0000
+                || (raw & 0x0FB0_FFF0) == 0x0120_F000
+                || (raw & 0x0FF0_0090) == 0x0120_0080
+                || (raw & 0x0F80_0FF0) == 0x0180_0F90
+            {
+                return false; // MSR / MRS / hints / SMULWy / SMLAWy / LDREX / STREX
+            }
+            if (raw & 0x0200_0000) == 0 && (raw & 0x90) == 0x90 {
+                // Only pure integer multiplies (no LDRH/STRH/LDRD/STRD)!
+                let is_pure_mul = (raw & 0x0FC0_00F0) == 0x0000_0090
+                    || (raw & 0x0FF0_00F0) == 0x0060_0090
+                    || (raw & 0x0FF0_00F0) == 0x0040_0090
+                    || (raw & 0x0F80_00F0) == 0x0080_0090;
+                return is_pure_mul && ((raw >> 16) & 0xF) != 15 && ((raw >> 12) & 0xF) != 15;
+            }
+            let op = (raw >> 21) & 0xF;
+            if ((raw >> 12) & 0xF) == 15 && !matches!(op, 0x8..=0xB) {
+                return false; // writing PC
+            }
+            true
+        }
+        1 => {
+            (raw & 0x0200_0010) == 0x0200_0010 && is_native_media_top1(raw)
+        }
+        3 => {
+            // Pure zero-flag register-to-register VMOVs (no memory, no C++ helper, no VMSR)
+            if (raw & 0x0FE0_0F7F) == 0x0E00_0A10 && ((raw >> 12) & 0xF) < 15 {
+                return true; // VMOV Sn <-> Rt
+            }
+            if (raw & 0x0FBF_0FD0) == 0x0EB0_0A40 {
+                return true; // VMOV.F32 Sd, Sm
+            }
+            if (raw & 0x0FBF_0FD0) == 0x0EB0_0B40 && (raw & ((1 << 22) | (1 << 5))) == 0 {
+                return true; // VMOV.F64 Dd, Dm (D0..D15)
+            }
+            if matches!(raw & 0x0FF0_0FD0, 0x0C40_0B10 | 0x0C50_0B10) {
+                let c1 = (raw >> 12) & 0xF;
+                let c2 = (raw >> 16) & 0xF;
+                let dm = (raw & 0xF) + (((raw >> 5) & 1) * 16);
+                return c1 < 15 && c2 < 15 && dm < 16;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 fn loop_body_preserves_cache_hits(
     blocks: &[IrBlock],
     pc_to_idx: &HashMap<u32, usize>,
@@ -1481,6 +1628,7 @@ fn loop_body_preserves_cache_hits(
                 CacheEvent::ClearAll => return 0,
                 CacheEvent::Clobber(mask) if (mask & rn_bit) != 0 => return 0,
                 CacheEvent::Shift { rn: srn, .. } if srn == rn => return 0,
+                CacheEvent::SeedOnly { rn: srn, post_shift, .. } if srn == rn && post_shift != 0 => return 0,
                 CacheEvent::Access { rn: arn, off: aoff, sz, post_shift, clobbers, is_block_op, .. } => {
                     if (clobbers & rn_bit) != 0 || (arn == rn && post_shift != 0) {
                         return 0;
@@ -1615,6 +1763,7 @@ fn run_single_slot_cache_scan(
     locked: bool,
     slot: &mut Option<(u8, i32, Vec<u32>)>,
     seeds: &mut HashSet<u32>,
+    mut hit_pcs: Option<&mut HashSet<u32>>,
 ) {
     for (i, &ev) in events.iter().enumerate() {
         match ev {
@@ -1624,6 +1773,9 @@ fn run_single_slot_cache_scan(
                     if cache_event_hits(cur_rn, cur_off, rn, off, sz, is_block_op) {
                         for &cpc in cur_pcs {
                             seeds.insert(cpc);
+                        }
+                        if let Some(ref mut hp) = hit_pcs {
+                            hp.insert(pc);
                         }
                         hit = true;
                     }
@@ -1674,6 +1826,34 @@ fn run_single_slot_cache_scan(
                     }
                 }
             }
+            CacheEvent::SeedOnly { pc, rn, post_off, post_shift } => {
+                if let Some((cur_rn, cur_off, _)) = *slot {
+                    if cur_rn == rn && post_shift != 0 {
+                        let new_off = cur_off - post_shift;
+                        if (-512..=512).contains(&new_off) {
+                            if let Some((_, ref mut off_ref, _)) = *slot {
+                                *off_ref = new_off;
+                            }
+                        } else {
+                            *slot = None;
+                        }
+                    }
+                }
+                if !locked && (-512..=512).contains(&post_off) {
+                    let cand_rem = count_future_cache_hits(events, i + 1, tail, rn, post_off);
+                    let should_seed = match *slot {
+                        None => cand_rem >= 1 || can_export,
+                        Some((cur_rn, cur_off, _)) => {
+                            let cur_rem = count_future_cache_hits(events, i + 1, tail, cur_rn, cur_off);
+                            (cand_rem >= 1 && (cur_rem == 0 || cand_rem > cur_rem))
+                                || (cur_rem == 0 && can_export)
+                        }
+                    };
+                    if should_seed {
+                        *slot = Some((rn, post_off, vec![pc]));
+                    }
+                }
+            }
             CacheEvent::Clobber(mask) => {
                 if let Some((cur_rn, _, _)) = *slot {
                     if (mask & (1u16 << cur_rn)) != 0 {
@@ -1688,14 +1868,233 @@ fn run_single_slot_cache_scan(
     }
 }
 
+/// AW3: Transfer function tracking guest GPRs (`r0..r14`) provably in `0..=31` (`u5`).
+/// Used by `emit_shifted_register` to emit 1-insn AArch64 `lsl`/`lsr`/`asr` without `tst #0xE0`+`csel`.
+/// Note: NEVER marks `CLZ` (since `clz(0) == 32`).
+pub(crate) fn step_known_u5(mask: u16, raw: u32) -> u16 {
+    let cond = (raw >> 28) & 0xF;
+    if cond == 0xF {
+        let (_, gw, _, _, may_throw) = crate::program_info::insn_gpr_vfp_rw(raw);
+        return if may_throw { 0 } else { mask & !gw };
+    }
+    let (_, gw, _, _, may_throw) = crate::program_info::insn_gpr_vfp_rw(raw);
+    if may_throw
+        || (raw & 0x0F00_0000) == 0x0B00_0000
+        || (raw & 0x0FFF_FFF0) == 0x012F_FF30
+        || (raw & 0x0F00_0000) == 0x0F00_0000
+    {
+        return 0;
+    }
+    let mut out = mask & !gw;
+    if cond != 0xE {
+        return out;
+    }
+    let top = (raw >> 26) & 3;
+    if top == 0 {
+        // MOVW / MOVT
+        if (raw & 0x0FF0_0000) == 0x0300_0000 {
+            let rd = ((raw >> 12) & 0xF) as u8;
+            let imm16 = ((raw >> 4) & 0xF000) | (raw & 0xFFF);
+            if rd < 15 && imm16 < 32 {
+                out |= 1u16 << rd;
+            }
+            return out;
+        }
+        if (raw & 0x0FF0_0000) == 0x0340_0000 {
+            let rd = ((raw >> 12) & 0xF) as u8;
+            let imm16 = ((raw >> 4) & 0xF000) | (raw & 0xFFF);
+            if rd < 15 && imm16 == 0 && (mask & (1u16 << rd)) != 0 {
+                out |= 1u16 << rd;
+            }
+            return out;
+        }
+        if (raw & 0x0200_0000) != 0 {
+            if (raw & 0x0190_0000) == 0x0100_0000 {
+                return out; // MSR #imm / hints
+            }
+            let op = (raw >> 21) & 0xF;
+            let rn = ((raw >> 16) & 0xF) as u8;
+            let rd = ((raw >> 12) & 0xF) as u8;
+            if rd < 15 {
+                let imm = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2);
+                let rn_u5 = rn < 15 && (mask & (1u16 << rn)) != 0;
+                let prod = match op {
+                    0xD => imm < 32,                       // MOV #imm
+                    0xF => (!imm) < 32,                    // MVN #imm
+                    0x0 => imm < 32 || rn_u5,              // AND rn, #imm
+                    0xE => (!imm) < 32 || rn_u5,           // BIC rn, #imm
+                    0xC | 0x1 => imm < 32 && rn_u5,        // ORR / EOR rn, #imm
+                    _ => false,
+                };
+                if prod {
+                    out |= 1u16 << rd;
+                }
+            }
+            return out;
+        }
+        if (raw & 0x90) != 0x90 && (raw & 0x0190_0000) != 0x0100_0000 {
+            let op = (raw >> 21) & 0xF;
+            let rn = ((raw >> 16) & 0xF) as u8;
+            let rd = ((raw >> 12) & 0xF) as u8;
+            let rm = (raw & 0xF) as u8;
+            if rd < 15 {
+                let reg_shift = (raw & (1 << 4)) != 0;
+                let sh_ty = (raw >> 5) & 3;
+                let sh_amt = (raw >> 7) & 0x1F;
+                let rm_u5 = rm < 15 && (mask & (1u16 << rm)) != 0;
+                let op2_u5 = if !reg_shift {
+                    match sh_ty {
+                        0 => sh_amt == 0 && rm_u5,
+                        1 => sh_amt == 0 || sh_amt >= 27 || rm_u5,
+                        2 => rm_u5, // bit 31 is 0 when rm < 32
+                        _ => false,
+                    }
+                } else {
+                    matches!(sh_ty, 1 | 2) && rm_u5
+                };
+                let rn_u5 = rn < 15 && (mask & (1u16 << rn)) != 0;
+                let prod = match op {
+                    0xD => op2_u5,
+                    0x0 => op2_u5 || rn_u5,
+                    0xE => rn_u5,
+                    0xC | 0x1 => op2_u5 && rn_u5,
+                    _ => false,
+                };
+                if prod {
+                    out |= 1u16 << rd;
+                }
+            }
+        }
+    } else if top == 1 && (raw & 0x0200_0010) == 0x0200_0010 {
+        let rd = ((raw >> 12) & 0xF) as u8;
+        if rd < 15 {
+            // USAT rd, #sat_imm, rn (saturates to 0..=(2^sat_imm - 1) <= 31 when sat_imm <= 5)
+            if (raw & 0x0FE0_0030) == 0x06E0_0010 && ((raw >> 16) & 0x1F) <= 5 {
+                out |= 1u16 << rd;
+            }
+        }
+    }
+    out
+}
+
+/// AW3: Forward intersection dataflow over in-function `Branch`/`Fallthrough` edges computing
+/// `known_u5_in[bpc]` (bitmask of guest `r0..r14` provably in `0..=31` on entry to block `bpc`).
+fn compute_known_u5_in(
+    blocks: &[IrBlock],
+    block_pcs: &HashSet<u32>,
+    fn_entry: u32,
+    function_entries: &HashSet<u32>,
+    external_entries: &HashSet<u32>,
+    has_pc_switches: bool,
+    block_entry_hooks: bool,
+) -> HashMap<u32, u16> {
+    let mut u5_in: HashMap<u32, u16> = HashMap::with_capacity(blocks.len());
+    if block_entry_hooks || has_pc_switches || blocks.is_empty() {
+        return u5_in;
+    }
+    let mut forced_zero: HashSet<u32> = HashSet::new();
+    forced_zero.insert(fn_entry);
+    for blk in blocks {
+        if function_entries.contains(&blk.pc) || external_entries.contains(&blk.pc) {
+            forced_zero.insert(blk.pc);
+        }
+    }
+    let mut preds: HashMap<u32, Vec<u32>> = HashMap::with_capacity(blocks.len());
+    for blk in blocks {
+        for e in &blk.successors {
+            if let Some(ti) = e.target {
+                if block_pcs.contains(&ti) {
+                    if matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough) {
+                        preds.entry(ti).or_default().push(blk.pc);
+                    } else {
+                        forced_zero.insert(ti);
+                    }
+                }
+            }
+        }
+    }
+    // BFS reachability from entry/dispatch/resume roots so unreachable dead cycles stay 0.
+    let mut reachable: HashSet<u32> = HashSet::with_capacity(blocks.len());
+    let mut q: Vec<u32> = forced_zero.iter().copied().filter(|p| block_pcs.contains(p)).collect();
+    for &p in &q {
+        reachable.insert(p);
+    }
+    let pc_to_idx: HashMap<u32, usize> = blocks.iter().enumerate().map(|(i, b)| (b.pc, i)).collect();
+    let mut qi = 0usize;
+    while qi < q.len() {
+        let p = q[qi];
+        qi += 1;
+        if let Some(&bi) = pc_to_idx.get(&p) {
+            for e in &blocks[bi].successors {
+                if let Some(ti) = e.target {
+                    if block_pcs.contains(&ti) && reachable.insert(ti) {
+                        q.push(ti);
+                    }
+                }
+            }
+        }
+    }
+    for blk in blocks {
+        let init = if forced_zero.contains(&blk.pc)
+            || !reachable.contains(&blk.pc)
+            || preds.get(&blk.pc).map_or(true, |ps| ps.is_empty())
+        {
+            0u16
+        } else {
+            0x7FFFu16
+        };
+        u5_in.insert(blk.pc, init);
+    }
+    let mut u5_out: HashMap<u32, u16> = HashMap::with_capacity(blocks.len());
+    for _ in 0..18 {
+        for blk in blocks {
+            let mut m = u5_in[&blk.pc];
+            for insn in &blk.insns {
+                m = step_known_u5(m, insn.raw);
+            }
+            u5_out.insert(blk.pc, m);
+        }
+        let mut changed = false;
+        for blk in blocks {
+            if forced_zero.contains(&blk.pc) || !reachable.contains(&blk.pc) {
+                continue;
+            }
+            let Some(ps) = preds.get(&blk.pc) else { continue };
+            if ps.is_empty() {
+                continue;
+            }
+            let mut joined = 0x7FFFu16;
+            for &p in ps {
+                joined &= u5_out[&p];
+            }
+            let cur = u5_in[&blk.pc];
+            if joined != cur {
+                u5_in.insert(blk.pc, joined);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    u5_in
+}
+
 pub fn scan_block_rcache_seeds(insns: &[IrInsn]) -> HashSet<u32> {
+    scan_block_rcache_seeds_with_excl(insns, None)
+}
+
+pub fn scan_block_rcache_seeds_with_excl(
+    insns: &[IrInsn],
+    wcache_claimed: Option<&HashSet<u32>>,
+) -> HashSet<u32> {
     let mut seeds = HashSet::new();
     if insns.len() < 2 {
         return seeds;
     }
-    let events = decode_cache_events(insns, false);
+    let events = decode_cache_events(insns, false, wcache_claimed);
     let mut slot = None;
-    run_single_slot_cache_scan(&events, &[], false, false, &mut slot, &mut seeds);
+    run_single_slot_cache_scan(&events, &[], false, false, &mut slot, &mut seeds, None);
     seeds
 }
 
@@ -1720,13 +2119,15 @@ fn scan_fn_cache_seeds(
     rcache_loop_headers: &HashMap<u32, LoopCarryHeader>,
     is_write: bool,
     vfp_mode: u8,
-) -> (HashSet<u32>, HashMap<u32, (u8, i32, bool)>) {
+    wcache_claimed: Option<&HashSet<u32>>,
+) -> (HashSet<u32>, HashMap<u32, (u8, i32, bool)>, HashSet<u32>) {
     let mut seeds = HashSet::new();
+    let mut hit_pcs = HashSet::new();
     let mut verified_loops: HashMap<u32, (u8, i32, bool)> = HashMap::new();
     let mut locked_blocks: HashMap<u32, (u8, i32, Vec<u32>)> = HashMap::new();
     let decoded: Vec<Vec<CacheEvent>> = blocks
         .iter()
-        .map(|b| decode_cache_events(&b.insns, is_write))
+        .map(|b| decode_cache_events(&b.insns, is_write, wcache_claimed))
         .collect();
     let pc_to_idx: HashMap<u32, usize> = blocks
         .iter()
@@ -1831,14 +2232,26 @@ fn scan_fn_cache_seeds(
             })
             .and_then(|t| pc_to_idx.get(&t))
             .map_or(&[], |&ti| decoded[ti].as_slice());
-        run_single_slot_cache_scan(&decoded[bi], tail_slice, can_export, locked, &mut slot, &mut seeds);
+        run_single_slot_cache_scan(
+            &decoded[bi],
+            tail_slice,
+            can_export,
+            locked,
+            &mut slot,
+            &mut seeds,
+            if is_write { Some(&mut hit_pcs) } else { None },
+        );
         if let Some(s) = slot {
             if preserves {
                 out_slot.insert(blk.pc, s);
             }
         }
     }
-    (seeds, verified_loops)
+    let mut claimed = hit_pcs;
+    if is_write {
+        claimed.extend(seeds.iter().copied());
+    }
+    (seeds, verified_loops, claimed)
 }
 
 pub fn scan_fn_rcache_seeds(
@@ -1846,19 +2259,34 @@ pub fn scan_fn_rcache_seeds(
     rcache_forward_preds: &HashMap<u32, Vec<u32>>,
     rcache_loop_headers: &HashMap<u32, LoopCarryHeader>,
     vfp_mode: u8,
+    wcache_claimed: Option<&HashSet<u32>>,
 ) -> (HashSet<u32>, HashMap<u32, (u8, i32, bool)>) {
-    scan_fn_cache_seeds(blocks, rcache_forward_preds, rcache_loop_headers, false, vfp_mode)
+    let (seeds, loops, _) = scan_fn_cache_seeds(
+        blocks,
+        rcache_forward_preds,
+        rcache_loop_headers,
+        false,
+        vfp_mode,
+        wcache_claimed,
+    );
+    (seeds, loops)
 }
 
 pub fn scan_block_wcache_seeds(insns: &[IrInsn]) -> HashSet<u32> {
+    scan_block_wcache_seeds_and_claimed(insns).0
+}
+
+pub fn scan_block_wcache_seeds_and_claimed(insns: &[IrInsn]) -> (HashSet<u32>, HashSet<u32>) {
     let mut seeds = HashSet::new();
+    let mut claimed = HashSet::new();
     if insns.len() < 2 {
-        return seeds;
+        return (seeds, claimed);
     }
-    let events = decode_cache_events(insns, true);
+    let events = decode_cache_events(insns, true, None);
     let mut slot = None;
-    run_single_slot_cache_scan(&events, &[], false, false, &mut slot, &mut seeds);
-    seeds
+    run_single_slot_cache_scan(&events, &[], false, false, &mut slot, &mut seeds, Some(&mut claimed));
+    claimed.extend(seeds.iter().copied());
+    (seeds, claimed)
 }
 
 pub fn scan_fn_wcache_seeds(
@@ -1866,8 +2294,8 @@ pub fn scan_fn_wcache_seeds(
     rcache_forward_preds: &HashMap<u32, Vec<u32>>,
     rcache_loop_headers: &HashMap<u32, LoopCarryHeader>,
     vfp_mode: u8,
-) -> (HashSet<u32>, HashMap<u32, (u8, i32, bool)>) {
-    scan_fn_cache_seeds(blocks, rcache_forward_preds, rcache_loop_headers, true, vfp_mode)
+) -> (HashSet<u32>, HashMap<u32, (u8, i32, bool)>, HashSet<u32>) {
+    scan_fn_cache_seeds(blocks, rcache_forward_preds, rcache_loop_headers, true, vfp_mode, None)
 }
 
 pub fn scan_block_nz_only_hw_pcs(
@@ -2096,6 +2524,7 @@ pub struct FnEmitter<'a, 'b> {
     pub in_frameless: bool,
     pub recent_gpr: [u8; 15],
     pub recent_vfp: [u8; 32],
+    pub known_u5_regs: u16,
 }
 
 /// AO1: Branch-displacement mode for `FnEmitter` exact-size auto-retry.
@@ -2797,6 +3226,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             in_frameless: false,
             recent_gpr: [0xFF; 15],
             recent_vfp: [0xFF; 32],
+            known_u5_regs: 0,
         }
     }
 
@@ -4179,22 +4609,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mut used_blim_tail_nf = false;
 
         let check_vcmp = self.ctx.cfg.vfp_mode != 0 && self.uses_flags;
-        let use_fn_rcache = self.plan.needs_mem_reads && !self.has_pc_switches;
-        let (fn_rcache_seeds, verified_rc_loops) = if use_fn_rcache {
-            scan_fn_rcache_seeds(
-                blocks,
-                &self.rcache_forward_preds,
-                &self.rcache_loop_headers,
-                self.ctx.cfg.vfp_mode,
-            )
-        } else {
-            (HashSet::new(), HashMap::new())
-        };
-        let mut out_rcache: HashMap<u32, (u8, i32)> = HashMap::new();
-        let mut active_rc_locked: HashMap<u32, (u8, i32)> = HashMap::new();
-        let mut active_rc_headers: Vec<(u32, (u8, i32))> = Vec::new();
         let use_fn_wcache = self.plan.wcache_fp_reg.is_some() && !self.has_pc_switches;
-        let (fn_wcache_seeds, verified_wc_loops) = if use_fn_wcache {
+        let (fn_wcache_seeds, verified_wc_loops, fn_wcache_claimed) = if use_fn_wcache {
             scan_fn_wcache_seeds(
                 blocks,
                 &self.rcache_forward_preds,
@@ -4202,8 +4618,23 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.ctx.cfg.vfp_mode,
             )
         } else {
+            (HashSet::new(), HashMap::new(), HashSet::new())
+        };
+        let use_fn_rcache = self.plan.needs_mem_reads && !self.has_pc_switches;
+        let (fn_rcache_seeds, verified_rc_loops) = if use_fn_rcache {
+            scan_fn_rcache_seeds(
+                blocks,
+                &self.rcache_forward_preds,
+                &self.rcache_loop_headers,
+                self.ctx.cfg.vfp_mode,
+                if use_fn_wcache { Some(&fn_wcache_claimed) } else { None },
+            )
+        } else {
             (HashSet::new(), HashMap::new())
         };
+        let mut out_rcache: HashMap<u32, (u8, i32)> = HashMap::new();
+        let mut active_rc_locked: HashMap<u32, (u8, i32)> = HashMap::new();
+        let mut active_rc_headers: Vec<(u32, (u8, i32))> = Vec::new();
         let mut out_wcache: HashMap<u32, (u8, i32)> = HashMap::new();
         let mut active_wc_locked: HashMap<u32, (u8, i32)> = HashMap::new();
         let mut active_wc_headers: Vec<(u32, (u8, i32))> = Vec::new();
@@ -4283,12 +4714,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mut blk_out_w8: HashMap<u32, bool> = HashMap::new();
         let mut active_w8_locked: HashSet<u32> = HashSet::new();
         let mut active_w8_headers: Vec<u32> = Vec::new();
+        let known_u5_in = compute_known_u5_in(
+            blocks,
+            &self.block_pcs,
+            fn_entry,
+            self.ctx.function_entries,
+            self.ctx.external_entries,
+            self.has_pc_switches,
+            self.ctx.cfg.block_entry_hooks,
+        );
 
         for idx in 0..n_blocks {
             let block = &blocks[idx];
             let bpc = block.pc;
             self.cur_block_pc = bpc;
             self.next_block_pc = blocks.get(idx + 1).map(|b| b.pc);
+            self.known_u5_regs = known_u5_in.get(&bpc).copied().unwrap_or(0);
             let mut rc_locked = false;
             let mut rc_needs_fwd_poison = false;
             self.rcache = if use_fn_rcache {
@@ -4407,21 +4848,23 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 self.dirty_in.get(&bpc).copied().unwrap_or(true)
             };
+            let (wc_seeds, wc_claimed) = if wc_locked {
+                (HashSet::new(), None)
+            } else if use_fn_wcache {
+                (fn_wcache_seeds.clone(), None)
+            } else if self.plan.wcache_fp_reg.is_some() {
+                let (s, c) = scan_block_wcache_seeds_and_claimed(&block.insns);
+                (s, Some(c))
+            } else {
+                (HashSet::new(), None)
+            };
+            self.wcache_seed_pcs = wc_seeds;
             self.rcache_seed_pcs = if rc_locked {
                 HashSet::new()
             } else if use_fn_rcache {
                 fn_rcache_seeds.clone()
             } else if self.plan.needs_mem_reads {
-                scan_block_rcache_seeds(&block.insns)
-            } else {
-                HashSet::new()
-            };
-            self.wcache_seed_pcs = if wc_locked {
-                HashSet::new()
-            } else if use_fn_wcache {
-                fn_wcache_seeds.clone()
-            } else if self.plan.wcache_fp_reg.is_some() {
-                scan_block_wcache_seeds(&block.insns)
+                scan_block_rcache_seeds_with_excl(&block.insns, wc_claimed.as_ref())
             } else {
                 HashSet::new()
             };
@@ -4608,7 +5051,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let can_coal_vfp = self.ctx.cfg.vfp_mode != 0;
 
             let mut bi = 0usize;
+            let mut u5_stepped_to = 0usize;
             while bi < n_body {
+                while u5_stepped_to < bi {
+                    self.known_u5_regs = step_known_u5(self.known_u5_regs, insns[u5_stepped_to].raw);
+                    u5_stepped_to += 1;
+                }
                 if self.nzcv_in_hw_only {
                     if let Some(ref lb) = flags_live_before {
                         if lb[bi] == 0 {
@@ -4841,6 +5289,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 self.emit_goto_or_branch(ft);
             } else if n_insns > 0 {
+                while u5_stepped_to < bi {
+                    self.known_u5_regs = step_known_u5(self.known_u5_regs, insns[u5_stepped_to].raw);
+                    u5_stepped_to += 1;
+                }
                 if self.nzcv_in_hw_only {
                     if let Some(ref lb) = flags_live_before {
                         if lb[bi] == 0 {

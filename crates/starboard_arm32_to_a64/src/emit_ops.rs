@@ -544,6 +544,9 @@ pub trait A64EmitExt: EmitA64 {
     #[inline] fn fcsel_d(&mut self, dd: u32, dn: u32, dm: u32, cond: u32) { self.word(enc_fcsel(1, dd, dn, dm, cond)); }
     #[inline] fn fmov_w_s(&mut self, wd: u32, sn: u32) { self.word(enc_fp_int(0, 0, 0, 6, wd, sn)); }
     #[inline] fn fmov_s_w(&mut self, sd: u32, wn: u32) { self.word(enc_fp_int(0, 0, 0, 7, sd, wn)); }
+    #[inline] fn fmov_s_imm(&mut self, sd: u32, imm8: u32) {
+        self.word((0b0001_1110u32 << 24) | (1 << 21) | ((imm8 & 0xFF) << 13) | (0b100 << 10) | (sd & 31));
+    }
     #[inline] fn fmov_x_d(&mut self, xd: u32, dn: u32) { self.word(enc_fp_int(1, 1, 0, 6, xd, dn)); }
     #[inline] fn fmov_d_x(&mut self, dd: u32, xn: u32) { self.word(enc_fp_int(1, 1, 0, 7, dd, xn)); }
     #[inline] fn scvtf_s_w(&mut self, sd: u32, wn: u32) { self.word(enc_fp_int(0, 0, 0, 2, sd, wn)); }
@@ -563,6 +566,21 @@ pub trait A64EmitExt: EmitA64 {
     #[inline] fn neon_3same(&mut self, u: u32, size: u32, opcode: u32, vd: u32, vn: u32, vm: u32) {
         self.word((u << 29) | (0b01110 << 24) | (size << 22) | (1 << 21) | (vm << 16) | (opcode << 11) | (1 << 10) | (vn << 5) | vd);
     }
+}
+
+/// AW4: Encode an IEEE-754 binary32 constant into an 8-bit AArch64 `FMOV Sd, #imm8` operand
+/// (`exp in -3..=4` and low 19 mantissa bits zero; covers ±1.0, ±0.5, ±2.0, ±0.25, ±3.0, ±4.0, ...).
+#[inline]
+pub const fn encode_a64_fmov_s_imm(bits: u32) -> Option<u32> {
+    let sign = (bits >> 31) & 1;
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let frac = bits & 0x7F_FFFF;
+    if exp < -3 || exp > 4 || (frac & 0x7_FFFF) != 0 {
+        return None;
+    }
+    let exp_u = ((exp + 3) as u32) ^ 0x4;
+    let frac4 = frac >> 19;
+    Some((sign << 7) | (exp_u << 4) | frac4)
 }
 
 impl<T: EmitA64 + ?Sized> A64EmitExt for T {}

@@ -1069,6 +1069,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hw_nzcv_valid = false;
         self.hw_nz_valid = false;
         self.clear_mem_caches();
+        self.known_u5_regs = 0;
 
         let l_blocks = &leaf.blocks;
         let n_lb = l_blocks.len();
@@ -1114,6 +1115,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hw_nz_valid = false;
             self.nzcv_in_hw_only = false;
             self.clear_mem_caches();
+            self.known_u5_regs = 0;
             self.w8_has_fpscr_bad = false;
             if !self.hoist_x3_gen {
                 self.x3_gen_valid = false;

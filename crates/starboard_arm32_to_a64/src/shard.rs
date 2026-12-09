@@ -3405,5 +3405,193 @@ mod tests {
             "AV1: missing direct `csel dst_w, w11, w12, gt` on SSAT"
         );
     }
+
+    #[test]
+    fn test_batch_aw_wcache_read_push_pop_u5_shift_fmov_imm() {
+        use crate::emit_ops::encode_a64_fmov_s_imm;
+
+        // Verify AW4 IEEE-754 binary32 -> AArch64 FMOV imm8 encoder on boundary & non-encodable values.
+        assert_eq!(encode_a64_fmov_s_imm(0x3F80_0000), Some(0x70)); // +1.0
+        assert_eq!(encode_a64_fmov_s_imm(0xBF80_0000), Some(0xF0)); // -1.0
+        assert_eq!(encode_a64_fmov_s_imm(0x3F00_0000), Some(0x60)); // +0.5
+        assert_eq!(encode_a64_fmov_s_imm(0x4000_0000), Some(0x00)); // +2.0
+        assert_eq!(encode_a64_fmov_s_imm(0x4040_0000), Some(0x08)); // +3.0
+        assert_eq!(encode_a64_fmov_s_imm(0x3E00_0000), Some(0x40)); // +0.125 (min exp -3)
+        assert_eq!(encode_a64_fmov_s_imm(0x41F8_0000), Some(0x3F)); // +31.0 (max exp +4)
+        assert_eq!(encode_a64_fmov_s_imm(0x0000_0000), None);       // +0.0
+        assert_eq!(encode_a64_fmov_s_imm(0x8000_0000), None);       // -0.0
+        assert_eq!(encode_a64_fmov_s_imm(0x3E99_999A), None);       // +0.3
+        assert_eq!(encode_a64_fmov_s_imm(0x42C8_0000), None);       // +100.0 (exp > 4)
+        assert_eq!(encode_a64_fmov_s_imm(0x3D80_0000), None);       // +0.0625 (exp < -3)
+
+        // 1. AW1c + AW1b + AW1d: leaf `push {r4, lr}; cmp r0, #7; addne r0, r0, #9; addeq r0, r0, #13; pop {r4, pc}`
+        //    PUSH seeds rcache (`and w16, w14, #0xfff`; `add x15, ...`) and POP {r4, pc} hits rcache (`cmp w16, #0xff8`)!
+        let f1_pc = 0x001A_0000u32;
+        let f_push_pop = IrFunction {
+            name: "fn_aw_push_pop".into(),
+            entry: f1_pc,
+            symbol: "fn_aw_push_pop".into(),
+            blocks: vec![IrBlock {
+                pc: f1_pc,
+                end_pc: f1_pc + 0x14,
+                insns: vec![
+                    IrInsn { pc: f1_pc + 0x00, raw: 0xE92D_4010 }, // push {r4, lr}
+                    IrInsn { pc: f1_pc + 0x04, raw: 0xE350_0007 }, // cmp r0, #7
+                    IrInsn { pc: f1_pc + 0x08, raw: 0x1280_0009 }, // addne r0, r0, #9
+                    IrInsn { pc: f1_pc + 0x0C, raw: 0x0280_000D }, // addeq r0, r0, #13
+                    IrInsn { pc: f1_pc + 0x10, raw: 0xE8BD_8010 }, // pop {r4, pc}
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: f1_pc + 0x10, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![f1_pc],
+            dispatch_entries: vec![f1_pc],
+            direct_calls: vec![],
+        };
+
+        // 2. AW3 POSITIVE (loop with `mov r6, #3` + back-edge `and r6, r4, #7`) -> ZERO `tst w?, #0xe0`!
+        let f2_pc = 0x001A_1000u32;
+        let lp = f2_pc + 0x08;
+        let br_lp = (((lp.wrapping_sub(lp + 0x10 + 8)) >> 2) & 0x00FF_FFFF) | 0x1A00_0000;
+        let f_u5_pos = IrFunction {
+            name: "fn_aw_u5_pos".into(),
+            entry: f2_pc,
+            symbol: "fn_aw_u5_pos".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: f2_pc,
+                    end_pc: lp,
+                    insns: vec![
+                        IrInsn { pc: f2_pc + 0x00, raw: 0xE3A0_6003 }, // mov r6, #3
+                        IrInsn { pc: f2_pc + 0x04, raw: 0xE3A0_4011 }, // mov r4, #17
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: f2_pc + 0x04, target: Some(lp), has_cond: false }],
+                },
+                IrBlock {
+                    pc: lp,
+                    end_pc: lp + 0x14,
+                    insns: vec![
+                        IrInsn { pc: lp + 0x00, raw: 0xE020_0614 }, // eor r0, r0, r4, lsl r6
+                        IrInsn { pc: lp + 0x04, raw: 0xE084_4630 }, // add r4, r4, r0, lsr r6
+                        IrInsn { pc: lp + 0x08, raw: 0xE204_6007 }, // and r6, r4, #7
+                        IrInsn { pc: lp + 0x0C, raw: 0xE251_1001 }, // subs r1, r1, #1
+                        IrInsn { pc: lp + 0x10, raw: br_lp },       // bne lp
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: lp + 0x10, target: Some(lp), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: lp + 0x10, target: Some(lp + 0x14), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: lp + 0x14,
+                    end_pc: lp + 0x18,
+                    insns: vec![IrInsn { pc: lp + 0x14, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: lp + 0x14, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f2_pc, lp, lp + 0x14],
+            dispatch_entries: vec![f2_pc, lp, lp + 0x14],
+            direct_calls: vec![],
+        };
+
+        // 3. AW3 NEGATIVE (`clz r6, r1` -> can be 32!) -> MUST STILL emit `tst w?, #0xe0`!
+        let f3_pc = 0x001A_2000u32;
+        let f_u5_neg = IrFunction {
+            name: "fn_aw_u5_neg".into(),
+            entry: f3_pc,
+            symbol: "fn_aw_u5_neg".into(),
+            blocks: vec![IrBlock {
+                pc: f3_pc,
+                end_pc: f3_pc + 0x0C,
+                insns: vec![
+                    IrInsn { pc: f3_pc + 0x00, raw: 0xE16F_6F11 }, // clz r6, r1 (clz(0)==32!)
+                    IrInsn { pc: f3_pc + 0x04, raw: 0xE1A0_0610 }, // mov r0, r0, lsl r6
+                    IrInsn { pc: f3_pc + 0x08, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: f3_pc + 0x08, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![f3_pc],
+            dispatch_entries: vec![f3_pc],
+            direct_calls: vec![],
+        };
+
+        // 4. AW4: folded `vldr s0, [pc, #8]` of `1.0f` (`0x3F800000`) -> 1-insn `fmov s?, #1.0`!
+        let f4_pc = 0x001A_3000u32;
+        let f_fmov = IrFunction {
+            name: "fn_aw_fmov".into(),
+            entry: f4_pc,
+            symbol: "fn_aw_fmov".into(),
+            blocks: vec![IrBlock {
+                pc: f4_pc,
+                end_pc: f4_pc + 0x10,
+                insns: vec![
+                    IrInsn { pc: f4_pc + 0x00, raw: 0xED9F_0A02 }, // vldr s0, [pc, #8] (pc+8+8 = f4_pc+0x10)
+                    IrInsn { pc: f4_pc + 0x04, raw: 0xEE30_0A00 }, // vadd.f32 s0, s0, s0 (promotes s0!)
+                    IrInsn { pc: f4_pc + 0x08, raw: 0xED80_0A00 }, // vstr s0, [r0, #0]
+                    IrInsn { pc: f4_pc + 0x0C, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: f4_pc + 0x0C, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![f4_pc],
+            dispatch_entries: vec![f4_pc],
+            direct_calls: vec![],
+        };
+
+        let mut lit_bytes = vec![0u8; 0x14];
+        lit_bytes[0x10..0x14].copy_from_slice(&0x3F80_0000u32.to_le_bytes());
+        let lit_img = LiteralImage { base: f4_pc, bytes: &lit_bytes, excluded: Vec::new() };
+
+        let funcs = vec![f_push_pop, f_u5_pos, f_u5_neg, f_fmov];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: Some(&lit_img),
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        let to_words = |elf: &[u8]| -> Vec<u32> {
+            elf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+        };
+        // Check f_push_pop: AW1c `and w16, w14, #0xfff` (0x1200_2DD0) + AW1b `cmp w16, #0xff8` (0x713F_E21F)
+        let (elf0, _) = compile_shard_to_elf(0, &funcs, &[0], &ctx, true, None).unwrap();
+        let w0 = to_words(&elf0);
+        assert!(w0.contains(&0x1200_2DD0), "AW1c: missing `and w16, w14, #0xfff` in PUSH");
+        assert!(w0.contains(&0x713F_E21F), "AW1b: missing `cmp w16, #0xff8` rcache hit in POP {{r4, pc}}");
+
+        // Check f_u5_pos: AW3 positive -> ZERO `tst w?, #0xe0` (`(w & 0xFFFF_FC1F) == 0x721B_081F`)!
+        let (elf1, _) = compile_shard_to_elf(0, &funcs, &[1], &ctx, true, None).unwrap();
+        let w1 = to_words(&elf1);
+        assert!(
+            !w1.iter().any(|&w| (w & 0xFFFF_FC1F) == 0x721B_081F),
+            "AW3: unexpected `tst w?, #0xe0` when r6 is provably u5 across loop"
+        );
+
+        // Check f_u5_neg: AW3 negative (`clz` can be 32!) -> MUST contain `tst w?, #0xe0`!
+        let (elf2, _) = compile_shard_to_elf(0, &funcs, &[2], &ctx, true, None).unwrap();
+        let w2 = to_words(&elf2);
+        assert!(
+            w2.iter().any(|&w| (w & 0xFFFF_FC1F) == 0x721B_081F),
+            "AW3: missing safety `tst w?, #0xe0` after CLZ (clz(0)==32!)"
+        );
+
+        // Check f_fmov: AW4 `fmov s?, #1.0` (`imm8 = 0x70` -> `(w & 0xFFFF_FFE0) == 0x1E2E_1000`)!
+        let (elf3, _) = compile_shard_to_elf(0, &funcs, &[3], &ctx, true, None).unwrap();
+        let w3 = to_words(&elf3);
+        assert!(
+            w3.iter().any(|&w| (w & 0xFFFF_FFE0) == 0x1E2E_1000),
+            "AW4: missing 1-insn `fmov s?, #1.0` for folded VLDR.32"
+        );
+    }
 }
 

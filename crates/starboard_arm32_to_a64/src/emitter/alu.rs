@@ -96,10 +96,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 return CarryMode::Reg;
             }
-            let rm_w = self.reg_or_load(12, rm, pc);
-            let rs_w = self.reg_or_load(13, rs, pc);
+            let rm_w = self.reg_or_load_ro(12, rm, pc);
+            let rs_w = self.reg_or_load_ro(13, rs, pc);
+            let known_u5 = rs < 15 && (self.known_u5_regs & (1u16 << rs)) != 0;
             match shift_type {
                 3 => self.hot().ror_w_reg(dst_w, rm_w, rs_w),
+                0 if known_u5 => self.hot().lsl_w_reg(dst_w, rm_w, rs_w),
+                1 if known_u5 => self.hot().lsr_w_reg(dst_w, rm_w, rs_w),
+                2 if known_u5 => self.hot().asr_w_reg(dst_w, rm_w, rs_w),
                 0 => {
                     self.hot().tst_w_imm(rs_w, 0xE0);
                     self.hot().lsl_w_reg(12, rm_w, rs_w);
@@ -343,7 +347,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if cond == 0xE {
             return None;
         }
-        self.clear_mem_caches();
+        if crate::emitter::cond_body_preserves_caches(raw) {
+            let (_, gw, _, _, _) = crate::program_info::insn_gpr_vfp_rw(raw);
+            if gw != 0 {
+                for r in 0..15u8 {
+                    if (gw & (1u16 << r)) != 0 {
+                        self.invalidate_rcache_reg(r);
+                    }
+                }
+            }
+        } else {
+            self.clear_mem_caches();
+        }
         if !crate::emitter::cond_body_preserves_w8(raw, self.ctx.cfg.vfp_mode) {
             self.w8_has_fpscr_bad = false;
         }
@@ -1589,7 +1604,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
-        let carry_mode = self.emit_operand2(raw, pc, 10, if need_carry { Some(11) } else { None });
+        let op2_dst = if opcode == 0xD { self.dst_reg(10, rd) } else { 10 };
+        let carry_mode = self.emit_operand2(raw, pc, op2_dst, if need_carry { Some(11) } else { None });
         let src_rn = if matches!(opcode, 0xD | 0xF) {
             9
         } else {
@@ -1745,9 +1761,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
             0xD => {
-                self.emit_store_guest_reg(10, rd);
+                self.commit_dst(op2_dst, rd);
                 if setflags {
-                    self.emit_set_logical_flags(Some(10), carry_mode, 11, req_flags, false, pc);
+                    self.emit_set_logical_flags(Some(op2_dst), carry_mode, 11, req_flags, false, pc);
                 }
             }
             0xE => {
@@ -1915,8 +1931,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let rm = (raw & 0xF) as u8;
                 let double_right = matches!(form, 0x0140_0050 | 0x0160_0050);
                 let subtract = matches!(form, 0x0120_0050 | 0x0160_0050);
-                let rm_w = self.reg_or_load(9, rm, pc);
-                let rn_w = self.reg_or_load(10, rn, pc);
+                let rm_w = self.reg_or_load_ro(9, rm, pc);
+                let rn_w = self.reg_or_load_ro(10, rn, pc);
                 if double_right {
                     let ok1 = self.new_label();
                     self.hot().adds_w(12, rn_w, rn_w);
@@ -1949,7 +1965,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else if (raw & 0x0FFF_0FF0) == 0x016F_0F10 {
                 let rd = ((raw >> 12) & 0xF) as u8;
                 let rm = (raw & 0xF) as u8;
-                let rm_w = self.reg_or_load(9, rm, pc);
+                let rm_w = self.reg_or_load_ro(9, rm, pc);
                 let dst_w = self.dst_reg(9, rd);
                 self.hot().clz_w(dst_w, rm_w);
                 self.commit_dst(dst_w, rd);
@@ -1958,9 +1974,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let ra = ((raw >> 12) & 0xF) as u8;
                 let rs = ((raw >> 8) & 0xF) as u8;
                 let rm = (raw & 0xF) as u8;
-                let rm_w = self.reg_or_load(9, rm, pc);
-                let rs_w = self.reg_or_load(10, rs, pc);
-                let ra_w = self.reg_or_load(11, ra, pc);
+                let rm_w = self.reg_or_load_ro(9, rm, pc);
+                let rs_w = self.reg_or_load_ro(10, rs, pc);
+                let ra_w = self.reg_or_load_ro(11, ra, pc);
                 let dst_w = self.dst_reg(12, rd);
                 self.hot().msub_w(dst_w, rm_w, rs_w, ra_w);
                 self.commit_dst(dst_w, rd);
@@ -1969,11 +1985,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let rd_lo = ((raw >> 12) & 0xF) as u8;
                 let rs = ((raw >> 8) & 0xF) as u8;
                 let rm = (raw & 0xF) as u8;
-                self.emit_load_guest_reg(9, rm, pc);
-                self.emit_load_guest_reg(10, rs, pc);
+                let rm_w = self.reg_or_load_ro(9, rm, pc);
+                let rs_w = self.reg_or_load_ro(10, rs, pc);
                 self.emit_load_guest_reg(11, rd_lo, pc);
                 self.emit_load_guest_reg(12, rd_hi, pc);
-                self.hot().umaddl_x(9, 9, 10, 11);
+                self.hot().umaddl_x(9, rm_w, rs_w, 11);
                 self.hot().add_x(9, 9, 12);
                 self.emit_store_guest_reg(9, rd_lo);
                 self.hot().lsr_x_imm(10, 9, 32);
@@ -1986,21 +2002,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let signed_mul = (raw & (1 << 22)) != 0;
                 let acc = (raw & (1 << 21)) != 0;
                 let setflags = (raw & (1 << 20)) != 0 && self.flags_needed(pc);
-                self.emit_load_guest_reg(9, rm, pc);
-                self.emit_load_guest_reg(10, rs, pc);
+                let rm_w = self.reg_or_load_ro(9, rm, pc);
+                let rs_w = self.reg_or_load_ro(10, rs, pc);
                 if acc {
                     self.emit_load_guest_reg(11, rd_lo, pc);
                     self.emit_load_guest_reg(12, rd_hi, pc);
                     self.hot().orr_x_lsl(11, 11, 12, 32);
                     if signed_mul {
-                        self.hot().smaddl_x(12, 9, 10, 11);
+                        self.hot().smaddl_x(12, rm_w, rs_w, 11);
                     } else {
-                        self.hot().umaddl_x(12, 9, 10, 11);
+                        self.hot().umaddl_x(12, rm_w, rs_w, 11);
                     }
                 } else if signed_mul {
-                    self.hot().smull_x(12, 9, 10);
+                    self.hot().smull_x(12, rm_w, rs_w);
                 } else {
-                    self.hot().umull_x(12, 9, 10);
+                    self.hot().umull_x(12, rm_w, rs_w);
                 }
                 self.emit_store_guest_reg(12, rd_lo);
                 self.hot().lsr_x_imm(13, 12, 32);
@@ -2015,11 +2031,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let ra = ((raw >> 12) & 0xF) as u8;
                 let rs = ((raw >> 8) & 0xF) as u8;
                 let rm = (raw & 0xF) as u8;
-                let rm_w = self.reg_or_load(9, rm, pc);
-                let rs_w = self.reg_or_load(10, rs, pc);
+                let rm_w = self.reg_or_load_ro(9, rm, pc);
+                let rs_w = self.reg_or_load_ro(10, rs, pc);
                 let dst_w = self.dst_reg(12, rd);
                 if acc {
-                    let ra_w = self.reg_or_load(11, ra, pc);
+                    let ra_w = self.reg_or_load_ro(11, ra, pc);
                     self.hot().madd_w(dst_w, rm_w, rs_w, ra_w);
                 } else {
                     self.hot().mul_w(dst_w, rm_w, rs_w);
@@ -2032,8 +2048,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let rd = ((raw >> 16) & 0xF) as u8;
                 let rs = ((raw >> 8) & 0xF) as u8;
                 let rm = (raw & 0xF) as u8;
-                let rm_w = self.reg_or_load(9, rm, pc);
-                let rs_w = self.reg_or_load(10, rs, pc);
+                let rm_w = self.reg_or_load_ro(9, rm, pc);
+                let rs_w = self.reg_or_load_ro(10, rs, pc);
                 if (raw & (1 << 5)) != 0 {
                     self.hot().asr_w_imm(9, rm_w, 16);
                 } else {
@@ -2052,9 +2068,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let ra = ((raw >> 12) & 0xF) as u8;
                 let rs = ((raw >> 8) & 0xF) as u8;
                 let rm = (raw & 0xF) as u8;
-                let rm_w = self.reg_or_load(9, rm, pc);
-                let rs_w = self.reg_or_load(10, rs, pc);
-                let ra_w = self.reg_or_load(11, ra, pc);
+                let rm_w = self.reg_or_load_ro(9, rm, pc);
+                let rs_w = self.reg_or_load_ro(10, rs, pc);
+                let ra_w = self.reg_or_load_ro(11, ra, pc);
                 if (raw & (1 << 5)) != 0 {
                     self.hot().asr_w_imm(9, rm_w, 16);
                 } else {
@@ -2077,8 +2093,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let rd_lo = ((raw >> 12) & 0xF) as u8;
                 let rs = ((raw >> 8) & 0xF) as u8;
                 let rm = (raw & 0xF) as u8;
-                let rm_w = self.reg_or_load(9, rm, pc);
-                let rs_w = self.reg_or_load(10, rs, pc);
+                let rm_w = self.reg_or_load_ro(9, rm, pc);
+                let rs_w = self.reg_or_load_ro(10, rs, pc);
                 if (raw & (1 << 5)) != 0 {
                     self.hot().asr_w_imm(9, rm_w, 16);
                 } else {
@@ -2114,8 +2130,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let rn = (raw & 0xF) as u8;
                     let exchange = (raw & (1 << 5)) != 0;
                     let sub = (raw & (1 << 6)) != 0;
-                    let left_w = self.reg_or_load(9, rn, pc);
-                    let mut right_w = self.reg_or_load(10, rm, pc);
+                    let left_w = self.reg_or_load_ro(9, rn, pc);
+                    let mut right_w = self.reg_or_load_ro(10, rm, pc);
                     if exchange {
                         self.hot().ror_w_imm(10, right_w, 16);
                         right_w = 10;
@@ -2131,7 +2147,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.hot().smaddl_x(11, 12, 13, 11);
                     }
                     if ra != 15 {
-                        let ra_w = self.reg_or_load(12, ra, pc);
+                        let ra_w = self.reg_or_load_ro(12, ra, pc);
                         self.hot().add_x_sxtw(11, 11, ra_w, 0);
                     }
                     self.emit_store_guest_reg(11, rd);
@@ -2147,8 +2163,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let rm = (raw & 0xF) as u8;
                     let exchange = (raw & (1 << 5)) != 0;
                     let sub = (raw & 0x0FF0_00D0) == 0x0740_0050;
-                    let left_w = self.reg_or_load(9, rm, pc);
-                    let mut right_w = self.reg_or_load(10, rs, pc);
+                    let left_w = self.reg_or_load_ro(9, rm, pc);
+                    let mut right_w = self.reg_or_load_ro(10, rs, pc);
                     if exchange {
                         self.hot().ror_w_imm(10, right_w, 16);
                         right_w = 10;
@@ -2179,17 +2195,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let rev = raw & 0x0FFF_0FF0;
                     let pack = raw & 0x0FF0_0070;
                     if rev == 0x06BF_0F30 {
-                        let rm_w = self.reg_or_load(9, rm, pc);
+                        let rm_w = self.reg_or_load_ro(9, rm, pc);
                         let dst_w = self.dst_reg(9, rd);
                         self.hot().rev_w(dst_w, rm_w);
                         self.commit_dst(dst_w, rd);
                     } else if rev == 0x06BF_0FB0 {
-                        let rm_w = self.reg_or_load(9, rm, pc);
+                        let rm_w = self.reg_or_load_ro(9, rm, pc);
                         let dst_w = self.dst_reg(9, rd);
                         self.hot().rev16_w(dst_w, rm_w);
                         self.commit_dst(dst_w, rd);
                     } else if rev == 0x06FF_0FB0 {
-                        let rm_w = self.reg_or_load(9, rm, pc);
+                        let rm_w = self.reg_or_load_ro(9, rm, pc);
                         let dst_w = self.dst_reg(9, rd);
                         self.hot().rev16_w(9, rm_w);
                         self.hot().sxth_w(dst_w, 9);
@@ -2197,8 +2213,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     } else if matches!(pack, 0x0680_0010 | 0x0680_0050) {
                         let rn = ((raw >> 16) & 0xF) as u8;
                         let amount = (raw >> 7) & 0x1F;
-                        let rm_w = self.reg_or_load(10, rm, pc);
-                        let rn_w = self.reg_or_load(9, rn, pc);
+                        let rm_w = self.reg_or_load_ro(10, rm, pc);
+                        let rn_w = self.reg_or_load_ro(9, rn, pc);
                         let dst_w = self.dst_reg(12, rd);
                         if pack == 0x0680_0010 {
                             // PKHBT: dst[15:0] = rn[15:0], dst[31:16] = (rm << amount)[31:16]
@@ -2259,14 +2275,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let ext = raw & 0x0FF0_00F0;
                         let rn = ((raw >> 16) & 0xF) as u8;
                         let rot = ((raw >> 10) & 3) * 8;
-                        let mut src_w = self.reg_or_load(9, rm, pc);
+                        let mut src_w = self.reg_or_load_ro(9, rm, pc);
                         if rot != 0 {
                             self.hot().ror_w_imm(9, src_w, rot);
                             src_w = 9;
                         }
                         let dst_w = self.dst_reg(9, rd);
                         if rn != 15 {
-                            let rn_w = self.reg_or_load(10, rn, pc);
+                            let rn_w = self.reg_or_load_ro(10, rn, pc);
                             let ext_kind = match ext {
                                 0x06A0_0070 => ExtendKind::Sxtb,
                                 0x06B0_0070 => ExtendKind::Sxth,
@@ -2287,7 +2303,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let signed_ext = (raw & 0x0FF0_00F0) == 0x0680_0070;
                         let rn = ((raw >> 16) & 0xF) as u8;
                         let rot = ((raw >> 10) & 3) * 8;
-                        let mut src_w = self.reg_or_load(9, rm, pc);
+                        let mut src_w = self.reg_or_load_ro(9, rm, pc);
                         if rot != 0 {
                             self.hot().ror_w_imm(9, src_w, rot);
                             src_w = 9;
@@ -2305,7 +2321,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 self.hot().ubfx_w(11, src_w, 16, 8);
                             }
                             if rn != 15 {
-                                let rn_w = self.reg_or_load(12, rn, pc);
+                                let rn_w = self.reg_or_load_ro(12, rn, pc);
                                 self.hot().add_w(10, 10, rn_w);
                                 self.hot().add_w_sh(11, 11, rn_w, ShiftKind::Lsr, 16);
                             }
@@ -2319,7 +2335,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let shift_asr = (raw & (1 << 6)) != 0;
                         let amount = (raw >> 7) & 0x1F;
                         let bits = ((raw >> 16) & 0x1F) + if signed { 1 } else { 0 };
-                        let rm_w = self.reg_or_load(9, rm, pc);
+                        let rm_w = self.reg_or_load_ro(9, rm, pc);
                         let mut src_w = if shift_asr {
                             self.hot().asr_w_imm(9, rm_w, if amount != 0 { amount } else { 31 });
                             9
