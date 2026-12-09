@@ -836,6 +836,7 @@ fn emit_vfp_helper(
         b.movz_w(5, mode, 0);
     }
     b.bl_sym(c_sym);
+    b.and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
     b.ldr_x(9, 20, OFF_CTX_MEMORY);
     b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.movz_w(16, 0x2000, 0);
@@ -1211,6 +1212,7 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.mov_x(0, 20);
         b.mov_x(3, 21);
         b.bl_sym(sym_ext);
+        b.and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
         b.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
         emit_sp_leave(b, sp, 16);
         b.ldp_x_post(FP, LR, SP, ext_fs);

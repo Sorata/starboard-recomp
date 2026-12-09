@@ -3264,6 +3264,28 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         scratch_w
     }
 
+    /// AV3: Like `reg_or_load`, but returns `w0` directly without `mov scratch_w, w0` when
+    /// `recent_gpr[index] == 0`. Safe for callers that never write `w0` before consuming operands.
+    pub fn reg_or_load_ro(&mut self, scratch_w: u32, index: u8, pc: u32) -> u32 {
+        if index < 15 {
+            if let Some(h) = self.plan.reg_map[index as usize] {
+                return h as u32;
+            }
+            let prev = self.recent_gpr[index as usize];
+            if prev == 0 {
+                return 0;
+            }
+            if prev != 0xFF {
+                if prev as u32 != scratch_w {
+                    self.hot().mov_w(scratch_w, prev as u32);
+                }
+                return scratch_w;
+            }
+        }
+        self.emit_load_guest_reg(scratch_w, index, pc);
+        scratch_w
+    }
+
     #[inline]
     pub fn dst_reg(&self, scratch_w: u32, index: u8) -> u32 {
         if index < 15 {
@@ -3936,12 +3958,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     }
 
     pub fn emit_set_q_flag_cold(&mut self, inv_cond: u32) {
-        let skip = self.new_label();
-        self.hot().b_cond_lbl(inv_cond, skip);
+        let done = self.new_label();
+        self.hot().b_cond_lbl(inv_cond, done);
         self.hot().ldr_w(14, 21, OFF_STATE_PRESERVED_CPSR);
         self.hot().orr_w_imm(14, 14, 0x0800_0000);
         self.hot().str_w(14, 21, OFF_STATE_PRESERVED_CPSR);
-        self.hot().bind(skip);
+        self.hot().bind(done);
     }
 
     /// AO1: Emit `func` optimistically starting in `RangeMode::TinyAndSmall`, retrying
@@ -4783,6 +4805,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     bi += 2;
                     continue;
                 }
+                // AV2: Complementary predicated DP pair (`op<cc> rd, ...; op<!cc> rd, ...`) -> single csel/cset
+                if bi + 1 < coal_limit
+                    && (raw >> 28) < 0xE
+                    && ((raw >> 26) & 3) == 0
+                    && self.try_emit_complementary_pred_dp_pair(raw, insn.pc, insns[bi + 1].raw, insns[bi + 1].pc)
+                {
+                    bi += 2;
+                    continue;
+                }
                 // AF3: Dead-flag compare/test + conditional branch fusion (CBZ/CBNZ & TBZ/TBNZ)
                 if bi + 1 == n_body
                     && !self.ctx.cfg.block_entry_hooks
@@ -5269,6 +5300,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.obj.mov_x(2, 21);
                 self.obj.load_u32(3, tpc);
                 self.obj.bl_sym(callee_sym);
+                self.obj.and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
                 self.obj.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
                 self.obj.b_lbl(self.epi_raw_lbl);
             } else {
@@ -5326,6 +5358,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.obj.mov_x(2, 20);
                 self.obj.mov_x(3, 21);
                 self.obj.bl_sym(tgt_sym);
+                self.obj.and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
                 self.obj.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
                 self.obj.b_lbl(self.epi_raw_lbl);
             } else {

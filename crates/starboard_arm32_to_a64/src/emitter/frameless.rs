@@ -1811,6 +1811,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.obj.mov_x(1, 0);
                     self.obj.mov_w(0, 9);
                     self.obj.bl_sym(tgt);
+                    self.obj.and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
                     self.obj.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
                     self.obj.ldp_x_post(FP, LR, SP, 16);
                     self.obj.cfi_def_cfa_offset(0);

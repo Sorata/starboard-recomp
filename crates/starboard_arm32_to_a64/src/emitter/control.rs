@@ -55,6 +55,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.emit_sample_helper_enter(sample_slot);
         let sym = self.intern_sym(helper);
         self.hot().bl_sym(sym);
+        self.hot().and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
         self.emit_sample_helper_leave();
         self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
         let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
@@ -289,7 +290,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     }
 
     pub fn emit_check_call_return(&mut self, return_pc: u32, abnormal_lbl: Option<LabelId>) {
-        self.hot().and_x_imm(9, 0, 0xFFFF_FFFF_0000_00FF);
+        // AV4: Under fast_abi, all fast functions and C++ flow boundaries guarantee x0[31:8] == 0,
+        // eliminating `and x9, x0, #0xFFFF_FFFF_0000_00FF` on every BL/BLX call site.
+        let cmp_reg = if self.fast_abi {
+            0u32
+        } else {
+            self.hot().and_x_imm(9, 0, 0xFFFF_FFFF_0000_00FF);
+            9u32
+        };
         let lo = return_pc & 0xFFFF;
         let hi = (return_pc >> 16) & 0xFFFF;
         if hi == 0 {
@@ -300,7 +308,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().movz_x(10, lo, 32);
             self.hot().movk_x(10, hi, 48);
         }
-        self.hot().cmp_x(9, 10);
+        self.hot().cmp_x(cmp_reg, 10);
         let tgt = abnormal_lbl.unwrap_or(self.epi_raw_lbl);
         self.emit_cold_b(CC_NE, tgt);
     }
@@ -485,6 +493,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.hot().mov_x(2, 21);
                         self.hot().load_u32(3, target);
                         self.hot().bl_sym(sym);
+                        self.hot().and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
                     } else {
                         self.emit_sample_helper_enter(12);
                         let sym = self.intern_sym("sm3dl_asm_call_external");
@@ -493,6 +502,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.hot().ldr_x(2, SP, frame_off);
                         self.hot().mov_x(3, 21);
                         self.hot().bl_sym(sym);
+                        self.hot().and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
                         self.emit_sample_helper_leave();
                     }
                 }
@@ -851,6 +861,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().mov_x(2, 20);
                 self.hot().mov_x(3, 21);
                 self.hot().bl_sym(sym);
+                self.hot().and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
                 if self.fast_abi {
                     self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
                 }
@@ -939,6 +950,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().mov_x(2, 20);
                     self.hot().mov_x(3, 21);
                     self.hot().bl_sym(sym);
+                    self.hot().and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
                     if self.fast_abi {
                         self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
                     }

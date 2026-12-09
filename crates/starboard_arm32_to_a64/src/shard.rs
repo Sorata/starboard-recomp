@@ -3287,5 +3287,123 @@ mod tests {
             "AU2: missing direct `stp s?, s?, [x7, #16]`"
         );
     }
+
+    #[test]
+    fn test_batch_av_ssat_complementary_csel_zero_copy_x0() {
+        // Callee for AV4 test (non-inlined).
+        let callee_pc = 0x0019_0000u32;
+        let f_callee = IrFunction {
+            name: "fn_av_callee".into(),
+            entry: callee_pc,
+            symbol: "fn_av_callee".into(),
+            blocks: vec![IrBlock {
+                pc: callee_pc,
+                end_pc: callee_pc + 0x24,
+                insns: vec![
+                    IrInsn { pc: callee_pc + 0x00, raw: 0xE280_0001 },
+                    IrInsn { pc: callee_pc + 0x04, raw: 0xE280_0001 },
+                    IrInsn { pc: callee_pc + 0x08, raw: 0xE280_0001 },
+                    IrInsn { pc: callee_pc + 0x0C, raw: 0xE280_0001 },
+                    IrInsn { pc: callee_pc + 0x10, raw: 0xE280_0001 },
+                    IrInsn { pc: callee_pc + 0x14, raw: 0xE280_0001 },
+                    IrInsn { pc: callee_pc + 0x18, raw: 0xE280_0001 },
+                    IrInsn { pc: callee_pc + 0x1C, raw: 0xE280_0001 },
+                    IrInsn { pc: callee_pc + 0x20, raw: 0xE12F_FF1E },
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: callee_pc + 0x20, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![callee_pc],
+            dispatch_entries: vec![callee_pc],
+            direct_calls: vec![],
+        };
+
+        // AV1 + AV2 + AV3 + AV4:
+        //  - SSAT r0, #16, r0 (AV1: direct `csel dst_w, w11, w12, gt` with no trailing `mov dst_w, w12`)
+        //  - cmp r0, #0; addne r4, r0, #3; addeq r4, r0, #5 (AV2: single csel)
+        //  - movgt r1, #1; movle r1, #0 (AV2: 1-insn cset)
+        //  - ldr r9, [r2, #0]; add r0, r0, r9 (AV3: zero-copy `add w?, w?, w0`, no `mov w10, w0`)
+        //  - bl fn_av_callee (AV4: no `and x9, x0, #0xFFFF_FFFF_0000_00FF`, direct `cmp x0, x10`)
+        let f1_pc = 0x0019_1000u32;
+        let bl_off = (((callee_pc.wrapping_sub(f1_pc + 0x24 + 8)) >> 2) & 0x00FF_FFFF) | 0xEB00_0000;
+        let f_av14 = IrFunction {
+            name: "fn_av14".into(),
+            entry: f1_pc,
+            symbol: "fn_av14".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: f1_pc,
+                    end_pc: f1_pc + 0x28,
+                    insns: vec![
+                        IrInsn { pc: f1_pc + 0x00, raw: 0xE6AF_0010 }, // ssat r0, #16, r0
+                        IrInsn { pc: f1_pc + 0x04, raw: 0xE350_0000 }, // cmp r0, #0
+                        IrInsn { pc: f1_pc + 0x08, raw: 0x1280_4003 }, // addne r4, r0, #3
+                        IrInsn { pc: f1_pc + 0x0C, raw: 0x0280_4005 }, // addeq r4, r0, #5
+                        IrInsn { pc: f1_pc + 0x10, raw: 0xC3A0_1001 }, // movgt r1, #1
+                        IrInsn { pc: f1_pc + 0x14, raw: 0xD3A0_1000 }, // movle r1, #0
+                        IrInsn { pc: f1_pc + 0x18, raw: 0xE592_9000 }, // ldr r9, [r2, #0]
+                        IrInsn { pc: f1_pc + 0x1C, raw: 0xE080_0009 }, // add r0, r0, r9
+                        IrInsn { pc: f1_pc + 0x20, raw: 0xE080_0004 }, // add r0, r0, r4
+                        IrInsn { pc: f1_pc + 0x24, raw: bl_off },      // bl fn_av_callee
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: f1_pc + 0x24, target: Some(callee_pc), has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: f1_pc + 0x24, target: Some(f1_pc + 0x28), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: f1_pc + 0x28,
+                    end_pc: f1_pc + 0x30,
+                    insns: vec![
+                        IrInsn { pc: f1_pc + 0x28, raw: 0xE080_0001 }, // add r0, r0, r1
+                        IrInsn { pc: f1_pc + 0x2C, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f1_pc + 0x2C, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f1_pc, f1_pc + 0x28],
+            dispatch_entries: vec![f1_pc, f1_pc + 0x28],
+            direct_calls: vec![(f1_pc + 0x24, callee_pc)],
+        };
+
+        let funcs = vec![f_callee, f_av14];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        let (elf1, _) = compile_shard_to_elf(0, &funcs, &[1], &ctx, true, None).unwrap();
+        let w1: Vec<u32> = elf1.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // AV4: ZERO `and x9, x0, #0xFFFF_FFFF_0000_00FF` (0x9260_9C09) on fast-ABI BL!
+        assert!(!w1.contains(&0x9260_9C09), "AV4: unexpected `and x9, x0, #0xFFFF_FFFF_0000_00FF` on fast BL");
+        // AV4: direct `cmp x0, x10` (0xEB0A_001F) present!
+        assert!(w1.contains(&0xEB0A_001F), "AV4: missing direct `cmp x0, x10` on fast BL return check");
+        // AV3: ZERO `mov w10, w0` (0x2A00_03EA) before `add w?, w?, w0`!
+        assert!(!w1.contains(&0x2A00_03EA), "AV3: unexpected redundant `mov w10, w0` after unpromoted LDR");
+        // AV2: `cset w?, gt` (`csinc w?, wzr, wzr, le` = (w & 0xFFFF_FFE0) == 0x1A9F_D7E0)!
+        assert!(
+            w1.iter().any(|&w| (w & 0xFFFF_FFE0) == 0x1A9F_D7E0),
+            "AV2: missing 1-insn `cset w?, gt` for complementary `movgt #1; movle #0`"
+        );
+        // AV1: direct `csel dst_w, w11, w12, gt` ((w & 0xFFFF_FFE0) == 0x1A8C_C160) with dst_w != 12 (promoted r0)!
+        assert!(
+            w1.iter().any(|&w| (w & 0xFFFF_FFE0) == 0x1A8C_C160 && (w & 31) != 12),
+            "AV1: missing direct `csel dst_w, w11, w12, gt` on SSAT"
+        );
+    }
 }
 

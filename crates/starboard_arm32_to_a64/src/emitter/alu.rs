@@ -913,6 +913,237 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         true
     }
 
+    /// AV2: Fuse complementary predicated DP pairs `op<cc> rd, ...; op<!cc> rd, ...` writing
+    /// the same `rd < 15` (neither sets flags, neither reads `pc`/carry) into independent
+    /// candidate evaluations + single `csel` (or 1-insn `cset` for `mov #1` / `mov #0`),
+    /// eliminating old-`rd` loads, duplicate stores, and serial `csel` chains.
+    pub fn try_emit_complementary_pred_dp_pair(
+        &mut self,
+        raw0: u32,
+        pc0: u32,
+        raw1: u32,
+        pc1: u32,
+    ) -> bool {
+        #[derive(Clone, Copy)]
+        enum Op2 {
+            Imm(u32),
+            Reg { rm: u8, sh_ty: u32, amt: u32 },
+        }
+        #[derive(Clone, Copy)]
+        struct SimplePredDp {
+            cond: u32,
+            op: u32,
+            rn: u8,
+            rd: u8,
+            op2: Op2,
+        }
+        fn decode(raw: u32) -> Option<SimplePredDp> {
+            let cond = (raw >> 28) & 0xF;
+            if cond >= 0xE || ((raw >> 26) & 3) != 0 || (raw & (1 << 20)) != 0 {
+                return None;
+            }
+            let op = (raw >> 21) & 0xF;
+            if !matches!(op, 0x0 | 0x1 | 0x2 | 0x3 | 0x4 | 0xC | 0xD | 0xE | 0xF) {
+                return None;
+            }
+            let rd = ((raw >> 12) & 0xF) as u8;
+            let rn = ((raw >> 16) & 0xF) as u8;
+            if rd >= 15 || (!matches!(op, 0xD | 0xF) && rn >= 15) {
+                return None;
+            }
+            let op2 = if (raw & (1 << 25)) != 0 {
+                Op2::Imm((raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2))
+            } else {
+                if (raw & (1 << 4)) != 0 {
+                    return None;
+                }
+                let rm = (raw & 0xF) as u8;
+                let sh_ty = (raw >> 5) & 3;
+                let amt = (raw >> 7) & 0x1F;
+                if rm >= 15 || (sh_ty != 0 && amt == 0) {
+                    return None;
+                }
+                if sh_ty == 3 && !matches!(op, 0x0 | 0x1 | 0xC | 0xD | 0xE | 0xF) {
+                    return None;
+                }
+                Op2::Reg { rm, sh_ty, amt }
+            };
+            Some(SimplePredDp { cond, op, rn, rd, op2 })
+        }
+
+        let Some(d0) = decode(raw0) else { return false };
+        let Some(d1) = decode(raw1) else { return false };
+        if d1.cond != invert_cond(d0.cond) || d0.rd != d1.rd {
+            return false;
+        }
+        let rd = d0.rd;
+        let (a64_cond0, _) = self.emit_cond_to_hw_cc(d0.cond);
+
+        // Ultra-fast constant-pair paths (`mov<cc> rd, #A; mov<!cc> rd, #B`).
+        let const_val = |d: SimplePredDp| -> Option<u32> {
+            match (d.op, d.op2) {
+                (0xD, Op2::Imm(v)) => Some(v),
+                (0xF, Op2::Imm(v)) => Some(!v),
+                _ => None,
+            }
+        };
+        if let (Some(v0), Some(v1)) = (const_val(d0), const_val(d1)) {
+            let dst_w = self.dst_reg(12, rd);
+            if v0 == v1 {
+                if v0 == 0 && self.plan.reg_map[rd as usize].is_none() {
+                    self.emit_store_guest_reg(WZR, rd);
+                    return true;
+                }
+                self.hot().load_u32(dst_w, v0);
+            } else if v0 == 1 && v1 == 0 {
+                self.hot().cset_w(dst_w, a64_cond0);
+            } else if v0 == 0 && v1 == 1 {
+                self.hot().cset_w(dst_w, invert_cond(a64_cond0));
+            } else if v0 == 0xFFFF_FFFF && v1 == 0 {
+                self.hot().csinv_w(dst_w, WZR, WZR, invert_cond(a64_cond0));
+            } else if v0 == 0 && v1 == 0xFFFF_FFFF {
+                self.hot().csinv_w(dst_w, WZR, WZR, a64_cond0);
+            } else {
+                let c0 = if v0 == 0 {
+                    WZR
+                } else {
+                    self.hot().load_u32(12, v0);
+                    12
+                };
+                let c1 = if v1 == 0 {
+                    WZR
+                } else {
+                    self.hot().load_u32(13, v1);
+                    13
+                };
+                self.hot().csel_w(dst_w, c0, c1, a64_cond0);
+            }
+            self.commit_dst(dst_w, rd);
+            return true;
+        }
+
+        // Compute candidate value using ONLY scratch regs `w9, w10` + `out_w` (12 or 13),
+        // never clobbering `w12` when `out_w == 13` and never modifying NZCV.
+        let emit_cand = |this: &mut Self, d: SimplePredDp, pc: u32, out_w: u32| -> u32 {
+            match d.op2 {
+                Op2::Imm(imm) => {
+                    if d.op == 0xD {
+                        if imm == 0 { return WZR; }
+                        this.hot().load_u32(out_w, imm);
+                        return out_w;
+                    }
+                    if d.op == 0xF {
+                        let v = !imm;
+                        if v == 0 { return WZR; }
+                        this.hot().load_u32(out_w, v);
+                        return out_w;
+                    }
+                    let src_rn = this.reg_or_load_ro(9, d.rn, pc);
+                    match d.op {
+                        0x4 if is_a64_addsub_imm(imm) => {
+                            if imm == 0 && this.plan.reg_map[d.rn as usize].is_some() {
+                                return src_rn;
+                            }
+                            this.hot().add_w_imm(out_w, src_rn, imm);
+                        }
+                        0x2 if is_a64_addsub_imm(imm) => {
+                            if imm == 0 && this.plan.reg_map[d.rn as usize].is_some() {
+                                return src_rn;
+                            }
+                            this.hot().sub_w_imm(out_w, src_rn, imm);
+                        }
+                        0x3 if imm == 0 => {
+                            this.hot().neg_w(out_w, src_rn);
+                        }
+                        0x0 if is_a64_bitmask_imm32(imm) => {
+                            this.hot().and_w_imm(out_w, src_rn, imm);
+                        }
+                        0x1 if is_a64_bitmask_imm32(imm) => {
+                            this.hot().eor_w_imm(out_w, src_rn, imm);
+                        }
+                        0xC if is_a64_bitmask_imm32(imm) => {
+                            this.hot().orr_w_imm(out_w, src_rn, imm);
+                        }
+                        0xE if is_a64_bitmask_imm32(!imm) => {
+                            this.hot().and_w_imm(out_w, src_rn, !imm);
+                        }
+                        _ => {
+                            this.hot().load_u32(10, imm);
+                            match d.op {
+                                0x0 => this.hot().and_w(out_w, src_rn, 10),
+                                0x1 => this.hot().eor_w(out_w, src_rn, 10),
+                                0x2 => this.hot().sub_w(out_w, src_rn, 10),
+                                0x3 => this.hot().sub_w(out_w, 10, src_rn),
+                                0x4 => this.hot().add_w(out_w, src_rn, 10),
+                                0xC => this.hot().orr_w(out_w, src_rn, 10),
+                                _ => this.hot().bic_w(out_w, src_rn, 10),
+                            }
+                        }
+                    }
+                    out_w
+                }
+                Op2::Reg { rm, sh_ty, amt } => {
+                    let unshifted = sh_ty == 0 && amt == 0;
+                    if d.op == 0xD && unshifted {
+                        if let Some(h) = this.plan.reg_map[rm as usize] {
+                            return h as u32;
+                        }
+                        let src_rm = this.reg_or_load_ro(out_w, rm, pc);
+                        if src_rm != out_w {
+                            this.hot().mov_w(out_w, src_rm);
+                        }
+                        return out_w;
+                    }
+                    let src_rm = this.reg_or_load_ro(10, rm, pc);
+                    let sh = shift_from_u32(sh_ty);
+                    if d.op == 0xD {
+                        match sh_ty {
+                            0 => this.hot().lsl_w_imm(out_w, src_rm, amt),
+                            1 => this.hot().lsr_w_imm(out_w, src_rm, amt),
+                            2 => this.hot().asr_w_imm(out_w, src_rm, amt),
+                            _ => this.hot().ror_w_imm(out_w, src_rm, amt),
+                        }
+                        return out_w;
+                    }
+                    if d.op == 0xF {
+                        this.hot().mvn_w_sh(out_w, src_rm, sh, amt);
+                        return out_w;
+                    }
+                    let src_rn = this.reg_or_load_ro(9, d.rn, pc);
+                    match d.op {
+                        0x0 => this.hot().and_w_sh(out_w, src_rn, src_rm, sh, amt),
+                        0x1 => this.hot().eor_w_sh(out_w, src_rn, src_rm, sh, amt),
+                        0x2 => this.hot().sub_w_sh(out_w, src_rn, src_rm, sh, amt),
+                        0x3 => {
+                            if unshifted {
+                                this.hot().sub_w(out_w, src_rm, src_rn);
+                            } else {
+                                match sh_ty {
+                                    0 => this.hot().lsl_w_imm(10, src_rm, amt),
+                                    1 => this.hot().lsr_w_imm(10, src_rm, amt),
+                                    2 => this.hot().asr_w_imm(10, src_rm, amt),
+                                    _ => this.hot().ror_w_imm(10, src_rm, amt),
+                                }
+                                this.hot().sub_w(out_w, 10, src_rn);
+                            }
+                        }
+                        0x4 => this.hot().add_w_sh(out_w, src_rn, src_rm, sh, amt),
+                        0xC => this.hot().orr_w_sh(out_w, src_rn, src_rm, sh, amt),
+                        _ => this.hot().bic_w_sh(out_w, src_rn, src_rm, sh, amt),
+                    }
+                    out_w
+                }
+            }
+        };
+
+        let cand0 = emit_cand(self, d0, pc0, 12);
+        let cand1 = emit_cand(self, d1, pc1, 13);
+        let dst_w = self.dst_reg(12, rd);
+        self.hot().csel_w(dst_w, cand0, cand1, a64_cond0);
+        self.commit_dst(dst_w, rd);
+        true
+    }
+
     pub fn emit_data_processing(&mut self, raw: u32, pc: u32) {
         let opcode = (raw >> 21) & 0xF;
         let is_logical = matches!(opcode, 0x0 | 0x1 | 0x8 | 0x9 | 0xC | 0xD | 0xE | 0xF);
@@ -986,12 +1217,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if let Some((eff_op, eff_imm)) = addsub_fast {
                 if !setflags && eff_imm == 0 && matches!(eff_op, 0x2 | 0x4) && rd < 15 {
                     if rd != rn {
-                        let src_rn = self.reg_or_load(9, rn, pc);
+                        let src_rn = self.reg_or_load_ro(9, rn, pc);
                         self.emit_store_guest_reg(src_rn, rd);
                     }
                     return;
                 }
-                let src_rn = self.reg_or_load(9, rn, pc);
+                let src_rn = self.reg_or_load_ro(9, rn, pc);
                 match eff_op {
                     0x2 => {
                         let (shifted_rc, shifted_wc) = if uncond_ow && rd == rn && eff_imm <= 512 {
@@ -1092,7 +1323,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             // AN2: RSB/RSBS Rd, Rn, #0 -> single NEG/NEGS (bit-exact including NZCV).
             if opcode == 0x3 && imm_val == 0 {
-                let src_rn = self.reg_or_load(9, rn, pc);
+                let src_rn = self.reg_or_load_ro(9, rn, pc);
                 let dst = self.dst_reg(12, rd);
                 if setflags {
                     if uncond_ow {
@@ -1109,7 +1340,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             if !need_carry {
                 if opcode == 0x8 && is_a64_bitmask_imm32(imm_val) {
-                    let src_rn = self.reg_or_load(9, rn, pc);
+                    let src_rn = self.reg_or_load_ro(9, rn, pc);
                     if nz_ow {
                         self.hot_overwrite_nzcv().tst_w_imm(src_rn, imm_val);
                     } else {
@@ -1119,7 +1350,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     return;
                 }
                 if opcode == 0x9 && (imm_val == 0 || is_a64_bitmask_imm32(imm_val)) {
-                    let src_rn = self.reg_or_load(9, rn, pc);
+                    let src_rn = self.reg_or_load_ro(9, rn, pc);
                     let res = if imm_val == 0 {
                         src_rn
                     } else {
@@ -1130,7 +1361,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     return;
                 }
                 if matches!(opcode, 0x0 | 0x1 | 0xC) && is_a64_bitmask_imm32(imm_val) {
-                    let src_rn = self.reg_or_load(9, rn, pc);
+                    let src_rn = self.reg_or_load_ro(9, rn, pc);
                     let dst = self.dst_reg(12, rd);
                     if opcode == 0x0 && setflags {
                         if nz_ow {
@@ -1156,7 +1387,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if opcode == 0xE {
                     let inv_imm = !imm_val;
                     if is_a64_bitmask_imm32(inv_imm) {
-                        let src_rn = self.reg_or_load(9, rn, pc);
+                        let src_rn = self.reg_or_load_ro(9, rn, pc);
                         let dst = self.dst_reg(12, rd);
                         if setflags {
                             if nz_ow {
@@ -1220,7 +1451,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     return;
                 }
-                let src_rm = self.reg_or_load(10, rm, pc);
+                let src_rm = self.reg_or_load_ro(10, rm, pc);
                 let sh = shift_from_u32(shift_type);
                 if opcode == 0xD {
                     if shift_type == 0 && amount == 0 {
@@ -1252,7 +1483,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     return;
                 }
-                let src_rn = self.reg_or_load(9, rn, pc);
+                let src_rn = self.reg_or_load_ro(9, rn, pc);
                 match opcode {
                     0x8 => {
                         if nz_ow {
@@ -1362,7 +1593,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let src_rn = if matches!(opcode, 0xD | 0xF) {
             9
         } else {
-            self.reg_or_load(9, rn, pc)
+            self.reg_or_load_ro(9, rn, pc)
         };
         let nz_ow_old = nz_ow && carry_mode == CarryMode::Old;
 
@@ -2137,19 +2368,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                     self.hot().load_u32(11, high_u32);
                                     self.hot().cmp_w(12, 11);
                                 }
-                                self.hot().csel_w(12, 11, 12, CC_GT);
-                            }
-                            if dst_w != 12 {
+                                self.hot().csel_w(dst_w, 11, 12, CC_GT);
+                            } else if dst_w != 12 {
                                 self.hot().mov_w(dst_w, 12);
                             }
                             self.commit_dst(dst_w, rd);
-                            self.hot().cmp_w(12, src_w);
+                            self.hot().cmp_w(dst_w, src_w);
                             self.emit_set_q_flag_cold(CC_EQ);
                         }
                     } else if matches!(raw & 0x0FF0_0FF0, 0x06A0_0F30 | 0x06E0_0F30) {
                         let is_signed = (raw & 0x0FF0_0000) == 0x06A0_0000;
                         let bits = ((raw >> 16) & 0xF) + if is_signed { 1 } else { 0 };
-                        let src_w = self.reg_or_load(9, rm, pc);
+                        let src_w = self.reg_or_load_ro(9, rm, pc);
                         if is_signed && bits == 16 {
                             let dst_w = self.dst_reg(9, rd);
                             if dst_w != src_w {
@@ -2189,12 +2419,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             let dst_w = self.dst_reg(11, rd);
                             self.hot().orr_w_lsl(dst_w, 12, 13, 16);
                             self.commit_dst(dst_w, rd);
-                            let skip_q = self.new_label();
-                            self.hot().cbz_lbl(0, 10, skip_q);
+                            let done_q = self.new_label();
+                            self.hot().cbz_lbl(0, 10, done_q);
                             self.hot().ldr_w(14, 21, OFF_STATE_PRESERVED_CPSR);
                             self.hot().orr_w_imm(14, 14, 0x0800_0000);
                             self.hot().str_w(14, 21, OFF_STATE_PRESERVED_CPSR);
-                            self.hot().bind(skip_q);
+                            self.hot().bind(done_q);
                         }
                     } else if (raw & 0x0F80_0010) == 0x0600_0010 {
                         let op1 = (raw >> 20) & 7;
