@@ -942,12 +942,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                     self.hot().fmov_w_s(11, za_s1);
                                     self.hot().ands_w_imm(10, 10, 0x7FFF_FFFF);
                                     self.hot().and_w_imm(11, 11, 0x7FFF_FFFF);
-                                    self.hot().csel_w(12, 11, 10, CC_EQ);
-                                    self.hot().csel_w(10, 10, 11, CC_EQ);
-                                    self.emit_cold_cbnz(0, 10, slow_lbl);
+                                    self.hot().ccmp_w_imm(11, 0, 4, CC_NE);
+                                    self.emit_cold_b(CC_NE, slow_lbl);
+                                    self.hot().orr_w(12, 10, 11);
                                     self.hot().cbz_lbl(0, 12, ok_lbl);
-                                    self.hot().add_w_imm(12, 12, 0x0080_0000);
-                                    self.hot().tst_w_imm(12, 0x7F00_0000);
+                                    self.hot().tst_w_imm(12, 0x7F80_0000);
                                     self.emit_cold_b(CC_EQ, slow_lbl);
                                 }
                                 ZaKind::Add | ZaKind::Sub => {
@@ -966,8 +965,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                     self.hot().bind(cancel_lbl);
                                     self.hot().and_w_imm(12, 10, 0x7FFF_FFFF);
                                     self.hot().cbz_lbl(0, 12, ok_lbl);
-                                    self.hot().add_w_imm(12, 12, 0x0080_0000);
-                                    self.hot().tst_w_imm(12, 0x7F00_0000);
+                                    self.hot().tst_w_imm(12, 0x7F80_0000);
                                     self.emit_cold_b(CC_EQ, slow_lbl);
                                 }
                                 ZaKind::Div => {
@@ -984,8 +982,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                     self.hot().movz_w(12, 0x7F80, 16);
                                     self.hot().cmp_w(11, 12);
                                     self.emit_cold_b(CC_NE, slow_lbl);
-                                    self.hot().add_w_imm(10, 10, 0x0080_0000);
-                                    self.hot().tst_w_imm(10, 0x7F00_0000);
+                                    self.hot().tst_w_imm(10, 0x7F80_0000);
                                     self.emit_cold_b(CC_EQ, slow_lbl);
                                 }
                                 ZaKind::Vmla | ZaKind::Vmls => {
@@ -999,12 +996,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                     self.hot().fmov_w_s(11, za_s1);
                                     self.hot().ands_w_imm(10, 10, 0x7FFF_FFFF);
                                     self.hot().and_w_imm(11, 11, 0x7FFF_FFFF);
-                                    self.hot().csel_w(12, 11, 10, CC_EQ);
-                                    self.hot().csel_w(10, 10, 11, CC_EQ);
-                                    self.emit_cold_cbnz(0, 10, slow_lbl);
+                                    self.hot().ccmp_w_imm(11, 0, 4, CC_NE);
+                                    self.emit_cold_b(CC_NE, slow_lbl);
+                                    self.hot().orr_w(12, 10, 11);
                                     self.hot().cbz_lbl(0, 12, ok_lbl);
-                                    self.hot().add_w_imm(12, 12, 0x0080_0000);
-                                    self.hot().tst_w_imm(12, 0x7F00_0000);
+                                    self.hot().tst_w_imm(12, 0x7F80_0000);
                                     self.emit_cold_b(CC_EQ, slow_lbl);
                                     self.hot().b_lbl(ok_lbl);
                                     self.hot().bind(cancel_lbl);
@@ -1013,9 +1009,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                         self.hot().eor_w_imm(12, 12, 0x8000_0000);
                                     }
                                     self.emit_cold_cbnz(0, 12, slow_lbl);
-                                    self.hot().and_w_imm(12, 10, 0x7FFF_FFFF);
-                                    self.hot().add_w_imm(12, 12, 0x0080_0000);
-                                    self.hot().tst_w_imm(12, 0x7F00_0000);
+                                    self.hot().tst_w_imm(10, 0x7F80_0000);
                                     self.emit_cold_b(CC_EQ, slow_lbl);
                                 }
                             }

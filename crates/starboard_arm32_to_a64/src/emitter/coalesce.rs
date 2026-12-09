@@ -125,10 +125,24 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
                     return;
                 }
                 out.load_u32(d, inv);
-            } else if matches!(opcode, 0x2 | 0x4) && imm <= 0xFFF {
+            } else if opcode == 0x3 && imm == 0 {
+                let sr = get_src(out, 10, rn, state_w9);
+                if sr == WZR && reg_map[rd as usize].is_none() {
+                    commit(out, WZR, rd, state_w9);
+                    return;
+                }
+                out.neg_w(d, sr);
+            } else if matches!(opcode, 0x2 | 0x4)
+                && (is_a64_addsub_imm(imm) || is_a64_addsub_imm(0u32.wrapping_sub(imm)))
+            {
+                let (eff_add, eff_imm) = if is_a64_addsub_imm(imm) {
+                    (opcode == 0x4, imm)
+                } else {
+                    (opcode != 0x4, 0u32.wrapping_sub(imm))
+                };
                 let sr = get_src(out, 10, rn, state_w9);
                 if sr == WZR {
-                    let res = if opcode == 0x4 { imm } else { 0u32.wrapping_sub(imm) };
+                    let res = if eff_add { eff_imm } else { 0u32.wrapping_sub(eff_imm) };
                     if res == 0 && reg_map[rd as usize].is_none() {
                         commit(out, WZR, rd, state_w9);
                         return;
@@ -138,11 +152,11 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
                     } else {
                         out.load_u32(d, res);
                     }
-                } else if imm != 0 {
-                    if opcode == 0x4 {
-                        out.add_w_imm(d, sr, imm);
+                } else if eff_imm != 0 {
+                    if eff_add {
+                        out.add_w_imm(d, sr, eff_imm);
                     } else {
-                        out.sub_w_imm(d, sr, imm);
+                        out.sub_w_imm(d, sr, eff_imm);
                     }
                 } else if d != sr {
                     out.mov_w(d, sr);
@@ -1949,6 +1963,41 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             match it {
                 InitItem::Ldr { sz, rt, off, signed, .. } => {
                     let rel = (off - min_off) as i32;
+                    if sz == 4 && (rel & 3) == 0 && k + 1 < n_items {
+                        if let InitItem::Ldr { sz: 4, rt: rt1, off: off1, .. } = items[k + 1] {
+                            if rt1 != rt && (off1 - min_off) == rel + 4 {
+                                let d0 = reg_map[rt as usize].map_or(9u32, |h| h as u32);
+                                let d1 = reg_map[rt1 as usize].map_or(10u32, |h| h as u32);
+                                self.hot().ldp_w(d0, d1, base_ptr, rel);
+                                if d0 == 9 && d1 == 10 && rt1 == rt + 1 {
+                                    self.hot().stp_w(9, 10, 21, (OFF_STATE_R + (rt as u32) * 4) as i32);
+                                } else {
+                                    if d0 == 9 {
+                                        self.hot().str_w(9, 21, OFF_STATE_R + (rt as u32) * 4);
+                                    }
+                                    if d1 == 10 {
+                                        self.hot().str_w(10, 21, OFF_STATE_R + (rt1 as u32) * 4);
+                                    }
+                                }
+                                if d0 == 9 {
+                                    hot_state[0] = Some(rt);
+                                } else if hot_state[0] == Some(rt) {
+                                    hot_state[0] = None;
+                                }
+                                if hot_state[1] == Some(rt) {
+                                    hot_state[1] = None;
+                                }
+                                if hot_state[0] == Some(rt1) {
+                                    hot_state[0] = None;
+                                }
+                                if hot_state[1] == Some(rt1) {
+                                    hot_state[1] = None;
+                                }
+                                k += 2;
+                                continue;
+                            }
+                        }
+                    }
                     let d = reg_map[rt as usize].map_or(9u32, |h| h as u32);
                     match sz {
                         1 => {
@@ -1982,6 +2031,30 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 InitItem::Vldr { vt, off, .. } => {
                     let rel = (off - min_off) as i32;
+                    if (rel & 3) == 0 && k + 1 < n_items {
+                        if let InitItem::Vldr { vt: vt1, off: off1, .. } = items[k + 1] {
+                            if vt1 != vt && (off1 - min_off) == rel + 4 {
+                                let d0 = vfp_map[vt as usize].map_or(0u32, |s| s as u32);
+                                let d1 = vfp_map[vt1 as usize].map_or(1u32, |s| s as u32);
+                                self.hot().ldp_s(d0, d1, base_ptr, rel);
+                                if vfp_map[vt as usize].is_none()
+                                    && vfp_map[vt1 as usize].is_none()
+                                    && vt1 == vt + 1
+                                {
+                                    self.hot().stp_s(0, 1, 23, (OFF_GUEST_VFP + (vt as u32) * 4) as i32);
+                                } else {
+                                    if vfp_map[vt as usize].is_none() {
+                                        self.hot().str_s(0, 23, OFF_GUEST_VFP + (vt as u32) * 4);
+                                    }
+                                    if vfp_map[vt1 as usize].is_none() {
+                                        self.hot().str_s(1, 23, OFF_GUEST_VFP + (vt1 as u32) * 4);
+                                    }
+                                }
+                                k += 2;
+                                continue;
+                            }
+                        }
+                    }
                     let d_s = vfp_map[vt as usize].map_or(0u32, |s| s as u32);
                     if (rel & 3) == 0 { self.hot().ldr_s(d_s, base_ptr, rel as u32); }
                     else { self.hot().ldur_s(d_s, base_ptr, rel); }
@@ -1995,21 +2068,29 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if (rel0 & 3) == 0 && k + 1 < n_items {
                         if let InitItem::Vstr { vt: vt1, off: off1, .. } = items[k + 1] {
                             if (off1 - min_off) == rel0 + 4 {
-                                let s0 = if let Some(s) = vfp_map[vt0 as usize] {
-                                    s as u32
+                                if vfp_map[vt0 as usize].is_none()
+                                    && vfp_map[vt1 as usize].is_none()
+                                    && vt1 == vt0 + 1
+                                {
+                                    self.hot().ldp_s(0, 1, 23, (OFF_GUEST_VFP + (vt0 as u32) * 4) as i32);
+                                    self.hot().stp_s(0, 1, base_ptr, rel0);
                                 } else {
-                                    self.hot().ldr_s(0, 23, OFF_GUEST_VFP + (vt0 as u32) * 4);
-                                    0
-                                };
-                                let s1 = if vt1 == vt0 {
-                                    s0
-                                } else if let Some(s) = vfp_map[vt1 as usize] {
-                                    s as u32
-                                } else {
-                                    self.hot().ldr_s(1, 23, OFF_GUEST_VFP + (vt1 as u32) * 4);
-                                    1
-                                };
-                                self.hot().stp_s(s0, s1, base_ptr, rel0);
+                                    let s0 = if let Some(s) = vfp_map[vt0 as usize] {
+                                        s as u32
+                                    } else {
+                                        self.hot().ldr_s(0, 23, OFF_GUEST_VFP + (vt0 as u32) * 4);
+                                        0
+                                    };
+                                    let s1 = if vt1 == vt0 {
+                                        s0
+                                    } else if let Some(s) = vfp_map[vt1 as usize] {
+                                        s as u32
+                                    } else {
+                                        self.hot().ldr_s(1, 23, OFF_GUEST_VFP + (vt1 as u32) * 4);
+                                        1
+                                    };
+                                    self.hot().stp_s(s0, s1, base_ptr, rel0);
+                                }
                                 k += 2;
                                 continue;
                             }
@@ -2030,6 +2111,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if sz0 == 4 && (rel0 & 3) == 0 && k + 1 < n_items {
                         if let InitItem::Str { sz: 4, rt: rt1, off: off1, .. } = items[k + 1] {
                             if (off1 - min_off) == rel0 + 4 {
+                                if reg_map[rt0 as usize].is_none()
+                                    && reg_map[rt1 as usize].is_none()
+                                    && rt1 == rt0 + 1
+                                    && hot_state[0] != Some(rt0)
+                                    && hot_state[1] != Some(rt0)
+                                    && hot_state[0] != Some(rt1)
+                                    && hot_state[1] != Some(rt1)
+                                {
+                                    self.hot().ldp_w(9, 10, 21, (OFF_STATE_R + (rt0 as u32) * 4) as i32);
+                                    hot_state[0] = Some(rt0);
+                                    self.hot().stp_w(9, 10, base_ptr, rel0);
+                                    k += 2;
+                                    continue;
+                                }
                                 let s0 = if let Some(h) = reg_map[rt0 as usize] {
                                     h as u32
                                 } else if hot_state[0] == Some(rt0) {

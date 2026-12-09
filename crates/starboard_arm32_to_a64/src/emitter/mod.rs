@@ -1220,9 +1220,18 @@ pub fn scan_block_nz_only_hw_pcs(
             && ((raw >> 5) & 0x7F) == 0x03;
         if !cv_live && cond == 0xE && is_dp && !is_rrx && (raw & (1 << 20)) != 0 {
             let op = (raw >> 21) & 0xF;
-            if matches!(op, 0x0 | 0x8 | 0xE) && (op == 0x8 || ((raw >> 12) & 0xF) != 15) {
+            if matches!(op, 0x0 | 0x1 | 0x8 | 0x9 | 0xC | 0xD | 0xE | 0xF)
+                && (matches!(op, 0x8 | 0x9) || ((raw >> 12) & 0xF) != 15)
+            {
                 nz_only.insert(insn.pc);
             }
+        } else if !cv_live
+            && cond == 0xE
+            && (raw & 0x0FD0_00F0) == 0x0010_0090
+            && ((raw >> 16) & 0xF) != 15
+        {
+            // AN4: MULS/MLAS sets only N/Z (preserving C/V).
+            nz_only.insert(insn.pc);
         }
         if cond == 0xE && is_dp && !is_rrx && (raw & (1 << 20)) != 0 {
             let op = (raw >> 21) & 0xF;

@@ -975,12 +975,11 @@ fn emit_za_mul(b: &mut A64ObjectBuilder, lbl: LabelId, sp: Option<SampleSyms>) {
     b.b_cond_lbl(CC_NE, slow);
     b.ands_w_imm(10, 10, 0x7FFF_FFFF);
     b.and_w_imm(11, 11, 0x7FFF_FFFF);
-    b.csel_w(12, 11, 10, CC_EQ);
-    b.csel_w(10, 10, 11, CC_EQ);
-    b.cbnz_lbl(0, 10, slow);
+    b.ccmp_w_imm(11, 0, 4, CC_NE);
+    b.b_cond_lbl(CC_NE, slow);
+    b.orr_w(12, 10, 11);
     b.cbz_lbl(0, 12, ok);
-    b.add_w_imm(12, 12, 0x0080_0000);
-    b.tst_w_imm(12, 0x7F00_0000);
+    b.tst_w_imm(12, 0x7F80_0000);
     b.b_cond_lbl(CC_EQ, slow);
     emit_za_ret(b, ok, slow, sp);
 }
@@ -1007,8 +1006,7 @@ fn emit_za_add_sub(b: &mut A64ObjectBuilder, lbl: LabelId, is_add: bool, sp: Opt
     b.bind(cancel);
     b.and_w_imm(12, 10, 0x7FFF_FFFF);
     b.cbz_lbl(0, 12, ok);
-    b.add_w_imm(12, 12, 0x0080_0000);
-    b.tst_w_imm(12, 0x7F00_0000);
+    b.tst_w_imm(12, 0x7F80_0000);
     b.b_cond_lbl(CC_EQ, slow);
     emit_za_ret(b, ok, slow, sp);
 }
@@ -1033,8 +1031,7 @@ fn emit_za_div(b: &mut A64ObjectBuilder, lbl: LabelId, sp: Option<SampleSyms>) {
     b.movz_w(12, 0x7F80, 16);
     b.cmp_w(11, 12);
     b.b_cond_lbl(CC_NE, slow);
-    b.add_w_imm(10, 10, 0x0080_0000);
-    b.tst_w_imm(10, 0x7F00_0000);
+    b.tst_w_imm(10, 0x7F80_0000);
     b.b_cond_lbl(CC_EQ, slow);
     emit_za_ret(b, ok, slow, sp);
 }
@@ -1055,12 +1052,11 @@ fn emit_za_vmla_vmls(b: &mut A64ObjectBuilder, lbl: LabelId, is_vmla: bool, sp: 
     b.b_cond_lbl(CC_NE, cancel);
     b.ands_w_imm(12, 12, 0x7FFF_FFFF);
     b.and_w_imm(13, 13, 0x7FFF_FFFF);
-    b.csel_w(9, 13, 12, CC_EQ);
-    b.csel_w(10, 12, 13, CC_EQ);
-    b.cbnz_lbl(0, 10, slow);
+    b.ccmp_w_imm(13, 0, 4, CC_NE);
+    b.b_cond_lbl(CC_NE, slow);
+    b.orr_w(9, 12, 13);
     b.cbz_lbl(0, 9, ok);
-    b.add_w_imm(9, 9, 0x0080_0000);
-    b.tst_w_imm(9, 0x7F00_0000);
+    b.tst_w_imm(9, 0x7F80_0000);
     b.b_cond_lbl(CC_EQ, slow);
     b.b_lbl(ok);
     b.bind(cancel);
@@ -1069,9 +1065,7 @@ fn emit_za_vmla_vmls(b: &mut A64ObjectBuilder, lbl: LabelId, is_vmla: bool, sp: 
         b.eor_w_imm(9, 9, 0x8000_0000);
     }
     b.cbnz_lbl(0, 9, slow);
-    b.and_w_imm(9, 10, 0x7FFF_FFFF);
-    b.add_w_imm(9, 9, 0x0080_0000);
-    b.tst_w_imm(9, 0x7F00_0000);
+    b.tst_w_imm(10, 0x7F80_0000);
     b.b_cond_lbl(CC_EQ, slow);
     emit_za_ret(b, ok, slow, sp);
 }

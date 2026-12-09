@@ -65,6 +65,11 @@ pub fn is_a64_bitmask_imm32(val: u32) -> bool {
     encode_logical_imm(val as u64, false).is_some()
 }
 
+#[inline]
+pub const fn is_a64_addsub_imm(imm: u32) -> bool {
+    imm <= 0xFFF || ((imm & 0xFFF) == 0 && (imm >> 12) <= 0xFFF)
+}
+
 /// Unified sink implemented by both `A64ObjectBuilder` (hot stream) and `ColdBuf` (cold stream).
 pub trait EmitA64 {
     fn word(&mut self, w: u32);
@@ -236,6 +241,8 @@ pub trait A64EmitExt: EmitA64 {
             self.movn_w(rd, lo ^ 0xFFFF, 0);
         } else if lo == 0xFFFF {
             self.movn_w(rd, hi ^ 0xFFFF, 16);
+        } else if rd < 31 && is_a64_bitmask_imm32(value) {
+            self.orr_w_imm(rd, WZR, value);
         } else {
             self.movz_w(rd, lo, 0);
             self.movk_w(rd, hi, 16);
@@ -244,32 +251,25 @@ pub trait A64EmitExt: EmitA64 {
 
     // Add / sub immediate (handles shift12 automatically for multiples of 4096 <= 0xFFF000)
     #[inline] fn add_w_imm(&mut self, rd: u32, rn: u32, imm: u32) {
-        if imm < 4096 { self.word(enc_add_sub_imm(0, 0, 0, rd, rn, imm as u64, false).unwrap()); }
-        else { self.word(enc_add_sub_imm(0, 0, 0, rd, rn, (imm >> 12) as u64, true).unwrap()); }
+        self.word(enc_add_sub_imm(0, 0, 0, rd, rn, imm as u64, false).unwrap());
     }
     #[inline] fn adds_w_imm(&mut self, rd: u32, rn: u32, imm: u32) {
-        if imm < 4096 { self.word(enc_add_sub_imm(0, 0, 1, rd, rn, imm as u64, false).unwrap()); }
-        else { self.word(enc_add_sub_imm(0, 0, 1, rd, rn, (imm >> 12) as u64, true).unwrap()); }
+        self.word(enc_add_sub_imm(0, 0, 1, rd, rn, imm as u64, false).unwrap());
     }
     #[inline] fn sub_w_imm(&mut self, rd: u32, rn: u32, imm: u32) {
-        if imm < 4096 { self.word(enc_add_sub_imm(0, 1, 0, rd, rn, imm as u64, false).unwrap()); }
-        else { self.word(enc_add_sub_imm(0, 1, 0, rd, rn, (imm >> 12) as u64, true).unwrap()); }
+        self.word(enc_add_sub_imm(0, 1, 0, rd, rn, imm as u64, false).unwrap());
     }
     #[inline] fn subs_w_imm(&mut self, rd: u32, rn: u32, imm: u32) {
-        if imm < 4096 { self.word(enc_add_sub_imm(0, 1, 1, rd, rn, imm as u64, false).unwrap()); }
-        else { self.word(enc_add_sub_imm(0, 1, 1, rd, rn, (imm >> 12) as u64, true).unwrap()); }
+        self.word(enc_add_sub_imm(0, 1, 1, rd, rn, imm as u64, false).unwrap());
     }
     #[inline] fn add_x_imm(&mut self, rd: u32, rn: u32, imm: u32) {
-        if imm < 4096 { self.word(enc_add_sub_imm(1, 0, 0, rd, rn, imm as u64, false).unwrap()); }
-        else { self.word(enc_add_sub_imm(1, 0, 0, rd, rn, (imm >> 12) as u64, true).unwrap()); }
+        self.word(enc_add_sub_imm(1, 0, 0, rd, rn, imm as u64, false).unwrap());
     }
     #[inline] fn adds_x_imm(&mut self, rd: u32, rn: u32, imm: u32) {
-        if imm < 4096 { self.word(enc_add_sub_imm(1, 0, 1, rd, rn, imm as u64, false).unwrap()); }
-        else { self.word(enc_add_sub_imm(1, 0, 1, rd, rn, (imm >> 12) as u64, true).unwrap()); }
+        self.word(enc_add_sub_imm(1, 0, 1, rd, rn, imm as u64, false).unwrap());
     }
     #[inline] fn sub_x_imm(&mut self, rd: u32, rn: u32, imm: u32) {
-        if imm < 4096 { self.word(enc_add_sub_imm(1, 1, 0, rd, rn, imm as u64, false).unwrap()); }
-        else { self.word(enc_add_sub_imm(1, 1, 0, rd, rn, (imm >> 12) as u64, true).unwrap()); }
+        self.word(enc_add_sub_imm(1, 1, 0, rd, rn, imm as u64, false).unwrap());
     }
     #[inline] fn cmp_w_imm(&mut self, rn: u32, imm: u32) { self.subs_w_imm(WZR, rn, imm); }
     #[inline] fn cmn_w_imm(&mut self, rn: u32, imm: u32) { self.adds_w_imm(WZR, rn, imm); }
@@ -286,6 +286,7 @@ pub trait A64EmitExt: EmitA64 {
     #[inline] fn adds_w_sh(&mut self, rd: u32, rn: u32, rm: u32, sh: ShiftKind, amt: u32) { self.word(enc_add_sub_shifted(0, 0, 1, rd, rn, rm, sh, amt).unwrap()); }
     #[inline] fn sub_w_sh(&mut self, rd: u32, rn: u32, rm: u32, sh: ShiftKind, amt: u32) { self.word(enc_add_sub_shifted(0, 1, 0, rd, rn, rm, sh, amt).unwrap()); }
     #[inline] fn subs_w_sh(&mut self, rd: u32, rn: u32, rm: u32, sh: ShiftKind, amt: u32) { self.word(enc_add_sub_shifted(0, 1, 1, rd, rn, rm, sh, amt).unwrap()); }
+    #[inline] fn add_w_ext(&mut self, rd: u32, rn: u32, rm: u32, ext: ExtendKind, amt: u32) { self.word(enc_add_sub_extended(0, 0, 0, rd, rn, rm, ext, amt).unwrap()); }
     #[inline] fn add_x(&mut self, rd: u32, rn: u32, rm: u32) { self.word(enc_add_sub_shifted(1, 0, 0, rd, rn, rm, ShiftKind::Lsl, 0).unwrap()); }
     #[inline] fn add_x_lsl(&mut self, rd: u32, rn: u32, rm: u32, sh: u32) { self.word(enc_add_sub_shifted(1, 0, 0, rd, rn, rm, ShiftKind::Lsl, sh).unwrap()); }
     #[inline] fn add_x_asr(&mut self, rd: u32, rn: u32, rm: u32, sh: u32) { self.word(enc_add_sub_shifted(1, 0, 0, rd, rn, rm, ShiftKind::Asr, sh).unwrap()); }

@@ -1658,4 +1658,156 @@ mod tests {
         let has_hot_frame_push = hot_slice.iter().any(|&w| (w & 0xFFC0_7FFF) == 0xA980_7BFD);
         assert!(!has_hot_frame_push, "AM3: 15-insn leaf fn2 must emit frameless (no hot stp fp, lr)");
     }
+
+    #[test]
+    fn test_batch_an_alu_vfp_codegen() {
+        use crate::emit_ops::is_a64_addsub_imm;
+        use crate::emitter::scan_block_nz_only_hw_pcs;
+        use crate::liveness::{FLAG_C, FLAG_N, FLAG_V, FLAG_Z};
+
+        assert!(is_a64_addsub_imm(0));
+        assert!(is_a64_addsub_imm(0xFFF));
+        assert!(is_a64_addsub_imm(0x1000));
+        assert!(is_a64_addsub_imm(0xFFF000));
+        assert!(!is_a64_addsub_imm(0x1001));
+        assert!(!is_a64_addsub_imm(0x100_0000));
+
+        // AN4: Verify scan_block_nz_only_hw_pcs covers MOVS/ORRS/EORS/TEQ/MVNS/MULS when C/V dead,
+        // and rejects them when C or V is live.
+        let pcs: HashSet<u32> = [0x0014_0000, 0x0014_0020].into_iter().collect();
+        let mut live_nz = HashMap::new();
+        live_nz.insert(0x0014_0020, FLAG_N | FLAG_Z);
+        let mut live_c = HashMap::new();
+        live_c.insert(0x0014_0020, FLAG_C);
+        let mut live_v = HashMap::new();
+        live_v.insert(0x0014_0020, FLAG_V);
+        for &insn_raw in &[
+            0xE1B0_0001u32, // movs r0, r1
+            0xE190_0001,    // orrs r0, r0, r1
+            0xE030_0001,    // eors r0, r0, r1
+            0xE330_0001,    // teq  r0, #1
+            0xE1F0_0001,    // mvns r0, r1
+            0xE010_0192,    // muls r0, r2, r1
+        ] {
+            let blk = IrBlock {
+                pc: 0x0014_0000,
+                end_pc: 0x0014_0008,
+                insns: vec![
+                    IrInsn { pc: 0x0014_0000, raw: insn_raw },
+                    IrInsn { pc: 0x0014_0004, raw: 0xEA00_0005 }, // b 0x140020
+                ],
+                successors: vec![IrEdge {
+                    kind: EdgeKind::Branch,
+                    site: 0x0014_0004,
+                    target: Some(0x0014_0020),
+                    has_cond: false,
+                }],
+            };
+            assert!(
+                scan_block_nz_only_hw_pcs(&blk, &pcs, &live_nz, false, false).contains(&0x0014_0000),
+                "AN4: {insn_raw:#010x} must be in nz_only_hw_pcs when C/V dead"
+            );
+            assert!(
+                !scan_block_nz_only_hw_pcs(&blk, &pcs, &live_c, false, false).contains(&0x0014_0000),
+                "AN4: {insn_raw:#010x} must NOT be in nz_only_hw_pcs when C live"
+            );
+            assert!(
+                !scan_block_nz_only_hw_pcs(&blk, &pcs, &live_v, false, false).contains(&0x0014_0000),
+                "AN4: {insn_raw:#010x} must NOT be in nz_only_hw_pcs when V live"
+            );
+        }
+
+        // Compile a multi-block function exercising AN1..AN5 encodings and verify exact AArch64 words.
+        let base = 0x0015_0000u32;
+        let f1 = IrFunction {
+            name: "fn_00150000".into(),
+            symbol: "ExecuteFunction_00150000".into(),
+            entry: base,
+            blocks: vec![
+                IrBlock {
+                    pc: base,
+                    end_pc: base + 0x30,
+                    insns: vec![
+                        IrInsn { pc: base + 0x00, raw: 0xE280_0A01 }, // add r0, r0, #0x1000 (LSL #12!)
+                        IrInsn { pc: base + 0x04, raw: 0xE261_2000 }, // rsb r2, r1, #0 (NEG!)
+                        IrInsn { pc: base + 0x08, raw: 0xE6A2_0071 }, // sxtab r0, r2, r1 (ADD ext!)
+                        IrInsn { pc: base + 0x0C, raw: 0xE680_0812 }, // pkhbt r0, r0, r2, lsl #16 (BFI!)
+                        IrInsn { pc: base + 0x10, raw: 0xE680_0852 }, // pkhtb r0, r0, r2, asr #16 (BFXIL!)
+                        IrInsn { pc: base + 0x14, raw: 0xE28F_3040 }, // adr r3, #+0x40 (const fold!)
+                        IrInsn { pc: base + 0x18, raw: 0xE3A0_8000 }, // mov r8, #0 (unpromoted -> str wzr)
+                        IrInsn { pc: base + 0x1C, raw: 0xEE20_0A01 }, // vmul.f32 s0, s0, s1 (ZaMul ccmp!)
+                        IrInsn { pc: base + 0x20, raw: 0xE190_0002 }, // orrs r0, r0, r2 (nz_only_hw -> cmp #0!)
+                        IrInsn { pc: base + 0x24, raw: 0x0A00_0002 }, // beq +0x34
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: base + 0x24, target: Some(base + 0x34), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: base + 0x24, target: Some(base + 0x28), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: base + 0x28,
+                    end_pc: base + 0x34,
+                    insns: vec![
+                        IrInsn { pc: base + 0x28, raw: 0xE350_0000 }, // cmp r0, #0 (kills C/V)
+                        IrInsn { pc: base + 0x2C, raw: 0xE280_0001 }, // add r0, r0, #1
+                        IrInsn { pc: base + 0x30, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: base + 0x30, target: None, has_cond: false }],
+                },
+                IrBlock {
+                    pc: base + 0x34,
+                    end_pc: base + 0x3C,
+                    insns: vec![
+                        IrInsn { pc: base + 0x34, raw: 0xE350_0000 }, // cmp r0, #0 (kills C/V)
+                        IrInsn { pc: base + 0x38, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: base + 0x38, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![base],
+            dispatch_entries: vec![base],
+            direct_calls: vec![],
+        };
+
+        let funcs = vec![f1];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf, _) = compile_shard_to_elf(0, &funcs, &[0], &ctx, true, None).unwrap();
+        let words: Vec<u32> = elf
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        // AN1: `add wD, wN, #1, lsl #12` -> bits [31:10] == 0x1140_0400 (sf=0,op=0,S=0,sh=1,imm12=1)
+        assert!(words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x1140_0400), "AN1: missing add LSL #12");
+        // AN2: `neg wD, wM` (`sub wD, wzr, wM`) -> (w & 0xFFE0_FFE0) == 0x4B00_03E0
+        assert!(words.iter().any(|&w| (w & 0xFFE0_FFE0) == 0x4B00_03E0), "AN2: missing neg (sub wzr, rm)");
+        // AN3: `str wzr, [x21, #32]` (r8 = 0) -> 0xB900_22BF
+        assert!(words.iter().any(|&w| w == 0xB900_22BF), "AN3: missing str wzr, [x21, #32]");
+        // AN4: `add wD, wN, wM, sxtb #0` -> (w & 0xFFE0_FC00) == 0x0B20_8000
+        assert!(words.iter().any(|&w| (w & 0xFFE0_FC00) == 0x0B20_8000), "AN4: missing add sxtb");
+        // AN4: `bfi wD, wM, #16, #16` -> (w & 0xFFFF_FC00) == 0x3310_3C00
+        assert!(words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x3310_3C00), "AN4: missing bfi #16,#16");
+        // AN4: `bfxil wD, wM, #16, #16` -> (w & 0xFFFF_FC00) == 0x3310_7C00
+        assert!(words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x3310_7C00), "AN4: missing bfxil #16,#16");
+        // AN4: `orrs` with dead C/V must NOT emit slow `and w24, w24, #0x30000000` (0x1204_0718)!
+        assert!(!words.iter().any(|&w| w == 0x1204_0718), "AN4: ORRS with dead C/V emitted slow w24 mask");
+        // AN5: `ccmp w11, #0, #4, ne` (0x7A40_1964) in ZaMul
+        assert!(words.iter().any(|&w| w == 0x7A40_1964), "AN5: missing ccmp w11, #0, #4, ne in ZaMul");
+    }
 }

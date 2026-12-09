@@ -2,7 +2,7 @@
 //! instruction emission for `FnEmitter`.
 
 use starboard_a64_elf::builder::LabelId;
-use starboard_a64_elf::encode::ShiftKind;
+use starboard_a64_elf::encode::{ExtendKind, ShiftKind};
 
 use crate::abi::*;
 use crate::emit_ops::*;
@@ -231,11 +231,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if !(need_n || need_z || need_c) {
             return;
         }
-        if hw_nz_set
-            && !need_c
+        if !need_c
             && self.in_cond_depth == 0
             && self.nz_only_hw_pcs.contains(&pc)
         {
+            if !hw_nz_set {
+                let rw = res_w.unwrap();
+                debug_assert_ne!(rw, WZR);
+                self.hot_overwrite_nzcv().cmp_w_imm(rw, 0);
+            }
             self.emit_capture_hw_nzcv();
             return;
         }
@@ -297,7 +301,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
     }
 
-    pub fn emit_set_nz32(&mut self, res_w: u32) {
+    pub fn emit_set_nz32(&mut self, res_w: u32, pc: u32) {
+        if self.in_cond_depth == 0 && self.nz_only_hw_pcs.contains(&pc) {
+            debug_assert_ne!(res_w, WZR);
+            self.hot_overwrite_nzcv().cmp_w_imm(res_w, 0);
+            self.emit_capture_hw_nzcv();
+            return;
+        }
         self.emit_materialize_nzcv();
         self.touched_w24 = true;
         self.hw_nzcv_valid = false;
@@ -533,14 +543,39 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().load_u32(cand_dst, imm_val);
             } else if opcode == 0xF {
                 self.hot().load_u32(cand_dst, !imm_val);
+            } else if rn == 15 {
+                let base = pc.wrapping_add(8);
+                let val = match opcode {
+                    0x0 => base & imm_val,
+                    0x1 => base ^ imm_val,
+                    0x2 => base.wrapping_sub(imm_val),
+                    0x3 => imm_val.wrapping_sub(base),
+                    0x4 => base.wrapping_add(imm_val),
+                    0xC => base | imm_val,
+                    _ => base & !imm_val,
+                };
+                self.hot().load_u32(cand_dst, val);
             } else {
                 let src_rn = self.reg_or_load(9, rn, pc);
-                if opcode == 0x2 && imm_val <= 4095 {
+                let neg_imm = 0u32.wrapping_sub(imm_val);
+                if opcode == 0x2 && is_a64_addsub_imm(imm_val) {
                     self.hot().sub_w_imm(cand_dst, src_rn, imm_val);
-                } else if opcode == 0x4 && imm_val <= 4095 {
+                } else if opcode == 0x4 && is_a64_addsub_imm(imm_val) {
                     self.hot().add_w_imm(cand_dst, src_rn, imm_val);
+                } else if opcode == 0x2 && is_a64_addsub_imm(neg_imm) {
+                    self.hot().add_w_imm(cand_dst, src_rn, neg_imm);
+                } else if opcode == 0x4 && is_a64_addsub_imm(neg_imm) {
+                    self.hot().sub_w_imm(cand_dst, src_rn, neg_imm);
                 } else if opcode == 0x3 && imm_val == 0 {
                     self.hot().sub_w(cand_dst, WZR, src_rn);
+                } else if matches!(opcode, 0x0 | 0x1 | 0xC) && is_a64_bitmask_imm32(imm_val) {
+                    match opcode {
+                        0x0 => self.hot().and_w_imm(cand_dst, src_rn, imm_val),
+                        0x1 => self.hot().eor_w_imm(cand_dst, src_rn, imm_val),
+                        _ => self.hot().orr_w_imm(cand_dst, src_rn, imm_val),
+                    }
+                } else if opcode == 0xE && is_a64_bitmask_imm32(!imm_val) {
+                    self.hot().and_w_imm(cand_dst, src_rn, !imm_val);
                 } else {
                     self.hot().load_u32(10, imm_val);
                     match opcode {
@@ -673,21 +708,66 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         if is_imm {
             let imm_val = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2);
-            if matches!(opcode, 0x2 | 0x4 | 0xA | 0xB) && imm_val <= 4095 {
+            // AN1: Compile-time constant fold for non-flag-setting PC-relative DP imm (e.g. ADR).
+            if !setflags
+                && rn == 15
+                && rd < 15
+                && matches!(opcode, 0x0 | 0x1 | 0x2 | 0x3 | 0x4 | 0xC | 0xE)
+            {
+                let base = pc.wrapping_add(8);
+                let val = match opcode {
+                    0x0 => base & imm_val,
+                    0x1 => base ^ imm_val,
+                    0x2 => base.wrapping_sub(imm_val),
+                    0x3 => imm_val.wrapping_sub(base),
+                    0x4 => base.wrapping_add(imm_val),
+                    0xC => base | imm_val,
+                    _ => base & !imm_val,
+                };
+                if val == 0 && self.plan.reg_map[rd as usize].is_none() {
+                    self.emit_store_guest_reg(WZR, rd);
+                } else {
+                    let dst = self.dst_reg(10, rd);
+                    self.hot().load_u32(dst, val);
+                    self.commit_dst(dst, rd);
+                }
+                return;
+            }
+            // AN1: Shifted-12-bit imm (`LSL #12`) + negated-imm ADD<->SUB flip (when !setflags).
+            let addsub_fast = if matches!(opcode, 0x2 | 0x4 | 0xA | 0xB) && is_a64_addsub_imm(imm_val) {
+                Some((opcode, imm_val))
+            } else if !setflags && matches!(opcode, 0x2 | 0x4) {
+                let neg = 0u32.wrapping_sub(imm_val);
+                if is_a64_addsub_imm(neg) {
+                    Some((if opcode == 0x2 { 0x4 } else { 0x2 }, neg))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((eff_op, eff_imm)) = addsub_fast {
+                if !setflags && eff_imm == 0 && matches!(eff_op, 0x2 | 0x4) && rd < 15 {
+                    if rd != rn {
+                        let src_rn = self.reg_or_load(9, rn, pc);
+                        self.emit_store_guest_reg(src_rn, rd);
+                    }
+                    return;
+                }
                 let src_rn = self.reg_or_load(9, rn, pc);
-                match opcode {
+                match eff_op {
                     0x2 => {
-                        let (shifted_rc, shifted_wc) = if uncond_ow && rd == rn && imm_val <= 512 {
+                        let (shifted_rc, shifted_wc) = if uncond_ow && rd == rn && eff_imm <= 512 {
                             let rc = match self.rcache {
                                 Some((rc_rn, rc_off)) if rc_rn == rn => {
-                                    let noff = rc_off + imm_val as i32;
+                                    let noff = rc_off + eff_imm as i32;
                                     if (-512..=512).contains(&noff) { Some((rn, noff)) } else { None }
                                 }
                                 _ => None,
                             };
                             let wc = match self.wcache {
                                 Some((wc_rn, wc_off)) if wc_rn == rn => {
-                                    let noff = wc_off + imm_val as i32;
+                                    let noff = wc_off + eff_imm as i32;
                                     if (-512..=512).contains(&noff) { Some((rn, noff)) } else { None }
                                 }
                                 _ => None,
@@ -699,13 +779,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let dst = self.dst_reg(12, rd);
                         if setflags {
                             if uncond_ow {
-                                self.hot_overwrite_nzcv().subs_w_imm(dst, src_rn, imm_val);
+                                self.hot_overwrite_nzcv().subs_w_imm(dst, src_rn, eff_imm);
                             } else {
-                                self.hot().subs_w_imm(dst, src_rn, imm_val);
+                                self.hot().subs_w_imm(dst, src_rn, eff_imm);
                             }
                             self.emit_capture_hw_nzcv();
                         } else {
-                            self.hot().sub_w_imm(dst, src_rn, imm_val);
+                            self.hot().sub_w_imm(dst, src_rn, eff_imm);
                         }
                         self.commit_dst(dst, rd);
                         if let Some(rc) = shifted_rc {
@@ -716,17 +796,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                     }
                     0x4 => {
-                        let (shifted_rc, shifted_wc) = if uncond_ow && rd == rn && imm_val <= 512 {
+                        let (shifted_rc, shifted_wc) = if uncond_ow && rd == rn && eff_imm <= 512 {
                             let rc = match self.rcache {
                                 Some((rc_rn, rc_off)) if rc_rn == rn => {
-                                    let noff = rc_off - imm_val as i32;
+                                    let noff = rc_off - eff_imm as i32;
                                     if (-512..=512).contains(&noff) { Some((rn, noff)) } else { None }
                                 }
                                 _ => None,
                             };
                             let wc = match self.wcache {
                                 Some((wc_rn, wc_off)) if wc_rn == rn => {
-                                    let noff = wc_off - imm_val as i32;
+                                    let noff = wc_off - eff_imm as i32;
                                     if (-512..=512).contains(&noff) { Some((rn, noff)) } else { None }
                                 }
                                 _ => None,
@@ -738,13 +818,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let dst = self.dst_reg(12, rd);
                         if setflags {
                             if uncond_ow {
-                                self.hot_overwrite_nzcv().adds_w_imm(dst, src_rn, imm_val);
+                                self.hot_overwrite_nzcv().adds_w_imm(dst, src_rn, eff_imm);
                             } else {
-                                self.hot().adds_w_imm(dst, src_rn, imm_val);
+                                self.hot().adds_w_imm(dst, src_rn, eff_imm);
                             }
                             self.emit_capture_hw_nzcv();
                         } else {
-                            self.hot().add_w_imm(dst, src_rn, imm_val);
+                            self.hot().add_w_imm(dst, src_rn, eff_imm);
                         }
                         self.commit_dst(dst, rd);
                         if let Some(rc) = shifted_rc {
@@ -756,21 +836,38 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     0xA => {
                         if uncond_ow {
-                            self.hot_overwrite_nzcv().subs_w_imm(WZR, src_rn, imm_val);
+                            self.hot_overwrite_nzcv().subs_w_imm(WZR, src_rn, eff_imm);
                         } else {
-                            self.hot().subs_w_imm(WZR, src_rn, imm_val);
+                            self.hot().subs_w_imm(WZR, src_rn, eff_imm);
                         }
                         self.emit_capture_hw_nzcv();
                     }
                     _ => {
                         if uncond_ow {
-                            self.hot_overwrite_nzcv().adds_w_imm(WZR, src_rn, imm_val);
+                            self.hot_overwrite_nzcv().adds_w_imm(WZR, src_rn, eff_imm);
                         } else {
-                            self.hot().adds_w_imm(WZR, src_rn, imm_val);
+                            self.hot().adds_w_imm(WZR, src_rn, eff_imm);
                         }
                         self.emit_capture_hw_nzcv();
                     }
                 }
+                return;
+            }
+            // AN2: RSB/RSBS Rd, Rn, #0 -> single NEG/NEGS (bit-exact including NZCV).
+            if opcode == 0x3 && imm_val == 0 {
+                let src_rn = self.reg_or_load(9, rn, pc);
+                let dst = self.dst_reg(12, rd);
+                if setflags {
+                    if uncond_ow {
+                        self.hot_overwrite_nzcv().negs_w(dst, src_rn);
+                    } else {
+                        self.hot().negs_w(dst, src_rn);
+                    }
+                    self.emit_capture_hw_nzcv();
+                } else {
+                    self.hot().neg_w(dst, src_rn);
+                }
+                self.commit_dst(dst, rd);
                 return;
             }
             if !need_carry {
@@ -782,6 +879,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.hot().tst_w_imm(src_rn, imm_val);
                     }
                     self.emit_set_logical_flags(None, CarryMode::Old, 11, req_flags, true, pc);
+                    return;
+                }
+                if opcode == 0x9 && (imm_val == 0 || is_a64_bitmask_imm32(imm_val)) {
+                    let src_rn = self.reg_or_load(9, rn, pc);
+                    let res = if imm_val == 0 {
+                        src_rn
+                    } else {
+                        self.hot().eor_w_imm(12, src_rn, imm_val);
+                        12
+                    };
+                    self.emit_set_logical_flags(Some(res), CarryMode::Old, 11, req_flags, false, pc);
                     return;
                 }
                 if matches!(opcode, 0x0 | 0x1 | 0xC) && is_a64_bitmask_imm32(imm_val) {
@@ -828,12 +936,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         return;
                     }
                 }
-            }
-            if opcode == 0xD && !setflags {
-                let dst = self.dst_reg(10, rd);
-                self.hot().load_u32(dst, imm_val);
-                self.commit_dst(dst, rd);
-                return;
+                // AN3: MOV/MOVS/MVN/MVNS #imm fast path (direct WZR store for unpromoted 0).
+                if matches!(opcode, 0xD | 0xF) {
+                    let val = if opcode == 0xD { imm_val } else { !imm_val };
+                    if !setflags && val == 0 && rd < 15 && self.plan.reg_map[rd as usize].is_none() {
+                        self.emit_store_guest_reg(WZR, rd);
+                        return;
+                    }
+                    let dst = self.dst_reg(10, rd);
+                    self.hot().load_u32(dst, val);
+                    self.commit_dst(dst, rd);
+                    if setflags {
+                        self.emit_set_logical_flags(Some(dst), CarryMode::Old, 11, req_flags, false, pc);
+                    }
+                    return;
+                }
             }
         }
 
@@ -846,10 +963,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 || ((shift_type == 1 || shift_type == 2) && amount != 0)
                 || (shift_type == 3 && amount != 0 && is_logical);
             if can_fuse
-                && matches!(
+                && (matches!(
                     opcode,
                     0x0 | 0x1 | 0x2 | 0x4 | 0x8 | 0x9 | 0xA | 0xB | 0xC | 0xD | 0xE | 0xF
-                )
+                ) || (opcode == 0x3 && shift_type == 0 && amount == 0))
             {
                 if opcode == 0xD
                     && shift_type == 0
@@ -939,6 +1056,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             self.emit_capture_hw_nzcv();
                         } else {
                             self.hot().sub_w_sh(dst, src_rn, src_rm, sh, amount);
+                        }
+                        self.commit_dst(dst, rd);
+                    }
+                    0x3 => {
+                        let dst = self.dst_reg(12, rd);
+                        if setflags {
+                            if uncond_ow {
+                                self.hot_overwrite_nzcv().subs_w(dst, src_rm, src_rn);
+                            } else {
+                                self.hot().subs_w(dst, src_rm, src_rn);
+                            }
+                            self.emit_capture_hw_nzcv();
+                        } else {
+                            self.hot().sub_w(dst, src_rm, src_rn);
                         }
                         self.commit_dst(dst, rd);
                     }
@@ -1215,10 +1346,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let dst_w = self.dst_reg(9, rd);
                     if (raw & (1 << 22)) != 0 {
                         if dst_w == 9 {
-                            self.emit_load_guest_reg(9, rd, pc);
+                            self.reg_or_load(9, rd, pc);
                         }
                         self.hot().movk_w(dst_w, imm16, 16);
                         self.commit_dst(dst_w, rd);
+                    } else if imm16 == 0 && rd < 15 && self.plan.reg_map[rd as usize].is_none() {
+                        self.emit_store_guest_reg(WZR, rd);
                     } else {
                         self.hot().movz_w(dst_w, imm16, 0);
                         self.commit_dst(dst_w, rd);
@@ -1425,7 +1558,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 self.commit_dst(dst_w, rd);
                 if setflags {
-                    self.emit_set_nz32(dst_w);
+                    self.emit_set_nz32(dst_w, pc);
                 }
             } else if (raw & 0x0FF0_0090) == 0x0160_0080 {
                 let rd = ((raw >> 16) & 0xF) as u8;
@@ -1600,20 +1733,56 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let rn_w = self.reg_or_load(9, rn, pc);
                         let dst_w = self.dst_reg(12, rd);
                         if pack == 0x0680_0010 {
-                            let shifted = if amount != 0 {
-                                self.hot().lsl_w_imm(10, rm_w, amount);
-                                10
+                            // PKHBT: dst[15:0] = rn[15:0], dst[31:16] = (rm << amount)[31:16]
+                            if amount == 16 {
+                                if dst_w != rm_w || dst_w == rn_w {
+                                    if dst_w != rn_w {
+                                        self.hot().mov_w(dst_w, rn_w);
+                                    }
+                                    self.hot().bfi_w(dst_w, rm_w, 16, 16);
+                                } else {
+                                    self.hot().lsl_w_imm(dst_w, rm_w, 16);
+                                    self.hot().bfxil_w(dst_w, rn_w, 0, 16);
+                                }
+                            } else if amount == 0 {
+                                if dst_w != rn_w {
+                                    if dst_w != rm_w {
+                                        self.hot().mov_w(dst_w, rm_w);
+                                    }
+                                    self.hot().bfxil_w(dst_w, rn_w, 0, 16);
+                                } else if dst_w != rm_w {
+                                    self.hot().mov_w(12, rm_w);
+                                    self.hot().bfxil_w(12, rn_w, 0, 16);
+                                    self.hot().mov_w(dst_w, 12);
+                                }
+                            } else if dst_w != rn_w {
+                                self.hot().lsl_w_imm(dst_w, rm_w, amount);
+                                self.hot().bfxil_w(dst_w, rn_w, 0, 16);
                             } else {
-                                rm_w
-                            };
-                            self.hot().and_w_imm(9, rn_w, 0x0000_FFFF);
-                            self.hot().and_w_imm(10, shifted, 0xFFFF_0000);
+                                self.hot().lsl_w_imm(12, rm_w, amount);
+                                self.hot().bfxil_w(12, rn_w, 0, 16);
+                                self.hot().mov_w(dst_w, 12);
+                            }
+                        } else if amount == 16 {
+                            // PKHTB #16: dst[31:16] = rn[31:16], dst[15:0] = rm[31:16]
+                            if dst_w != rm_w || dst_w == rn_w {
+                                if dst_w != rn_w {
+                                    self.hot().mov_w(dst_w, rn_w);
+                                }
+                                self.hot().bfxil_w(dst_w, rm_w, 16, 16);
+                            } else {
+                                self.hot().mov_w(12, rn_w);
+                                self.hot().bfxil_w(12, rm_w, 16, 16);
+                                self.hot().mov_w(dst_w, 12);
+                            }
                         } else {
+                            // PKHTB: dst[31:16] = rn[31:16], dst[15:0] = (rm >>_s sh)[15:0]
                             self.hot().asr_w_imm(10, rm_w, if amount != 0 { amount } else { 31 });
-                            self.hot().and_w_imm(9, rn_w, 0xFFFF_0000);
-                            self.hot().and_w_imm(10, 10, 0x0000_FFFF);
+                            if dst_w != rn_w {
+                                self.hot().mov_w(dst_w, rn_w);
+                            }
+                            self.hot().bfxil_w(dst_w, 10, 0, 16);
                         }
-                        self.hot().orr_w(dst_w, 9, 10);
                         self.commit_dst(dst_w, rd);
                     } else if matches!(
                         raw & 0x0FF0_00F0,
@@ -1628,16 +1797,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             src_w = 9;
                         }
                         let dst_w = self.dst_reg(9, rd);
-                        let ext_dst = if rn != 15 { 9 } else { dst_w };
-                        match ext {
-                            0x06A0_0070 => self.hot().sxtb_w(ext_dst, src_w),
-                            0x06B0_0070 => self.hot().sxth_w(ext_dst, src_w),
-                            0x06E0_0070 => self.hot().uxtb_w(ext_dst, src_w),
-                            _ => self.hot().uxth_w(ext_dst, src_w),
-                        }
                         if rn != 15 {
                             let rn_w = self.reg_or_load(10, rn, pc);
-                            self.hot().add_w(dst_w, 9, rn_w);
+                            let ext_kind = match ext {
+                                0x06A0_0070 => ExtendKind::Sxtb,
+                                0x06B0_0070 => ExtendKind::Sxth,
+                                0x06E0_0070 => ExtendKind::Uxtb,
+                                _ => ExtendKind::Uxth,
+                            };
+                            self.hot().add_w_ext(dst_w, rn_w, src_w, ext_kind, 0);
+                        } else {
+                            match ext {
+                                0x06A0_0070 => self.hot().sxtb_w(dst_w, src_w),
+                                0x06B0_0070 => self.hot().sxth_w(dst_w, src_w),
+                                0x06E0_0070 => self.hot().uxtb_w(dst_w, src_w),
+                                _ => self.hot().uxth_w(dst_w, src_w),
+                            }
                         }
                         self.commit_dst(dst_w, rd);
                     } else if matches!(raw & 0x0FF0_00F0, 0x0680_0070 | 0x06C0_0070) {
