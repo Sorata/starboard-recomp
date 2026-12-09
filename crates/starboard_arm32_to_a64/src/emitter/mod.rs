@@ -2442,6 +2442,8 @@ pub struct FnEmitter<'a, 'b> {
     pub single_pred_blocks: HashSet<u32>,
     pub rcache_forward_preds: HashMap<u32, Vec<u32>>,
     pub rcache_loop_headers: HashMap<u32, LoopCarryHeader>,
+    pub stream_copy_blocks: HashMap<u32, usize>,
+    pub stream_copy_entry_poison: bool,
     pub block_order: HashMap<u32, usize>,
     pub direct_hw_blim_blocks: HashSet<u32>,
 
@@ -2892,6 +2894,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mut pred_counts: HashMap<u32, usize> = blocks.iter().map(|b| (b.pc, 0)).collect();
         let mut pred_list: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut rcache_disallowed: HashSet<u32> = HashSet::new();
+        let mut non_entry_disallowed: HashSet<u32> = HashSet::new();
         rcache_disallowed.insert(fn_entry);
         let mut disallowed_single: HashSet<u32> = HashSet::new();
         disallowed_single.insert(fn_entry);
@@ -2907,6 +2910,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             break;
                         }
                         rcache_disallowed.insert(target);
+                        non_entry_disallowed.insert(target);
                     }
                 }
             }
@@ -2918,6 +2922,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if !matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough) {
                         disallowed_single.insert(ti);
                         rcache_disallowed.insert(ti);
+                        non_entry_disallowed.insert(ti);
                     } else {
                         let v = pred_list.entry(ti).or_default();
                         if !v.contains(&blk.pc) {
@@ -3107,6 +3112,109 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let small_function = range_mode != RangeMode::Large;
         let tiny_function = range_mode == RangeMode::TinyAndSmall;
 
+        // BC1: Identify single-block self-loops containing exactly one coalescable block-copy
+        // (`LDMIA+STMIA` / `VLDMIA+VSTMIA`) and only pure zero-memory side instructions that do
+        // not clobber `rn` or `rd`. Such loops stream `x15/w16` (rcache) and `fp_c/ptr_c/w17`
+        // (wcache) across iterations with `.cold` fast-reseed on 4 KB crossings and poison
+        // `w16/w17` once on forward/prologue/resume entry!
+        let mut stream_copy_blocks: HashMap<u32, usize> = HashMap::new();
+        let mut stream_copy_entry_poison = false;
+        if !cfg.block_entry_hooks
+            && !has_pc_switches
+            && plan.needs_mem_reads
+            && plan.needs_mem_writes
+            && plan.wcache_fp_reg.is_some()
+            && plan.wcache_ptr_reg.is_some()
+        {
+            let is_pure_side = |raw: u32, rn: u8, rd: u8| -> bool {
+                if (raw >> 28) != 0xE {
+                    return false;
+                }
+                if ((raw >> 26) & 3) != 0 {
+                    return false;
+                }
+                // Allow MOVW/MOVT or pure imm/reg-imm-shift DP (no 0x90 mul/ldrh, no MSR/MRS/hints, no reg-shift)
+                let dst_opt: Option<u8> = if matches!(raw & 0x0FF0_0000, 0x0300_0000 | 0x0340_0000) {
+                    Some(((raw >> 12) & 0xF) as u8)
+                } else if (raw & 0x0190_0000) == 0x0100_0000 {
+                    return false;
+                } else if (raw & (1 << 25)) != 0 {
+                    let op = (raw >> 21) & 0xF;
+                    if matches!(op, 0x8..=0xB) { None } else { Some(((raw >> 12) & 0xF) as u8) }
+                } else if (raw & 0x90) != 0x90 && (raw & (1 << 4)) == 0 {
+                    let op = (raw >> 21) & 0xF;
+                    if matches!(op, 0x8..=0xB) { None } else { Some(((raw >> 12) & 0xF) as u8) }
+                } else {
+                    return false;
+                };
+                if let Some(d) = dst_opt {
+                    if d == 15 || d == rn || d == rd {
+                        return false;
+                    }
+                }
+                true
+            };
+            for blk in blocks {
+                let bpc = blk.pc;
+                if non_entry_disallowed.contains(&bpc) || blk.insns.len() < 3 {
+                    continue;
+                }
+                let Some(ps) = pred_list.get(&bpc) else { continue };
+                let b_ord = block_order[&bpc];
+                let mut has_self = false;
+                let mut bad_pred = false;
+                for &p in ps {
+                    if p == bpc {
+                        has_self = true;
+                    } else if block_order[&p] >= b_ord {
+                        bad_pred = true;
+                        break;
+                    }
+                }
+                if !has_self || bad_pred {
+                    continue;
+                }
+                let last = blk.insns.last().unwrap();
+                let lcond = (last.raw >> 28) & 0xF;
+                if lcond >= 0xE
+                    || (last.raw & 0x0F00_0000) != 0x0A00_0000
+                    || branch_target(last.pc, last.raw) != bpc
+                {
+                    continue;
+                }
+                let n_body = blk.insns.len() - 1;
+                let mut found: Option<(usize, usize, u8, u8)> = None;
+                let mut bi = 0usize;
+                while bi < n_body {
+                    if let Some((consumed, rn, rd, span, src_adv, dst_adv)) =
+                        crate::emitter::coalesce::match_block_copy_meta(&blk.insns, bi, n_body)
+                    {
+                        if found.is_some()
+                            || (src_adv != 0 && src_adv != span)
+                            || (dst_adv != 0 && dst_adv != span)
+                        {
+                            found = None;
+                            break;
+                        }
+                        found = Some((bi, bi + consumed, rn, rd));
+                        bi += consumed;
+                    } else {
+                        bi += 1;
+                    }
+                }
+                if let Some((cstart, cend, rn, rd)) = found {
+                    let sides_ok = (0..cstart).all(|i| is_pure_side(blk.insns[i].raw, rn, rd))
+                        && (cend..n_body).all(|i| is_pure_side(blk.insns[i].raw, rn, rd));
+                    if sides_ok {
+                        stream_copy_blocks.insert(bpc, cstart);
+                        if bpc == fn_entry {
+                            stream_copy_entry_poison = true;
+                        }
+                    }
+                }
+            }
+        }
+
         // Pre-allocate block labels
         let mut blk_labels = HashMap::with_capacity(blocks.len());
         let mut blk_body_labels = HashMap::with_capacity(blocks.len());
@@ -3164,6 +3272,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             single_pred_blocks,
             rcache_forward_preds,
             rcache_loop_headers,
+            stream_copy_blocks,
+            stream_copy_entry_poison,
             block_order,
             direct_hw_blim_blocks: HashSet::new(),
             needs_memory_reg,
@@ -3744,16 +3854,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         scratch_w
     }
 
-    /// AV3: Like `reg_or_load`, but returns `w0` directly without `mov scratch_w, w0` when
-    /// `recent_gpr[index] == 0`. Safe for callers that never write `w0` before consuming operands.
+    /// AV3 + BC2: Like `reg_or_load`, but returns `w0` or `w14` directly without `mov` when
+    /// `recent_gpr[index]` is `0` or `14`. Safe for callers that consume operands before writing `w0`/`w14`.
     pub fn reg_or_load_ro(&mut self, scratch_w: u32, index: u8, pc: u32) -> u32 {
         if index < 15 {
             if let Some(h) = self.plan.reg_map[index as usize] {
                 return h as u32;
             }
             let prev = self.recent_gpr[index as usize];
-            if prev == 0 {
-                return 0;
+            if prev == 0 || prev == 14 {
+                return prev as u32;
             }
             if prev != 0xFF {
                 if prev as u32 != scratch_w {
@@ -3764,6 +3874,130 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         self.emit_load_guest_reg(scratch_w, index, pc);
         scratch_w
+    }
+
+    /// BC2: Like `reg_or_load_ro`, also returning `w12` directly without `mov` for single-op
+    /// consumers that read all operands before writing `w12` (eliminating `mov w9, w12` on
+    /// chained unpromoted ALU ops).
+    pub fn reg_or_load_ro_w12(&mut self, scratch_w: u32, index: u8, pc: u32) -> u32 {
+        if index < 15 {
+            if let Some(h) = self.plan.reg_map[index as usize] {
+                return h as u32;
+            }
+            let prev = self.recent_gpr[index as usize];
+            if prev == 0 || prev == 14 || prev == 12 {
+                return prev as u32;
+            }
+            if prev != 0xFF {
+                if prev as u32 != scratch_w {
+                    self.hot().mov_w(scratch_w, prev as u32);
+                }
+                return scratch_w;
+            }
+        }
+        self.emit_load_guest_reg(scratch_w, index, pc);
+        scratch_w
+    }
+
+    /// BC2: Load two read-only guest GPRs into `(s0, s1)` without letting loading the first
+    /// operand clobber the second operand's `recent_gpr` slot (optionally returning `w12` directly
+    /// when `allow_w12` is true and the consumer reads both operands before writing `w12`).
+    pub fn reg_or_load_ro2(
+        &mut self,
+        s0: u32,
+        r0: u8,
+        s1: u32,
+        r1: u8,
+        allow_w12: bool,
+        pc: u32,
+    ) -> (u32, u32) {
+        let r1_in_s0 = r1 < 15
+            && self.plan.reg_map[r1 as usize].is_none()
+            && self.recent_gpr[r1 as usize] as u32 == s0;
+        let r0_in_s1 = r0 < 15
+            && self.plan.reg_map[r0 as usize].is_none()
+            && self.recent_gpr[r0 as usize] as u32 == s1;
+        if r1_in_s0 && !r0_in_s1 {
+            let v1 = if allow_w12 {
+                self.reg_or_load_ro_w12(s1, r1, pc)
+            } else {
+                self.reg_or_load_ro(s1, r1, pc)
+            };
+            let v0 = if allow_w12 {
+                self.reg_or_load_ro_w12(s0, r0, pc)
+            } else {
+                self.reg_or_load_ro(s0, r0, pc)
+            };
+            (v0, v1)
+        } else {
+            let v0 = if allow_w12 {
+                self.reg_or_load_ro_w12(s0, r0, pc)
+            } else {
+                self.reg_or_load_ro(s0, r0, pc)
+            };
+            let v1 = if allow_w12 {
+                self.reg_or_load_ro_w12(s1, r1, pc)
+            } else {
+                self.reg_or_load_ro(s1, r1, pc)
+            };
+            (v0, v1)
+        }
+    }
+
+    /// BC2: Load three read-only guest GPRs `(r0, r1, r2)` into distinct scratches `(s0, s1, s2)`
+    /// (typically `9, 10, 11`), preserving `recent_gpr` across the three loads and letting `r2`
+    /// (`ra`) stay directly in `w12` when `allow_r2_w12` is true (e.g. `SMLAxy`/`SMLAWy`/`MLA`/`MLS`).
+    pub fn reg_or_load_ro3(
+        &mut self,
+        s0: u32,
+        r0: u8,
+        s1: u32,
+        r1: u8,
+        s2: u32,
+        r2: u8,
+        allow_r2_w12: bool,
+        pc: u32,
+    ) -> (u32, u32, u32) {
+        let r2_direct_12 = allow_r2_w12
+            && r2 < 15
+            && self.plan.reg_map[r2 as usize].is_none()
+            && self.recent_gpr[r2 as usize] == 12;
+        if r2_direct_12 {
+            let (v0, v1) = self.reg_or_load_ro2(s0, r0, s1, r1, false, pc);
+            return (v0, v1, 12);
+        }
+        let r2_in_s01 = r2 < 15
+            && self.plan.reg_map[r2 as usize].is_none()
+            && (self.recent_gpr[r2 as usize] as u32 == s0 || self.recent_gpr[r2 as usize] as u32 == s1);
+        let r01_in_s2 = (r0 < 15 && self.plan.reg_map[r0 as usize].is_none() && self.recent_gpr[r0 as usize] as u32 == s2)
+            || (r1 < 15 && self.plan.reg_map[r1 as usize].is_none() && self.recent_gpr[r1 as usize] as u32 == s2);
+        if r2_in_s01 && !r01_in_s2 {
+            let v2 = self.reg_or_load_ro(s2, r2, pc);
+            let (v0, v1) = self.reg_or_load_ro2(s0, r0, s1, r1, false, pc);
+            (v0, v1, v2)
+        } else {
+            let (v0, v1) = self.reg_or_load_ro2(s0, r0, s1, r1, false, pc);
+            let v2 = self.reg_or_load_ro(s2, r2, pc);
+            (v0, v1, v2)
+        }
+    }
+
+    /// BC2: Pick `w14` or `w0` for an unpromoted non-writeback load destination so two back-to-back
+    /// unpromoted loads stay live simultaneously in `(w14, w0)` across `try_emit_cached_read` /
+    /// `emit_fast_read` (`RcRd*`, `Rd*`, and `cs_shard_wrappers` all preserve `w14`).
+    #[inline]
+    pub fn pick_load_dst_scratch(&self, rd: u8) -> u32 {
+        if rd < 15 {
+            if let Some(h) = self.plan.reg_map[rd as usize] {
+                return h as u32;
+            }
+        }
+        let w14_busy = self
+            .recent_gpr
+            .iter()
+            .enumerate()
+            .any(|(r, &h)| r != rd as usize && h == 14);
+        if w14_busy { 0 } else { 14 }
     }
 
     #[inline]
@@ -4620,6 +4854,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if self.hoist_x3_gen && self.x3_need.contains(&fn_entry) {
                 self.scratch.body.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
             }
+            if self.stream_copy_entry_poison {
+                self.scratch.body.movz_w(16, 0x2000, 0);
+                self.scratch.body.movz_w(17, 0x2000, 0);
+            }
             if !(blocks.first().map_or(false, |b| b.pc == fn_entry)) {
                 let lbl = self.blk_label(fn_entry);
                 self.scratch.body.b_lbl(lbl);
@@ -4646,12 +4884,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if self.hoist_x3_gen && self.x3_need.contains(&fn_entry) {
                 self.scratch.body.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
             }
+            if self.stream_copy_entry_poison {
+                self.scratch.body.movz_w(16, 0x2000, 0);
+                self.scratch.body.movz_w(17, 0x2000, 0);
+            }
         } else {
             let skip = self.new_label();
             let entry_lbl = self.blk_label(fn_entry);
             self.scratch.body.load_u32(9, fn_entry);
             self.scratch.body.cmp_w(3, 9);
             self.scratch.body.b_cond_lbl(CC_NE, skip);
+            if self.stream_copy_entry_poison {
+                self.scratch.body.movz_w(16, 0x2000, 0);
+                self.scratch.body.movz_w(17, 0x2000, 0);
+            }
             self.scratch.body.b_lbl(entry_lbl);
             self.scratch.body.bind(skip);
             if self.main_entry_flags_dead && !self.entry_flags_dead {
@@ -4718,6 +4964,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         for (&hpc, &(_, _, needs_fwd_poison)) in &verified_wc_loops {
             if needs_fwd_poison && !self.loop_fwd_labels.contains_key(&hpc) {
+                let lbl = self.new_label();
+                self.loop_fwd_labels.insert(hpc, lbl);
+            }
+        }
+        // BC1: Allocate forward-entry poison labels for non-entry streaming block-copy self-loops.
+        let sc_pcs: Vec<u32> = self.stream_copy_blocks.keys().copied().collect();
+        for hpc in sc_pcs {
+            if hpc != fn_entry && !self.loop_fwd_labels.contains_key(&hpc) {
                 let lbl = self.new_label();
                 self.loop_fwd_labels.insert(hpc, lbl);
             }
@@ -4962,12 +5216,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let blk_lbl = self.blk_label(bpc);
             let body_lbl = self.blk_body_label(bpc);
             let blim_lbl = self.blim_label(bpc);
+            let sc_needs_fwd_poison = bpc != fn_entry && self.stream_copy_blocks.contains_key(&bpc);
             if let Some(&fwd_lbl) = self.loop_fwd_labels.get(&bpc) {
                 self.scratch.body.bind(fwd_lbl);
-                if rc_needs_fwd_poison {
+                if rc_needs_fwd_poison || sc_needs_fwd_poison {
                     self.scratch.body.movz_w(16, 0x2000, 0);
                 }
-                if wc_needs_fwd_poison {
+                if wc_needs_fwd_poison || sc_needs_fwd_poison {
                     self.scratch.body.movz_w(17, 0x2000, 0);
                 }
                 if w8_needs_fwd_reload {

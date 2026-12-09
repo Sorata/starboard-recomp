@@ -4524,8 +4524,212 @@ mod tests {
             "BB2: SMLAWB + QADD must emit not-taken hot `b.vs` to .cold"
         );
     }
+
+    #[test]
+    fn test_batch_bc_stream_block_copy_and_dual_slot_recent_gpr() {
+        // BC1a: Entry-block 4-pair 64B LDMIA+STMIA self-loop (r2-r5 -> even first_lane=2, unaligned [x21,#8] stur q1!)
+        let f1_pc = 0x0014_2000u32;
+        let f_entry_copy = IrFunction {
+            name: "bc1_entry_copy".into(),
+            symbol: "ExecuteFunction_00142000".into(),
+            entry: f1_pc,
+            blocks: vec![
+                IrBlock {
+                    pc: f1_pc,
+                    end_pc: f1_pc + 40,
+                    insns: vec![
+                        IrInsn { pc: f1_pc + 0, raw: 0xE8B0_003C },  // ldmia r0!, {r2-r5}
+                        IrInsn { pc: f1_pc + 4, raw: 0xE8A1_003C },  // stmia r1!, {r2-r5}
+                        IrInsn { pc: f1_pc + 8, raw: 0xE8B0_003C },  // ldmia r0!, {r2-r5}
+                        IrInsn { pc: f1_pc + 12, raw: 0xE8A1_003C }, // stmia r1!, {r2-r5}
+                        IrInsn { pc: f1_pc + 16, raw: 0xE8B0_003C }, // ldmia r0!, {r2-r5}
+                        IrInsn { pc: f1_pc + 20, raw: 0xE8A1_003C }, // stmia r1!, {r2-r5}
+                        IrInsn { pc: f1_pc + 24, raw: 0xE8B0_003C }, // ldmia r0!, {r2-r5}
+                        IrInsn { pc: f1_pc + 28, raw: 0xE8A1_003C }, // stmia r1!, {r2-r5}
+                        IrInsn { pc: f1_pc + 32, raw: 0xE257_7001 }, // subs r7, r7, #1
+                        IrInsn { pc: f1_pc + 36, raw: 0x1AFF_FFF5 }, // bne f1_pc
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: f1_pc + 36, target: Some(f1_pc), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: f1_pc + 36, target: Some(f1_pc + 40), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: f1_pc + 40,
+                    end_pc: f1_pc + 44,
+                    insns: vec![IrInsn { pc: f1_pc + 40, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f1_pc + 40, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f1_pc, f1_pc + 40],
+            dispatch_entries: vec![f1_pc, f1_pc + 40],
+            direct_calls: vec![],
+        };
+
+        // BC1b: Single-pair 16B non-entry self-loop (planner loop_write_count+=2 MUST reserve wcache!)
+        let f2_pc = 0x0014_2100u32;
+        let lp2 = f2_pc + 8;
+        let f_1pair_copy = IrFunction {
+            name: "bc1_1pair_copy".into(),
+            symbol: "ExecuteFunction_00142100".into(),
+            entry: f2_pc,
+            blocks: vec![
+                IrBlock {
+                    pc: f2_pc,
+                    end_pc: lp2,
+                    insns: vec![
+                        IrInsn { pc: f2_pc, raw: 0xE352_0000 },     // cmp r2, #0
+                        IrInsn { pc: f2_pc + 4, raw: 0x0A00_0003 }, // beq lp2+16
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: f2_pc + 4, target: Some(lp2 + 16), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: f2_pc + 4, target: Some(lp2), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: lp2,
+                    end_pc: lp2 + 16,
+                    insns: vec![
+                        IrInsn { pc: lp2 + 0, raw: 0xE8B0_00F0 },  // ldmia r0!, {r4-r7}
+                        IrInsn { pc: lp2 + 4, raw: 0xE8A1_00F0 },  // stmia r1!, {r4-r7}
+                        IrInsn { pc: lp2 + 8, raw: 0xE252_2001 },  // subs r2, r2, #1
+                        IrInsn { pc: lp2 + 12, raw: 0x1AFF_FFFB }, // bne lp2
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: lp2 + 12, target: Some(lp2), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: lp2 + 12, target: Some(lp2 + 16), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: lp2 + 16,
+                    end_pc: lp2 + 20,
+                    insns: vec![IrInsn { pc: lp2 + 16, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: lp2 + 16, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f2_pc, lp2, lp2 + 16],
+            dispatch_entries: vec![f2_pc, lp2, lp2 + 16],
+            direct_calls: vec![],
+        };
+
+        // BC2: High-GPR-pressure non-leaf (callees restrict promoted pool to 4 callee-saved regs!)
+        // keeping r9, r10, r11 unpromoted, with CLZ breaking Batch AE init-run coalescing so BOTH
+        // same-base cached (`try_emit_cached_read`) and different-base (`emit_fast_read`) dual-slot
+        // `w14/w0` loads fire and feed QDADD + reg-shifted ASR with zero state reloads!
+        let f3_pc = 0x0014_2200u32;
+        let bl_f1 = (((f1_pc.wrapping_sub(f3_pc + 4 + 8)) >> 2) & 0x00FF_FFFF) | 0xEB00_0000;
+        let f3_b0: Vec<u32> = vec![
+            0xE92D_4010, // push {r4, lr}
+            bl_f1,       // bl bc1_entry_copy (non-leaf -> only 4 promoted GPRs: r0,r1,r2,r3!)
+        ];
+        let f3_b1_pc = f3_pc + 8;
+        let f3_b1: Vec<u32> = vec![
+            0xE350_0000, 0x1283_3001, // cmp r0, #0; addne r3, r3, #1 (uses_flags=true -> reserves x24!)
+            0xE280_0000, 0xE280_0000, 0xE280_0000, 0xE280_0000,
+            0xE281_1000, 0xE281_1000, 0xE281_1000, 0xE281_1000,
+            0xE282_2000, 0xE282_2000, 0xE282_2000, 0xE282_2000,
+            0xE283_3001, 0xE283_3001, 0xE283_3001, 0xE283_3001,
+            0xE590_9000, // ldr r9, [r0, #0]  -> w14 (seeds rcache)
+            0xE16F_3F13, // clz r3, r3        (promoted r3, breaks init-run coalescing, preserves w14!)
+            0xE590_A004, // ldr r10, [r0, #4] -> w0  (cached hit preserves w14!)
+            0xE14A_B059, // qdadd r11, r9, r10 (rm=r9 in w14, rn=r10 in w0!)
+            0xE590_9008, // ldr r9, [r0, #8]  -> w14
+            0xE591_A000, // ldr r10, [r1, #0] -> w0  (uncached read preserves w14!)
+            0xE08B_BA59, // add r11, r11, r9, asr r10 (rm=r9 in w14, rs=r10 in w0!)
+            0xE582_B000, // str r11, [r2, #0]
+            0xE1A0_0003, // mov r0, r3
+            0xE8BD_8010, // pop {r4, pc}
+        ];
+        let f3_b1_end = f3_b1_pc + (f3_b1.len() as u32) * 4;
+        let f_bc2 = IrFunction {
+            name: "bc2_dual_slot".into(),
+            symbol: "ExecuteFunction_00142200".into(),
+            entry: f3_pc,
+            blocks: vec![
+                IrBlock {
+                    pc: f3_pc,
+                    end_pc: f3_b1_pc,
+                    insns: f3_b0.iter().enumerate().map(|(i, &raw)| IrInsn { pc: f3_pc + (i as u32) * 4, raw }).collect(),
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: f3_pc + 4, target: Some(f1_pc), has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: f3_pc + 4, target: Some(f3_b1_pc), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: f3_b1_pc,
+                    end_pc: f3_b1_end,
+                    insns: f3_b1.iter().enumerate().map(|(i, &raw)| IrInsn { pc: f3_b1_pc + (i as u32) * 4, raw }).collect(),
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f3_b1_end - 4, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f3_pc, f3_b1_pc],
+            dispatch_entries: vec![f3_pc, f3_b1_pc],
+            direct_calls: vec![(f3_pc + 4, f1_pc)],
+        };
+
+        let funcs = vec![f_entry_copy, f_1pair_copy, f_bc2];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+
+        // BC1b planner check: single-pair copy loop MUST reserve wcache_fp_reg & wcache_ptr_reg!
+        let plan_1p = crate::planner::plan_function_resources(
+            &funcs[1], true, 2, Some(&pinfo), false, &fn_entries, &ext_access, true,
+        );
+        assert!(plan_1p.wcache_fp_reg.is_some() && plan_1p.wcache_ptr_reg.is_some(),
+            "BC1: single-pair copy self-loop must reserve wcache_fp_reg & wcache_ptr_reg");
+        let plan_bc2 = crate::planner::plan_function_resources(
+            &funcs[2], true, 2, Some(&pinfo), false, &fn_entries, &ext_access, true,
+        );
+        assert!(plan_bc2.reg_map[9].is_none() && plan_bc2.reg_map[10].is_none() && plan_bc2.reg_map[11].is_none(),
+            "BC2 test requires r9, r10, r11 unpromoted");
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // BC1a check on f_entry_copy: streaming cmp w16, #0xfc0 + cmp w17, #0xfc0 + movz w16/w17 #0x2000 + stur q1, [x21, #8]!
+        let (elf1, _) = compile_shard_to_elf(1, &funcs, &[0], &ctx, true, None).unwrap();
+        let w1: Vec<u32> = elf1.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(w1.contains(&0x5284_0010), "BC1: missing entry poison `movz w16, #0x2000`");
+        assert!(w1.contains(&0x5284_0011), "BC1: missing entry poison `movz w17, #0x2000`");
+        assert!(w1.contains(&0x713F_021F), "BC1: missing hot streaming `cmp w16, #0xfc0`");
+        assert!(w1.contains(&0x713F_023F), "BC1: missing hot streaming `cmp w17, #0xfc0`");
+        assert!(w1.contains(&0x3C80_82A1), "BC1: missing direct `stur q1, [x21, #8]` unaligned state store");
+
+        // BC1b check on f_1pair_copy: streaming cmp w16, #0xff0 (0x713F_C21F) + cmp w17, #0xff0 (0x713F_C23F)!
+        let (elf2, _) = compile_shard_to_elf(1, &funcs, &[1], &ctx, true, None).unwrap();
+        let w2: Vec<u32> = elf2.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(w2.contains(&0x713F_C21F), "BC1b: missing hot streaming `cmp w16, #0xff0` on 1-pair 16B copy loop");
+        assert!(w2.contains(&0x713F_C23F), "BC1b: missing hot streaming `cmp w17, #0xff0` on 1-pair 16B copy loop");
+
+        // BC2 check on f_bc2: dual-slot `str w14, [x21, #36]` (0xB900_26AE) + `str w0, [x21, #40]` (0xB900_2AA0),
+        // ZERO state reloads of r9 (`ldr w?, [x21, #36]` = (w & 0xFFFF_FFE0) == 0xB940_26A0) or r10 (`[x21, #40]` = 0xB940_2AA0),
+        // AND `asr w12, w14, w0` (0x1AC0_29CC) consuming both dual slots directly!
+        let (elf3, _) = compile_shard_to_elf(1, &funcs, &[2], &ctx, true, None).unwrap();
+        let w3: Vec<u32> = elf3.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(w3.contains(&0xB900_26AE), "BC2: missing `str w14, [x21, #36]` (r9 first load slot)");
+        assert!(w3.contains(&0xB900_2AA0), "BC2: missing `str w0, [x21, #40]` (r10 second load slot)");
+        assert!(
+            !w3.iter().any(|&w| (w & 0xFFFF_FFE0) == 0xB940_26A0),
+            "BC2: r9 was unexpectedly reloaded from [x21, #36] instead of reusing w14!"
+        );
+        assert!(
+            !w3.iter().any(|&w| (w & 0xFFFF_FFE0) == 0xB940_2AA0),
+            "BC2: r10 was unexpectedly reloaded from [x21, #40] instead of reusing w0!"
+        );
+        assert!(w3.contains(&0x1AC0_29CC), "BC2: missing direct `asr w12, w14, w0` consuming both dual slots");
+    }
 }
-
-
-
-

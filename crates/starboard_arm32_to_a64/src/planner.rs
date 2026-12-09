@@ -388,7 +388,12 @@ pub fn plan_function_resources(
                             read_weight += w;
                         } else {
                             needs_mem_writes = true;
-                            if in_loop { loop_write_count += 1; }
+                            if in_loop {
+                                let is_vcopy = ii > 0
+                                    && (raw & 0xFF90_0E00) == 0xEC80_0A00
+                                    && (blk.insns[ii - 1].raw & 0xFF90_0E00) == 0xEC90_0A00;
+                                loop_write_count += if is_vcopy { 2 } else { 1 };
+                            }
                             if rn_w < 15 {
                                 if blk_wr_base[rn_w] >= 1 { same_base_wr_hits += 1; }
                                 blk_wr_base[rn_w] = blk_wr_base[rn_w].saturating_add(1);
@@ -487,7 +492,12 @@ pub fn plan_function_resources(
                             read_weight += w;
                         } else {
                             needs_mem_writes = true;
-                            if in_loop { loop_write_count += 1; }
+                            if in_loop {
+                                let is_gcopy = ii > 0
+                                    && (raw & 0xFFD0_0000) == 0xE880_0000
+                                    && (blk.insns[ii - 1].raw & 0xFFD0_0000) == 0xE890_0000;
+                                loop_write_count += if is_gcopy { 2 } else { 1 };
+                            }
                             let rn_w = ((raw >> 16) & 0xF) as usize;
                             if rn_w < 15 {
                                 if blk_wr_base[rn_w] >= 1 { same_base_wr_hits += 1; }

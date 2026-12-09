@@ -116,8 +116,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 _ => {
                     self.hot().tst_w_imm(rs_w, 0xE0);
-                    self.hot().asr_w_imm(14, rm_w, 31);
                     self.hot().asr_w_reg(12, rm_w, rs_w);
+                    self.hot().asr_w_imm(14, rm_w, 31);
                     self.hot().csel_w(dst_w, 14, 12, CC_NE);
                 }
             }
@@ -1241,12 +1241,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if let Some((eff_op, eff_imm)) = addsub_fast {
                 if !setflags && eff_imm == 0 && matches!(eff_op, 0x2 | 0x4) && rd < 15 {
                     if rd != rn {
-                        let src_rn = self.reg_or_load_ro(9, rn, pc);
+                        let src_rn = self.reg_or_load_ro_w12(9, rn, pc);
                         self.emit_store_guest_reg(src_rn, rd);
                     }
                     return;
                 }
-                let src_rn = self.reg_or_load_ro(9, rn, pc);
+                let src_rn = self.reg_or_load_ro_w12(9, rn, pc);
                 match eff_op {
                     0x2 => {
                         let (shifted_rc, shifted_wc) = if uncond_ow && rd == rn && eff_imm <= 512 {
@@ -1347,7 +1347,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             // AN2: RSB/RSBS Rd, Rn, #0 -> single NEG/NEGS (bit-exact including NZCV).
             if opcode == 0x3 && imm_val == 0 {
-                let src_rn = self.reg_or_load_ro(9, rn, pc);
+                let src_rn = self.reg_or_load_ro_w12(9, rn, pc);
                 let dst = self.dst_reg(12, rd);
                 if setflags {
                     if uncond_ow {
@@ -1364,7 +1364,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             if !need_carry {
                 if opcode == 0x8 && is_a64_bitmask_imm32(imm_val) {
-                    let src_rn = self.reg_or_load_ro(9, rn, pc);
+                    let src_rn = self.reg_or_load_ro_w12(9, rn, pc);
                     if nz_ow {
                         self.hot_overwrite_nzcv().tst_w_imm(src_rn, imm_val);
                     } else {
@@ -1374,7 +1374,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     return;
                 }
                 if opcode == 0x9 && (imm_val == 0 || is_a64_bitmask_imm32(imm_val)) {
-                    let src_rn = self.reg_or_load_ro(9, rn, pc);
+                    let src_rn = self.reg_or_load_ro_w12(9, rn, pc);
                     let res = if imm_val == 0 {
                         src_rn
                     } else {
@@ -1385,7 +1385,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     return;
                 }
                 if matches!(opcode, 0x0 | 0x1 | 0xC) && is_a64_bitmask_imm32(imm_val) {
-                    let src_rn = self.reg_or_load_ro(9, rn, pc);
+                    let src_rn = self.reg_or_load_ro_w12(9, rn, pc);
                     let dst = self.dst_reg(12, rd);
                     if opcode == 0x0 && setflags {
                         if nz_ow {
@@ -1411,7 +1411,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if opcode == 0xE {
                     let inv_imm = !imm_val;
                     if is_a64_bitmask_imm32(inv_imm) {
-                        let src_rn = self.reg_or_load_ro(9, rn, pc);
+                        let src_rn = self.reg_or_load_ro_w12(9, rn, pc);
                         let dst = self.dst_reg(12, rd);
                         if setflags {
                             if nz_ow {
@@ -1475,9 +1475,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     return;
                 }
-                let src_rm = self.reg_or_load_ro(10, rm, pc);
                 let sh = shift_from_u32(shift_type);
                 if opcode == 0xD {
+                    let src_rm = self.reg_or_load_ro_w12(10, rm, pc);
                     if shift_type == 0 && amount == 0 {
                         self.emit_store_guest_reg(src_rm, rd);
                         if setflags {
@@ -1499,6 +1499,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     return;
                 }
                 if opcode == 0xF {
+                    let src_rm = self.reg_or_load_ro_w12(10, rm, pc);
                     let dst = self.dst_reg(12, rd);
                     self.hot().mvn_w_sh(dst, src_rm, sh, amount);
                     self.commit_dst(dst, rd);
@@ -1507,7 +1508,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     return;
                 }
-                let src_rn = self.reg_or_load_ro(9, rn, pc);
+                let (src_rm, src_rn) = self.reg_or_load_ro2(10, rm, 9, rn, true, pc);
                 match opcode {
                     0x8 => {
                         if nz_ow {
@@ -1940,8 +1941,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let rm = (raw & 0xF) as u8;
                 let double_right = matches!(form, 0x0140_0050 | 0x0160_0050);
                 let subtract = matches!(form, 0x0120_0050 | 0x0160_0050);
-                let rm_w = self.reg_or_load_ro(9, rm, pc);
-                let rn_w = self.reg_or_load_ro(10, rn, pc);
+                let (rm_w, rn_w) = self.reg_or_load_ro2(9, rm, 10, rn, false, pc);
                 let dst_w = self.dst_reg(11, rd);
                 if double_right {
                     let sat1 = self.new_label();
@@ -1950,13 +1950,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.emit_cold_b(CC_VS, sat1);
                     self.hot().bind(ok1);
                     inv_gpr(&mut self.recent_gpr, 12);
-                    inv_gpr(&mut self.recent_gpr, 14);
+                    inv_gpr(&mut self.recent_gpr, 13);
                     self.scratch.cold.bind(sat1);
                     self.scratch.cold.asr_w_imm(12, 12, 31);
                     self.scratch.cold.eor_w_imm(12, 12, 0x8000_0000);
-                    self.scratch.cold.ldr_w(14, 21, OFF_STATE_PRESERVED_CPSR);
-                    self.scratch.cold.orr_w_imm(14, 14, 0x0800_0000);
-                    self.scratch.cold.str_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                    // BC2: Use w13 (not w14!) for sat1 Q-flag update so rm_w == w14 survives to adds/subs!
+                    self.scratch.cold.ldr_w(13, 21, OFF_STATE_PRESERVED_CPSR);
+                    self.scratch.cold.orr_w_imm(13, 13, 0x0800_0000);
+                    self.scratch.cold.str_w(13, 21, OFF_STATE_PRESERVED_CPSR);
                     self.scratch.cold.b_lbl(ok1);
                     if subtract {
                         self.hot().subs_w(dst_w, rm_w, 12);
@@ -1985,7 +1986,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else if (raw & 0x0FFF_0FF0) == 0x016F_0F10 {
                 let rd = ((raw >> 12) & 0xF) as u8;
                 let rm = (raw & 0xF) as u8;
-                let rm_w = self.reg_or_load_ro(9, rm, pc);
+                let rm_w = self.reg_or_load_ro_w12(9, rm, pc);
                 let dst_w = self.dst_reg(9, rd);
                 self.hot().clz_w(dst_w, rm_w);
                 self.commit_dst(dst_w, rd);
@@ -1994,9 +1995,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let ra = ((raw >> 12) & 0xF) as u8;
                 let rs = ((raw >> 8) & 0xF) as u8;
                 let rm = (raw & 0xF) as u8;
-                let rm_w = self.reg_or_load_ro(9, rm, pc);
-                let rs_w = self.reg_or_load_ro(10, rs, pc);
-                let ra_w = self.reg_or_load_ro(11, ra, pc);
+                let (rm_w, rs_w, ra_w) = self.reg_or_load_ro3(9, rm, 10, rs, 11, ra, true, pc);
                 let dst_w = self.dst_reg(12, rd);
                 self.hot().msub_w(dst_w, rm_w, rs_w, ra_w);
                 self.commit_dst(dst_w, rd);
@@ -2005,8 +2004,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let rd_lo = ((raw >> 12) & 0xF) as u8;
                 let rs = ((raw >> 8) & 0xF) as u8;
                 let rm = (raw & 0xF) as u8;
-                let rm_w = self.reg_or_load_ro(9, rm, pc);
-                let rs_w = self.reg_or_load_ro(10, rs, pc);
+                let (rm_w, rs_w) = self.reg_or_load_ro2(9, rm, 10, rs, false, pc);
                 self.emit_load_guest_reg(11, rd_lo, pc);
                 self.emit_load_guest_reg(12, rd_hi, pc);
                 self.hot().umaddl_x(9, rm_w, rs_w, 11);
@@ -2022,8 +2020,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let signed_mul = (raw & (1 << 22)) != 0;
                 let acc = (raw & (1 << 21)) != 0;
                 let setflags = (raw & (1 << 20)) != 0 && self.flags_needed(pc);
-                let rm_w = self.reg_or_load_ro(9, rm, pc);
-                let rs_w = self.reg_or_load_ro(10, rs, pc);
+                let (rm_w, rs_w) = self.reg_or_load_ro2(9, rm, 10, rs, false, pc);
                 if acc {
                     self.emit_load_guest_reg(11, rd_lo, pc);
                     self.emit_load_guest_reg(12, rd_hi, pc);
@@ -2051,13 +2048,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let ra = ((raw >> 12) & 0xF) as u8;
                 let rs = ((raw >> 8) & 0xF) as u8;
                 let rm = (raw & 0xF) as u8;
-                let rm_w = self.reg_or_load_ro(9, rm, pc);
-                let rs_w = self.reg_or_load_ro(10, rs, pc);
                 let dst_w = self.dst_reg(12, rd);
                 if acc {
-                    let ra_w = self.reg_or_load_ro(11, ra, pc);
+                    let (rm_w, rs_w, ra_w) = self.reg_or_load_ro3(9, rm, 10, rs, 11, ra, true, pc);
                     self.hot().madd_w(dst_w, rm_w, rs_w, ra_w);
                 } else {
+                    let (rm_w, rs_w) = self.reg_or_load_ro2(9, rm, 10, rs, true, pc);
                     self.hot().mul_w(dst_w, rm_w, rs_w);
                 }
                 self.commit_dst(dst_w, rd);
@@ -2068,8 +2064,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let rd = ((raw >> 16) & 0xF) as u8;
                 let rs = ((raw >> 8) & 0xF) as u8;
                 let rm = (raw & 0xF) as u8;
-                let rm_w = self.reg_or_load_ro(9, rm, pc);
-                let rs_w = self.reg_or_load_ro(10, rs, pc);
+                let (rm_w, rs_w) = self.reg_or_load_ro2(9, rm, 10, rs, true, pc);
                 if (raw & (1 << 5)) != 0 {
                     self.hot().asr_w_imm(9, rm_w, 16);
                 } else {
@@ -2088,9 +2083,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let ra = ((raw >> 12) & 0xF) as u8;
                 let rs = ((raw >> 8) & 0xF) as u8;
                 let rm = (raw & 0xF) as u8;
-                let rm_w = self.reg_or_load_ro(9, rm, pc);
-                let rs_w = self.reg_or_load_ro(10, rs, pc);
-                let ra_w = self.reg_or_load_ro(11, ra, pc);
+                let (rm_w, rs_w, ra_w) = self.reg_or_load_ro3(9, rm, 10, rs, 11, ra, true, pc);
                 if (raw & (1 << 5)) != 0 {
                     self.hot().asr_w_imm(9, rm_w, 16);
                 } else {
@@ -2115,9 +2108,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let rs = ((raw >> 8) & 0xF) as u8;
                 let rm = (raw & 0xF) as u8;
                 let is_smulw = (raw & (1 << 5)) != 0;
-                let rm_w = self.reg_or_load_ro(9, rm, pc);
-                let rs_w = self.reg_or_load_ro(10, rs, pc);
-                let ra_w = if is_smulw { 0 } else { self.reg_or_load_ro(11, ra, pc) };
+                let (rm_w, rs_w, ra_w) = if is_smulw {
+                    let (a, b) = self.reg_or_load_ro2(9, rm, 10, rs, true, pc);
+                    (a, b, 0)
+                } else {
+                    self.reg_or_load_ro3(9, rm, 10, rs, 11, ra, true, pc)
+                };
                 if (raw & (1 << 6)) != 0 {
                     self.hot().asr_w_imm(10, rs_w, 16);
                 } else {
@@ -2141,8 +2137,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let rd_lo = ((raw >> 12) & 0xF) as u8;
                 let rs = ((raw >> 8) & 0xF) as u8;
                 let rm = (raw & 0xF) as u8;
-                let rm_w = self.reg_or_load_ro(9, rm, pc);
-                let rs_w = self.reg_or_load_ro(10, rs, pc);
+                let (rm_w, rs_w) = self.reg_or_load_ro2(9, rm, 10, rs, false, pc);
                 if (raw & (1 << 5)) != 0 {
                     self.hot().asr_w_imm(9, rm_w, 16);
                 } else {
@@ -2178,8 +2173,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let rn = (raw & 0xF) as u8;
                     let exchange = (raw & (1 << 5)) != 0;
                     let sub = (raw & (1 << 6)) != 0;
-                    let left_w = self.reg_or_load_ro(9, rn, pc);
-                    let mut right_w = self.reg_or_load_ro(10, rm, pc);
+                    let (left_w, mut right_w) = self.reg_or_load_ro2(9, rn, 10, rm, false, pc);
                     if exchange {
                         self.hot().ror_w_imm(10, right_w, 16);
                         right_w = 10;
@@ -2211,8 +2205,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let rm = (raw & 0xF) as u8;
                     let exchange = (raw & (1 << 5)) != 0;
                     let sub = (raw & 0x0FF0_00D0) == 0x0740_0050;
-                    let left_w = self.reg_or_load_ro(9, rm, pc);
-                    let mut right_w = self.reg_or_load_ro(10, rs, pc);
+                    let (left_w, mut right_w) = self.reg_or_load_ro2(9, rm, 10, rs, false, pc);
                     if exchange {
                         self.hot().ror_w_imm(10, right_w, 16);
                         right_w = 10;

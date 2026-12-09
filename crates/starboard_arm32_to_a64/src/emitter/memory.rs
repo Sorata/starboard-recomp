@@ -233,6 +233,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().sub_w_imm(9, off_reg, lo);
             self.hot().cmp_w_imm(9, span_hi);
         }
+        let saved_w14 = if dst_w != 14 && self.in_cond_depth == 0 {
+            self.recent_gpr.iter().position(|&h| h == 14)
+        } else {
+            None
+        };
         // AJ1 + AW1a: Out-of-line cold miss path -> 2-3 straight-line hot insns, 0 taken branches on hit.
         self.emit_cold_b(CC_HI, miss_lbl);
         let (rt, is_fp) = if let Some(s) = dst_s {
@@ -245,6 +250,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let ok = emit_a64_ldr_imm(&mut self.hot(), rt, ptr_reg, size, delta, signed, is_fp);
         debug_assert!(ok);
         self.hot().bind(done_lbl);
+        if let Some(r_w14) = saved_w14 {
+            self.recent_gpr[r_w14] = 14;
+        }
 
         // Cold miss path: fast flat-read probe (RcRd*) falling straight through to C++ Rd* on miss,
         // then sharing one sign-ext / move tail before returning to done_lbl.
@@ -347,6 +355,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().mov_w(10, 9);
             rm_w = 10;
         }
+        let saved_w14 = if dst_w != 14 && self.in_cond_depth == 0 {
+            self.recent_gpr.iter().position(|&h| h == 14)
+        } else {
+            None
+        };
         let direct_scale = op2_sh == ShiftKind::Lsl && (op2_amt == 0 || (size == 4 && op2_amt == 2));
         if direct_scale {
             // `x[off_reg]` holds zero-extended page offset (`0..4095` or poisoned `0x2000`).
@@ -380,6 +393,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         self.hot().bind(done_lbl);
         self.clear_recent();
+        if let Some(r_w14) = saved_w14 {
+            self.recent_gpr[r_w14] = 14;
+        }
 
         let fault_epi = self.fault_epilogue_label();
         self.scratch.cold.bind(miss_lbl);
@@ -693,6 +709,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let done_lbl = self.new_label();
         let seed = if self.in_cond_depth == 0 { seed_rcache } else { None };
         let off_reg = if seed.is_some() { 16 } else { 12 };
+        let saved_w14 = if dst_w != 14 && addr_w != 14 && self.in_cond_depth == 0 {
+            self.recent_gpr.iter().position(|&h| h == 14)
+        } else {
+            None
+        };
         self.emit_fast_read_check(addr_w, size, slow_lbl, off_reg);
         if let Some(s) = seed {
             if size == 1 {
@@ -725,6 +746,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
             self.hot().bind(done_lbl);
+        }
+        if let Some(r_w14) = saved_w14 {
+            self.recent_gpr[r_w14] = 14;
         }
         let fault_epi = self.fault_epilogue_label();
         self.scratch.cold.bind(slow_lbl);
@@ -978,7 +1002,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let off = if add_offset { imm } else { -imm };
             let size = if byte_xfer { 1 } else { 4 };
             if load {
-                let dst_w = self.dst_reg(0, rd);
+                let dst_w = self.pick_load_dst_scratch(rd);
                 if self.try_emit_cached_read(size, pc, rn, off, dst_w, None, false) {
                     self.commit_dst(dst_w, rd);
                     return;
@@ -1009,7 +1033,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let size = if byte_xfer { 1 } else { 4 };
                 let op2_sh = shift_from_u32(shift_type);
                 if load {
-                    let dst_w = self.dst_reg(0, rd);
+                    let dst_w = self.pick_load_dst_scratch(rd);
                     if self.try_emit_cached_reg_read(size, pc, rn, rm, op2_sh, amount, dst_w) {
                         self.commit_dst(dst_w, rd);
                         return;
@@ -1251,7 +1275,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         };
 
         if load {
-            let dst_w = if rd != 15 { self.dst_reg(0, rd) } else { 0 };
+            let dst_w = if rd == 15 {
+                0
+            } else if !writeback && addr_w != 14 {
+                self.pick_load_dst_scratch(rd)
+            } else {
+                self.dst_reg(0, rd)
+            };
             self.emit_fast_read(if byte_xfer { 1 } else { 4 }, pc, addr_w, dst_w, None, seed_rcache, false);
             if rd != 15 {
                 self.commit_dst(dst_w, rd);
@@ -1365,7 +1395,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else {
                     let size = if op == 2 { 1 } else { 2 };
                     let signed = matches!(op, 2 | 3);
-                    let dst_w = self.dst_reg(0, rd);
+                    let dst_w = self.pick_load_dst_scratch(rd);
                     if self.try_emit_cached_read(size, pc, rn, off, dst_w, None, signed) {
                         self.commit_dst(dst_w, rd);
                         return;
@@ -1598,7 +1628,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().orr_x_lsl(2, lo_w, hi_w, 32);
             self.emit_fast_write64(pc, addr_w, seed_wcache);
         } else if load {
-            let dst_w = self.dst_reg(0, rd);
+            let dst_w = if !writeback && addr_w != 14 {
+                self.pick_load_dst_scratch(rd)
+            } else {
+                self.dst_reg(0, rd)
+            };
             let (sz, signed) = match op {
                 1 => (2u32, false),
                 2 => (1u32, true),
