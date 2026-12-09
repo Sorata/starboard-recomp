@@ -1538,4 +1538,124 @@ mod tests {
             "--no-za-outline should inline non-loop Za checks in fn2"
         );
     }
+
+    #[test]
+    fn test_batch_am_eviction_ldm_rcache_frameless() {
+        // Function 1 (AM1a + AM1b + AM2):
+        // - Interleaved 2-base rcache: r4 (4 uses) interleaved with 1-use r5 load -> r4 stays resident!
+        // - Non-PC LDMIA r4!, {r0, r1, r2, r3} seeds rcache; second LDMIA r4, {r6, r7} reuses rcache!
+        // - Coalesced load run at negative delta [r4, #-16]..[r4, #-12] reuses rcache!
+        let base1 = 0x0013_0000u32;
+        let f1 = IrFunction {
+            name: "fn_00130000".into(),
+            symbol: "ExecuteFunction_00130000".into(),
+            entry: base1,
+            blocks: vec![IrBlock {
+                pc: base1,
+                end_pc: base1 + 0x2C,
+                insns: vec![
+                    IrInsn { pc: base1 + 0x00, raw: 0xE92D_40F0 }, // push {r4-r7, lr}
+                    IrInsn { pc: base1 + 0x04, raw: 0xE1A0_4000 }, // mov r4, r0
+                    IrInsn { pc: base1 + 0x08, raw: 0xE1A0_5001 }, // mov r5, r1
+                    IrInsn { pc: base1 + 0x0C, raw: 0xE8B4_000F }, // ldmia r4!, {r0-r3} (seeds rcache at off=-16)
+                    IrInsn { pc: base1 + 0x10, raw: 0xE595_6000 }, // ldr r6, [r5, #0] (1-use other base -> must NOT evict r4!)
+                    IrInsn { pc: base1 + 0x14, raw: 0xE894_00C0 }, // ldmia r4, {r6, r7} (reuses r4 rcache at d=+16)
+                    IrInsn { pc: base1 + 0x18, raw: 0xE514_0010 }, // ldr r0, [r4, #-16] (coalesced run start)
+                    IrInsn { pc: base1 + 0x1C, raw: 0xE514_100C }, // ldr r1, [r4, #-12] (coalesced run end, hits rcache!)
+                    IrInsn { pc: base1 + 0x20, raw: 0xE080_0001 }, // add r0, r0, r1
+                    IrInsn { pc: base1 + 0x24, raw: 0xE080_0006 }, // add r0, r0, r6
+                    IrInsn { pc: base1 + 0x28, raw: 0xE8BD_80F0 }, // pop {r4-r7, pc}
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: base1 + 0x28, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![base1],
+            dispatch_entries: vec![base1],
+            direct_calls: vec![],
+        };
+
+        // Function 2 (AM3): 15-instruction flag-free leaf using MUL, MLA, MLS, CLZ, REV, PKHBT, SXTAB,
+        // reg-offset LDR [r0, r1, lsl #2], LDRD, STRD -> must compile FRAMELESS (no hot stp x29, x30)!
+        let base2 = 0x0013_1000u32;
+        let f2 = IrFunction {
+            name: "fn_00131000".into(),
+            symbol: "ExecuteFunction_00131000".into(),
+            entry: base2,
+            blocks: vec![IrBlock {
+                pc: base2,
+                end_pc: base2 + 0x3C,
+                insns: vec![
+                    IrInsn { pc: base2 + 0x00, raw: 0xE790_2101 }, // ldr r2, [r0, r1, lsl #2]
+                    IrInsn { pc: base2 + 0x04, raw: 0xE1C0_40D8 }, // ldrd r4, r5, [r0, #8]
+                    IrInsn { pc: base2 + 0x08, raw: 0xE006_0294 }, // mul r6, r4, r2
+                    IrInsn { pc: base2 + 0x0C, raw: 0xE026_5692 }, // mla r6, r2, r6, r5
+                    IrInsn { pc: base2 + 0x10, raw: 0xE067_6294 }, // mls r7, r4, r2, r6
+                    IrInsn { pc: base2 + 0x14, raw: 0xE16F_2F17 }, // clz r2, r7
+                    IrInsn { pc: base2 + 0x18, raw: 0xE6BF_4F34 }, // rev r4, r4
+                    IrInsn { pc: base2 + 0x1C, raw: 0xE6BF_5FB5 }, // rev16 r5, r5
+                    IrInsn { pc: base2 + 0x20, raw: 0xE684_4815 }, // pkhbt r4, r4, r5, lsl #16
+                    IrInsn { pc: base2 + 0x24, raw: 0xE6A4_4072 }, // sxtab r4, r4, r2
+                    IrInsn { pc: base2 + 0x28, raw: 0xE084_4007 }, // add r4, r4, r7
+                    IrInsn { pc: base2 + 0x2C, raw: 0xE085_5006 }, // add r5, r5, r6
+                    IrInsn { pc: base2 + 0x30, raw: 0xE1C3_40F0 }, // strd r4, r5, [r3, #0]
+                    IrInsn { pc: base2 + 0x34, raw: 0xE084_0005 }, // add r0, r4, r5
+                    IrInsn { pc: base2 + 0x38, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: base2 + 0x38, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![base2],
+            dispatch_entries: vec![base2],
+            direct_calls: vec![],
+        };
+
+        let funcs = vec![f1, f2];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+        let dt = build_dispatch_table_data(&funcs);
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf, _) = compile_shard_to_elf(0, &funcs, &[0, 1], &ctx, true, Some(&dt)).unwrap();
+        assert_eq!(&elf[0..4], b"\x7fELF");
+        let words: Vec<u32> = elf
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        // AM2 + AM1b: LDMIA r4, {r6, r7} at d_min=+16, span=8 -> `cmp w16, #(4096 - 24)` (0x713F_A21F)
+        assert!(
+            words.iter().any(|&w| w == 0x713F_A21F),
+            "AM2/AM1b: missing cmp w16, #0xfe8 for LDMIA reusing rcache across intervening r5 load"
+        );
+        // AM3: fn2 compiled frameless using `clz`, `rev`, `rev16`, `msub`, `madd`
+        let has_clz = words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x5AC0_1000);
+        let has_rev = words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x5AC0_0800);
+        let has_rev16 = words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x5AC0_0400);
+        let has_msub = words.iter().any(|&w| (w & 0xFFE0_8000) == 0x1B00_8000);
+        assert!(has_clz && has_rev && has_rev16 && has_msub, "AM3: missing expected frameless ALU encodings");
+        // Verify fn2 alone compiles frameless (only 0 hot stp x29,x30 before first ret!).
+        let (elf_f2, _) = compile_shard_to_elf(0, &funcs, &[1], &ctx, true, None).unwrap();
+        let words_f2: Vec<u32> = elf_f2
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        // In frameless fn2, the hot path starts with `cbz w4, blim` (0x34...04) and `sub w4, w4, #1` (0x5100_0484),
+        // NOT a frame push `stp x29, x30, [sp, #-N]!`!
+        let first_sub_w4 = words_f2.iter().position(|&w| w == 0x5100_0484).expect("missing sub w4, w4, #1");
+        let first_ret = words_f2[first_sub_w4..].iter().position(|&w| w == 0xD65F_03C0).expect("missing ret");
+        let hot_slice = &words_f2[first_sub_w4..first_sub_w4 + first_ret];
+        let has_hot_frame_push = hot_slice.iter().any(|&w| (w & 0xFFC0_7FFF) == 0xA980_7BFD);
+        assert!(!has_hot_frame_push, "AM3: 15-insn leaf fn2 must emit frameless (no hot stp fp, lr)");
+    }
 }

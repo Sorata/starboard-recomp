@@ -523,150 +523,350 @@ pub fn emit_a64_str_imm<E: EmitA64 + ?Sized>(
     }
 }
 
-pub fn scan_rcache_insns(
-    insns: &[IrInsn],
-    active: &mut HashMap<u8, (i32, u32)>,
-    seeds: &mut HashSet<u32>,
-) {
+#[derive(Clone, Copy)]
+enum CacheEvent {
+    Access {
+        pc: u32,
+        rn: u8,
+        off: i32,
+        sz: u32,
+        post_shift: i32,
+        clobbers: u16,
+        allow_seed: bool,
+        is_block_op: bool,
+    },
+    Shift {
+        rn: u8,
+        delta: i32,
+    },
+    Clobber(u16),
+    KeepSpOnly,
+    ClearAll,
+}
+
+#[inline]
+fn cache_event_hits(cur_rn: u8, cur_off: i32, rn: u8, off: i32, sz: u32, is_block_op: bool) -> bool {
+    if cur_rn != rn {
+        return false;
+    }
+    let delta = off - cur_off;
+    if is_block_op {
+        if delta >= 0 {
+            delta <= 512 && (delta as u32) + sz <= 4096
+        } else {
+            (-delta) <= 512 && sz <= 4096
+        }
+    } else {
+        rcache_delta_ok(sz, delta)
+    }
+}
+
+fn decode_cache_events(insns: &[IrInsn], is_write: bool) -> Vec<CacheEvent> {
+    let mut out = Vec::with_capacity(insns.len());
     for insn in insns {
         let raw = insn.raw;
         if (raw & 0x0F00_0000) == 0x0A00_0000 && (raw >> 28) != 0xF {
             continue;
         }
         if (raw & 0xF000_0000) != 0xE000_0000 {
-            active.clear();
+            out.push(CacheEvent::ClearAll);
             continue;
         }
         let top = (raw >> 26) & 3;
-        if top == 1 && (raw & 0x0330_0000) == 0x0110_0000 {
-            let rn = ((raw >> 16) & 0xF) as u8;
-            let rd = ((raw >> 12) & 0xF) as u8;
-            if rn != 15 && rd != 15 {
+        if !is_write {
+            // Read accesses: LDR/LDRB, post-inc LDR/LDRB, LDRH/SB/SH, LDRD, VLDR.32/64, non-PC LDM.
+            if top == 1 && (raw & 0x0330_0000) == 0x0110_0000 {
+                let rn = ((raw >> 16) & 0xF) as u8;
+                let rd = ((raw >> 12) & 0xF) as u8;
+                if rn != 15 && rd != 15 {
+                    let imm = (raw & 0xFFF) as i32;
+                    let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                    let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
+                    out.push(CacheEvent::Access {
+                        pc: insn.pc,
+                        rn,
+                        off,
+                        sz,
+                        post_shift: 0,
+                        clobbers: 1u16 << rd,
+                        allow_seed: rd != rn && (-512..=512).contains(&off),
+                        is_block_op: false,
+                    });
+                    continue;
+                }
+            } else if top == 1 && (raw & 0x0330_0000) == 0x0010_0000 {
+                let rn = ((raw >> 16) & 0xF) as u8;
+                let rd = ((raw >> 12) & 0xF) as u8;
                 let imm = (raw & 0xFFF) as i32;
-                let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
-                let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
-                if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
-                    if rcache_delta_ok(sz, off - cur_off) {
-                        seeds.insert(cur_pc);
-                    } else if rd != rn {
-                        active.insert(rn, (off, insn.pc));
+                if rn != 15 && rd != 15 && rd != rn && imm <= 512 {
+                    let signed_imm = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                    let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
+                    out.push(CacheEvent::Access {
+                        pc: insn.pc,
+                        rn,
+                        off: 0,
+                        sz,
+                        post_shift: signed_imm,
+                        clobbers: 1u16 << rd,
+                        allow_seed: (-512..=512).contains(&-signed_imm),
+                        is_block_op: false,
+                    });
+                    continue;
+                }
+            } else if top == 0 && (raw & 0x0F70_0090) == 0x0150_0090 {
+                let sh = (raw >> 5) & 3;
+                if sh != 0 {
+                    let rn = ((raw >> 16) & 0xF) as u8;
+                    let rd = ((raw >> 12) & 0xF) as u8;
+                    if rn != 15 && rd != 15 {
+                        let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
+                        let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                        let sz = if sh == 2 { 1 } else { 2 };
+                        out.push(CacheEvent::Access {
+                            pc: insn.pc,
+                            rn,
+                            off,
+                            sz,
+                            post_shift: 0,
+                            clobbers: 1u16 << rd,
+                            allow_seed: rd != rn && (-512..=512).contains(&off),
+                            is_block_op: false,
+                        });
+                        continue;
                     }
-                } else if rd != rn {
-                    active.insert(rn, (off, insn.pc));
                 }
-                if rd == rn {
-                    active.remove(&rn);
-                } else {
-                    active.remove(&rd);
+            } else if top == 0 && (raw & 0x0F70_00F0) == 0x0140_00D0 {
+                let rn = ((raw >> 16) & 0xF) as u8;
+                let rd = ((raw >> 12) & 0xF) as u8;
+                if rn != 15 && rd < 14 && (rd & 1) == 0 {
+                    let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
+                    let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                    let clobbers_rn = rd == rn || rd + 1 == rn;
+                    out.push(CacheEvent::Access {
+                        pc: insn.pc,
+                        rn,
+                        off,
+                        sz: 8,
+                        post_shift: 0,
+                        clobbers: (1u16 << rd) | (1u16 << (rd + 1)),
+                        allow_seed: !clobbers_rn && (-512..=512).contains(&off),
+                        is_block_op: false,
+                    });
+                    continue;
                 }
-                continue;
-            }
-        } else if top == 1 && (raw & 0x0330_0000) == 0x0010_0000 {
-            let rn = ((raw >> 16) & 0xF) as u8;
-            let rd = ((raw >> 12) & 0xF) as u8;
-            let imm = (raw & 0xFFF) as i32;
-            if rn != 15 && rd != 15 && rd != rn && imm <= 512 {
-                let signed_imm = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
-                let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
-                if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
-                    if rcache_delta_ok(sz, -cur_off) {
-                        seeds.insert(cur_pc);
-                        let new_off = cur_off - signed_imm;
-                        if (-512..=512).contains(&new_off) {
-                            active.insert(rn, (new_off, cur_pc));
-                        } else {
-                            active.remove(&rn);
-                        }
+            } else if top == 3 && (raw & 0x0F30_0E00) == 0x0D10_0A00 {
+                let is_double = (raw & 0x100) != 0;
+                let rn = ((raw >> 16) & 0xF) as u8;
+                if rn != 15 && (!is_double || (raw & (1 << 22)) == 0) {
+                    let imm = ((raw & 0xFF) << 2) as i32;
+                    let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                    let sz = if is_double { 8 } else { 4 };
+                    out.push(CacheEvent::Access {
+                        pc: insn.pc,
+                        rn,
+                        off,
+                        sz,
+                        post_shift: 0,
+                        clobbers: 0,
+                        allow_seed: (-512..=512).contains(&off),
+                        is_block_op: false,
+                    });
+                    continue;
+                }
+            } else if top == 2 && (raw & 0x0210_0000) == 0x0010_0000 {
+                // AM2: Non-PC LDM rcache reuse & zero-cost seeding.
+                let rn = ((raw >> 16) & 0xF) as u8;
+                let mask = raw & 0xFFFF;
+                let count = mask.count_ones() as i32;
+                let pre_index = (raw & (1 << 24)) != 0;
+                let add_offset = (raw & (1 << 23)) != 0;
+                let writeback = (raw & (1 << 21)) != 0;
+                if rn != 15 && count >= 1 && (mask & (1 << 15)) == 0 && (mask & (1 << rn)) == 0 {
+                    let byte_count = count * 4;
+                    let start_off = if add_offset && !pre_index {
+                        0
+                    } else if add_offset {
+                        4
+                    } else if pre_index {
+                        -byte_count
                     } else {
-                        active.insert(rn, (-signed_imm, insn.pc));
-                    }
-                } else {
-                    active.insert(rn, (-signed_imm, insn.pc));
+                        -byte_count + 4
+                    };
+                    let post_shift = if !writeback {
+                        0
+                    } else if add_offset {
+                        byte_count
+                    } else {
+                        -byte_count
+                    };
+                    let post_off = start_off - post_shift;
+                    out.push(CacheEvent::Access {
+                        pc: insn.pc,
+                        rn,
+                        off: start_off,
+                        sz: byte_count as u32,
+                        post_shift,
+                        clobbers: (mask & 0x7FFF) as u16,
+                        allow_seed: (-512..=512).contains(&post_off),
+                        is_block_op: true,
+                    });
+                    continue;
                 }
-                active.remove(&rd);
-                continue;
             }
-        } else if top == 0 && (raw & 0x0F70_0090) == 0x0150_0090 {
-            let sh = (raw >> 5) & 3;
-            if sh != 0 {
+        } else {
+            // Write accesses: STR/STRB, post-inc STR/STRB, STRH, STRD, VSTR.32/64, STM/PUSH.
+            if top == 1 && (raw & 0x0330_0000) == 0x0100_0000 {
+                let rn = ((raw >> 16) & 0xF) as u8;
+                let rd = ((raw >> 12) & 0xF) as u8;
+                if rn != 15 && rd != 15 {
+                    let imm = (raw & 0xFFF) as i32;
+                    let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                    let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
+                    out.push(CacheEvent::Access {
+                        pc: insn.pc,
+                        rn,
+                        off,
+                        sz,
+                        post_shift: 0,
+                        clobbers: 0,
+                        allow_seed: (-512..=512).contains(&off),
+                        is_block_op: false,
+                    });
+                    continue;
+                }
+            } else if top == 1 && (raw & 0x0330_0000) == 0x0000_0000 {
+                let rn = ((raw >> 16) & 0xF) as u8;
+                let rd = ((raw >> 12) & 0xF) as u8;
+                let imm = (raw & 0xFFF) as i32;
+                if rn != 15 && rd != 15 && imm <= 512 {
+                    let signed_imm = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                    let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
+                    out.push(CacheEvent::Access {
+                        pc: insn.pc,
+                        rn,
+                        off: 0,
+                        sz,
+                        post_shift: signed_imm,
+                        clobbers: 0,
+                        allow_seed: (-512..=512).contains(&-signed_imm),
+                        is_block_op: false,
+                    });
+                    continue;
+                }
+            } else if top == 0 && (raw & 0x0F70_00F0) == 0x0140_00B0 {
                 let rn = ((raw >> 16) & 0xF) as u8;
                 let rd = ((raw >> 12) & 0xF) as u8;
                 if rn != 15 && rd != 15 {
                     let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
                     let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
-                    let sz = if sh == 2 { 1 } else { 2 };
-                    if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
-                        if rcache_delta_ok(sz, off - cur_off) {
-                            seeds.insert(cur_pc);
-                        } else if rd != rn {
-                            active.insert(rn, (off, insn.pc));
-                        }
-                    } else if rd != rn {
-                        active.insert(rn, (off, insn.pc));
-                    }
-                    if rd == rn {
-                        active.remove(&rn);
-                    } else {
-                        active.remove(&rd);
-                    }
+                    out.push(CacheEvent::Access {
+                        pc: insn.pc,
+                        rn,
+                        off,
+                        sz: 2,
+                        post_shift: 0,
+                        clobbers: 0,
+                        allow_seed: (-512..=512).contains(&off),
+                        is_block_op: false,
+                    });
                     continue;
                 }
-            }
-        } else if top == 0 && (raw & 0x0F70_00F0) == 0x0140_00D0 {
-            let rn = ((raw >> 16) & 0xF) as u8;
-            let rd = ((raw >> 12) & 0xF) as u8;
-            if rn != 15 && rd < 14 && (rd & 1) == 0 {
-                let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
-                let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
-                let clobbers_rn = rd == rn || rd + 1 == rn;
-                if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
-                    if rcache_delta_ok(8, off - cur_off) {
-                        seeds.insert(cur_pc);
-                    } else if !clobbers_rn {
-                        active.insert(rn, (off, insn.pc));
-                    }
-                } else if !clobbers_rn {
-                    active.insert(rn, (off, insn.pc));
+            } else if top == 0 && (raw & 0x0F70_00F0) == 0x0140_00F0 {
+                let rn = ((raw >> 16) & 0xF) as u8;
+                let rd = ((raw >> 12) & 0xF) as u8;
+                if rn != 15 && rd < 14 && (rd & 1) == 0 {
+                    let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
+                    let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                    out.push(CacheEvent::Access {
+                        pc: insn.pc,
+                        rn,
+                        off,
+                        sz: 8,
+                        post_shift: 0,
+                        clobbers: 0,
+                        allow_seed: (-512..=512).contains(&off),
+                        is_block_op: false,
+                    });
+                    continue;
                 }
-                if clobbers_rn {
-                    active.remove(&rn);
+            } else if top == 3 && (raw & 0x0F30_0E00) == 0x0D00_0A00 {
+                let is_double = (raw & 0x100) != 0;
+                let rn = ((raw >> 16) & 0xF) as u8;
+                if rn != 15 && (!is_double || (raw & (1 << 22)) == 0) {
+                    let imm = ((raw & 0xFF) << 2) as i32;
+                    let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                    let sz = if is_double { 8 } else { 4 };
+                    out.push(CacheEvent::Access {
+                        pc: insn.pc,
+                        rn,
+                        off,
+                        sz,
+                        post_shift: 0,
+                        clobbers: 0,
+                        allow_seed: (-512..=512).contains(&off),
+                        is_block_op: false,
+                    });
+                    continue;
                 }
-                active.remove(&rd);
-                active.remove(&(rd + 1));
-                continue;
-            }
-        } else if top == 3 && (raw & 0x0F30_0E00) == 0x0D10_0A00 {
-            let is_double = (raw & 0x100) != 0;
-            let rn = ((raw >> 16) & 0xF) as u8;
-            if rn != 15 && (!is_double || (raw & (1 << 22)) == 0) {
-                let imm = ((raw & 0xFF) << 2) as i32;
-                let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
-                let sz = if is_double { 8 } else { 4 };
-                if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
-                    if rcache_delta_ok(sz, off - cur_off) {
-                        seeds.insert(cur_pc);
+            } else if top == 2 && (raw & 0x0210_0000) == 0x0000_0000 {
+                let rn = ((raw >> 16) & 0xF) as u8;
+                let mask = raw & 0xFFFF;
+                let count = mask.count_ones() as i32;
+                let pre_index = (raw & (1 << 24)) != 0;
+                let add_offset = (raw & (1 << 23)) != 0;
+                let writeback = (raw & (1 << 21)) != 0;
+                if rn != 15 && count >= 1 && (mask & (1 << 15)) == 0 && (!writeback || (mask & (1 << rn)) == 0) {
+                    let byte_count = count * 4;
+                    let start_off = if add_offset && !pre_index {
+                        0
+                    } else if add_offset {
+                        4
+                    } else if pre_index {
+                        -byte_count
                     } else {
-                        active.insert(rn, (off, insn.pc));
-                    }
-                } else {
-                    active.insert(rn, (off, insn.pc));
+                        -byte_count + 4
+                    };
+                    let post_shift = if !writeback {
+                        0
+                    } else if add_offset {
+                        byte_count
+                    } else {
+                        -byte_count
+                    };
+                    let post_off = start_off - post_shift;
+                    out.push(CacheEvent::Access {
+                        pc: insn.pc,
+                        rn,
+                        off: start_off,
+                        sz: byte_count as u32,
+                        post_shift,
+                        clobbers: 0,
+                        allow_seed: (-512..=512).contains(&post_off),
+                        is_block_op: true,
+                    });
+                    continue;
                 }
+            } else if (raw & 0xFFBF_0E00) == 0xED2D_0A00 {
+                // VPUSH: fused PUSH+VPUSH preserves r13 seed at offset 0.
+                out.push(CacheEvent::KeepSpOnly);
                 continue;
             }
         }
-        if active.is_empty() {
-            continue;
-        }
+
+        // Non-access instructions: selective clobbers, base shifts, or full barrier.
         if top == 2 && (raw & 0x0200_0000) == 0 && (raw & 0xFFFF) != 0 && (raw & (1 << 15)) == 0 {
+            let mut cmask = 0u16;
             if (raw & (1 << 20)) != 0 {
-                for r in 0..15u8 {
-                    if (raw & (1 << r)) != 0 {
-                        active.remove(&r);
-                    }
-                }
+                cmask |= (raw & 0x7FFF) as u16;
             }
             if (raw & (1 << 21)) != 0 {
-                active.remove(&(((raw >> 16) & 0xF) as u8));
+                let rn = ((raw >> 16) & 0xF) as u8;
+                if rn < 15 {
+                    cmask |= 1u16 << rn;
+                }
+            }
+            if cmask != 0 {
+                out.push(CacheEvent::Clobber(cmask));
             }
             continue;
         }
@@ -675,7 +875,7 @@ pub fn scan_rcache_insns(
             || (raw & 0x0FFF_FFF0) == 0x012F_FF30
             || (top == 3 && (raw & 0x0E00_0E00) == 0x0C00_0A00)
         {
-            active.clear();
+            out.push(CacheEvent::ClearAll);
         } else if top == 0 {
             if (raw & 0x0200_0000) != 0 {
                 let op = (raw >> 21) & 0xF;
@@ -684,49 +884,192 @@ pub fn scan_rcache_insns(
                 if matches!(op, 0x2 | 0x4) && rd == rn && rn != 15 {
                     let imm_val = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2);
                     if imm_val <= 512 {
-                        if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
-                            let new_off = if op == 0x4 {
-                                cur_off - imm_val as i32
-                            } else {
-                                cur_off + imm_val as i32
-                            };
-                            if (-512..=512).contains(&new_off) {
-                                active.insert(rn, (new_off, cur_pc));
-                            } else {
-                                active.remove(&rn);
-                            }
-                        }
+                        let delta = if op == 0x4 { imm_val as i32 } else { -(imm_val as i32) };
+                        out.push(CacheEvent::Shift { rn, delta });
                         continue;
                     }
                 }
-                if !matches!(op, 0x8..=0xB) || (raw & (1 << 20)) == 0 {
-                    active.remove(&rd);
+                if (!matches!(op, 0x8..=0xB) || (raw & (1 << 20)) == 0) && rd < 15 {
+                    out.push(CacheEvent::Clobber(1u16 << rd));
                 }
             } else if (raw & 0x90) == 0x90 {
                 let rd_hi = ((raw >> 16) & 0xF) as u8;
                 let rd_lo = ((raw >> 12) & 0xF) as u8;
+                let mut cmask = 0u16;
                 if (raw & 0x0FC0_00F0) == 0x0000_0090 {
-                    // MUL / MLA: writes Rd in bits [19:16] only; bits [15:12] is SBZ/Ra (not written).
-                    active.remove(&rd_hi);
+                    // MUL / MLA: writes Rd in bits [19:16] only; bits [15:12] is SBZ/Ra.
+                    if rd_hi < 15 { cmask |= 1u16 << rd_hi; }
                 } else {
-                    active.remove(&rd_hi);
-                    active.remove(&rd_lo);
+                    if rd_hi < 15 { cmask |= 1u16 << rd_hi; }
+                    if rd_lo < 15 { cmask |= 1u16 << rd_lo; }
+                }
+                if (raw & 0x0110_00F0) == 0x0100_00D0 && rd_lo + 1 < 15 {
+                    cmask |= 1u16 << (rd_lo + 1);
+                }
+                if cmask != 0 {
+                    out.push(CacheEvent::Clobber(cmask));
                 }
             } else {
                 let op = (raw >> 21) & 0xF;
-                if !matches!(op, 0x8..=0xB) || (raw & (1 << 20)) == 0 {
-                    active.remove(&(((raw >> 12) & 0xF) as u8));
+                let rd = ((raw >> 12) & 0xF) as u8;
+                if (!matches!(op, 0x8..=0xB) || (raw & (1 << 20)) == 0) && rd < 15 {
+                    out.push(CacheEvent::Clobber(1u16 << rd));
                 }
             }
         } else if top == 1 {
+            let mut cmask = 0u16;
             if (raw & 0x0010_0000) != 0 {
-                active.remove(&(((raw >> 12) & 0xF) as u8));
+                let rd = ((raw >> 12) & 0xF) as u8;
+                if rd < 15 { cmask |= 1u16 << rd; }
             }
             if (raw & 0x0020_0000) != 0 || (raw & 0x0100_0000) == 0 {
-                active.remove(&(((raw >> 16) & 0xF) as u8));
+                let rn = ((raw >> 16) & 0xF) as u8;
+                if rn < 15 { cmask |= 1u16 << rn; }
+            }
+            if cmask != 0 {
+                out.push(CacheEvent::Clobber(cmask));
             }
         } else if top == 3 && (raw & 0x0FF0_0F7F) == 0x0E10_0A10 {
-            active.remove(&(((raw >> 12) & 0xF) as u8));
+            let rd = ((raw >> 12) & 0xF) as u8;
+            if rd < 15 {
+                out.push(CacheEvent::Clobber(1u16 << rd));
+            }
+        }
+    }
+    out
+}
+
+/// Count future hits for `(rn, cur_off)` across `events[start..]` followed by optional `tail`.
+fn count_future_cache_hits(
+    events: &[CacheEvent],
+    start: usize,
+    tail: &[CacheEvent],
+    rn: u8,
+    mut cur_off: i32,
+) -> usize {
+    let mut hits = 0usize;
+    let mut scan = |slice: &[CacheEvent]| -> bool {
+        for &ev in slice {
+            match ev {
+                CacheEvent::Access { rn: arn, off, sz, post_shift, clobbers, is_block_op, .. } => {
+                    if cache_event_hits(rn, cur_off, arn, off, sz, is_block_op) {
+                        hits += 1;
+                        if post_shift != 0 {
+                            cur_off -= post_shift;
+                            if !(-512..=512).contains(&cur_off) {
+                                return false;
+                            }
+                        }
+                    } else if arn == rn && post_shift != 0 {
+                        return false;
+                    }
+                    if (clobbers & (1u16 << rn)) != 0 {
+                        return false;
+                    }
+                }
+                CacheEvent::Shift { rn: srn, delta } => {
+                    if srn == rn {
+                        cur_off -= delta;
+                        if !(-512..=512).contains(&cur_off) {
+                            return false;
+                        }
+                    }
+                }
+                CacheEvent::Clobber(mask) => {
+                    if (mask & (1u16 << rn)) != 0 {
+                        return false;
+                    }
+                }
+                CacheEvent::KeepSpOnly => {
+                    if !(rn == 13 && cur_off == 0) {
+                        return false;
+                    }
+                }
+                CacheEvent::ClearAll => return false,
+            }
+        }
+        true
+    };
+    if scan(&events[start..]) && !tail.is_empty() {
+        let _ = scan(tail);
+    }
+    hits
+}
+
+/// AM1b: Single-slot eviction-aware simulation over `events` (with optional single-pred `tail` lookahead).
+/// Keeps a hot multi-use base register resident across intervening 1-use accesses to another base.
+fn run_single_slot_cache_scan(
+    events: &[CacheEvent],
+    tail: &[CacheEvent],
+    slot: &mut Option<(u8, i32, u32)>,
+    seeds: &mut HashSet<u32>,
+) {
+    for (i, &ev) in events.iter().enumerate() {
+        match ev {
+            CacheEvent::Access { pc, rn, off, sz, post_shift, clobbers, allow_seed, is_block_op } => {
+                if let Some((cur_rn, cur_off, cur_pc)) = *slot {
+                    if cache_event_hits(cur_rn, cur_off, rn, off, sz, is_block_op) {
+                        seeds.insert(cur_pc);
+                        let new_off = cur_off - post_shift;
+                        if (clobbers & (1u16 << cur_rn)) != 0 || !(-512..=512).contains(&new_off) {
+                            *slot = None;
+                        } else {
+                            *slot = Some((cur_rn, new_off, cur_pc));
+                        }
+                        continue;
+                    }
+                }
+                // Apply side effects of a non-hitting access to any currently cached base first.
+                if let Some((cur_rn, _, _)) = *slot {
+                    if (clobbers & (1u16 << cur_rn)) != 0 || (cur_rn == rn && post_shift != 0) {
+                        *slot = None;
+                    }
+                }
+                if allow_seed {
+                    let post_off = off - post_shift;
+                    if (-512..=512).contains(&post_off) {
+                        let cand_rem = count_future_cache_hits(events, i + 1, tail, rn, post_off);
+                        let should_evict = match *slot {
+                            None => cand_rem >= 1 || !tail.is_empty(),
+                            Some((cur_rn, cur_off, _)) => {
+                                let cur_rem = count_future_cache_hits(events, i + 1, tail, cur_rn, cur_off);
+                                (cand_rem >= 1 && (cur_rem == 0 || cand_rem > cur_rem))
+                                    || (cur_rem == 0 && !tail.is_empty())
+                            }
+                        };
+                        if should_evict {
+                            *slot = Some((rn, post_off, pc));
+                        }
+                    }
+                }
+            }
+            CacheEvent::Shift { rn, delta } => {
+                if let Some((cur_rn, cur_off, cur_pc)) = *slot {
+                    if cur_rn == rn {
+                        let new_off = cur_off - delta;
+                        if (-512..=512).contains(&new_off) {
+                            *slot = Some((cur_rn, new_off, cur_pc));
+                        } else {
+                            *slot = None;
+                        }
+                    }
+                }
+            }
+            CacheEvent::Clobber(mask) => {
+                if let Some((cur_rn, _, _)) = *slot {
+                    if (mask & (1u16 << cur_rn)) != 0 {
+                        *slot = None;
+                    }
+                }
+            }
+            CacheEvent::KeepSpOnly => {
+                if !matches!(*slot, Some((13, 0, _))) {
+                    *slot = None;
+                }
+            }
+            CacheEvent::ClearAll => {
+                *slot = None;
+            }
         }
     }
 }
@@ -736,8 +1079,9 @@ pub fn scan_block_rcache_seeds(insns: &[IrInsn]) -> HashSet<u32> {
     if insns.len() < 2 {
         return seeds;
     }
-    let mut active = HashMap::new();
-    scan_rcache_insns(insns, &mut active, &mut seeds);
+    let events = decode_cache_events(insns, false);
+    let mut slot = None;
+    run_single_slot_cache_scan(&events, &[], &mut slot, &mut seeds);
     seeds
 }
 
@@ -756,282 +1100,54 @@ pub fn rcache_terminal_preserves_cache(block: &IrBlock) -> bool {
         && (lraw & 0x0E00_0000) != 0x0800_0000
 }
 
-pub fn scan_fn_rcache_seeds(
+fn scan_fn_cache_seeds(
     blocks: &[IrBlock],
     rcache_single_pred: &HashMap<u32, u32>,
+    is_write: bool,
 ) -> HashSet<u32> {
     let mut seeds = HashSet::new();
-    let mut out_active: HashMap<u32, HashMap<u8, (i32, u32)>> = HashMap::new();
-    for blk in blocks {
-        let mut active = rcache_single_pred
+    let decoded: Vec<Vec<CacheEvent>> = blocks
+        .iter()
+        .map(|b| decode_cache_events(&b.insns, is_write))
+        .collect();
+    let pc_to_idx: HashMap<u32, usize> = blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.pc, i))
+        .collect();
+    let mut out_slot: HashMap<u32, (u8, i32, u32)> = HashMap::new();
+    for (bi, blk) in blocks.iter().enumerate() {
+        let mut slot = rcache_single_pred
             .get(&blk.pc)
-            .and_then(|p| out_active.get(p))
-            .cloned()
-            .unwrap_or_default();
-        scan_rcache_insns(&blk.insns, &mut active, &mut seeds);
-        if !active.is_empty() && rcache_terminal_preserves_cache(blk) {
-            out_active.insert(blk.pc, active);
+            .and_then(|p| out_slot.get(p))
+            .copied();
+        let preserves = rcache_terminal_preserves_cache(blk);
+        let tail_slice: &[CacheEvent] = if preserves {
+            blk.successors
+                .iter()
+                .filter(|e| matches!(e.kind, EdgeKind::Fallthrough | EdgeKind::Branch))
+                .filter_map(|e| e.target)
+                .find(|t| rcache_single_pred.get(t) == Some(&blk.pc))
+                .and_then(|t| pc_to_idx.get(&t))
+                .map_or(&[], |&ti| decoded[ti].as_slice())
+        } else {
+            &[]
+        };
+        run_single_slot_cache_scan(&decoded[bi], tail_slice, &mut slot, &mut seeds);
+        if let Some(s) = slot {
+            if preserves {
+                out_slot.insert(blk.pc, s);
+            }
         }
     }
     seeds
 }
 
-pub fn scan_wcache_insns(
-    insns: &[IrInsn],
-    active: &mut HashMap<u8, (i32, u32)>,
-    seeds: &mut HashSet<u32>,
-) {
-    for insn in insns {
-        let raw = insn.raw;
-        if (raw & 0x0F00_0000) == 0x0A00_0000 && (raw >> 28) != 0xF {
-            continue;
-        }
-        if (raw & 0xF000_0000) != 0xE000_0000 {
-            active.clear();
-            continue;
-        }
-        let top = (raw >> 26) & 3;
-        if top == 1 && (raw & 0x0330_0000) == 0x0100_0000 {
-            // STR / STRB pre-index no-writeback
-            let rn = ((raw >> 16) & 0xF) as u8;
-            let rd = ((raw >> 12) & 0xF) as u8;
-            if rn != 15 && rd != 15 {
-                let imm = (raw & 0xFFF) as i32;
-                let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
-                let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
-                if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
-                    if rcache_delta_ok(sz, off - cur_off) {
-                        seeds.insert(cur_pc);
-                    } else {
-                        active.insert(rn, (off, insn.pc));
-                    }
-                } else {
-                    active.insert(rn, (off, insn.pc));
-                }
-                continue;
-            }
-        } else if top == 1 && (raw & 0x0330_0000) == 0x0000_0000 {
-            // STR / STRB post-increment `[rn], #±imm`
-            let rn = ((raw >> 16) & 0xF) as u8;
-            let rd = ((raw >> 12) & 0xF) as u8;
-            let imm = (raw & 0xFFF) as i32;
-            if rn != 15 && rd != 15 && imm <= 512 {
-                let signed_imm = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
-                let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
-                if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
-                    if rcache_delta_ok(sz, -cur_off) {
-                        seeds.insert(cur_pc);
-                        let new_off = cur_off - signed_imm;
-                        if (-512..=512).contains(&new_off) {
-                            active.insert(rn, (new_off, cur_pc));
-                        } else {
-                            active.remove(&rn);
-                        }
-                    } else {
-                        active.insert(rn, (-signed_imm, insn.pc));
-                    }
-                } else {
-                    active.insert(rn, (-signed_imm, insn.pc));
-                }
-                continue;
-            }
-        } else if top == 0 && (raw & 0x0F70_00F0) == 0x0140_00B0 {
-            // STRH imm pre-index no-writeback
-            let rn = ((raw >> 16) & 0xF) as u8;
-            let rd = ((raw >> 12) & 0xF) as u8;
-            if rn != 15 && rd != 15 {
-                let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
-                let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
-                if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
-                    if rcache_delta_ok(2, off - cur_off) {
-                        seeds.insert(cur_pc);
-                    } else {
-                        active.insert(rn, (off, insn.pc));
-                    }
-                } else {
-                    active.insert(rn, (off, insn.pc));
-                }
-                continue;
-            }
-        } else if top == 0 && (raw & 0x0F70_00F0) == 0x0140_00F0 {
-            // STRD imm pre-index no-writeback
-            let rn = ((raw >> 16) & 0xF) as u8;
-            let rd = ((raw >> 12) & 0xF) as u8;
-            if rn != 15 && rd < 14 && (rd & 1) == 0 {
-                let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
-                let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
-                if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
-                    if rcache_delta_ok(8, off - cur_off) {
-                        seeds.insert(cur_pc);
-                    } else {
-                        active.insert(rn, (off, insn.pc));
-                    }
-                } else {
-                    active.insert(rn, (off, insn.pc));
-                }
-                continue;
-            }
-        } else if top == 3 && (raw & 0x0F30_0E00) == 0x0D00_0A00 {
-            // VSTR.32 / VSTR.64
-            let is_double = (raw & 0x100) != 0;
-            let rn = ((raw >> 16) & 0xF) as u8;
-            if rn != 15 && (!is_double || (raw & (1 << 22)) == 0) {
-                let imm = ((raw & 0xFF) << 2) as i32;
-                let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
-                let sz = if is_double { 8 } else { 4 };
-                if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
-                    if rcache_delta_ok(sz, off - cur_off) {
-                        seeds.insert(cur_pc);
-                    } else {
-                        active.insert(rn, (off, insn.pc));
-                    }
-                } else {
-                    active.insert(rn, (off, insn.pc));
-                }
-                continue;
-            }
-        }
-        if top == 2 && (raw & 0x0210_0000) == 0x0000_0000 {
-            // STM / PUSH (L == 0)
-            let rn = ((raw >> 16) & 0xF) as u8;
-            let mask = raw & 0xFFFF;
-            let count = mask.count_ones() as i32;
-            let pre_index = (raw & (1 << 24)) != 0;
-            let add_offset = (raw & (1 << 23)) != 0;
-            let writeback = (raw & (1 << 21)) != 0;
-            if rn != 15 && count >= 1 && (mask & (1 << 15)) == 0 && (!writeback || (mask & (1 << rn)) == 0) {
-                let byte_count = count * 4;
-                let start_off = if add_offset && !pre_index {
-                    0
-                } else if add_offset {
-                    4
-                } else if pre_index {
-                    -byte_count
-                } else {
-                    -byte_count + 4
-                };
-                if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
-                    let d_min = start_off - cur_off;
-                    if (-512..=512).contains(&d_min) {
-                        seeds.insert(cur_pc);
-                        if writeback {
-                            let new_off = if add_offset {
-                                cur_off - byte_count
-                            } else {
-                                cur_off + byte_count
-                            };
-                            if (-512..=512).contains(&new_off) {
-                                active.insert(rn, (new_off, cur_pc));
-                            } else {
-                                active.remove(&rn);
-                            }
-                        }
-                        continue;
-                    }
-                }
-                let post_off = if !writeback {
-                    start_off
-                } else if add_offset {
-                    start_off - byte_count
-                } else {
-                    start_off + byte_count
-                };
-                if (-512..=512).contains(&post_off) {
-                    active.insert(rn, (post_off, insn.pc));
-                } else {
-                    active.remove(&rn);
-                }
-                continue;
-            }
-        }
-        if (raw & 0xFFBF_0E00) == 0xED2D_0A00 {
-            // VPUSH: fused PUSH+VPUSH preserves r13 seed at offset 0.
-            let prev_sp = active.get(&13).copied();
-            active.clear();
-            if let Some((0, ppc)) = prev_sp {
-                active.insert(13, (0, ppc));
-            }
-            continue;
-        }
-        if active.is_empty() {
-            continue;
-        }
-        if top == 2 && (raw & 0x0210_0000) == 0x0010_0000 && (raw & 0xFFFF) != 0 && (raw & (1 << 15)) == 0 {
-            for r in 0..15u8 {
-                if (raw & (1 << r)) != 0 {
-                    active.remove(&r);
-                }
-            }
-            if (raw & (1 << 21)) != 0 {
-                active.remove(&(((raw >> 16) & 0xF) as u8));
-            }
-            continue;
-        }
-        if top == 2
-            || (raw & 0x0F00_0000) == 0x0F00_0000
-            || (raw & 0x0FFF_FFF0) == 0x012F_FF30
-            || (top == 3 && (raw & 0x0E00_0E00) == 0x0C00_0A00)
-        {
-            active.clear();
-        } else if top == 0 {
-            if (raw & 0x0200_0000) != 0 {
-                let op = (raw >> 21) & 0xF;
-                let rn = ((raw >> 16) & 0xF) as u8;
-                let rd = ((raw >> 12) & 0xF) as u8;
-                if matches!(op, 0x2 | 0x4) && rd == rn && rn != 15 {
-                    let imm_val = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2);
-                    if imm_val <= 512 {
-                        if let Some(&(cur_off, cur_pc)) = active.get(&rn) {
-                            let new_off = if op == 0x4 {
-                                cur_off - imm_val as i32
-                            } else {
-                                cur_off + imm_val as i32
-                            };
-                            if (-512..=512).contains(&new_off) {
-                                active.insert(rn, (new_off, cur_pc));
-                            } else {
-                                active.remove(&rn);
-                            }
-                        }
-                        continue;
-                    }
-                }
-                if !matches!(op, 0x8..=0xB) || (raw & (1 << 20)) == 0 {
-                    active.remove(&rd);
-                }
-            } else if (raw & 0x90) == 0x90 {
-                let rd_hi = ((raw >> 16) & 0xF) as u8;
-                let rd_lo = ((raw >> 12) & 0xF) as u8;
-                if (raw & 0x0FC0_00F0) == 0x0000_0090 {
-                    // MUL / MLA: writes Rd in bits [19:16] only; bits [15:12] is SBZ/Ra (not written).
-                    active.remove(&rd_hi);
-                } else {
-                    active.remove(&rd_hi);
-                    active.remove(&rd_lo);
-                }
-                if (raw & 0x0110_00F0) == 0x0100_00D0 {
-                    let rd = ((raw >> 12) & 0xF) as u8;
-                    if rd < 15 {
-                        active.remove(&(rd + 1));
-                    }
-                }
-            } else {
-                let op = (raw >> 21) & 0xF;
-                if !matches!(op, 0x8..=0xB) || (raw & (1 << 20)) == 0 {
-                    active.remove(&(((raw >> 12) & 0xF) as u8));
-                }
-            }
-        } else if top == 1 {
-            if (raw & 0x0010_0000) != 0 {
-                active.remove(&(((raw >> 12) & 0xF) as u8));
-            }
-            if (raw & 0x0020_0000) != 0 || (raw & 0x0100_0000) == 0 {
-                active.remove(&(((raw >> 16) & 0xF) as u8));
-            }
-        } else if top == 3 && (raw & 0x0FF0_0F7F) == 0x0E10_0A10 {
-            active.remove(&(((raw >> 12) & 0xF) as u8));
-        }
-    }
+pub fn scan_fn_rcache_seeds(
+    blocks: &[IrBlock],
+    rcache_single_pred: &HashMap<u32, u32>,
+) -> HashSet<u32> {
+    scan_fn_cache_seeds(blocks, rcache_single_pred, false)
 }
 
 pub fn scan_block_wcache_seeds(insns: &[IrInsn]) -> HashSet<u32> {
@@ -1039,8 +1155,9 @@ pub fn scan_block_wcache_seeds(insns: &[IrInsn]) -> HashSet<u32> {
     if insns.len() < 2 {
         return seeds;
     }
-    let mut active = HashMap::new();
-    scan_wcache_insns(insns, &mut active, &mut seeds);
+    let events = decode_cache_events(insns, true);
+    let mut slot = None;
+    run_single_slot_cache_scan(&events, &[], &mut slot, &mut seeds);
     seeds
 }
 
@@ -1048,20 +1165,7 @@ pub fn scan_fn_wcache_seeds(
     blocks: &[IrBlock],
     rcache_single_pred: &HashMap<u32, u32>,
 ) -> HashSet<u32> {
-    let mut seeds = HashSet::new();
-    let mut out_active: HashMap<u32, HashMap<u8, (i32, u32)>> = HashMap::new();
-    for blk in blocks {
-        let mut active = rcache_single_pred
-            .get(&blk.pc)
-            .and_then(|p| out_active.get(p))
-            .cloned()
-            .unwrap_or_default();
-        scan_wcache_insns(&blk.insns, &mut active, &mut seeds);
-        if !active.is_empty() && rcache_terminal_preserves_cache(blk) {
-            out_active.insert(blk.pc, active);
-        }
-    }
-    seeds
+    scan_fn_cache_seeds(blocks, rcache_single_pred, true)
 }
 
 pub fn scan_block_nz_only_hw_pcs(
@@ -3150,6 +3254,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.next_block_pc = blocks.get(idx + 1).map(|b| b.pc);
             self.rcache = if use_fn_rcache { in_rcache.get(&bpc).copied() } else { None };
             self.wcache = if use_fn_wcache { in_wcache.get(&bpc).copied() } else { None };
+            // Every entry path into a framed function (main entry, cold-resume switch, and
+            // extra dispatch entries) executes the single prologue's emit_refresh_fpscr_cache
+            // (which computes fresh fpscr_bad into w8), and neither emit_paired_vfp_ops,
+            // emit_reload_flags, emit_paired_gpr_ops (w8 excluded from csgpr_pool when
+            // use_fpscr_cache), emit_cold_resume_switch, nor emit_pc_switch modifies w8.
+            // Thus any block whose in-function predecessors all leave w8 valid also has valid
+            // w8 when entered via resume/dispatch.
             self.w8_has_fpscr_bad = if can_prop_w8 && !w8_disallowed.contains(&bpc) {
                 match w8_preds.get(&bpc) {
                     None => bpc == fn_entry,

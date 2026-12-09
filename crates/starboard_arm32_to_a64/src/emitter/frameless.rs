@@ -7,7 +7,7 @@ use starboard_a64_elf::encode::ShiftKind;
 
 use crate::abi::*;
 use crate::emit_ops::*;
-use crate::emitter::{scan_block_rcache_seeds, FnEmitter};
+use crate::emitter::{scan_block_rcache_seeds, scan_block_wcache_seeds, FnEmitter};
 use crate::helpers::ShardHelper;
 
 #[derive(Debug, Clone)]
@@ -15,10 +15,17 @@ enum LeafOp {
     MovWt { is_movt: bool, rd: u8, imm16: u16 },
     DpImm { opcode: u8, rd: u8, rn: u8, imm: u32 },
     DpReg { opcode: u8, rd: u8, rn: u8, rm: u8, stype: u8, amount: u8 },
+    Mul { rd: u8, rm: u8, rs: u8, ra: Option<u8>, is_sub: bool },
+    UnaryBit { op: u8, rd: u8, rm: u8 }, // 0=clz, 1=rev, 2=rev16, 3=revsh
+    Pkh { is_tb: bool, rd: u8, rn: u8, rm: u8, amount: u8 },
     Lit { rd: u8, val: u32 },
-    Ext { op: u8, rd: u8, rm: u8, rot: u8 }, // 0=sxtb, 1=sxth, 2=uxtb, 3=uxth
+    Ext { op: u8, rd: u8, rn: u8, rm: u8, rot: u8 }, // 0=sxtb, 1=sxth, 2=uxtb, 3=uxth; rn==15 => no add
     Load { size: u8, signed: bool, rd: u8, rn: u8, off: i32, pc: u32, pre: bool, wb: bool },
     Store { size: u8, rd: u8, rn: u8, off: i32, pc: u32, pre: bool, wb: bool },
+    LoadReg { size: u8, rd: u8, rn: u8, rm: u8, add: bool, stype: u8, amount: u8, pc: u32 },
+    StoreReg { size: u8, rd: u8, rn: u8, rm: u8, add: bool, stype: u8, amount: u8, pc: u32 },
+    Load64 { is_vfp: bool, rd_or_lane: u8, rn: u8, off: i32, pc: u32 },
+    Store64 { is_vfp: bool, rd_or_lane: u8, rn: u8, off: i32, pc: u32 },
     Vlit { lane: u8, val: u32 },
     Vload { lane: u8, rn: u8, off: i32, pc: u32 },
     Vstore { lane: u8, rn: u8, off: i32, pc: u32 },
@@ -33,7 +40,10 @@ impl LeafOp {
     fn is_mem(&self) -> bool {
         matches!(
             self,
-            Self::Load { .. } | Self::Store { .. } | Self::Vload { .. } | Self::Vstore { .. }
+            Self::Load { .. } | Self::Store { .. }
+                | Self::LoadReg { .. } | Self::StoreReg { .. }
+                | Self::Load64 { .. } | Self::Store64 { .. }
+                | Self::Vload { .. } | Self::Vstore { .. }
                 | Self::CLoad { .. } | Self::CStore { .. }
         )
     }
@@ -41,7 +51,8 @@ impl LeafOp {
         match self {
             Self::Vlit { .. } | Self::Vload { .. } | Self::Vstore { .. }
             | Self::VmovToS { .. } | Self::VmovFromS { .. } | Self::VmovSs { .. } => true,
-            Self::CLoad { is_vfp, .. } | Self::CStore { is_vfp, .. } => *is_vfp,
+            Self::Load64 { is_vfp, .. } | Self::Store64 { is_vfp, .. }
+            | Self::CLoad { is_vfp, .. } | Self::CStore { is_vfp, .. } => *is_vfp,
             _ => false,
         }
     }
@@ -69,7 +80,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return false;
         }
         let insns = &block.insns;
-        if insns.is_empty() || insns.len() > 12 {
+        if insns.is_empty() || insns.len() > 18 {
             return false;
         }
         let term_raw = insns.last().unwrap().raw;
@@ -121,6 +132,31 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         if !matches!(opcode, 0xD | 0xF) && rn == 15 { return false; }
                         if stype == 3 && amount == 0 { return false; }
                         decoded.push(LeafOp::DpReg { opcode, rd, rn, rm, stype, amount });
+                    } else if (raw & 0x0FFF_0FF0) == 0x016F_0F10 {
+                        let rd = ((raw >> 12) & 0xF) as u8;
+                        let rm = (raw & 0xF) as u8;
+                        if rd == 15 || rm == 15 { return false; }
+                        decoded.push(LeafOp::UnaryBit { op: 0, rd, rm });
+                    } else if matches!(raw & 0x0FF0_00F0, 0x0000_0090 | 0x0020_0090 | 0x0060_0090) {
+                        let form = raw & 0x0FF0_00F0;
+                        let rd = ((raw >> 16) & 0xF) as u8;
+                        let ra_reg = ((raw >> 12) & 0xF) as u8;
+                        let rs = ((raw >> 8) & 0xF) as u8;
+                        let rm = (raw & 0xF) as u8;
+                        if rd == 15 || rm == 15 || rs == 15 { return false; }
+                        let ra = if form == 0x0000_0090 {
+                            None
+                        } else {
+                            if ra_reg == 15 { return false; }
+                            Some(ra_reg)
+                        };
+                        decoded.push(LeafOp::Mul {
+                            rd,
+                            rm,
+                            rs,
+                            ra,
+                            is_sub: form == 0x0060_0090,
+                        });
                     } else if (raw & 0x0F70_0090) == 0x0150_0090 {
                         let op = (raw >> 5) & 3;
                         if !matches!(op, 1 | 2 | 3) { return false; }
@@ -155,26 +191,65 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let off = if (raw & (1 << 23)) != 0 { imm } else { -imm };
                         has_mem_write = true;
                         decoded.push(LeafOp::Store { size: 2, rd, rn, off, pc, pre: true, wb: false });
+                    } else if (raw & 0x0F70_00F0) == 0x0140_00D0 {
+                        let rd = ((raw >> 12) & 0xF) as u8;
+                        let rn = ((raw >> 16) & 0xF) as u8;
+                        if rd >= 14 || (rd & 1) != 0 || rn == 15 { return false; }
+                        let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
+                        let off = if (raw & (1 << 23)) != 0 { imm } else { -imm };
+                        has_mem_read = true;
+                        decoded.push(LeafOp::Load64 { is_vfp: false, rd_or_lane: rd, rn, off, pc });
+                    } else if (raw & 0x0F70_00F0) == 0x0140_00F0 {
+                        let rd = ((raw >> 12) & 0xF) as u8;
+                        let rn = ((raw >> 16) & 0xF) as u8;
+                        if rd >= 14 || (rd & 1) != 0 || rn == 15 { return false; }
+                        let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
+                        let off = if (raw & (1 << 23)) != 0 { imm } else { -imm };
+                        has_mem_write = true;
+                        decoded.push(LeafOp::Store64 { is_vfp: false, rd_or_lane: rd, rn, off, pc });
                     } else {
                         return false;
                     }
                 }
                 1 => {
                     if (raw & 0x0200_0010) == 0x0200_0010 {
+                        let rev = raw & 0x0FFF_0FF0;
+                        let pack = raw & 0x0FF0_0070;
                         let ext = raw & 0x0FF0_00F0;
-                        let ext_op = match ext {
-                            0x06A0_0070 => 0u8,
-                            0x06B0_0070 => 1,
-                            0x06E0_0070 => 2,
-                            0x06F0_0070 => 3,
-                            _ => return false,
-                        };
                         let rd = ((raw >> 12) & 0xF) as u8;
-                        let rn = ((raw >> 16) & 0xF) as u8;
                         let rm = (raw & 0xF) as u8;
-                        if rd == 15 || rm == 15 || rn != 15 { return false; }
-                        let rot = (((raw >> 10) & 3) * 8) as u8;
-                        decoded.push(LeafOp::Ext { op: ext_op, rd, rm, rot });
+                        if rd == 15 || rm == 15 { return false; }
+                        if matches!(rev, 0x06BF_0F30 | 0x06BF_0FB0 | 0x06FF_0FB0) {
+                            let u_op = match rev {
+                                0x06BF_0F30 => 1u8,
+                                0x06BF_0FB0 => 2,
+                                _ => 3,
+                            };
+                            decoded.push(LeafOp::UnaryBit { op: u_op, rd, rm });
+                        } else if matches!(pack, 0x0680_0010 | 0x0680_0050) {
+                            let rn = ((raw >> 16) & 0xF) as u8;
+                            if rn == 15 { return false; }
+                            let amount = ((raw >> 7) & 0x1F) as u8;
+                            decoded.push(LeafOp::Pkh {
+                                is_tb: pack == 0x0680_0050,
+                                rd,
+                                rn,
+                                rm,
+                                amount,
+                            });
+                        } else if matches!(ext, 0x06A0_0070 | 0x06B0_0070 | 0x06E0_0070 | 0x06F0_0070) {
+                            let ext_op = match ext {
+                                0x06A0_0070 => 0u8,
+                                0x06B0_0070 => 1,
+                                0x06E0_0070 => 2,
+                                _ => 3,
+                            };
+                            let rn = ((raw >> 16) & 0xF) as u8;
+                            let rot = (((raw >> 10) & 3) * 8) as u8;
+                            decoded.push(LeafOp::Ext { op: ext_op, rd, rn, rm, rot });
+                        } else {
+                            return false;
+                        }
                     } else if (raw & 0x0E00_0000) == 0x0400_0000 {
                         let pre = (raw & (1 << 24)) != 0;
                         let wbit = (raw & (1 << 21)) != 0;
@@ -203,6 +278,26 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             if rn == 15 { return false; }
                             has_mem_write = true;
                             decoded.push(LeafOp::Store { size, rd, rn, off, pc, pre, wb });
+                        }
+                    } else if (raw & 0x0F20_0010) == 0x0700_0000 {
+                        // Pre-index non-writeback register-shifted LDR/STR/LDRB/STRB
+                        let load = (raw & (1 << 20)) != 0;
+                        let size = if (raw & (1 << 22)) != 0 { 1u8 } else { 4u8 };
+                        let add = (raw & (1 << 23)) != 0;
+                        let rd = ((raw >> 12) & 0xF) as u8;
+                        let rn = ((raw >> 16) & 0xF) as u8;
+                        let rm = (raw & 0xF) as u8;
+                        let stype = ((raw >> 5) & 3) as u8;
+                        let amount = ((raw >> 7) & 0x1F) as u8;
+                        if rd == 15 || rn == 15 || rm == 15 || (stype == 3 && amount == 0) {
+                            return false;
+                        }
+                        if load {
+                            has_mem_read = true;
+                            decoded.push(LeafOp::LoadReg { size, rd, rn, rm, add, stype, amount, pc });
+                        } else {
+                            has_mem_write = true;
+                            decoded.push(LeafOp::StoreReg { size, rd, rn, rm, add, stype, amount, pc });
                         }
                     } else {
                         return false;
@@ -235,6 +330,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         has_mem_write = true;
                         has_vfp = true;
                         decoded.push(LeafOp::Vstore { lane, rn, off, pc });
+                    } else if (raw & 0x0F30_0F00) == 0x0D10_0B00 && (raw & (1 << 22)) == 0 {
+                        let rn = ((raw >> 16) & 0xF) as u8;
+                        if rn == 15 { return false; }
+                        let lane = (((raw >> 12) & 0xF) * 2) as u8;
+                        let imm = ((raw & 0xFF) * 4) as i32;
+                        let off = if (raw & (1 << 23)) != 0 { imm } else { -imm };
+                        has_mem_read = true;
+                        has_vfp = true;
+                        decoded.push(LeafOp::Load64 { is_vfp: true, rd_or_lane: lane, rn, off, pc });
+                    } else if (raw & 0x0F30_0F00) == 0x0D00_0B00 && (raw & (1 << 22)) == 0 {
+                        let rn = ((raw >> 16) & 0xF) as u8;
+                        if rn == 15 { return false; }
+                        let lane = (((raw >> 12) & 0xF) * 2) as u8;
+                        let imm = ((raw & 0xFF) * 4) as i32;
+                        let off = if (raw & (1 << 23)) != 0 { imm } else { -imm };
+                        has_mem_write = true;
+                        has_vfp = true;
+                        decoded.push(LeafOp::Store64 { is_vfp: true, rd_or_lane: lane, rn, off, pc });
                     } else if (raw & 0x0FF0_0F7F) == 0x0E00_0A10 {
                         let rt = ((raw >> 12) & 0xF) as u8;
                         if rt == 15 { return false; }
@@ -369,8 +482,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if callee_saved_promoted > leaf_pool.len()
             || mem_indices.len() >= 4
             || (mem_indices.len() >= 3
-                && !has_mem_write
-                && !scan_block_rcache_seeds(insns).is_empty())
+                && ((!has_mem_write && !scan_block_rcache_seeds(insns).is_empty())
+                    || (has_mem_write
+                        && self.ctx.cfg.enable_wcache
+                        && !scan_block_wcache_seeds(insns).is_empty())))
         {
             return false;
         }
@@ -388,8 +503,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if *is_movt { rmask |= 1 << rd; }
                     wmask |= 1 << rd;
                 }
-                LeafOp::Ext { rd, rm, .. } => {
+                LeafOp::Mul { rd, rm, rs, ra, .. } => {
+                    rmask |= (1 << rm) | (1 << rs);
+                    if let Some(a) = ra { rmask |= 1 << a; }
+                    wmask |= 1 << rd;
+                }
+                LeafOp::UnaryBit { rd, rm, .. } => {
                     rmask |= 1 << rm;
+                    wmask |= 1 << rd;
+                }
+                LeafOp::Pkh { rd, rn, rm, .. } => {
+                    rmask |= (1 << rn) | (1 << rm);
+                    wmask |= 1 << rd;
+                }
+                LeafOp::Ext { rd, rn, rm, .. } => {
+                    rmask |= 1 << rm;
+                    if *rn < 15 { rmask |= 1 << rn; }
                     wmask |= 1 << rd;
                 }
                 LeafOp::DpImm { opcode, rd, rn, .. } => {
@@ -406,10 +535,29 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     wmask |= 1 << rd;
                     if *wb { wmask |= 1 << rn; }
                 }
+                LeafOp::LoadReg { rd, rn, rm, .. } => {
+                    rmask |= (1 << rn) | (1 << rm);
+                    wmask |= 1 << rd;
+                }
+                LeafOp::Load64 { is_vfp, rd_or_lane, rn, .. } => {
+                    rmask |= 1 << rn;
+                    if !*is_vfp {
+                        wmask |= (1 << rd_or_lane) | (1 << (rd_or_lane + 1));
+                    }
+                }
                 LeafOp::Vload { rn, .. } | LeafOp::Vstore { rn, .. } => rmask |= 1 << rn,
                 LeafOp::Store { rd, rn, wb, .. } => {
                     rmask |= (1 << rn) | (1 << rd);
                     if *wb { wmask |= 1 << rn; }
+                }
+                LeafOp::StoreReg { rd, rn, rm, .. } => {
+                    rmask |= (1 << rn) | (1 << rm) | (1 << rd);
+                }
+                LeafOp::Store64 { is_vfp, rd_or_lane, rn, .. } => {
+                    rmask |= 1 << rn;
+                    if !*is_vfp {
+                        rmask |= (1 << rd_or_lane) | (1 << (rd_or_lane + 1));
+                    }
                 }
                 LeafOp::CLoad { is_vfp, is_post, rn, items, .. } => {
                     rmask |= 1 << rn;
@@ -662,20 +810,77 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         leaf_commit_reg(self.obj, state_reg, &cache_map, &mut dirty_cached, &mut last_reg, d, *rd);
                     }
                 }
-                LeafOp::Ext { op, rd, rm, rot } => {
-                    let sr = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 9, *rm);
+                LeafOp::Mul { rd, rm, rs, ra, is_sub } => {
+                    let rm_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 10, *rm);
+                    let rs_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 11, *rs);
+                    let ra_s = ra.map(|a| leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 12, a));
                     let d = cache_map[*rd as usize].map_or(9, |h| h as u32);
+                    match (ra_s, *is_sub) {
+                        (None, _) => self.obj.mul_w(d, rm_s, rs_s),
+                        (Some(a), false) => self.obj.madd_w(d, rm_s, rs_s, a),
+                        (Some(a), true) => self.obj.msub_w(d, rm_s, rs_s, a),
+                    }
+                    leaf_commit_reg(self.obj, state_reg, &cache_map, &mut dirty_cached, &mut last_reg, d, *rd);
+                }
+                LeafOp::UnaryBit { op, rd, rm } => {
+                    let sr = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 10, *rm);
+                    let d = cache_map[*rd as usize].map_or(9, |h| h as u32);
+                    match *op {
+                        0 => self.obj.clz_w(d, sr),
+                        1 => self.obj.rev_w(d, sr),
+                        2 => self.obj.rev16_w(d, sr),
+                        _ => {
+                            self.obj.rev16_w(10, sr);
+                            self.obj.sxth_w(d, 10);
+                        }
+                    }
+                    leaf_commit_reg(self.obj, state_reg, &cache_map, &mut dirty_cached, &mut last_reg, d, *rd);
+                }
+                LeafOp::Pkh { is_tb, rd, rn, rm, amount } => {
+                    let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 10, *rn);
+                    let rm_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 11, *rm);
+                    let d = cache_map[*rd as usize].map_or(9, |h| h as u32);
+                    if !*is_tb {
+                        let shifted = if *amount != 0 {
+                            self.obj.lsl_w_imm(11, rm_s, *amount as u32);
+                            11
+                        } else {
+                            rm_s
+                        };
+                        self.obj.and_w_imm(10, rn_s, 0x0000_FFFF);
+                        self.obj.and_w_imm(11, shifted, 0xFFFF_0000);
+                    } else {
+                        let sh = if *amount != 0 { *amount as u32 } else { 31 };
+                        self.obj.asr_w_imm(11, rm_s, sh);
+                        self.obj.and_w_imm(10, rn_s, 0xFFFF_0000);
+                        self.obj.and_w_imm(11, 11, 0x0000_FFFF);
+                    }
+                    self.obj.orr_w(d, 10, 11);
+                    leaf_commit_reg(self.obj, state_reg, &cache_map, &mut dirty_cached, &mut last_reg, d, *rd);
+                }
+                LeafOp::Ext { op, rd, rn, rm, rot } => {
+                    let sr = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 10, *rm);
+                    let rn_s = if *rn < 15 {
+                        Some(leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 11, *rn))
+                    } else {
+                        None
+                    };
+                    let d = cache_map[*rd as usize].map_or(9, |h| h as u32);
+                    let ext_d = if rn_s.is_some() { 10 } else { d };
                     let src = if *rot != 0 {
-                        self.obj.ror_w_imm(d, sr, *rot as u32);
-                        d
+                        self.obj.ror_w_imm(10, sr, *rot as u32);
+                        10
                     } else {
                         sr
                     };
                     match *op {
-                        0 => self.obj.sxtb_w(d, src),
-                        1 => self.obj.sxth_w(d, src),
-                        2 => self.obj.uxtb_w(d, src),
-                        _ => self.obj.uxth_w(d, src),
+                        0 => self.obj.sxtb_w(ext_d, src),
+                        1 => self.obj.sxth_w(ext_d, src),
+                        2 => self.obj.uxtb_w(ext_d, src),
+                        _ => self.obj.uxth_w(ext_d, src),
+                    }
+                    if let Some(rs) = rn_s {
+                        self.obj.add_w(d, 10, rs);
                     }
                     leaf_commit_reg(self.obj, state_reg, &cache_map, &mut dirty_cached, &mut last_reg, d, *rd);
                 }
@@ -793,12 +998,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     leaf_commit_reg(self.obj, state_reg, &cache_map, &mut dirty_cached, &mut last_reg, d, *rd);
                 }
-                LeafOp::Load { rd, rn, off, pc, .. }
-                | LeafOp::Vload { lane: rd, rn, off, pc } => {
+                LeafOp::Load { rd, rn, pc, .. }
+                | LeafOp::LoadReg { rd, rn, pc, .. }
+                | LeafOp::Vload { lane: rd, rn, pc, .. } => {
                     let is_vfp_ld = matches!(item, LeafOp::Vload { .. });
-                    let (size, signed, pre, wb) = match item {
-                        LeafOp::Load { size, signed, pre, wb, .. } => (*size, *signed, *pre, *wb),
-                        _ => (4u8, false, true, false),
+                    let (size, signed, off, pre, wb) = match item {
+                        LeafOp::Load { size, signed, off, pre, wb, .. } => (*size, *signed, *off, *pre, *wb),
+                        LeafOp::LoadReg { size, .. } => (*size, false, 0i32, true, false),
+                        LeafOp::Vload { off, .. } => (4u8, false, *off, true, false),
+                        _ => unreachable!(),
                     };
                     let sh = match size {
                         1 => ShardHelper::Rd8,
@@ -810,10 +1018,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let fault_ret_lbl = self.obj.new_label();
                     let dirty_before = dirty_cached;
 
-                    let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 13, *rn);
-                    if pre && *off > 0 { self.obj.add_w_imm(13, rn_s, *off as u32); }
-                    else if pre && *off < 0 { self.obj.sub_w_imm(13, rn_s, (-*off) as u32); }
-                    else if rn_s != 13 { self.obj.mov_w(13, rn_s); }
+                    if let LeafOp::LoadReg { rm, add, stype, amount, .. } = item {
+                        let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 10, *rn);
+                        let rm_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 11, *rm);
+                        emit_leaf_reg_addr(self.obj, rn_s, rm_s, *add, *stype, *amount);
+                    } else {
+                        let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 13, *rn);
+                        if pre && off > 0 { self.obj.add_w_imm(13, rn_s, off as u32); }
+                        else if pre && off < 0 { self.obj.sub_w_imm(13, rn_s, (-off) as u32); }
+                        else if rn_s != 13 { self.obj.mov_w(13, rn_s); }
+                    }
 
                     emit_frameless_read_check(self.obj, has_mem_write, size as u32, slow_lbl);
                     if is_vfp_ld {
@@ -836,8 +1050,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             leaf_commit_reg(self.obj, state_reg, &cache_map, &mut dirty_cached, &mut last_reg, 13, *rn);
                         } else {
                             let d_rn = cache_map[*rn as usize].map_or(10, |h| h as u32);
-                            if *off > 0 { self.obj.add_w_imm(d_rn, 13, *off as u32); }
-                            else if *off < 0 { self.obj.sub_w_imm(d_rn, 13, (-*off) as u32); }
+                            if off > 0 { self.obj.add_w_imm(d_rn, 13, off as u32); }
+                            else if off < 0 { self.obj.sub_w_imm(d_rn, 13, (-off) as u32); }
                             else if d_rn != 13 { self.obj.mov_w(d_rn, 13); }
                             leaf_commit_reg(self.obj, state_reg, &cache_map, &mut dirty_cached, &mut last_reg, d_rn, *rn);
                         }
@@ -883,8 +1097,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if preserve_x0 { self.scratch.cold.mov_x(0, 10); }
                     if wb {
                         self.scratch.cold.ldr_w(10, state_reg, OFF_STATE_R + (*rn as u32) * 4);
-                        if *off > 0 { self.scratch.cold.add_w_imm(10, 10, *off as u32); }
-                        else if *off < 0 { self.scratch.cold.sub_w_imm(10, 10, (-*off) as u32); }
+                        if off > 0 { self.scratch.cold.add_w_imm(10, 10, off as u32); }
+                        else if off < 0 { self.scratch.cold.sub_w_imm(10, 10, (-off) as u32); }
                         self.scratch.cold.str_w(10, state_reg, OFF_STATE_R + (*rn as u32) * 4);
                     }
                     emit_leaf_cold_reload(
@@ -897,12 +1111,77 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.scratch.cold.cfi_restore_state();
                     last_reg = if is_vfp_ld || cache_map[*rd as usize].is_some() { None } else { Some(*rd) };
                 }
-                LeafOp::Store { rd, rn, off, pc, .. }
-                | LeafOp::Vstore { lane: rd, rn, off, pc } => {
+                LeafOp::Load64 { is_vfp, rd_or_lane, rn, off, pc } => {
+                    let slow_lbl = self.obj.new_label();
+                    let done_lbl = self.obj.new_label();
+                    let fault_ret_lbl = self.obj.new_label();
+                    let dirty_before = dirty_cached;
+
+                    let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 13, *rn);
+                    if *off > 0 { self.obj.add_w_imm(13, rn_s, *off as u32); }
+                    else if *off < 0 { self.obj.sub_w_imm(13, rn_s, (-*off) as u32); }
+                    else if rn_s != 13 { self.obj.mov_w(13, rn_s); }
+
+                    emit_frameless_read_check(self.obj, has_mem_write, 8, slow_lbl);
+                    self.obj.ldr_x_uxtw(9, 11, 13);
+                    if *is_vfp {
+                        self.obj.stur_x(9, 8, (OFF_GUEST_VFP + (*rd_or_lane as u32) * 4) as i32);
+                    } else {
+                        self.obj.lsr_x_imm(10, 9, 32);
+                        leaf_commit_reg(self.obj, state_reg, &cache_map, &mut dirty_cached, &mut last_reg, 9, *rd_or_lane);
+                        leaf_commit_reg(self.obj, state_reg, &cache_map, &mut dirty_cached, &mut last_reg, 10, *rd_or_lane + 1);
+                    }
+                    self.obj.bind(done_lbl);
+
+                    self.scratch.cold.bind(slow_lbl);
+                    if dirty_before != 0 {
+                        emit_leaf_state_ops(&mut self.scratch.cold, state_reg, &cache_map, dirty_before, false);
+                    }
+                    emit_leaf_cold_enter(&mut self.scratch.cold, cfs, preserve_x0, save_x20_x21, x0_spill_off);
+                    if save_x20_x21 {
+                        self.scratch.cold.mov_x(20, 1);
+                        self.scratch.cold.mov_x(21, 2);
+                    }
+                    self.scratch.cold.mov_w(1, 13);
+                    self.emit_leaf_shard_mem_call(ShardHelper::Rd64, *pc);
+                    if save_x20_x21 {
+                        self.scratch.cold.mov_x(9, 20);
+                        self.scratch.cold.mov_x(2, 21);
+                    }
+                    if preserve_x0 { self.scratch.cold.ldr_x(10, SP, x0_spill_off); }
+                    emit_leaf_cold_leave(&mut self.scratch.cold, cfs, save_x20_x21);
+                    self.scratch.cold.cbnz_lbl(0, 12, fault_ret_lbl);
+                    if save_x20_x21 {
+                        self.scratch.cold.mov_x(1, 9);
+                    }
+                    if *is_vfp {
+                        self.scratch.cold.ldr_x(8, 10, 0);
+                        self.scratch.cold.stur_x(0, 8, (OFF_GUEST_VFP + (*rd_or_lane as u32) * 4) as i32);
+                    } else {
+                        self.scratch.cold.str_w(0, state_reg, OFF_STATE_R + (*rd_or_lane as u32) * 4);
+                        self.scratch.cold.lsr_x_imm(11, 0, 32);
+                        self.scratch.cold.str_w(11, state_reg, OFF_STATE_R + ((*rd_or_lane + 1) as u32) * 4);
+                    }
+                    if preserve_x0 { self.scratch.cold.mov_x(0, 10); }
+                    emit_leaf_cold_reload(
+                        &mut self.scratch.cold, ctx_reg, state_reg, op_idx, last_mem_idx, last_vfp_idx,
+                        has_mem_write, has_vfp, &cache_map, all_cached_mask,
+                    );
+                    self.scratch.cold.b_lbl(done_lbl);
+                    self.scratch.cold.bind(fault_ret_lbl);
+                    self.scratch.cold.ret();
+                    self.scratch.cold.cfi_restore_state();
+                    last_reg = None;
+                }
+                LeafOp::Store { rd, rn, pc, .. }
+                | LeafOp::StoreReg { rd, rn, pc, .. }
+                | LeafOp::Vstore { lane: rd, rn, pc, .. } => {
                     let is_vfp_st = matches!(item, LeafOp::Vstore { .. });
-                    let (size, pre, wb) = match item {
-                        LeafOp::Store { size, pre, wb, .. } => (*size, *pre, *wb),
-                        _ => (4u8, true, false),
+                    let (size, off, pre, wb) = match item {
+                        LeafOp::Store { size, off, pre, wb, .. } => (*size, *off, *pre, *wb),
+                        LeafOp::StoreReg { size, .. } => (*size, 0i32, true, false),
+                        LeafOp::Vstore { off, .. } => (4u8, *off, true, false),
+                        _ => unreachable!(),
                     };
                     let sh = match size {
                         1 => ShardHelper::Wr8,
@@ -914,7 +1193,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let fault_ret_lbl = self.obj.new_label();
                     let dirty_before = dirty_cached;
 
-                    let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 13, *rn);
                     let val_s = if is_vfp_st {
                         self.obj.ldr_w(14, 8, OFF_GUEST_VFP + (*rd as u32) * 4);
                         14
@@ -924,9 +1202,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         leaf_load_reg(self.obj, state_reg, &cache_map, last_reg, 14, *rd);
                         14
                     };
-                    if pre && *off > 0 { self.obj.add_w_imm(13, rn_s, *off as u32); }
-                    else if pre && *off < 0 { self.obj.sub_w_imm(13, rn_s, (-*off) as u32); }
-                    else if rn_s != 13 { self.obj.mov_w(13, rn_s); }
+                    if let LeafOp::StoreReg { rm, add, stype, amount, .. } = item {
+                        let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 10, *rn);
+                        let rm_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 11, *rm);
+                        emit_leaf_reg_addr(self.obj, rn_s, rm_s, *add, *stype, *amount);
+                    } else {
+                        let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 13, *rn);
+                        if pre && off > 0 { self.obj.add_w_imm(13, rn_s, off as u32); }
+                        else if pre && off < 0 { self.obj.sub_w_imm(13, rn_s, (-off) as u32); }
+                        else if rn_s != 13 { self.obj.mov_w(13, rn_s); }
+                    }
 
                     emit_frameless_write_check(self.obj, size as u32, slow_lbl);
                     match size {
@@ -940,10 +1225,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let d_rn = cache_map[*rn as usize].map_or(9, |h| h as u32);
                         if pre {
                             if d_rn != 13 { self.obj.mov_w(d_rn, 13); }
-                        } else if *off > 0 {
-                            self.obj.add_w_imm(d_rn, 13, *off as u32);
-                        } else if *off < 0 {
-                            self.obj.sub_w_imm(d_rn, 13, (-*off) as u32);
+                        } else if off > 0 {
+                            self.obj.add_w_imm(d_rn, 13, off as u32);
+                        } else if off < 0 {
+                            self.obj.sub_w_imm(d_rn, 13, (-off) as u32);
                         } else if d_rn != 13 {
                             self.obj.mov_w(d_rn, 13);
                         }
@@ -976,8 +1261,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if preserve_x0 { self.scratch.cold.mov_x(0, 10); }
                     if wb {
                         self.scratch.cold.ldr_w(9, state_reg, OFF_STATE_R + (*rn as u32) * 4);
-                        if *off > 0 { self.scratch.cold.add_w_imm(9, 9, *off as u32); }
-                        else if *off < 0 { self.scratch.cold.sub_w_imm(9, 9, (-*off) as u32); }
+                        if off > 0 { self.scratch.cold.add_w_imm(9, 9, off as u32); }
+                        else if off < 0 { self.scratch.cold.sub_w_imm(9, 9, (-off) as u32); }
                         self.scratch.cold.str_w(9, state_reg, OFF_STATE_R + (*rn as u32) * 4);
                     }
                     emit_leaf_cold_reload(
@@ -989,6 +1274,61 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.scratch.cold.ret();
                     self.scratch.cold.cfi_restore_state();
                     last_reg = if wb && cache_map[*rn as usize].is_none() { Some(*rn) } else { None };
+                }
+                LeafOp::Store64 { is_vfp, rd_or_lane, rn, off, pc } => {
+                    let slow_lbl = self.obj.new_label();
+                    let done_lbl = self.obj.new_label();
+                    let fault_ret_lbl = self.obj.new_label();
+                    let dirty_before = dirty_cached;
+
+                    if *is_vfp {
+                        self.obj.ldur_x(14, 8, (OFF_GUEST_VFP + (*rd_or_lane as u32) * 4) as i32);
+                    } else {
+                        let lo_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 10, *rd_or_lane);
+                        let hi_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 11, *rd_or_lane + 1);
+                        self.obj.orr_x_lsl(14, lo_s, hi_s, 32);
+                    }
+                    let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 13, *rn);
+                    if *off > 0 { self.obj.add_w_imm(13, rn_s, *off as u32); }
+                    else if *off < 0 { self.obj.sub_w_imm(13, rn_s, (-*off) as u32); }
+                    else if rn_s != 13 { self.obj.mov_w(13, rn_s); }
+
+                    emit_frameless_write_check(self.obj, 8, slow_lbl);
+                    self.obj.str_x_uxtw(14, 12, 11);
+                    emit_frameless_gen_update(self.obj, &mut self.scratch.cold, 1, done_lbl);
+
+                    self.scratch.cold.bind(slow_lbl);
+                    if dirty_before != 0 {
+                        emit_leaf_state_ops(&mut self.scratch.cold, state_reg, &cache_map, dirty_before, false);
+                    }
+                    emit_leaf_cold_enter(&mut self.scratch.cold, cfs, preserve_x0, save_x20_x21, x0_spill_off);
+                    if save_x20_x21 {
+                        self.scratch.cold.mov_x(20, 1);
+                        self.scratch.cold.mov_x(21, 2);
+                    }
+                    self.scratch.cold.mov_w(1, 13);
+                    self.scratch.cold.mov_x(2, 14);
+                    self.emit_leaf_shard_mem_call(ShardHelper::Wr64, *pc);
+                    if save_x20_x21 {
+                        self.scratch.cold.mov_x(9, 20);
+                        self.scratch.cold.mov_x(2, 21);
+                    }
+                    if preserve_x0 { self.scratch.cold.ldr_x(10, SP, x0_spill_off); }
+                    emit_leaf_cold_leave(&mut self.scratch.cold, cfs, save_x20_x21);
+                    self.scratch.cold.cbnz_lbl(0, 12, fault_ret_lbl);
+                    if save_x20_x21 {
+                        self.scratch.cold.mov_x(1, 9);
+                    }
+                    if preserve_x0 { self.scratch.cold.mov_x(0, 10); }
+                    emit_leaf_cold_reload(
+                        &mut self.scratch.cold, ctx_reg, state_reg, op_idx, last_mem_idx, last_vfp_idx,
+                        has_mem_write, has_vfp, &cache_map, all_cached_mask,
+                    );
+                    self.scratch.cold.b_lbl(done_lbl);
+                    self.scratch.cold.bind(fault_ret_lbl);
+                    self.scratch.cold.ret();
+                    self.scratch.cold.cfi_restore_state();
+                    last_reg = None;
                 }
                 LeafOp::CLoad { is_vfp, is_post, rn, min_off, span, items } => {
                     let slow_lbl = self.obj.new_label();
@@ -1430,6 +1770,44 @@ fn emit_shift_imm<E: EmitA64 + ?Sized>(out: &mut E, d: u32, s: u32, sk: ShiftKin
         ShiftKind::Lsr => out.lsr_w_imm(d, s, amt),
         ShiftKind::Asr => out.asr_w_imm(d, s, amt),
         ShiftKind::Ror => out.ror_w_imm(d, s, amt),
+    }
+}
+
+fn emit_leaf_reg_addr<E: EmitA64 + ?Sized>(
+    out: &mut E,
+    rn_s: u32,
+    rm_s: u32,
+    add: bool,
+    stype: u8,
+    amount: u8,
+) {
+    if amount == 0 && stype == 1 {
+        // LSR #32 == 0
+        if rn_s != 13 {
+            out.mov_w(13, rn_s);
+        }
+    } else if amount == 0 && stype == 2 {
+        // ASR #32 == ASR #31
+        if add {
+            out.add_w_sh(13, rn_s, rm_s, ShiftKind::Asr, 31);
+        } else {
+            out.sub_w_sh(13, rn_s, rm_s, ShiftKind::Asr, 31);
+        }
+    } else if stype == 3 {
+        // ROR #amount (amount != 0)
+        out.ror_w_imm(11, rm_s, amount as u32);
+        if add {
+            out.add_w(13, rn_s, 11);
+        } else {
+            out.sub_w(13, rn_s, 11);
+        }
+    } else {
+        let sk = shift_from_u32(stype as u32);
+        if add {
+            out.add_w_sh(13, rn_s, rm_s, sk, amount as u32);
+        } else {
+            out.sub_w_sh(13, rn_s, rm_s, sk, amount as u32);
+        }
     }
 }
 

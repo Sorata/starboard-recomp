@@ -1262,8 +1262,80 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.hw_nz_valid = false;
                     }
                 }
-                self.emit_fast_read_check(addr_w, byte_count, slow_lbl, 12);
-                self.hot().add_x_uxtw(12, 11, addr_w, 0);
+                let start_off = if add_offset && !pre_index {
+                    0i32
+                } else if add_offset {
+                    4i32
+                } else if pre_index {
+                    -(byte_count as i32)
+                } else {
+                    -(byte_count as i32) + 4
+                };
+                let ldm_rc_eligible = self.in_cond_depth == 0
+                    && !has_pc
+                    && pre_add_sp == 0
+                    && rn != 15
+                    && (reg_mask & (1 << rn)) == 0;
+                let mut reuse_rcache = false;
+                let mut rcache_base_off = start_off;
+                if ldm_rc_eligible {
+                    if let Some((rc_rn, c_off)) = self.rcache {
+                        if rc_rn == rn {
+                            let d_min = start_off - c_off;
+                            let d_max = (start_off + byte_count as i32) - c_off;
+                            let pos_ok = d_min >= 0 && d_max <= 4096 && d_min <= 512;
+                            let neg_ok = d_min < 0 && (-d_min) <= 512 && byte_count <= 4096;
+                            if pos_ok || neg_ok {
+                                reuse_rcache = true;
+                                rcache_base_off = c_off;
+                            }
+                        }
+                    }
+                }
+                let post_rcache_off = if !writeback {
+                    start_off
+                } else if add_offset {
+                    start_off - (byte_count as i32)
+                } else {
+                    start_off + (byte_count as i32)
+                };
+                let seed_rcache = !reuse_rcache
+                    && ldm_rc_eligible
+                    && (-512..=512).contains(&post_rcache_off)
+                    && self.rcache_seed_pcs.contains(&pc);
+                let base_ptr = if reuse_rcache {
+                    self.emit_materialize_nzcv();
+                    self.hw_nzcv_valid = false;
+                    self.hw_nz_valid = false;
+                    let d_min_i = start_off - rcache_base_off;
+                    if d_min_i >= 0 {
+                        let d_min = d_min_i as u32;
+                        let d_max = ((start_off + byte_count as i32) - rcache_base_off) as u32;
+                        self.hot().cmp_w_imm(16, 4096 - d_max);
+                        self.emit_cold_b(CC_HI, slow_lbl);
+                        if d_min == 0 {
+                            15u32
+                        } else {
+                            self.hot().add_x_imm(12, 15, d_min);
+                            12u32
+                        }
+                    } else {
+                        let lo = (-d_min_i) as u32;
+                        self.hot().sub_w_imm(9, 16, lo);
+                        self.hot().cmp_w_imm(9, 4096 - byte_count);
+                        self.emit_cold_b(CC_HI, slow_lbl);
+                        self.hot().sub_x_imm(12, 15, lo);
+                        12u32
+                    }
+                } else if seed_rcache {
+                    self.emit_fast_read_check(addr_w, byte_count, slow_lbl, 16);
+                    self.hot().add_x_uxtw(15, 11, addr_w, 0);
+                    15u32
+                } else {
+                    self.emit_fast_read_check(addr_w, byte_count, slow_lbl, 12);
+                    self.hot().add_x_uxtw(12, 11, addr_w, 0);
+                    12u32
+                };
                 let mut i = 0usize;
                 while i < count {
                     let r0 = registers[i];
@@ -1277,7 +1349,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 && self.plan.reg_map[(r0 + k as u8) as usize].is_none()
                         })
                     {
-                        self.hot().ldp_q(0, 1, 12, off);
+                        self.hot().ldp_q(0, 1, base_ptr, off);
                         self.hot().stp_q(0, 1, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
                         i += 8;
                         continue;
@@ -1294,7 +1366,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         && self.plan.reg_map[(r0 + 2) as usize].is_none()
                         && self.plan.reg_map[(r0 + 3) as usize].is_none()
                     {
-                        self.hot().ldp_x(9, 10, 12, off);
+                        self.hot().ldp_x(9, 10, base_ptr, off);
                         self.hot().stp_x(9, 10, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
                         i += 4;
                         continue;
@@ -1307,7 +1379,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         } else {
                             self.plan.reg_map[r1 as usize].map_or(10u32, |h| h as u32)
                         };
-                        self.hot().ldp_w(d0, d1, 12, off);
+                        self.hot().ldp_w(d0, d1, base_ptr, off);
                         if d0 == 9 && d1 == 10 && r1 == r0 + 1 {
                             self.hot().stp_w(9, 10, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
                         } else {
@@ -1320,13 +1392,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                         i += 2;
                     } else if r0 == 15 {
-                        self.hot().ldr_w(0, 12, off as u32);
+                        self.hot().ldr_w(0, base_ptr, off as u32);
                         i += 1;
                     } else if let Some(h) = self.plan.reg_map[r0 as usize] {
-                        self.hot().ldr_w(h as u32, 12, off as u32);
+                        self.hot().ldr_w(h as u32, base_ptr, off as u32);
                         i += 1;
                     } else {
-                        self.hot().ldr_w(9, 12, off as u32);
+                        self.hot().ldr_w(9, base_ptr, off as u32);
                         self.hot().str_w(9, 21, OFF_STATE_R + (r0 as u32) * 4);
                         i += 1;
                     }
@@ -1338,6 +1410,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 if writeback {
                     self.emit_store_guest_reg(14, rn);
+                }
+                if seed_rcache {
+                    self.rcache = Some((rn, post_rcache_off));
+                } else if reuse_rcache && writeback {
+                    let noff = if add_offset {
+                        rcache_base_off - (byte_count as i32)
+                    } else {
+                        rcache_base_off + (byte_count as i32)
+                    };
+                    self.rcache = if (-512..=512).contains(&noff) {
+                        Some((rn, noff))
+                    } else {
+                        None
+                    };
                 }
                 if let Some(re) = ret_epi {
                     self.hot().lsl_x_imm(0, 0, 32);

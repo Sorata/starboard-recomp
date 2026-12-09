@@ -1075,7 +1075,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if rc_rn == rn {
                     let d_min = min_off - c_off;
                     let d_max = (max_off + 4) - c_off;
-                    if d_min >= 0 && d_max <= 0xFFF && (d_min & 3) == 0 && (max_off - c_off) <= 252 {
+                    let span_i = (max_off + 4) - min_off;
+                    let pos_ok = d_min >= 0 && d_max <= 4096 && d_min <= 512;
+                    let neg_ok = d_min < 0 && (-d_min) <= 512 && span_i <= 4096;
+                    if pos_ok || neg_ok {
                         reuse_rcache = true;
                         cache_base_off = c_off;
                     }
@@ -1097,18 +1100,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
         if is_load {
-            if !reuse_rcache {
-                self.rcache = None;
-            }
             if !is_vfp {
                 for &(_, _, reg_k) in &run {
-                    if reuse_rcache {
-                        self.invalidate_rcache_reg(reg_k);
-                    } else if let Some((w_rn, _)) = self.wcache {
-                        if w_rn == reg_k {
-                            self.wcache = None;
-                        }
-                    }
+                    self.invalidate_rcache_reg(reg_k);
                 }
             }
             if is_post_inc {
@@ -1155,25 +1149,35 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let seed_rcache = !reuse_rcache
                 && !is_post_inc
                 && !rn_overwritten
-                && min_off >= 0
+                && (-512..=512).contains(&min_off)
                 && self.in_cond_depth == 0
                 && run.iter().any(|&(pc_k, _, _)| self.rcache_seed_pcs.contains(&pc_k));
             let mut rc_miss_info: Option<(LabelId, LabelId, bool)> = None;
             let base_ptr = if reuse_rcache {
-                let d_min = (min_off - cache_base_off) as u32;
-                let d_max = ((max_off + 4) - cache_base_off) as u32;
+                let d_min_i = min_off - cache_base_off;
                 let rc_miss_lbl = self.new_label();
                 let load_lbl = self.new_label();
-                self.hot().cmp_w_imm(16, 4096 - d_max);
-                self.emit_cold_b(CC_HI, rc_miss_lbl);
-                let bp = if d_min == 0 {
-                    15u32
+                let (bp, reseed_x15) = if d_min_i >= 0 {
+                    let d_min = d_min_i as u32;
+                    let d_max = ((max_off + 4) - cache_base_off) as u32;
+                    self.hot().cmp_w_imm(16, 4096 - d_max);
+                    self.emit_cold_b(CC_HI, rc_miss_lbl);
+                    if d_min == 0 {
+                        (15u32, true)
+                    } else {
+                        self.hot().add_x_imm(12, 15, d_min);
+                        (12u32, false)
+                    }
                 } else {
-                    self.hot().add_x_imm(12, 15, d_min);
-                    12u32
+                    let lo = (-d_min_i) as u32;
+                    self.hot().sub_w_imm(9, 16, lo);
+                    self.hot().cmp_w_imm(9, 4096 - span);
+                    self.emit_cold_b(CC_HI, rc_miss_lbl);
+                    self.hot().sub_x_imm(12, 15, lo);
+                    (12u32, false)
                 };
                 self.hot().bind(load_lbl);
-                rc_miss_info = Some((rc_miss_lbl, load_lbl, d_min == 0));
+                rc_miss_info = Some((rc_miss_lbl, load_lbl, reseed_x15));
                 bp
             } else {
                 let off_reg = if seed_rcache { 16 } else { 12 };
