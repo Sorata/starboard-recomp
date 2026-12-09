@@ -21,8 +21,59 @@ enum ZaKind {
     Vmls,
 }
 
+/// Classify an unconditional VFP instruction for `try_emit_coalesced_vfp_run`:
+/// - `0`: ineligible (breaks a coalesced run)
+/// - `1`: guarded VFP op (F32 or F64) with `require_fz = false`
+/// - `2`: guarded VFP op (F32 or F64) with `require_fz = true`
+/// - `3`: zero-flag VFP register move (`VMOV`) that safely bridges guarded ops
 pub fn vfp_coalesce_kind(raw: u32) -> u8 {
-    if (raw & 0xFF00_0F10) != 0xEE00_0A00 {
+    if (raw >> 28) != 0xE {
+        return 0;
+    }
+    // Bridging zero-flag VMOVs (never modify FPSCR, never fault, handled by sm3dl_asm_exec_vfp).
+    if matches!(raw & 0x0FF0_0F7F, 0x0E00_0A10 | 0x0E10_0A10) {
+        let core = (raw >> 12) & 0xF;
+        if core < 15 {
+            return 3;
+        }
+        return 0;
+    }
+    if (raw & 0x0FBF_0ED0) == 0x0EB0_0A40 {
+        if (raw & (1 << 8)) == 0 || (raw & ((1 << 22) | (1 << 5))) == 0 {
+            return 3;
+        }
+        return 0;
+    }
+    if matches!(raw & 0x0FF0_0FD0, 0x0C40_0B10 | 0x0C50_0B10) {
+        let first_core = (raw >> 12) & 0xF;
+        let second_core = (raw >> 16) & 0xF;
+        let dbl_reg = (raw & 0xF) + (((raw >> 5) & 1) * 16);
+        if first_core != 15 && second_core != 15 && dbl_reg < 16 {
+            return 3;
+        }
+        return 0;
+    }
+    if (raw & 0x0F00_0E10) != 0x0E00_0A00 {
+        return 0;
+    }
+    if is_vfp_binary64_supported(raw) {
+        let unary = raw & 0x0FBF_0FD0;
+        if matches!(
+            unary,
+            0x0EB1_0B40 // VNEG.F64
+                | 0x0EB8_0BC0 // VCVT.F64.S32
+                | 0x0EBD_0BC0 // VCVT.S32.F64
+                | 0x0EBC_0BC0 // VCVT.U32.F64
+                | 0x0EB7_0AC0 // VCVT.F64.F32
+        ) {
+            return 1;
+        }
+        if matches!(unary, 0x0EB4_0B40 | 0x0EB4_0BC0) {
+            return 0; // VCMP.F64 writes FPSCR NZCV / often fuses with VMRS
+        }
+        return 2; // VADD/VSUB/VMUL/VDIV/VMLA/VMLS/VSQRT.F64, VCVT.F32.F64
+    }
+    if (raw & 0x0F00_0F10) != 0x0E00_0A00 {
         return 0;
     }
     let unary = raw & 0x0FBF_0FD0;
@@ -693,6 +744,261 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
+        // 3b. AO3: Native AArch64 scalar binary64 VFP data processing
+        if is_vfp_binary64_supported(raw) {
+            let unary = raw & 0x0FBF_0FD0;
+            let d_dst = ((raw >> 12) & 0xF) as usize;
+            let d_left = ((raw >> 16) & 0xF) as usize;
+            let d_right = (raw & 0xF) as usize;
+            let dst_off = (OFF_GUEST_VFP + (d_dst as u32) * 8) as i32;
+            let left_off = (OFF_GUEST_VFP + (d_left as u32) * 8) as i32;
+            let right_off = (OFF_GUEST_VFP + (d_right as u32) * 8) as i32;
+
+            // VNEG.F64 Dd, Dm (pure sign-bit flip, exact in all vfp_modes)
+            if unary == 0x0EB1_0B40 {
+                debug_assert!(self.plan.vfp_map[d_dst * 2].is_none() && self.plan.vfp_map[d_dst * 2 + 1].is_none());
+                debug_assert!(self.plan.vfp_map[d_right * 2].is_none() && self.plan.vfp_map[d_right * 2 + 1].is_none());
+                let slow_done = if !self.skip_vfp_fpscr_guard {
+                    let slow_lbl = self.new_label();
+                    let done_lbl = self.new_label();
+                    self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
+                    Some((slow_lbl, done_lbl))
+                } else {
+                    None
+                };
+                self.hot().ldur_x(9, 23, right_off);
+                self.hot().eor_x_imm(9, 9, 0x8000_0000_0000_0000);
+                self.hot().stur_x(9, 23, dst_off);
+                if let Some((slow_lbl, done_lbl)) = slow_done {
+                    self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
+                }
+                return;
+            }
+
+            if self.ctx.cfg.vfp_mode != 0 {
+                // VCVT.F64.S32 Dd, Sm (exact for all 2^32 signed ints, 0 flags)
+                if unary == 0x0EB8_0BC0 {
+                    debug_assert!(self.plan.vfp_map[d_dst * 2].is_none() && self.plan.vfp_map[d_dst * 2 + 1].is_none());
+                    let right_s = (((raw & 0xF) * 2) + ((raw >> 5) & 1)) as usize;
+                    let slow_done = if !self.skip_vfp_fpscr_guard {
+                        let slow_lbl = self.new_label();
+                        let done_lbl = self.new_label();
+                        self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
+                        Some((slow_lbl, done_lbl))
+                    } else {
+                        None
+                    };
+                    if let Some(sp) = self.plan.vfp_map[right_s] {
+                        self.hot().fmov_w_s(9, sp as u32);
+                    } else {
+                        self.hot().ldr_w(9, 23, OFF_GUEST_VFP + (right_s as u32) * 4);
+                    }
+                    self.hot().scvtf_d_w(0, 9);
+                    self.hot().stur_d(0, 23, dst_off);
+                    if let Some((slow_lbl, done_lbl)) = slow_done {
+                        self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
+                    }
+                    return;
+                }
+
+                // VCVT.S32.F64 / VCVT.U32.F64 Sd, Dm (round toward zero; matches ARMv8 FCVTZS/FCVTZU)
+                if matches!(unary, 0x0EBD_0BC0 | 0x0EBC_0BC0) {
+                    debug_assert!(self.plan.vfp_map[d_right * 2].is_none() && self.plan.vfp_map[d_right * 2 + 1].is_none());
+                    let dst_s = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
+                    let slow_done = if !self.skip_vfp_fpscr_guard {
+                        let slow_lbl = self.new_label();
+                        let done_lbl = self.new_label();
+                        self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
+                        Some((slow_lbl, done_lbl))
+                    } else {
+                        None
+                    };
+                    self.hot().ldur_d(0, 23, right_off);
+                    if unary == 0x0EBD_0BC0 {
+                        self.hot().fcvtzs_w_d(9, 0);
+                    } else {
+                        self.hot().fcvtzu_w_d(9, 0);
+                    }
+                    if let Some(dp) = self.plan.vfp_map[dst_s] {
+                        self.hot().fmov_s_w(dp as u32, 9);
+                    } else {
+                        self.hot().str_w(9, 23, OFF_GUEST_VFP + (dst_s as u32) * 4);
+                    }
+                    if let Some((slow_lbl, done_lbl)) = slow_done {
+                        self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
+                    }
+                    return;
+                }
+
+                // VCVT.F64.F32 Dd, Sm (exact for normal f32 and ±0.0f; subnormal/Inf/NaN -> slow)
+                if unary == 0x0EB7_0AC0 {
+                    debug_assert!(self.plan.vfp_map[d_dst * 2].is_none() && self.plan.vfp_map[d_dst * 2 + 1].is_none());
+                    let right_s = (((raw & 0xF) * 2) + ((raw >> 5) & 1)) as usize;
+                    let slow_lbl = self.new_label();
+                    let ok_lbl = self.new_label();
+                    let done_lbl = self.new_label();
+                    self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
+                    let src_p = self.plan.vfp_map[right_s];
+                    if let Some(sp) = src_p {
+                        self.hot().fmov_w_s(9, sp as u32);
+                    } else {
+                        self.hot().ldr_w(9, 23, OFF_GUEST_VFP + (right_s as u32) * 4);
+                    }
+                    self.hot().add_w_imm(10, 9, 0x0080_0000);
+                    self.hot().tst_w_imm(10, 0x7F00_0000);
+                    self.hot().b_cond_lbl(CC_NE, ok_lbl);
+                    self.hot().tst_w_imm(9, 0x7FFF_FFFF);
+                    self.emit_cold_b(CC_NE, slow_lbl);
+                    self.hot().bind(ok_lbl);
+                    let s_src = if let Some(sp) = src_p {
+                        sp as u32
+                    } else {
+                        self.hot().fmov_s_w(0, 9);
+                        0
+                    };
+                    self.hot().fcvt_d_s(0, s_src);
+                    self.hot().stur_d(0, 23, dst_off);
+                    self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
+                    return;
+                }
+
+                // VCVT.F32.F64 Sd, Dm (require FZ=1; pre-check input |d| in [2^-126, 2^127) or ±0.0
+                // so before-rounding tininess, overflow, subnormals, Inf, and NaN all route to slow
+                // cleanly before executing `fcvt s, d` — bit-exact on both ARMv8 and x86_64 emulators)
+                if unary == 0x0EB7_0BC0 {
+                    debug_assert!(self.plan.vfp_map[d_right * 2].is_none() && self.plan.vfp_map[d_right * 2 + 1].is_none());
+                    let dst_s = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
+                    let slow_lbl = self.new_label();
+                    let ok_lbl = self.new_label();
+                    let done_lbl = self.new_label();
+                    self.emit_vfp_fpscr_mode_guard(slow_lbl, true);
+                    self.hot().ldur_x(11, 23, right_off);
+                    self.hot().ubfx_x(10, 11, 52, 11);
+                    self.hot().sub_w_imm(10, 10, 897);
+                    self.hot().cmp_w_imm(10, 253);
+                    self.hot().b_cond_lbl(CC_LO, ok_lbl);
+                    self.hot().tst_x_imm(11, 0x7FFF_FFFF_FFFF_FFFF);
+                    self.emit_cold_b(CC_NE, slow_lbl);
+                    self.hot().bind(ok_lbl);
+                    self.hot().fmov_d_x(0, 11);
+                    let dst_reg = self.plan.vfp_map[dst_s].map_or(1u32, |dp| dp as u32);
+                    self.hot().fcvt_s_d(dst_reg, 0);
+                    if self.plan.vfp_map[dst_s].is_none() {
+                        self.hot().str_s(1, 23, OFF_GUEST_VFP + (dst_s as u32) * 4);
+                    }
+                    self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
+                    return;
+                }
+
+                // VCMP.F64 / VCMPE.F64 Dd, Dm
+                if matches!(unary, 0x0EB4_0B40 | 0x0EB4_0BC0) {
+                    debug_assert!(self.plan.vfp_map[d_dst * 2].is_none() && self.plan.vfp_map[d_dst * 2 + 1].is_none());
+                    debug_assert!(self.plan.vfp_map[d_right * 2].is_none() && self.plan.vfp_map[d_right * 2 + 1].is_none());
+                    let slow_lbl = self.new_label();
+                    let done_lbl = self.new_label();
+                    self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
+                    self.hot().ldur_x(9, 23, dst_off);
+                    if d_right != d_dst {
+                        self.hot().ldur_x(10, 23, right_off);
+                    }
+                    self.hot().orr_x_imm(11, XZR, 0x000F_FFFF_FFFF_FFFF);
+                    self.hot().and_x_imm(12, 9, 0x7FFF_FFFF_FFFF_FFFF);
+                    self.hot().sub_x_imm(12, 12, 1);
+                    self.hot().cmp_x(12, 11);
+                    if d_right != d_dst {
+                        self.hot().and_x_imm(12, 10, 0x7FFF_FFFF_FFFF_FFFF);
+                        self.hot().sub_x_imm(12, 12, 1);
+                        self.hot().ccmp_x_reg(12, 11, 0, CC_HS);
+                    }
+                    self.emit_cold_b(CC_LO, slow_lbl);
+                    self.hot().fmov_d_x(0, 9);
+                    let rhs_d = if d_right == d_dst {
+                        0
+                    } else {
+                        self.hot().fmov_d_x(1, 10);
+                        1
+                    };
+                    if unary == 0x0EB4_0BC0 {
+                        self.hot().fcmpe_d(0, rhs_d);
+                    } else {
+                        self.hot().fcmp_d(0, rhs_d);
+                    }
+                    self.hot().mrs_nzcv(12);
+                    if self.plan.use_fpscr_cache {
+                        self.hot().ldr_w(10, 23, OFF_GUEST_FPSCR);
+                        self.hot().and_w_imm(10, 10, 0x0FFF_FFFF);
+                        self.hot().orr_w(10, 10, 12);
+                        self.hot().str_w(10, 23, OFF_GUEST_FPSCR);
+                    } else {
+                        self.hot().and_w_imm(13, 13, 0x0FFF_FFFF);
+                        self.hot().orr_w(13, 13, 12);
+                        self.hot().str_w(13, 23, OFF_GUEST_FPSCR);
+                    }
+                    self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
+                    return;
+                }
+
+                // Native AArch64 binary64 arithmetic & VSQRT.F64 (normal result fast path under FZ=1)
+                let ternary = raw & 0x0FB0_0F50;
+                let is_arith64 = unary == 0x0EB1_0BC0
+                    || matches!(
+                        ternary,
+                        0x0E00_0B00
+                            | 0x0E00_0B40
+                            | 0x0E20_0B00
+                            | 0x0E30_0B00
+                            | 0x0E30_0B40
+                            | 0x0E80_0B00
+                    );
+                if is_arith64 {
+                    debug_assert!(self.plan.vfp_map[d_dst * 2].is_none() && self.plan.vfp_map[d_dst * 2 + 1].is_none());
+                    debug_assert!(self.plan.vfp_map[d_right * 2].is_none() && self.plan.vfp_map[d_right * 2 + 1].is_none());
+                    let slow_lbl = self.new_label();
+                    let done_lbl = self.new_label();
+                    self.emit_vfp_fpscr_mode_guard(slow_lbl, true);
+                    if unary == 0x0EB1_0BC0 {
+                        self.hot().ldur_d(0, 23, right_off);
+                        self.hot().fsqrt_d(2, 0);
+                    } else {
+                        debug_assert!(self.plan.vfp_map[d_left * 2].is_none() && self.plan.vfp_map[d_left * 2 + 1].is_none());
+                        self.hot().ldur_d(0, 23, left_off);
+                        let rhs_d = if d_right == d_left {
+                            0
+                        } else {
+                            self.hot().ldur_d(1, 23, right_off);
+                            1
+                        };
+                        match ternary {
+                            0x0E30_0B00 => self.hot().fadd_d(2, 0, rhs_d),
+                            0x0E30_0B40 => self.hot().fsub_d(2, 0, rhs_d),
+                            0x0E20_0B00 => self.hot().fmul_d(2, 0, rhs_d),
+                            0x0E80_0B00 => self.hot().fdiv_d(2, 0, rhs_d),
+                            0x0E00_0B00 => {
+                                self.hot().fmul_d(3, 0, rhs_d);
+                                self.hot().ldur_d(2, 23, dst_off);
+                                self.hot().fadd_d(2, 2, 3);
+                            }
+                            _ => {
+                                // 0x0E00_0B40 VMLS.F64
+                                self.hot().fmul_d(3, 0, rhs_d);
+                                self.hot().ldur_d(2, 23, dst_off);
+                                self.hot().fsub_d(2, 2, 3);
+                            }
+                        }
+                    }
+                    // Verify normal finite double exponent (1..=2046); ±0/subnormal/Inf/NaN -> slow
+                    self.hot().fmov_x_d(9, 2);
+                    self.hot().ubfx_x(10, 9, 52, 11);
+                    self.hot().add_w_imm(10, 10, 1);
+                    self.hot().tst_w_imm(10, 0x7FE);
+                    self.emit_cold_b(CC_EQ, slow_lbl);
+                    self.hot().stur_d(2, 23, dst_off);
+                    self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
+                    return;
+                }
+            }
+        }
+
         // 4. Scalar binary32 VFP data processing
         if (raw & 0x0F00_0F10) == 0x0E00_0A00 {
             let dst = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as u8;
@@ -1198,6 +1504,184 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
     }
 
+    /// AO3: Fused `VCMP(E).F64 Dd, Dm` + `VMRS APSR_nzcv, FPSCR`.
+    pub fn emit_fused_vcmp64_vmrs(&mut self, vcmp_raw: u32, vcmp_pc: u32) {
+        let d_dst = ((vcmp_raw >> 12) & 0xF) as usize;
+        let d_right = (vcmp_raw & 0xF) as usize;
+        let dst_off = (OFF_GUEST_VFP + (d_dst as u32) * 8) as i32;
+        let right_off = (OFF_GUEST_VFP + (d_right as u32) * 8) as i32;
+        let is_vcmpe = (vcmp_raw & 0x0FBF_0FD0) == 0x0EB4_0BC0;
+        debug_assert!(self.plan.vfp_map[d_dst * 2].is_none() && self.plan.vfp_map[d_dst * 2 + 1].is_none());
+        debug_assert!(self.plan.vfp_map[d_right * 2].is_none() && self.plan.vfp_map[d_right * 2 + 1].is_none());
+        let slow_lbl = self.new_label();
+        let done_lbl = self.new_label();
+        self.emit_materialize_nzcv();
+        self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
+        self.hot().ldur_x(9, 23, dst_off);
+        if d_right != d_dst {
+            self.hot().ldur_x(10, 23, right_off);
+        }
+        self.hot().orr_x_imm(11, XZR, 0x000F_FFFF_FFFF_FFFF);
+        self.hot().and_x_imm(12, 9, 0x7FFF_FFFF_FFFF_FFFF);
+        self.hot().sub_x_imm(12, 12, 1);
+        self.hot().cmp_x(12, 11);
+        if d_right != d_dst {
+            self.hot().and_x_imm(12, 10, 0x7FFF_FFFF_FFFF_FFFF);
+            self.hot().sub_x_imm(12, 12, 1);
+            self.hot().ccmp_x_reg(12, 11, 0, CC_HS);
+        }
+        self.emit_cold_b(CC_LO, slow_lbl);
+        self.hot().fmov_d_x(0, 9);
+        let rhs_d = if d_right == d_dst {
+            0
+        } else {
+            self.hot().fmov_d_x(1, 10);
+            1
+        };
+        if is_vcmpe {
+            self.scratch.body.fcmpe_d(0, rhs_d);
+        } else {
+            self.scratch.body.fcmp_d(0, rhs_d);
+        }
+        let nzcv_w = if self.uses_flags {
+            self.touched_w24 = true;
+            self.scratch.body.mrs_nzcv(24);
+            24
+        } else {
+            self.scratch.body.mrs_nzcv(12);
+            12
+        };
+        if self.plan.use_fpscr_cache {
+            self.scratch.body.ldr_w(10, 23, OFF_GUEST_FPSCR);
+            self.scratch.body.and_w_imm(10, 10, 0x0FFF_FFFF);
+            self.scratch.body.orr_w(10, 10, nzcv_w);
+            self.scratch.body.str_w(10, 23, OFF_GUEST_FPSCR);
+        } else {
+            self.scratch.body.and_w_imm(13, 13, 0x0FFF_FFFF);
+            self.scratch.body.orr_w(13, 13, nzcv_w);
+            self.scratch.body.str_w(13, 23, OFF_GUEST_FPSCR);
+        }
+        self.scratch.body.bind(done_lbl);
+        self.clear_recent();
+
+        self.scratch.cold.bind(slow_lbl);
+        self.emit_vfp_slow_call(vcmp_raw, vcmp_pc);
+        if self.uses_flags {
+            self.scratch.cold.ldr_w(12, 23, OFF_GUEST_FPSCR);
+            self.scratch.cold.and_w_imm(24, 12, 0xF000_0000);
+            self.scratch.cold.msr_nzcv(24);
+            self.scratch.cold.b_lbl(done_lbl);
+            self.hw_nzcv_valid = true;
+            self.hw_nz_valid = false;
+            self.nzcv_in_hw_only = false;
+        } else {
+            self.scratch.cold.ldr_w(12, 23, OFF_GUEST_FPSCR);
+            self.scratch.cold.msr_nzcv(12);
+            self.scratch.cold.b_lbl(done_lbl);
+            self.hw_nzcv_valid = true;
+            self.hw_nz_valid = false;
+            self.nzcv_in_hw_only = true;
+        }
+    }
+
+    /// AO4: Emit a zero-flag bridging `VMOV` natively into the cold stream so coalesced VFP
+    /// slow paths preserve promoted callee-saved GPRs and avoid redundant C++ `vfp_slow` calls.
+    fn emit_vfp_vmov_cold(&mut self, raw: u32) {
+        if (raw & 0x0FF0_0F7F) == 0x0E00_0A10 {
+            let core = ((raw >> 12) & 0xF) as usize;
+            let lane = ((((raw >> 16) & 0xF) * 2) + ((raw >> 7) & 1)) as usize;
+            let src_w = if let Some(r) = self.plan.reg_map[core] {
+                r as u32
+            } else {
+                self.scratch.cold.ldr_w(9, 21, (core as u32) * 4);
+                9
+            };
+            if let Some(s) = self.plan.vfp_map[lane] {
+                self.scratch.cold.fmov_s_w(s as u32, src_w);
+            } else {
+                self.scratch.cold.str_w(src_w, 23, OFF_GUEST_VFP + (lane as u32) * 4);
+            }
+            return;
+        }
+        if (raw & 0x0FF0_0F7F) == 0x0E10_0A10 {
+            let core = ((raw >> 12) & 0xF) as usize;
+            let lane = ((((raw >> 16) & 0xF) * 2) + ((raw >> 7) & 1)) as usize;
+            let dst_w = self.plan.reg_map[core].map_or(9u32, |r| r as u32);
+            if let Some(s) = self.plan.vfp_map[lane] {
+                self.scratch.cold.fmov_w_s(dst_w, s as u32);
+            } else {
+                self.scratch.cold.ldr_w(dst_w, 23, OFF_GUEST_VFP + (lane as u32) * 4);
+            }
+            if self.plan.reg_map[core].is_none() {
+                self.scratch.cold.str_w(9, 21, (core as u32) * 4);
+            }
+            return;
+        }
+        if (raw & 0x0FBF_0ED0) == 0x0EB0_0A40 {
+            if (raw & (1 << 8)) != 0 {
+                let d_dst = ((raw >> 12) & 0xF) as u32;
+                let d_src = (raw & 0xF) as u32;
+                if d_dst != d_src {
+                    self.scratch.cold.ldur_x(9, 23, (OFF_GUEST_VFP + d_src * 8) as i32);
+                    self.scratch.cold.stur_x(9, 23, (OFF_GUEST_VFP + d_dst * 8) as i32);
+                }
+            } else {
+                let dst = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
+                let src = (((raw & 0xF) * 2) + ((raw >> 5) & 1)) as usize;
+                if dst != src {
+                    match (self.plan.vfp_map[src], self.plan.vfp_map[dst]) {
+                        (Some(ss), Some(ds)) => self.scratch.cold.mov_v16b(ds as u32, ss as u32),
+                        (Some(ss), None) => {
+                            self.scratch.cold.str_s(ss as u32, 23, OFF_GUEST_VFP + (dst as u32) * 4);
+                        }
+                        (None, Some(ds)) => {
+                            self.scratch.cold.ldr_s(ds as u32, 23, OFF_GUEST_VFP + (src as u32) * 4);
+                        }
+                        (None, None) => {
+                            self.scratch.cold.ldr_w(9, 23, OFF_GUEST_VFP + (src as u32) * 4);
+                            self.scratch.cold.str_w(9, 23, OFF_GUEST_VFP + (dst as u32) * 4);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if matches!(raw & 0x0FF0_0FD0, 0x0C40_0B10 | 0x0C50_0B10) {
+            let to_core = (raw & (1 << 20)) != 0;
+            let first_core = ((raw >> 12) & 0xF) as usize;
+            let second_core = ((raw >> 16) & 0xF) as usize;
+            let dbl_reg = (raw & 0xF) + (((raw >> 5) & 1) * 16);
+            let off = (OFF_GUEST_VFP + dbl_reg * 8) as i32;
+            if to_core {
+                self.scratch.cold.ldp_w(9, 10, 23, off);
+                if let Some(r) = self.plan.reg_map[first_core] {
+                    self.scratch.cold.mov_w(r as u32, 9);
+                } else {
+                    self.scratch.cold.str_w(9, 21, (first_core as u32) * 4);
+                }
+                if let Some(r) = self.plan.reg_map[second_core] {
+                    self.scratch.cold.mov_w(r as u32, 10);
+                } else {
+                    self.scratch.cold.str_w(10, 21, (second_core as u32) * 4);
+                }
+            } else {
+                let lo_w = if let Some(r) = self.plan.reg_map[first_core] {
+                    r as u32
+                } else {
+                    self.scratch.cold.ldr_w(9, 21, (first_core as u32) * 4);
+                    9
+                };
+                let hi_w = if let Some(r) = self.plan.reg_map[second_core] {
+                    r as u32
+                } else {
+                    self.scratch.cold.ldr_w(10, 21, (second_core as u32) * 4);
+                    10
+                };
+                self.scratch.cold.stp_w(lo_w, hi_w, 23, off);
+            }
+        }
+    }
+
     pub fn try_emit_coalesced_vfp_run(
         &mut self,
         insns: &[IrInsn],
@@ -1208,10 +1692,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return 0;
         }
         let kind0 = vfp_coalesce_kind(insns[start].raw);
-        if kind0 == 0 {
+        if kind0 != 1 && kind0 != 2 {
             return 0;
         }
         let mut req_fz = kind0 == 2;
+        let mut guarded_count = 1usize;
+        let mut last_guarded_end = start + 1;
         let mut end = start + 1;
         let cap = limit.min(start + 24);
         while end < cap {
@@ -1219,16 +1705,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if k == 0 {
                 break;
             }
-            if k == 2 {
-                req_fz = true;
+            if k == 1 || k == 2 {
+                if k == 2 {
+                    req_fz = true;
+                }
+                guarded_count += 1;
+                last_guarded_end = end + 1;
             }
             end += 1;
         }
-        let count = end - start;
+        // Trim any trailing bridging VMOVs so we only absorb VMOVs strictly between guarded ops.
+        end = last_guarded_end;
         let min_count = if self.cur_in_loop || !self.plan.use_fpscr_cache { 2 } else { 3 };
-        if count < min_count {
+        if guarded_count < min_count {
             return 0;
         }
+        let count = end - start;
         let run_slow = self.new_label();
         let run_done = self.new_label();
         self.emit_materialize_nzcv();
@@ -1243,7 +1735,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hot().bind(run_done);
         self.scratch.cold.bind(run_slow);
         for insn in &insns[start..end] {
-            self.emit_vfp_slow_call(insn.raw, insn.pc);
+            if vfp_coalesce_kind(insn.raw) == 3 {
+                self.emit_vfp_vmov_cold(insn.raw);
+            } else {
+                self.emit_vfp_slow_call(insn.raw, insn.pc);
+            }
         }
         self.scratch.cold.b_lbl(run_done);
         count

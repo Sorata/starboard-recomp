@@ -63,6 +63,43 @@ impl ShardHelper {
             _ => None,
         }
     }
+
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::RcRd8 => "rc_rd8",
+            Self::RcRd16 => "rc_rd16",
+            Self::RcRd32 => "rc_rd32",
+            Self::RcRd64 => "rc_rd64",
+            Self::TryRd8 => "try_rd8",
+            Self::TryRd16 => "try_rd16",
+            Self::TryRd32 => "try_rd32",
+            Self::TryWr8 => "try_wr8",
+            Self::TryWr16 => "try_wr16",
+            Self::TryWr32 => "try_wr32",
+            Self::Rd8 => "rd8",
+            Self::Rd16 => "rd16",
+            Self::Rd32 => "rd32",
+            Self::Rd64 => "rd64",
+            Self::Wr8 => "wr8",
+            Self::Wr16 => "wr16",
+            Self::Wr32 => "wr32",
+            Self::Wr64 => "wr64",
+            Self::Ldm => "ldm",
+            Self::Stm => "stm",
+            Self::Vldm => "vldm",
+            Self::Vstm => "vstm",
+            Self::ZaSqrt => "za_sqrt",
+            Self::ZaMul => "za_mul",
+            Self::ZaAdd => "za_add",
+            Self::ZaSub => "za_sub",
+            Self::ZaDiv => "za_div",
+            Self::ZaVmla => "za_vmla",
+            Self::ZaVmls => "za_vmls",
+            Self::Vfp0 => "vfp0",
+            Self::Vfp1 => "vfp1",
+            Self::Vfp2 => "vfp2",
+        }
+    }
 }
 
 /// Tracks which shard-local helpers (and `(helper, hi16)` PC-prefix stubs) are
@@ -99,8 +136,10 @@ impl ShardHelperTable {
         *self.sym_cache.entry(name).or_insert_with(|| b.intern_sym(name))
     }
 
-    /// Emit all referenced shard-local helpers directly into the current `.text` section.
-    pub fn emit_all(&mut self, b: &mut A64ObjectBuilder, sample_profile: bool) {
+    /// Emit all referenced shard-local helpers directly into the current `.text` section,
+    /// giving every helper and hi16 trampoline a local `STT_FUNC` ELF symbol so `objdump`
+    /// and sample profilers attribute helper calls cleanly instead of blaming the last function.
+    pub fn emit_all(&mut self, b: &mut A64ObjectBuilder, shard_idx: usize, sample_profile: bool) {
         if self.labels.is_empty() {
             return;
         }
@@ -124,11 +163,20 @@ impl ShardHelperTable {
             // Emit any hi16 prefix trampolines right before this helper
             for &((hh, hi16), hlbl) in &hi16_all {
                 if hh == h {
+                    let tsym = b.define_local_func_sym(&format!(
+                        "sm3dl_hlp_s{shard_idx:02}_{}_hi{hi16:04x}",
+                        h.short_name()
+                    ));
                     b.bind(hlbl);
                     b.movk_w(3, hi16 as u32, 16);
                     b.b_lbl(lbl);
+                    b.end_sym_size(tsym);
                 }
             }
+            let hsym = b.define_local_func_sym(&format!(
+                "sm3dl_hlp_s{shard_idx:02}_{}",
+                h.short_name()
+            ));
             match h {
                 ShardHelper::RcRd8 => emit_rc_rd(b, lbl, 1, sp),
                 ShardHelper::RcRd16 => emit_rc_rd(b, lbl, 2, sp),
@@ -202,6 +250,7 @@ impl ShardHelperTable {
                     emit_vfp_helper(b, lbl, s, 2, sp);
                 }
             }
+            b.end_sym_size(hsym);
         }
     }
 }

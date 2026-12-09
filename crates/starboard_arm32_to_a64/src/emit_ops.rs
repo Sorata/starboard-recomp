@@ -159,6 +159,27 @@ impl ColdBuf {
         self.ops.clear();
     }
 
+    /// Conservative upper bound on the number of bytes emitted by `flush_into`.
+    pub fn byte_len_upper_bound(&self) -> usize {
+        let mut bytes = 0usize;
+        for &op in &self.ops {
+            match op {
+                ColdOp::Bind(_)
+                | ColdOp::CfiDefCfa(_)
+                | ColdOp::CfiOff(_, _)
+                | ColdOp::CfiRemember
+                | ColdOp::CfiRestore => {}
+                ColdOp::Align(a) => {
+                    if a > 1 {
+                        bytes += a - 1;
+                    }
+                }
+                _ => bytes += 4,
+            }
+        }
+        bytes
+    }
+
     pub fn flush_into(&self, dst: &mut A64ObjectBuilder) {
         for &op in &self.ops {
             match op {
@@ -341,6 +362,7 @@ pub trait A64EmitExt: EmitA64 {
     #[inline] fn orr_w_imm(&mut self, rd: u32, rn: u32, imm: u32) { self.word(enc_logical_imm(0, 1, rd, rn, imm as u64).unwrap()); }
     #[inline] fn orr_x_imm(&mut self, rd: u32, rn: u32, imm: u64) { self.word(enc_logical_imm(1, 1, rd, rn, imm).unwrap()); }
     #[inline] fn eor_w_imm(&mut self, rd: u32, rn: u32, imm: u32) { self.word(enc_logical_imm(0, 2, rd, rn, imm as u64).unwrap()); }
+    #[inline] fn eor_x_imm(&mut self, rd: u32, rn: u32, imm: u64) { self.word(enc_logical_imm(1, 2, rd, rn, imm).unwrap()); }
     #[inline] fn tst_w_imm(&mut self, rn: u32, imm: u32) { self.word(enc_logical_imm(0, 3, WZR, rn, imm as u64).unwrap()); }
     #[inline] fn tst_x_imm(&mut self, rn: u32, imm: u64) { self.word(enc_logical_imm(1, 3, XZR, rn, imm).unwrap()); }
     #[inline] fn ands_w_imm(&mut self, rd: u32, rn: u32, imm: u32) { self.word(enc_logical_imm(0, 3, rd, rn, imm as u64).unwrap()); }

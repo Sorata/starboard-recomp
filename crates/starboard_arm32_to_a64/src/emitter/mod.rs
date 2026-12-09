@@ -1393,12 +1393,34 @@ pub struct FnEmitter<'a, 'b> {
     pub recent_vfp: [u8; 32],
 }
 
+/// AO1: Branch-displacement mode for `FnEmitter` exact-size auto-retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeMode {
+    /// Both `small_function = true` (±1 MB `b.cond`/`cbz`/`cbnz`/`adr`) and
+    /// `tiny_function = true` (±32 KB `tbz`/`tbnz` across hot body).
+    TinyAndSmall,
+    /// `small_function = true`, `tiny_function = false` (disables cross-block `tbz`/`tbnz`).
+    SmallOnly,
+    /// `small_function = false`, `tiny_function = false` (skip-over `b` trampolines for >960 KB fns).
+    Large,
+}
+
 impl<'a, 'b> FnEmitter<'a, 'b> {
     pub fn new(
         func: &'a IrFunction,
         ctx: &'a ShardContext<'a>,
         obj: &'b mut A64ObjectBuilder,
         scratch: &'b mut ShardScratch,
+    ) -> Self {
+        Self::new_with_range(func, ctx, obj, scratch, RangeMode::TinyAndSmall)
+    }
+
+    pub fn new_with_range(
+        func: &'a IrFunction,
+        ctx: &'a ShardContext<'a>,
+        obj: &'b mut A64ObjectBuilder,
+        scratch: &'b mut ShardScratch,
+        range_mode: RangeMode,
     ) -> Self {
         let cfg = ctx.cfg;
         let fast_abi = !cfg.block_entry_hooks;
@@ -1436,17 +1458,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         let fn_entry = func.entry;
         let blocks = &func.blocks;
-        let total_insns: usize = blocks.iter().map(|b| b.insns.len()).sum();
-        let mut inlined_extra_insns = 0usize;
-        let mut inlined_extra_blocks = 0usize;
-        if let Some(pinfo) = ctx.program_info {
-            for &tgt in plan.inlined_bl_targets.values() {
-                if let Some(leaf) = pinfo.inline_leaves.get(&tgt) {
-                    inlined_extra_insns += leaf.body_insns;
-                    inlined_extra_blocks += leaf.blocks.len();
-                }
-            }
-        }
 
         // Predecessor & call-block analysis
         let mut pred_non_resume: HashSet<u32> = HashSet::new();
@@ -1865,21 +1876,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let has_cs_flush = has_csgpr_flush || has_csvfp_flush;
         let has_cs_reload = has_csgpr || has_csvfp;
 
-        let pc_switches = blocks
-            .iter()
-            .filter(|b| {
-                b.insns.last().map_or(false, |ins| {
-                    (ins.raw & 0x0C00_0000) == 0x0400_0000 && ((ins.raw >> 12) & 0xF) == 15
-                })
+        let has_pc_switches = blocks.iter().any(|b| {
+            b.insns.last().map_or(false, |ins| {
+                (ins.raw & 0x0C00_0000) == 0x0400_0000 && ((ins.raw >> 12) & 0xF) == 15
             })
-            .count();
-        let has_pc_switches = pc_switches > 0;
-        let small_function = (total_insns + inlined_extra_insns) <= 3000
-            && (blocks.len() + inlined_extra_blocks) <= 600
-            && pc_switches <= 16;
-        let tiny_function = small_function
-            && (total_insns + inlined_extra_insns) <= 300
-            && (blocks.len() + inlined_extra_blocks) <= 80;
+        });
+        let small_function = range_mode != RangeMode::Large;
+        let tiny_function = range_mode == RangeMode::TinyAndSmall;
 
         // Pre-allocate block labels
         let mut blk_labels = HashMap::with_capacity(blocks.len());
@@ -3035,8 +3038,35 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hot().bind(skip);
     }
 
+    /// AO1: Emit `func` optimistically starting in `RangeMode::TinyAndSmall`, retrying
+    /// with `SmallOnly` (>28 KB hot body) or `Large` (>960 KB total) only if exact upper-bound
+    /// code sizes exceed branch-displacement limits before any bytes reach `obj`.
+    pub fn emit_function_with_retry(
+        func: &'a IrFunction,
+        ctx: &'a ShardContext<'a>,
+        obj: &'b mut A64ObjectBuilder,
+        scratch: &'b mut ShardScratch,
+    ) {
+        let mut mode = RangeMode::TinyAndSmall;
+        loop {
+            let emitter = FnEmitter::new_with_range(func, ctx, obj, scratch, mode);
+            match emitter.emit_function_checked() {
+                None => return,
+                Some(next_mode) => {
+                    debug_assert_ne!(next_mode, mode);
+                    mode = next_mode;
+                }
+            }
+        }
+    }
+
     /// Emit `func` directly into `self.obj` (trying frameless leaf fast path first).
-    pub fn emit_function(mut self) {
+    pub fn emit_function(self) {
+        let next = self.emit_function_checked();
+        debug_assert!(next.is_none(), "FnEmitter::emit_function overflowed range mode; use emit_function_with_retry");
+    }
+
+    fn emit_function_checked(mut self) -> Option<RangeMode> {
         self.scratch.body.clear();
         self.scratch.cold.clear();
 
@@ -3045,10 +3075,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let did_frameless = self.try_emit_frameless_leaf();
             self.in_frameless = false;
             if did_frameless {
-                return;
+                return None;
             }
         }
-        self.emit_framed_function();
+        self.emit_framed_function()
     }
 
     /// Increment `gSm3dlAotHelperCounts[slot]` and tag `gSm3dlAotSamplePc = 0xF000_0000 | (slot + 1)`
@@ -3091,7 +3121,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         obj.str_w(10, 9, 0);
     }
 
-    fn emit_framed_function(mut self) {
+    fn emit_framed_function(mut self) -> Option<RangeMode> {
         let fn_entry = self.func.entry;
         let extra_entries: Vec<u32> = self
             .func
@@ -3480,17 +3510,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 let insn = insns[bi];
                 let raw = insn.raw;
-                // Fused VCMP + VMRS APSR_nzcv, FPSCR
+                // Fused VCMP(E).F32/F64 + VMRS APSR_nzcv, FPSCR
                 if check_vcmp
-                    && bi + 1 < n_body
-                    && (raw & 0xFFBF_0F50) == 0xEEB4_0A40
+                    && bi + 1 < coal_limit
                     && insns[bi + 1].raw == 0xEEF1_FA10
                     && self.flags_needed(insns[bi + 1].pc)
                 {
-                    self.emit_fused_vcmp_vmrs(raw, insn.pc);
-                    self.flags_dirty_in_block = true;
-                    bi += 2;
-                    continue;
+                    if (raw & 0xFFBF_0F50) == 0xEEB4_0A40 {
+                        self.emit_fused_vcmp_vmrs(raw, insn.pc);
+                        self.flags_dirty_in_block = true;
+                        bi += 2;
+                        continue;
+                    }
+                    if (raw & 0xFFBF_0F50) == 0xEEB4_0B40 && (raw & ((1 << 22) | (1 << 5))) == 0 {
+                        self.emit_fused_vcmp64_vmrs(raw, insn.pc);
+                        self.flags_dirty_in_block = true;
+                        bi += 2;
+                        continue;
+                    }
                 }
                 // AG1 + AI3: Coalesced PUSH {gpr} [+ VPUSH {vfp}] [+ SUB sp, sp, #imm] prologue
                 if self.plan.needs_mem_writes && (raw & 0xFFFF_0000) == 0xE92D_0000 {
@@ -3639,8 +3676,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         continue;
                     }
                 }
-                // Coalesced VFP run (single FPSCR check for entire run)
-                if can_coal_vfp && bi + 1 < coal_limit && (raw & 0xFF00_0F10) == 0xEE00_0A00 {
+                // Coalesced VFP run (single FPSCR check for entire run; F32 + F64 + bridging VMOVs)
+                if can_coal_vfp && bi + 1 < coal_limit && (raw & 0xFF00_0E10) == 0xEE00_0A00 {
                     let consumed = self.try_emit_coalesced_vfp_run(insns, bi, coal_limit);
                     if consumed > 0 {
                         bi += consumed;
@@ -3903,6 +3940,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         };
         let final_saved_d = self.saved_d_regs.clone();
         let fs: u32 = (self.saved_regs_base_off + ((final_saved_regs.len() + final_saved_d.len()) as u32) * 8 + 15) & !15;
+
+        // AO1: Check exact upper-bound displacements BEFORE writing a single byte to `self.obj`.
+        // `tiny_function` (`tbz`/`tbnz`, ±32 KB) only branches within `body`.
+        // `small_function` (`b.cond`/`cbz`/`cbnz`/`adr`, ±1 MB) only branches within
+        // `body + epilogue (<=256 B) + cold + tail epilogues (<=256 B each)`.
+        let body_bytes = self.scratch.body.byte_len_upper_bound();
+        let cold_bytes = self.scratch.cold.byte_len_upper_bound();
+        let tail_bytes = (self.tail_labels.len() + usize::from(self.tail_ind_lbl.is_some())) * 256;
+        let total_bytes = body_bytes + 256 + cold_bytes + tail_bytes;
+        if self.small_function && total_bytes > 960_000 {
+            return Some(RangeMode::Large);
+        }
+        if self.tiny_function && body_bytes > 28_000 {
+            return Some(RangeMode::SmallOnly);
+        }
 
         // -------------------------------------------------------------------
         // Now emit final machine code directly into `self.obj`!
@@ -4240,6 +4292,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.obj.ret();
             self.obj.cfi_endproc();
         }
+        None
     }
 
     fn emit_restore_frame(

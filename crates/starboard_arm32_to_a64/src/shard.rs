@@ -95,12 +95,11 @@ pub fn compile_shard_to_elf(
 
     for &fn_idx in indices {
         let func = &functions[fn_idx];
-        let emitter = FnEmitter::new(func, ctx, &mut obj, &mut scratch);
-        emitter.emit_function();
+        FnEmitter::emit_function_with_retry(func, ctx, &mut obj, &mut scratch);
     }
 
     // Emit shard-local cold helpers & hi16 trampolines in the same `.text` section.
-    scratch.helpers.emit_all(&mut obj, ctx.cfg.sample_profile);
+    scratch.helpers.emit_all(&mut obj, shard_idx, ctx.cfg.sample_profile);
 
     // On shard 0, emit fast-ABI indirect dispatch & outer-loop helpers when enabled,
     // plus the binary dispatch tables (.data.rel.ro + .rodata) so sm3dl_whole_aot_generated.cpp
@@ -1809,5 +1808,158 @@ mod tests {
         assert!(!words.iter().any(|&w| w == 0x1204_0718), "AN4: ORRS with dead C/V emitted slow w24 mask");
         // AN5: `ccmp w11, #0, #4, ne` (0x7A40_1964) in ZaMul
         assert!(words.iter().any(|&w| w == 0x7A40_1964), "AN5: missing ccmp w11, #0, #4, ne in ZaMul");
+    }
+
+    #[test]
+    fn test_batch_ao_range_symbols_vfp64() {
+        // 1. AO1: A 3,200-insn function (previously >3000 -> !small_function) must compile with
+        //    small_function=true (direct `cbz w4, blim`, ZERO `cbnz w4, +8` inversions) AND
+        //    auto-retry TinyAndSmall -> SmallOnly so `TST r0, #1; B.NE` doesn't overflow ±32 KB!
+        let base1 = 0x0016_0000u32;
+        let mut blk0_insns = Vec::with_capacity(3202);
+        for i in 0..3200u32 {
+            // Alternating `add r0, r0, #1` / `add r1, r1, #2` (non-trivial hot body > 28 KB)
+            let raw = if (i & 1) == 0 { 0xE280_0001 } else { 0xE281_1002 };
+            blk0_insns.push(IrInsn { pc: base1 + i * 4, raw });
+        }
+        // Penultimate `tst r0, #1` + `bne +8` -> would use TBNZ in TinyAndSmall, retries to SmallOnly!
+        let tst_pc = base1 + 3200 * 4;
+        let br_pc = base1 + 3201 * 4;
+        let b1_pc = base1 + 3202 * 4;
+        let b2_pc = base1 + 3204 * 4;
+        blk0_insns.push(IrInsn { pc: tst_pc, raw: 0xE310_0001 }); // tst r0, #1
+        blk0_insns.push(IrInsn { pc: br_pc, raw: 0x1A00_0001 }); // bne b2_pc
+        let f_big = IrFunction {
+            name: "fn_00160000".into(),
+            symbol: "ExecuteFunction_00160000".into(),
+            entry: base1,
+            blocks: vec![
+                IrBlock {
+                    pc: base1,
+                    end_pc: b1_pc,
+                    insns: blk0_insns,
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: br_pc, target: Some(b2_pc), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: br_pc, target: Some(b1_pc), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: b1_pc,
+                    end_pc: b2_pc,
+                    insns: vec![
+                        IrInsn { pc: b1_pc, raw: 0xE280_0003 },
+                        IrInsn { pc: b1_pc + 4, raw: 0xE12F_FF1E },
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: b1_pc + 4, target: None, has_cond: false }],
+                },
+                IrBlock {
+                    pc: b2_pc,
+                    end_pc: b2_pc + 4,
+                    insns: vec![IrInsn { pc: b2_pc, raw: 0xE12F_FF1E }],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: b2_pc, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![base1],
+            dispatch_entries: vec![base1],
+            direct_calls: vec![],
+        };
+
+        // 2. AO2 + AO3 + AO4: VFP64 all 15 ops + fused VCMP.F64+VMRS + coalesced F32/F64+VMOV run.
+        let base2 = 0x0017_0000u32;
+        let f_vfp64 = IrFunction {
+            name: "fn_00170000".into(),
+            symbol: "ExecuteFunction_00170000".into(),
+            entry: base2,
+            blocks: vec![
+                IrBlock {
+                    pc: base2,
+                    end_pc: base2 + 0x48,
+                    insns: vec![
+                        IrInsn { pc: base2 + 0x00, raw: 0xEEB8_0BC4 }, // vcvt.f64.s32 d0, s8
+                        IrInsn { pc: base2 + 0x04, raw: 0xEE04_0A10 }, // vmov s8, r0 (bridging VMOV!)
+                        IrInsn { pc: base2 + 0x08, raw: 0xEEB7_1AC4 }, // vcvt.f64.f32 d1, s8
+                        IrInsn { pc: base2 + 0x0C, raw: 0xEE30_2B01 }, // vadd.f64 d2, d0, d1
+                        IrInsn { pc: base2 + 0x10, raw: 0xEE32_2B41 }, // vsub.f64 d2, d2, d1
+                        IrInsn { pc: base2 + 0x14, raw: 0xEE22_2B00 }, // vmul.f64 d2, d2, d0
+                        IrInsn { pc: base2 + 0x18, raw: 0xEE82_2B01 }, // vdiv.f64 d2, d2, d1
+                        IrInsn { pc: base2 + 0x1C, raw: 0xEEB1_3BC2 }, // vsqrt.f64 d3, d2
+                        IrInsn { pc: base2 + 0x20, raw: 0xEE00_3B01 }, // vmla.f64 d3, d0, d1
+                        IrInsn { pc: base2 + 0x24, raw: 0xEE00_3B41 }, // vmls.f64 d3, d0, d1
+                        IrInsn { pc: base2 + 0x28, raw: 0xEEB1_3B43 }, // vneg.f64 d3, d3
+                        IrInsn { pc: base2 + 0x2C, raw: 0xEEB7_4BC3 }, // vcvt.f32.f64 s8, d3
+                        IrInsn { pc: base2 + 0x30, raw: 0xEEBD_4BC3 }, // vcvt.s32.f64 s8, d3
+                        IrInsn { pc: base2 + 0x34, raw: 0xEEBC_5BC3 }, // vcvt.u32.f64 s10, d3
+                        IrInsn { pc: base2 + 0x38, raw: 0xEEB4_2B43 }, // vcmp.f64 d2, d3
+                        IrInsn { pc: base2 + 0x3C, raw: 0xEEF1_FA10 }, // vmrs APSR_nzcv, FPSCR (fused!)
+                        IrInsn { pc: base2 + 0x40, raw: 0x0A00_0000 }, // beq +8 -> base2+0x48
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: base2 + 0x40, target: Some(base2 + 0x48), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: base2 + 0x40, target: Some(base2 + 0x44), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: base2 + 0x44,
+                    end_pc: base2 + 0x48,
+                    insns: vec![IrInsn { pc: base2 + 0x44, raw: 0xE280_0001 }],
+                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: base2 + 0x44, target: Some(base2 + 0x48), has_cond: false }],
+                },
+                IrBlock {
+                    pc: base2 + 0x48,
+                    end_pc: base2 + 0x4C,
+                    insns: vec![IrInsn { pc: base2 + 0x48, raw: 0xE12F_FF1E }],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: base2 + 0x48, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![base2],
+            dispatch_entries: vec![base2],
+            direct_calls: vec![],
+        };
+
+        let funcs = vec![f_big, f_vfp64];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf, _) = compile_shard_to_elf(3, &funcs, &[0, 1], &ctx, true, None).unwrap();
+        let words: Vec<u32> = elf
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+
+        // AO1: Zero `cbnz w4, +8` (`0x3500_0044`) inversions in the 3,200-insn function!
+        assert!(!words.iter().any(|&w| w == 0x3500_0044), "AO1: 3200-insn fn still emitted cbnz w4 skip-over!");
+        // AO2: Local helper symbol `sm3dl_hlp_s03_vfp2` present in ELF string table!
+        assert!(
+            elf.windows(18).any(|w| w == b"sm3dl_hlp_s03_vfp2"),
+            "AO2: missing local shard helper symbol sm3dl_hlp_s03_vfp2"
+        );
+        // AO3: Native AArch64 VFP64 instructions present!
+        assert!(words.iter().any(|&w| (w & 0xFFE0_FC00) == 0x1E60_2800), "AO3: missing fadd d");
+        assert!(words.iter().any(|&w| (w & 0xFFE0_FC00) == 0x1E60_3800), "AO3: missing fsub d");
+        assert!(words.iter().any(|&w| (w & 0xFFE0_FC00) == 0x1E60_0800), "AO3: missing fmul d");
+        assert!(words.iter().any(|&w| (w & 0xFFE0_FC00) == 0x1E60_1800), "AO3: missing fdiv d");
+        assert!(words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x1E61_C000), "AO3: missing fsqrt d");
+        assert!(words.iter().any(|&w| (w & 0xFFE0_FC1F) == 0x1E60_2000), "AO3: missing fcmp d");
+        assert!(words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x1E62_4000), "AO3: missing fcvt s, d");
+        assert!(words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x1E22_C000), "AO3: missing fcvt d, s");
+        assert!(words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x1E62_0000), "AO3: missing scvtf d, w");
+        assert!(words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x1E78_0000), "AO3: missing fcvtzs w, d");
+        assert!(words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x1E79_0000), "AO3: missing fcvtzu w, d");
+        assert!(words.iter().any(|&w| w == 0xD241_0129), "AO3: missing eor x9, x9, #0x8000000000000000");
     }
 }

@@ -65,13 +65,54 @@ pub const fn vfp_insn_rw_masks(raw: u32) -> (u32, u32) {
         };
         return if (raw & (1 << 20)) != 0 { (0, bits) } else { (bits, 0) };
     }
-    if (raw & 0x0FBF_0FD0) == 0x0EB0_0A40 {
+    if matches!(raw & 0x0FF0_0FD0, 0x0C40_0B10 | 0x0C50_0B10) {
+        let dbl_reg = (raw & 0xF) + (((raw >> 5) & 1) * 16);
+        if dbl_reg < 16 {
+            let bits = 3u32 << (dbl_reg * 2);
+            return if (raw & (1 << 20)) != 0 { (bits, 0) } else { (0, bits) };
+        }
+        return (0xFFFF_FFFF, 0xFFFF_FFFF);
+    }
+    if (raw & 0x0FBF_0ED0) == 0x0EB0_0A40 {
+        if (raw & (1 << 8)) != 0 {
+            if (raw & ((1 << 22) | (1 << 5))) == 0 {
+                let dl = ((raw >> 12) & 0xF) * 2;
+                let sl = (raw & 0xF) * 2;
+                return (3u32 << sl, 3u32 << dl);
+            }
+            return (0xFFFF_FFFF, 0xFFFF_FFFF);
+        }
         let dst = (((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1);
         let src = ((raw & 0xF) * 2) + ((raw >> 5) & 1);
         return (1u32 << src, 1u32 << dst);
     }
     if matches!(raw & 0x0FFF_0FFF, 0x0EF1_0A10 | 0x0EE1_0A10) {
         return (0, 0);
+    }
+    if crate::abi::is_vfp_binary64_supported(raw) {
+        let unary = raw & 0x0FBF_0FD0;
+        let dl = ((raw >> 12) & 0xF) * 2;
+        let rl = (raw & 0xF) * 2;
+        if matches!(unary, 0x0EB8_0BC0 | 0x0EB7_0AC0) {
+            let right_s = ((raw & 0xF) * 2) + ((raw >> 5) & 1);
+            return (1u32 << right_s, 3u32 << dl);
+        }
+        if matches!(unary, 0x0EBD_0BC0 | 0x0EBC_0BC0 | 0x0EB7_0BC0) {
+            let dst_s = (((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1);
+            return (3u32 << rl, 1u32 << dst_s);
+        }
+        if matches!(unary, 0x0EB4_0B40 | 0x0EB4_0BC0) {
+            return ((3u32 << dl) | (3u32 << rl), 0);
+        }
+        if matches!(unary, 0x0EB1_0B40 | 0x0EB1_0BC0) {
+            return (3u32 << rl, 3u32 << dl);
+        }
+        let ll = ((raw >> 16) & 0xF) * 2;
+        let ternary = raw & 0x0FB0_0F50;
+        if matches!(ternary, 0x0E00_0B00 | 0x0E00_0B40) {
+            return ((3u32 << dl) | (3u32 << ll) | (3u32 << rl), 3u32 << dl);
+        }
+        return ((3u32 << ll) | (3u32 << rl), 3u32 << dl);
     }
     if (raw & 0x0F00_0F10) == 0x0E00_0A00 {
         let dst = (((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1);

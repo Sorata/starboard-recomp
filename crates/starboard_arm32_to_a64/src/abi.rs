@@ -165,17 +165,60 @@ pub fn sm3dl_default_excluded_literal_ranges() -> Vec<(u32, u32)> {
     ]
 }
 
-/// True if `raw` is a guarded binary32 VFP arithmetic/compare/convert instruction.
+/// Exact match to `a32::VfpBinary64Supported` in `a32_vfp_binary64.cpp`.
+#[inline]
+pub const fn is_vfp_binary64_supported(raw: u32) -> bool {
+    if (raw & 0xF000_0000) == 0xF000_0000 {
+        return false;
+    }
+    if (raw & 0x0F00_0E10) != 0x0E00_0A00 {
+        return false;
+    }
+    let ternary = raw & 0x0FB0_0F50;
+    if matches!(
+        ternary,
+        0x0E00_0B00
+            | 0x0E00_0B40
+            | 0x0E20_0B00
+            | 0x0E30_0B00
+            | 0x0E30_0B40
+            | 0x0E80_0B00
+    ) {
+        return (raw & ((1 << 22) | (1 << 7) | (1 << 5))) == 0;
+    }
+    let unary = raw & 0x0FBF_0FD0;
+    if matches!(unary, 0x0EB1_0B40 | 0x0EB1_0BC0 | 0x0EB4_0B40 | 0x0EB4_0BC0) {
+        return (raw & ((1 << 22) | (1 << 5))) == 0;
+    }
+    if matches!(unary, 0x0EB8_0BC0 | 0x0EB7_0AC0) {
+        return (raw & (1 << 22)) == 0;
+    }
+    if matches!(unary, 0x0EBD_0BC0 | 0x0EBC_0BC0 | 0x0EB7_0BC0) {
+        return (raw & (1 << 5)) == 0;
+    }
+    false
+}
+
+/// True if `raw` is a guarded binary32 or binary64 VFP arithmetic/compare/convert instruction.
 #[inline]
 pub const fn is_guarded_vfp_op(raw: u32, vfp_mode: u8) -> bool {
-    if (raw & 0x0C00_0000) != 0x0C00_0000 || (raw & 0x0F00_0F10) != 0x0E00_0A00 {
+    if (raw & 0x0C00_0000) != 0x0C00_0000 || (raw & 0x0F00_0E10) != 0x0E00_0A00 {
         return false;
     }
     let unary = raw & 0x0FBF_0FD0;
     if unary == 0x0EB0_0AC0 || unary == 0x0EB1_0A40 {
         return true;
     }
+    if unary == 0x0EB1_0B40 && (raw & ((1 << 22) | (1 << 5))) == 0 {
+        return true; // VNEG.F64
+    }
     if vfp_mode == 0 {
+        return false;
+    }
+    if is_vfp_binary64_supported(raw) {
+        return true;
+    }
+    if (raw & 0x0F00_0F10) != 0x0E00_0A00 {
         return false;
     }
     if matches!(

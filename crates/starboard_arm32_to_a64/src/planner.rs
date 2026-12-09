@@ -6,8 +6,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::abi::{
-    branch_target, is_callee_saved_vfp, is_guarded_vfp_op, is_prefetch, ExternalAccess,
-    VFP_CALLER_SAVED_POOL, VFP_PROMO_POOL,
+    branch_target, is_callee_saved_vfp, is_guarded_vfp_op, is_prefetch, is_vfp_binary64_supported,
+    ExternalAccess, VFP_CALLER_SAVED_POOL, VFP_PROMO_POOL,
 };
 use crate::ir::{EdgeKind, IrFunction};
 use crate::program_info::{insn_gpr_vfp_rw, AsmProgramInfo, InlineLeafInfo};
@@ -353,6 +353,38 @@ pub fn plan_function_resources(
                             let s = (((raw & 0xF) * 2) + ((raw >> 5) & 1)) as usize;
                             vfp_counts[d] += vw;
                             vfp_counts[s] += vw;
+                        }
+                    } else if is_vfp_binary64_supported(raw) {
+                        let unary = raw & 0x0FBF_0FD0;
+                        let dl = (((raw >> 12) & 0xF) * 2) as usize;
+                        let rl = ((raw & 0xF) * 2) as usize;
+                        if matches!(unary, 0x0EB8_0BC0 | 0x0EB7_0AC0) {
+                            // Double dst, single right (VCVT.F64.S32, VCVT.F64.F32)
+                            vfp_aliased[dl] = true;
+                            vfp_aliased[dl + 1] = true;
+                            let right_s = (((raw & 0xF) * 2) + ((raw >> 5) & 1)) as usize;
+                            vfp_counts[right_s] += vw;
+                        } else if matches!(unary, 0x0EBD_0BC0 | 0x0EBC_0BC0 | 0x0EB7_0BC0) {
+                            // Single dst, double right (VCVT.{S32,U32,F32}.F64)
+                            let dst_s = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
+                            vfp_counts[dst_s] += vw;
+                            vfp_aliased[rl] = true;
+                            vfp_aliased[rl + 1] = true;
+                        } else if matches!(unary, 0x0EB1_0B40 | 0x0EB1_0BC0 | 0x0EB4_0B40 | 0x0EB4_0BC0) {
+                            // Double dst & double right (VNEG/VSQRT/VCMP/VCMPE.F64)
+                            vfp_aliased[dl] = true;
+                            vfp_aliased[dl + 1] = true;
+                            vfp_aliased[rl] = true;
+                            vfp_aliased[rl + 1] = true;
+                        } else {
+                            // Ternary double (VMLA/VMLS/VMUL/VADD/VSUB/VDIV.F64)
+                            let ll = (((raw >> 16) & 0xF) * 2) as usize;
+                            vfp_aliased[dl] = true;
+                            vfp_aliased[dl + 1] = true;
+                            vfp_aliased[ll] = true;
+                            vfp_aliased[ll + 1] = true;
+                            vfp_aliased[rl] = true;
+                            vfp_aliased[rl + 1] = true;
                         }
                     } else if (raw & 0x0F00_0F10) == 0x0E00_0A00 {
                         let dst = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;

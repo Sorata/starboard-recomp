@@ -303,6 +303,22 @@ impl A64ObjectBuilder {
         id
     }
 
+    /// Define a local (`STB_LOCAL`, `STT_FUNC`) function symbol at the current offset.
+    /// Produces zero dynamic symbols or relocations while giving `objdump` and
+    /// profilers an exact function name and `st_size` range for shard-local helpers.
+    pub fn define_local_func_sym(&mut self, name: &str) -> SymId {
+        let id = self.intern_sym(name);
+        let off = self.sections[self.cur_sec].data.len() as u64;
+        let sym = &mut self.syms[id.0 as usize];
+        sym.binding = STB_LOCAL;
+        sym.sym_type = STT_FUNC;
+        sym.visibility = STV_DEFAULT;
+        sym.sec_idx = Some(self.cur_sec);
+        sym.value = off;
+        sym.defined = true;
+        id
+    }
+
     pub fn define_object_sym(&mut self, name: &str, hidden: bool) -> SymId {
         let id = self.intern_sym(name);
         let off = self.sections[self.cur_sec].data.len() as u64;
