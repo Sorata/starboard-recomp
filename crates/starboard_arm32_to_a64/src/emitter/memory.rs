@@ -1656,53 +1656,55 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.clear_mem_caches();
         }
 
-        let addr_w = if pre_add_sp > 0 {
-            debug_assert!(
-                load && add_offset && !pre_index && writeback && rn == 13
-                    && (reg_mask & (1 << 13)) == 0
-                    && pre_add_sp + byte_count <= 0xFFF
-            );
-            let base = self.reg_or_load(9, 13, pc);
-            self.hot().add_w_imm(13, base, pre_add_sp);
-            self.hot().add_w_imm(14, base, pre_add_sp + byte_count);
-            13
-        } else if post_sub_sp > 0 {
-            debug_assert!(
-                !load && !add_offset && pre_index && writeback && rn == 13
-                    && (reg_mask & (1 << 13)) == 0
-                    && byte_count + post_sub_sp <= 0xFFF
-            );
-            let base = self.reg_or_load(9, 13, pc);
-            self.hot().sub_w_imm(13, base, byte_count);
-            self.hot().sub_w_imm(14, base, byte_count + post_sub_sp);
-            13
-        } else if add_offset && !pre_index {
-            let base = self.reg_or_load(13, rn, pc);
-            if base != 13 {
-                self.hot().mov_w(13, base);
-            }
-            if writeback {
-                self.hot().add_w_imm(14, 13, byte_count);
-            }
-            13
-        } else {
-            let base = self.reg_or_load(9, rn, pc);
-            if add_offset {
-                self.hot().add_w_imm(13, base, 4);
+        let compute_addr_w = |this: &mut Self| -> u32 {
+            if pre_add_sp > 0 {
+                debug_assert!(
+                    load && add_offset && !pre_index && writeback && rn == 13
+                        && (reg_mask & (1 << 13)) == 0
+                        && pre_add_sp + byte_count <= 0xFFF
+                );
+                let base = this.reg_or_load(9, 13, pc);
+                this.hot().add_w_imm(13, base, pre_add_sp);
+                this.hot().add_w_imm(14, base, pre_add_sp + byte_count);
+                13
+            } else if post_sub_sp > 0 {
+                debug_assert!(
+                    !load && !add_offset && pre_index && writeback && rn == 13
+                        && (reg_mask & (1 << 13)) == 0
+                        && byte_count + post_sub_sp <= 0xFFF
+                );
+                let base = this.reg_or_load(9, 13, pc);
+                this.hot().sub_w_imm(13, base, byte_count);
+                this.hot().sub_w_imm(14, base, byte_count + post_sub_sp);
+                13
+            } else if add_offset && !pre_index {
+                let base = this.reg_or_load(13, rn, pc);
+                if base != 13 {
+                    this.hot().mov_w(13, base);
+                }
                 if writeback {
-                    self.hot().add_w_imm(14, base, byte_count);
+                    this.hot().add_w_imm(14, 13, byte_count);
                 }
                 13
-            } else if pre_index && writeback {
-                self.hot().sub_w_imm(14, base, byte_count);
-                14
             } else {
-                let adj = if pre_index { byte_count } else { byte_count.saturating_sub(4) };
-                self.hot().sub_w_imm(13, base, adj);
-                if writeback {
-                    self.hot().sub_w_imm(14, base, byte_count);
+                let base = this.reg_or_load(9, rn, pc);
+                if add_offset {
+                    this.hot().add_w_imm(13, base, 4);
+                    if writeback {
+                        this.hot().add_w_imm(14, base, byte_count);
+                    }
+                    13
+                } else if pre_index && writeback {
+                    this.hot().sub_w_imm(14, base, byte_count);
+                    14
+                } else {
+                    let adj = if pre_index { byte_count } else { byte_count.saturating_sub(4) };
+                    this.hot().sub_w_imm(13, base, adj);
+                    if writeback {
+                        this.hot().sub_w_imm(14, base, byte_count);
+                    }
+                    13
                 }
-                13
             }
         };
 
@@ -1800,6 +1802,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                     }
                 }
+                let cache_hit_path = reuse_rcache || reuse_wcache;
+                let sink_wb_inplace = cache_hit_path && self.plan.reg_map[rn as usize].is_some();
+                let addr_w = if cache_hit_path {
+                    if writeback && !sink_wb_inplace {
+                        let rn_delta = if pre_add_sp > 0 { pre_add_sp + byte_count } else { byte_count };
+                        let base = self.reg_or_load(14, rn, pc);
+                        if add_offset {
+                            self.hot().add_w_imm(14, base, rn_delta);
+                        } else {
+                            self.hot().sub_w_imm(14, base, rn_delta);
+                        }
+                    }
+                    13
+                } else {
+                    compute_addr_w(self)
+                };
                 let post_rcache_off = if !writeback {
                     start_off
                 } else if add_offset {
@@ -1807,14 +1825,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else {
                     start_off + (byte_count as i32)
                 };
-                let seed_rcache = !reuse_rcache
-                    && !reuse_wcache
+                let seed_rcache = !cache_hit_path
                     && ldm_rc_eligible
                     && !has_pc
                     && pre_add_sp == 0
                     && (-512..=512).contains(&post_rcache_off)
                     && self.rcache_seed_pcs.contains(&pc);
-                let (base_ptr, off_bias): (u32, i32) = if reuse_rcache || reuse_wcache {
+                let (base_ptr, off_bias): (u32, i32) = if cache_hit_path {
                     self.emit_materialize_nzcv();
                     self.hw_nzcv_valid = false;
                     self.hw_nz_valid = false;
@@ -1933,7 +1950,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let pre_wb_rc = self.rcache;
                 let pre_wb_wc = self.wcache;
                 if writeback {
-                    self.emit_store_guest_reg(14, rn);
+                    if sink_wb_inplace {
+                        let rn_delta = if pre_add_sp > 0 { pre_add_sp + byte_count } else { byte_count };
+                        let h = self.plan.reg_map[rn as usize].unwrap() as u32;
+                        if add_offset {
+                            self.hot().add_w_imm(h, h, rn_delta);
+                        } else {
+                            self.hot().sub_w_imm(h, h, rn_delta);
+                        }
+                    } else {
+                        self.emit_store_guest_reg(14, rn);
+                    }
                 }
                 if has_pc {
                     self.clear_mem_caches();
@@ -1970,6 +1997,33 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
                 self.scratch.cold.bind(slow_lbl);
                 Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_f, false);
+                if cache_hit_path {
+                    self.scratch.cold.ldr_w(9, 21, OFF_STATE_R + (rn as u32) * 4);
+                    if pre_add_sp > 0 {
+                        self.scratch.cold.add_w_imm(13, 9, pre_add_sp);
+                        self.scratch.cold.add_w_imm(14, 9, pre_add_sp + byte_count);
+                    } else if add_offset && !pre_index {
+                        self.scratch.cold.mov_w(13, 9);
+                        if writeback {
+                            self.scratch.cold.add_w_imm(14, 9, byte_count);
+                        }
+                    } else if add_offset {
+                        self.scratch.cold.add_w_imm(13, 9, 4);
+                        if writeback {
+                            self.scratch.cold.add_w_imm(14, 9, byte_count);
+                        }
+                    } else {
+                        let adj = if pre_index { byte_count } else { byte_count.saturating_sub(4) };
+                        if adj != 0 {
+                            self.scratch.cold.sub_w_imm(13, 9, adj);
+                        } else {
+                            self.scratch.cold.mov_w(13, 9);
+                        }
+                        if writeback {
+                            self.scratch.cold.sub_w_imm(14, 9, byte_count);
+                        }
+                    }
+                }
                 if pre_add_sp > 0 {
                     // Commit ADD sp, sp, #pre_add_sp before LDM (updating promoted r13 too so
                     // append_shard_mem_call's csgpr flush and fault_epi see updated sp).
@@ -2034,6 +2088,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                     }
                 }
+                let sink_wb_inplace = reuse_wcache && self.plan.reg_map[rn as usize].is_some();
+                let addr_w = if reuse_wcache {
+                    if writeback && !sink_wb_inplace {
+                        let base = self.reg_or_load(14, rn, pc);
+                        if add_offset {
+                            self.hot().add_w_imm(14, base, byte_count);
+                        } else {
+                            self.hot().sub_w_imm(14, base, byte_count);
+                        }
+                    }
+                    13
+                } else {
+                    compute_addr_w(self)
+                };
                 let post_wcache_off = if post_sub_sp > 0 {
                     post_sub_sp as i32
                 } else if !writeback {
@@ -2211,7 +2279,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let pre_wb_rc = self.rcache;
                 let pre_wb_wc = self.wcache;
                 if writeback {
-                    self.emit_store_guest_reg(14, rn);
+                    if sink_wb_inplace {
+                        let h = self.plan.reg_map[rn as usize].unwrap() as u32;
+                        if add_offset {
+                            self.hot().add_w_imm(h, h, byte_count);
+                        } else {
+                            self.hot().sub_w_imm(h, h, byte_count);
+                        }
+                    } else {
+                        self.emit_store_guest_reg(14, rn);
+                    }
                 }
                 if self.in_cond_depth == 0 {
                     self.rcache = pre_wb_rc;
@@ -2239,7 +2316,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs);
                 self.scratch.cold.bind(slow_lbl);
                 Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_f, false);
-                self.scratch.cold.mov_w(1, addr_w);
+                if reuse_wcache {
+                    self.scratch.cold.ldr_w(1, 21, OFF_STATE_R + (rn as u32) * 4);
+                    if add_offset && pre_index {
+                        self.scratch.cold.add_w_imm(1, 1, 4);
+                    } else if !add_offset {
+                        let adj = if pre_index { byte_count } else { byte_count.saturating_sub(4) };
+                        if adj != 0 {
+                            self.scratch.cold.sub_w_imm(1, 1, adj);
+                        }
+                    }
+                } else {
+                    self.scratch.cold.mov_w(1, addr_w);
+                }
                 self.scratch.cold.load_u32(2, reg_mask);
                 self.append_shard_mem_call(ShardHelper::Stm, pc, true);
                 self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
@@ -2253,6 +2342,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             return;
         }
+        let addr_w = compute_addr_w(self);
 
         // Empty reg_mask fallback (count == 0)
         self.w8_has_fpscr_bad = false;

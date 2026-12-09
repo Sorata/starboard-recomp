@@ -1068,14 +1068,14 @@ mod tests {
         // AI2: `tbnz w11, #20, ...` (mask 0xFFF8_001F == 0x37A0_000B) appears in Ldm, Stm, Vldm, Vstm (>=4).
         let tbnz_w11_20 = words.iter().filter(|&&w| (w & 0xFFF8_001F) == 0x37A0_000B).count();
         assert!(tbnz_w11_20 >= 4, "AI2: expected Ldm+Stm+Vldm+Vstm two-page guards, found {tbnz_w11_20}");
-        // AI3: Folded `sub w14, <base>, #84` and `add w14, <base>, #84` emitted (regardless of r13 promotion)!
+        // AI3/AY2b: Folded `sub w14, <base>, #84` and `add <rd>, <base>, #84` (in-place on cached VPOP+POP)!
         assert!(
             words.iter().any(|&w| (w & 0xFFFF_FC1F) == 0x5101_500E),
             "AI3: missing folded sub w14, <base>, #84"
         );
         assert!(
-            words.iter().any(|&w| (w & 0xFFFF_FC1F) == 0x1101_500E),
-            "AI3: missing folded add w14, <base>, #84"
+            words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x1101_5000),
+            "AI3/AY2b: missing folded add <rd>, <base>, #84"
         );
     }
 
@@ -2967,7 +2967,7 @@ mod tests {
 
         // AT3: Verify planner reserved 2-register wcache (x5/x7/w17) on the 5-GPR leaf write loop!
         let plan0 = crate::planner::plan_function_resources(
-            &funcs[0], true, 2, Some(&pinfo), false, &fn_entries, &ext_access,
+            &funcs[0], true, 2, Some(&pinfo), false, &fn_entries, &ext_access, true,
         );
         assert_eq!(plan0.wcache_fp_reg, Some(5), "AT3: leaf write loop should reserve x5 for wcache_fp_reg");
         assert_eq!(plan0.wcache_ptr_reg, Some(7), "AT3: leaf write loop should reserve x7 for wcache_ptr_reg");
@@ -3000,7 +3000,7 @@ mod tests {
 
         // AT1c + AT2 check on f_w8:
         let plan1 = crate::planner::plan_function_resources(
-            &funcs[1], true, 2, Some(&pinfo), false, &fn_entries, &ext_access,
+            &funcs[1], true, 2, Some(&pinfo), false, &fn_entries, &ext_access, true,
         );
         assert!(plan1.use_fpscr_cache && plan1.fpscr_bad_reg.is_none(), "AT1c test requires w8 spill");
         let (elf1, _) = compile_shard_to_elf(0, &funcs, &[1], &ctx, true, None).unwrap();
@@ -3248,7 +3248,7 @@ mod tests {
 
         // Verify AU1a + AU3 + AU4 on f_au1a_au4:
         let plan1 = crate::planner::plan_function_resources(
-            &funcs[1], true, 2, Some(&pinfo), false, &fn_entries, &ext_access,
+            &funcs[1], true, 2, Some(&pinfo), false, &fn_entries, &ext_access, true,
         );
         assert!(plan1.use_fpscr_cache && plan1.fpscr_bad_reg.is_none(), "AU1a/AU4 test requires w8 spill");
         let (elf1, _) = compile_shard_to_elf(0, &funcs, &[1], &ctx, true, None).unwrap();
@@ -3701,6 +3701,215 @@ mod tests {
         // AX4: SSAT `sbfx` (`0x1300_3C00` mask) + `eor dst, w11, src, asr #31`, USAT `bic dst, w11, src, asr #31` (`(w & 0xFFE0_FFE0) == 0x0AA0_7D60`)!
         assert!(words.iter().any(|&w| (w & 0xFFE0_FFE0) == 0x4A80_7D60), "AX4: missing `eor dst, w11, src, asr #31` on SSAT");
         assert!(words.iter().any(|&w| (w & 0xFFE0_FFE0) == 0x0AA0_7D60), "AX4: missing `bic dst, w11, src, asr #31` on USAT");
+    }
+
+    #[test]
+    fn test_batch_ay_pinned_fast_abi_invariants() {
+        let base = 0x0015_0000u32;
+        // f0: Non-leaf int-only high-GPR-pressure caller (must NOT allocate x19/x22/x23!)
+        // + AY2a test: ADDS r0, r0, r1; MOVS r2, r3 (only C live!); ADC r0, r0, r4
+        let f0_b0_raw: Vec<u32> = vec![
+            0xE090_0001, // adds r0, r0, r1
+            0xE1B0_2003, // movs r2, r3  (rot==0 / LSL#0, only C live -> AY2a skips flag write!)
+            0xE0A0_0004, // adc r0, r0, r4
+            0xE085_5006, // add r5, r5, r6
+            0xE087_7008, // add r7, r7, r8
+            0xE089_900A, // add r9, r9, r10
+            0xE085_5007, // add r5, r5, r7
+            0xE086_6008, // add r6, r6, r8
+            0xE089_9005, // add r9, r9, r5
+            0xE08A_A006, // add r10, r10, r6
+            0xEB00_003E, // bl f1 (base + 0x100 from base+0x28: off = 0xD0 -> (0xD0>>2)=0x34)
+        ];
+        let mut f0_b0 = f0_b0_raw;
+        let bl_pc = base + ((f0_b0.len() - 1) as u32) * 4;
+        let f1_entry = base + 0x100;
+        let rel = (((f1_entry as i32 - (bl_pc as i32 + 8)) >> 2) & 0x00FF_FFFF) as u32;
+        *f0_b0.last_mut().unwrap() = 0xEB00_0000 | rel;
+        let f0_b1_pc = base + (f0_b0.len() as u32) * 4;
+        let f0_b1: Vec<u32> = vec![
+            0xE085_5006, // add r5, r5, r6
+            0xE087_7008, // add r7, r7, r8
+            0xE089_900A, // add r9, r9, r10
+            0xE080_0005, // add r0, r0, r5
+            0xE080_0007, // add r0, r0, r7
+            0xE080_0009, // add r0, r0, r9
+            0xE12F_FF1E, // bx lr
+        ];
+        // f1: Multi-block VFP + RW framed function (tests rtab_reg==Some(19), zero prologue/cold x22/x23 loads)
+        let f1_b0: Vec<u32> = vec![
+            0xED90_0A00, // vldr s0, [r0]
+            0xE591_2000, // ldr r2, [r1]
+            0xE352_0000, // cmp r2, #0
+            0x0A00_0002, // beq +2 (f1_b2 = f1_entry + 0x1C)
+        ];
+        let f1_b1_pc = f1_entry + 0x10;
+        let f1_b1: Vec<u32> = vec![
+            0xEE30_0A00, // vadd.f32 s0, s0, s0
+            0xED81_0A00, // vstr s0, [r1]
+            0xE581_2004, // str r2, [r1, #4]
+        ];
+        let f1_b2_pc = f1_entry + 0x1C;
+        let f1_b2: Vec<u32> = vec![
+            0xE12F_FF1E, // bx lr
+        ];
+        // f2: Frameless VFP + RW leaf (tests pinned x19/x22/x23 in frameless.rs)
+        let f2_entry = base + 0x200;
+        let f2_b0: Vec<u32> = vec![
+            0xED90_0A00, // vldr s0, [r0]
+            0xED81_0A00, // vstr s0, [r1]
+            0xE12F_FF1E, // bx lr
+        ];
+        // f3: Leaf int-only high-GPR-pressure function (14 hot GPRs -> exhausts 7 csgpr + 5 non-pinned -> borrows x19/x23!)
+        let f3_entry = base + 0x300;
+        let mut f3_b0: Vec<u32> = Vec::new();
+        for _ in 0..3 {
+            for r in 0u32..=13u32 {
+                f3_b0.push(0xE280_0001 | (r << 16) | (r << 12)); // add r, r, #1
+            }
+        }
+        f3_b0.push(0xE12F_FF1E);
+
+        let mk_blk = |pc: u32, raw: &[u32], succs: Vec<IrEdge>| IrBlock {
+            pc,
+            end_pc: pc + (raw.len() as u32) * 4,
+            insns: raw
+                .iter()
+                .enumerate()
+                .map(|(i, &w)| IrInsn { pc: pc + (i as u32) * 4, raw: w })
+                .collect(),
+            successors: succs,
+        };
+        let funcs = vec![
+            IrFunction {
+                entry: base,
+                name: "fn_ay_caller".to_string(),
+                symbol: "fn_ay_caller".to_string(),
+                blocks: vec![
+                    mk_blk(
+                        base,
+                        &f0_b0,
+                        vec![
+                            IrEdge { kind: EdgeKind::DirectCall, target: Some(f1_entry), has_cond: false, site: bl_pc },
+                            IrEdge { kind: EdgeKind::Resume, target: Some(f0_b1_pc), has_cond: false, site: bl_pc },
+                        ],
+                    ),
+                    mk_blk(f0_b1_pc, &f0_b1, vec![]),
+                ],
+                direct_calls: vec![(bl_pc, f1_entry)],
+                dispatch_entries: vec![base],
+                resume_entries: vec![f0_b1_pc],
+            },
+            IrFunction {
+                entry: f1_entry,
+                name: "fn_ay_vfp_rw".to_string(),
+                symbol: "fn_ay_vfp_rw".to_string(),
+                blocks: vec![
+                    mk_blk(
+                        f1_entry,
+                        &f1_b0,
+                        vec![
+                            IrEdge { kind: EdgeKind::Branch, target: Some(f1_b2_pc), has_cond: true, site: f1_entry + 12 },
+                            IrEdge { kind: EdgeKind::Fallthrough, target: Some(f1_b1_pc), has_cond: true, site: f1_entry + 12 },
+                        ],
+                    ),
+                    mk_blk(
+                        f1_b1_pc,
+                        &f1_b1,
+                        vec![IrEdge { kind: EdgeKind::Fallthrough, target: Some(f1_b2_pc), has_cond: false, site: f1_b1_pc + 8 }],
+                    ),
+                    mk_blk(f1_b2_pc, &f1_b2, vec![]),
+                ],
+                direct_calls: vec![],
+                dispatch_entries: vec![f1_entry, f1_b1_pc, f1_b2_pc],
+                resume_entries: vec![],
+            },
+            IrFunction {
+                entry: f2_entry,
+                name: "fn_ay_frameless_vfp_rw".to_string(),
+                symbol: "fn_ay_frameless_vfp_rw".to_string(),
+                blocks: vec![mk_blk(f2_entry, &f2_b0, vec![])],
+                direct_calls: vec![],
+                dispatch_entries: vec![f2_entry],
+                resume_entries: vec![],
+            },
+            IrFunction {
+                entry: f3_entry,
+                name: "fn_ay_leaf_borrow".to_string(),
+                symbol: "fn_ay_leaf_borrow".to_string(),
+                blocks: vec![mk_blk(f3_entry, &f3_b0, vec![])],
+                direct_calls: vec![],
+                dispatch_entries: vec![f3_entry],
+                resume_entries: vec![],
+            },
+        ];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+
+        // AY1 planner check on non-leaf f0: NEVER allocates 19, 22, or 23!
+        let plan0 = crate::planner::plan_function_resources(
+            &funcs[0], true, 2, Some(&pinfo), false, &fn_entries, &ext_access, true,
+        );
+        for h in plan0.reg_map.iter().flatten().chain(plan0.fpscr_bad_reg.iter()) {
+            assert!(
+                !matches!(*h, 19 | 22 | 23),
+                "AY1: non-leaf caller must never allocate pinned reg x{h}"
+            );
+        }
+
+        // AY1 planner check on VFP+RW f1: rtab_reg == Some(19)!
+        let plan1 = crate::planner::plan_function_resources(
+            &funcs[1], true, 2, Some(&pinfo), false, &fn_entries, &ext_access, true,
+        );
+        assert_eq!(plan1.rtab_reg, Some(19), "AY1: fast_abi reader must use pinned x19 for rtab_reg");
+
+        // AY1 planner check on high-pressure int leaf f3: MAY borrow 19/22/23!
+        let plan3 = crate::planner::plan_function_resources(
+            &funcs[3], false, 2, Some(&pinfo), false, &fn_entries, &ext_access, true,
+        );
+        assert!(
+            plan3.reg_map.iter().flatten().any(|&h| matches!(h, 19 | 22 | 23)),
+            "AY1: high-pressure int leaf should borrow unused pinned regs x19/x22/x23"
+        );
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        // Compile f1 alone in shard 1 (no dispatch helpers): ZERO `ldr x23, [x0]` (0xF940_0017) & ZERO `ldr x22, [x20]` (0xF940_0296)!
+        let (elf1, _) = compile_shard_to_elf(1, &funcs, &[1], &ctx, true, None).unwrap();
+        let w1: Vec<u32> = elf1.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(!w1.contains(&0xF940_0017), "AY1: fast_abi framed VFP fn must not emit `ldr x23, [x0]`");
+        assert!(!w1.contains(&0xF940_0296), "AY1: fast_abi framed RW fn must not emit `ldr x22, [x20]`");
+
+        // Compile frameless VFP+RW leaf f2 in shard 1: ZERO `ldr x8, [x0]` (0xF940_0008), ZERO `ldr x5, [x20]` (0xF940_0285)!
+        let (elf2, _) = compile_shard_to_elf(1, &funcs, &[2], &ctx, true, None).unwrap();
+        let w2: Vec<u32> = elf2.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(!w2.contains(&0xF940_0008), "AY1: frameless fast_abi VFP leaf must not emit `ldr x8, [x0]`");
+        assert!(!w2.contains(&0xF940_0285), "AY1: frameless fast_abi RW leaf must not emit `ldr x5, [x20]`");
+        // Uses pinned x19 (`ldr x11, [x19, x10, lsl #3]` -> 0xF86A_7A6B) and x22 (`ldr x7, [x22, x10, lsl #3]` -> 0xF86A_7AC7)!
+        assert!(w2.contains(&0xF86A_7A6B), "AY1: frameless fast_abi reader must index pinned x19");
+        assert!(w2.contains(&0xF86A_7AC7), "AY1: frameless fast_abi writer must index pinned x22");
+
+        // Compile f0 in shard 1: AY2a `MOVS r2, r3` with only C live skips flag-write (ZERO `ands` 0x6A00..)!
+        let (elf0, _) = compile_shard_to_elf(1, &funcs, &[0], &ctx, true, None).unwrap();
+        let w0: Vec<u32> = elf0.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(
+            !w0.iter().any(|&w| (w & 0x7F00_0000) == 0x6A00_0000),
+            "AY2a: carry-preserving MOVS with only C live should skip flag-setting `ands`"
+        );
     }
 }
 

@@ -213,16 +213,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         self.scratch.cold.bind(resume_lbl);
         if load_entry {
-            // AX1: Fast-ABI prologue jumps here via `tbnz w0, #0, resume_lbl` without masking `x0`
-            // on the hot path. Clean bit 0 of `x0`, refresh frame spill, and load guest VFP state.
+            // AX1/AY1: Fast-ABI prologue jumps here via `tbnz w0, #0, resume_lbl` without masking `x0`
+            // on the hot path. Clean bit 0 of `x0` and refresh frame spill (x23/VFP/FPSCR are already
+            // initialized before `tbnz` because x23 is pinned across fast_abi).
             self.scratch.cold.and_x_imm(0, 0, !1u64);
             self.scratch.cold.str_x(0, SP, self.frame_spill_off);
-            if self.plan.needs_guest {
-                self.scratch.cold.ldr_x(23, 0, 0);
-                self.emit_refresh_fpscr_cache(true);
-                let vfp_items = self.flush_promoted_vfp_items(0xFFFF_FFFF);
-                Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_items, true);
-            }
         }
         if self.main_entry_flags_dead && !self.entry_flags_dead {
             self.emit_reload_flags(true);

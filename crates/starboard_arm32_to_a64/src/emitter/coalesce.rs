@@ -3161,18 +3161,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let done_lbl = self.new_label();
         let fail_lbl = self.new_label();
 
-        if pre_add_sp > 0 {
-            let base = self.reg_or_load(9, 13, vpop_insn.pc);
-            self.hot().add_w_imm(13, base, pre_add_sp);
-            self.hot().add_w_imm(14, base, pre_add_sp + total_bytes);
-        } else {
-            let base = self.reg_or_load(13, 13, vpop_insn.pc);
-            if base != 13 {
-                self.hot().mov_w(13, base);
-            }
-            self.hot().add_w_imm(14, 13, total_bytes);
-        }
-
         let vfp_map = self.plan.vfp_map;
         let reg_map = self.plan.reg_map;
         let has_q = vfp_words >= 4
@@ -3205,7 +3193,26 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
         }
-        let (base_ptr, off_bias): (u32, i32) = if reuse_rcache || reuse_wcache {
+        let cache_hit_path = reuse_rcache || reuse_wcache;
+        let sink_sp_inplace = cache_hit_path && reg_map[13].is_some();
+        if !cache_hit_path {
+            if pre_add_sp > 0 {
+                let base = self.reg_or_load(9, 13, vpop_insn.pc);
+                self.hot().add_w_imm(13, base, pre_add_sp);
+                self.hot().add_w_imm(14, base, pre_add_sp + total_bytes);
+            } else {
+                let base = self.reg_or_load(13, 13, vpop_insn.pc);
+                if base != 13 {
+                    self.hot().mov_w(13, base);
+                }
+                self.hot().add_w_imm(14, 13, total_bytes);
+            }
+        } else if !sink_sp_inplace {
+            let base = self.reg_or_load(14, 13, vpop_insn.pc);
+            self.hot().add_w_imm(14, base, pre_add_sp + total_bytes);
+        }
+
+        let (base_ptr, off_bias): (u32, i32) = if cache_hit_path {
             self.emit_materialize_nzcv();
             self.hw_nzcv_valid = false;
             self.hw_nz_valid = false;
@@ -3366,7 +3373,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
-        self.emit_store_guest_reg(14, 13);
+        if sink_sp_inplace {
+            let h = reg_map[13].unwrap() as u32;
+            self.hot().add_w_imm(h, h, pre_add_sp + total_bytes);
+        } else {
+            self.emit_store_guest_reg(14, 13);
+        }
         if let Some(re) = ret_epi {
             self.hot().lsl_x_imm(0, 0, 32);
             self.hot().mov_x(1, XZR);
@@ -3395,6 +3407,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.bind(slow_lbl);
         Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_f, false);
         Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_f, false);
+        if cache_hit_path {
+            self.scratch.cold.ldr_w(13, 21, OFF_STATE_R + 13 * 4);
+            if pre_add_sp > 0 {
+                self.scratch.cold.add_w_imm(13, 13, pre_add_sp);
+            }
+        }
         if pre_add_sp > 0 {
             // Commit ADD sp, sp, #pre_add_sp before VPOP so any fault sees updated sp.
             if let Some(h) = self.plan.reg_map[13] {

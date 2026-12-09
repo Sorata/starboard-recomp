@@ -2585,6 +2585,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             cfg.block_entry_hooks,
             ctx.function_entries,
             ctx.external_access,
+            fast_abi,
         );
         if !cfg.enable_wcache {
             plan.wcache_fp_reg = None;
@@ -3011,16 +3012,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if let Some(r) = plan.fpscr_bad_reg {
             used_w_mask |= 1u32 << r;
         }
-        if let Some(r) = plan.rtab_reg {
-            if r != 22 {
-                used_w_mask |= 1u32 << r;
+        if !fast_abi {
+            if let Some(r) = plan.rtab_reg {
+                if r != 22 {
+                    used_w_mask |= 1u32 << r;
+                }
             }
         }
         let mut saved_regs = Vec::new();
         for idx in 19u8..=28 {
             if (!fast_abi && (idx == 20 || idx == 21))
-                || (idx == 22 && needs_memory_reg)
-                || (idx == 23 && plan.needs_guest)
+                || (!fast_abi && idx == 22 && needs_memory_reg)
+                || (!fast_abi && idx == 23 && plan.needs_guest)
                 || (idx == 24 && uses_flags)
                 || ((used_w_mask & (1u32 << idx)) != 0)
             {
@@ -4518,7 +4521,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.scratch.body.str_w(10, 9, 0);
         }
 
-        if self.needs_memory_reg {
+        if !self.fast_abi && self.needs_memory_reg {
             self.scratch.body.ldr_x(22, 20, OFF_CTX_MEMORY);
             if self.plan.needs_mem_writes {
                 if let Some(rt) = self.plan.rtab_reg {
@@ -4529,8 +4532,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.scratch.body.ldr_x(22, 22, OFF_MEM_FLAT_READ as u32);
             }
         }
-        if !self.fast_abi && self.plan.needs_guest {
-            self.scratch.body.ldr_x(23, 0, 0);
+        if self.plan.needs_guest {
+            if !self.fast_abi {
+                self.scratch.body.ldr_x(23, 0, 0);
+            }
             self.emit_refresh_fpscr_cache(false);
             let vfp_items = self.flush_promoted_vfp_items(0xFFFF_FFFF);
             Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_items, true);
@@ -4558,13 +4563,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.scratch.body.bind(cont);
                 }
                 self.emit_cold_resume_switch(resume_lbl, fn_entry, &extra_entries, true);
-            }
-            if self.plan.needs_guest {
-                // `x0` has bit 0 == 0 here (resume path already branched to `resume_lbl`).
-                self.scratch.body.ldr_x(23, 0, 0);
-                self.emit_refresh_fpscr_cache(false);
-                let vfp_items = self.flush_promoted_vfp_items(0xFFFF_FFFF);
-                Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_items, true);
             }
             if self.hoist_x3_gen && self.x3_need.contains(&fn_entry) {
                 self.scratch.body.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
@@ -5569,21 +5567,32 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.obj.cmp_w(3, 9);
                 self.obj.b_cond_lbl(CC_NE, err_lbl);
                 self.obj.cfi_remember_state();
-                self.obj.stp_x_pre(FP, LR, SP, -32);
-                self.obj.cfi_def_cfa_offset(32);
-                self.obj.cfi_offset(29, -32);
-                self.obj.cfi_offset(30, -24);
+                self.obj.stp_x_pre(FP, LR, SP, -64);
+                self.obj.cfi_def_cfa_offset(64);
+                self.obj.cfi_offset(29, -64);
+                self.obj.cfi_offset(30, -56);
                 self.obj.mov_sp(FP, SP);
-                self.obj.stp_x(20, 21, SP, 16);
-                self.obj.cfi_offset(20, -16);
-                self.obj.cfi_offset(21, -8);
+                self.obj.stp_x(19, 20, SP, 16);
+                self.obj.cfi_offset(19, -48);
+                self.obj.cfi_offset(20, -40);
+                self.obj.stp_x(21, 22, SP, 32);
+                self.obj.cfi_offset(21, -32);
+                self.obj.cfi_offset(22, -24);
+                self.obj.str_x(23, SP, 48);
+                self.obj.cfi_offset(23, -16);
                 self.obj.mov_x(20, 1);
                 self.obj.mov_x(21, 2);
+                self.obj.ldr_x(23, 0, 0);
+                self.obj.ldr_x(9, 20, OFF_CTX_MEMORY);
+                self.obj.ldr_x(19, 9, OFF_MEM_FLAT_READ as u32);
+                self.obj.add_x_imm(22, 9, OFF_MEM_FAST_GROUPS as u32);
                 self.obj.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
                 self.obj.bl_sym(fast_sym_ref);
                 self.obj.str_w(4, 20, OFF_CTX_BLOCKS_REM);
-                self.obj.ldp_x(20, 21, SP, 16);
-                self.obj.ldp_x_post(FP, LR, SP, 32);
+                self.obj.ldr_x(23, SP, 48);
+                self.obj.ldp_x(21, 22, SP, 32);
+                self.obj.ldp_x(19, 20, SP, 16);
+                self.obj.ldp_x_post(FP, LR, SP, 64);
                 self.obj.cfi_def_cfa_offset(0);
                 self.obj.ret();
                 self.obj.bind(err_lbl);
@@ -5595,16 +5604,25 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.obj.ret();
             } else {
                 let same_lbl = self.obj.new_label();
-                self.obj.stp_x_pre(FP, LR, SP, -32);
-                self.obj.cfi_def_cfa_offset(32);
-                self.obj.cfi_offset(29, -32);
-                self.obj.cfi_offset(30, -24);
+                self.obj.stp_x_pre(FP, LR, SP, -64);
+                self.obj.cfi_def_cfa_offset(64);
+                self.obj.cfi_offset(29, -64);
+                self.obj.cfi_offset(30, -56);
                 self.obj.mov_sp(FP, SP);
-                self.obj.stp_x(20, 21, SP, 16);
-                self.obj.cfi_offset(20, -16);
-                self.obj.cfi_offset(21, -8);
+                self.obj.stp_x(19, 20, SP, 16);
+                self.obj.cfi_offset(19, -48);
+                self.obj.cfi_offset(20, -40);
+                self.obj.stp_x(21, 22, SP, 32);
+                self.obj.cfi_offset(21, -32);
+                self.obj.cfi_offset(22, -24);
+                self.obj.str_x(23, SP, 48);
+                self.obj.cfi_offset(23, -16);
                 self.obj.mov_x(20, 1);
                 self.obj.mov_x(21, 2);
+                self.obj.ldr_x(23, 0, 0);
+                self.obj.ldr_x(9, 20, OFF_CTX_MEMORY);
+                self.obj.ldr_x(19, 9, OFF_MEM_FLAT_READ as u32);
+                self.obj.add_x_imm(22, 9, OFF_MEM_FAST_GROUPS as u32);
                 self.obj.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
                 self.obj.load_u32(9, fn_entry);
                 self.obj.cmp_w(3, 9);
@@ -5613,8 +5631,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.obj.bind(same_lbl);
                 self.obj.bl_sym(fast_sym_ref);
                 self.obj.str_w(4, 20, OFF_CTX_BLOCKS_REM);
-                self.obj.ldp_x(20, 21, SP, 16);
-                self.obj.ldp_x_post(FP, LR, SP, 32);
+                self.obj.ldr_x(23, SP, 48);
+                self.obj.ldp_x(21, 22, SP, 32);
+                self.obj.ldp_x(19, 20, SP, 16);
+                self.obj.ldp_x_post(FP, LR, SP, 64);
                 self.obj.cfi_def_cfa_offset(0);
                 self.obj.ret();
             }

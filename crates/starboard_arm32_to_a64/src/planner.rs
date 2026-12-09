@@ -75,6 +75,7 @@ pub fn plan_function_resources(
     block_entry_hooks: bool,
     function_entries: &HashSet<u32>,
     external_access: &HashMap<u32, ExternalAccess>,
+    fast_abi: bool,
 ) -> FunctionPlan {
     let mut needs_guest = false;
     let mut needs_mem_reads = false;
@@ -567,11 +568,26 @@ pub fn plan_function_resources(
 
     let needs_memory = needs_mem_reads || needs_mem_writes;
     let mut pool: Vec<u8> = Vec::with_capacity(8);
-    pool.push(19);
-    if !needs_guest { pool.push(23); }
-    if !uses_flags { pool.push(24); }
-    pool.extend_from_slice(&[25, 26, 27, 28]);
-    if !needs_memory { pool.push(22); }
+    if fast_abi {
+        // AY1: Under fast_abi, x19 (flat_read_table), x22 (&mFastPageGroups[0]), and
+        // x23 (frame->guest) are pinned live across all fast-ABI calls. Non-leaf functions
+        // MUST preserve them for callees; leaf functions (`total_call_sites == 0`) may borrow
+        // unused ones last (or borrow `x19` for an overflow GPR if its weight beats `read_weight + 2`),
+        // saved & restored via `saved_regs` before `ret` / tail-calls.
+        if !uses_flags { pool.push(24); }
+        pool.extend_from_slice(&[25, 26, 27, 28]);
+        if total_call_sites == 0 {
+            if !needs_mem_reads { pool.push(19); }
+            if !needs_guest { pool.push(23); }
+            if !needs_mem_writes { pool.push(22); }
+        }
+    } else {
+        pool.push(19);
+        if !needs_guest { pool.push(23); }
+        if !uses_flags { pool.push(24); }
+        pool.extend_from_slice(&[25, 26, 27, 28]);
+        if !needs_memory { pool.push(22); }
+    }
 
     let use_fpscr_cache = needs_guest
         && ((loop_guarded_vfp_count >= 1 && loop_call_sites == 0)
@@ -616,7 +632,13 @@ pub fn plan_function_resources(
     };
 
     let mut reg_map = [None; 15];
-    let mut rtab_reg: Option<u8> = if needs_mem_reads && !needs_mem_writes { Some(22) } else { None };
+    let mut rtab_reg: Option<u8> = if fast_abi {
+        if needs_mem_reads { Some(19) } else { None }
+    } else if needs_mem_reads && !needs_mem_writes {
+        Some(22)
+    } else {
+        None
+    };
 
     if total_call_sites == 0 && !csgpr_pool.is_empty() {
         let mut cs_cands: Vec<(u32, usize)> = (0..15)
@@ -631,19 +653,30 @@ pub fn plan_function_resources(
             .filter(|&r| reg_map[r].is_none() && counts[r] >= 3)
             .map(|r| (counts[r], 0u8, r as i8))
             .collect();
-        if needs_mem_reads && needs_mem_writes && read_weight >= 2 {
+        if !fast_abi && needs_mem_reads && needs_mem_writes && read_weight >= 2 {
             ranked.push((read_weight, 1u8, -1));
         }
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         for (&(_, _, slot), &h) in ranked.iter().zip(pool.iter()) {
             if slot == -1 { rtab_reg = Some(h); } else { reg_map[slot as usize] = Some(h); }
         }
+        // AY1: In a fast_abi RW leaf, x19 is pinned as rtab_reg at zero prologue cost,
+        // but if a hot overflow GPR's weighted uses beat `read_weight + 2` (1 save/restore +
+        // `[x22, #-8]` loads), borrowing x19 (saved & restored via saved_regs) is a net win.
+        if fast_abi && needs_mem_reads && needs_mem_writes {
+            if let Some(&(ov_cnt, _, slot)) = ranked.get(pool.len()) {
+                if slot >= 0 && ov_cnt > read_weight.saturating_add(2) {
+                    reg_map[slot as usize] = Some(19);
+                    rtab_reg = None;
+                }
+            }
+        }
     } else {
         let mut ranked: Vec<(u32, u8, i8)> = (0..15)
             .filter(|&r| counts[r] >= gpr_min_count(r, false) && !is_call_temp_gpr(r))
             .map(|r| (counts[r], 0u8, r as i8))
             .collect();
-        if needs_mem_reads && needs_mem_writes && read_weight >= 2 {
+        if !fast_abi && needs_mem_reads && needs_mem_writes && read_weight >= 2 {
             ranked.push((read_weight, 1u8, -1));
         }
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));

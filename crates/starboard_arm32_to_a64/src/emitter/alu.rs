@@ -1162,13 +1162,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     pub fn emit_data_processing(&mut self, raw: u32, pc: u32) {
         let opcode = (raw >> 21) & 0xF;
         let is_logical = matches!(opcode, 0x0 | 0x1 | 0x8 | 0x9 | 0xC | 0xD | 0xE | 0xF);
+        let is_imm = (raw & (1 << 25)) != 0;
+        let shifter_sets_carry = if is_imm {
+            ((raw >> 8) & 0xF) != 0
+        } else {
+            (raw & (1 << 4)) != 0 || ((raw >> 5) & 0x7F) != 0
+        };
         let req_flags = self.required_flags_by_pc.get(&pc).copied().unwrap_or(0xF);
         let setflags = (raw & (1 << 20)) != 0
             && (req_flags
-                & if is_logical {
+                & if !is_logical {
+                    crate::liveness::FLAG_NZCV
+                } else if shifter_sets_carry {
                     crate::liveness::FLAG_NZC
                 } else {
-                    crate::liveness::FLAG_NZCV
+                    crate::liveness::FLAG_NZ
                 })
                 != 0;
         if matches!(opcode, 0x8 | 0x9 | 0xA | 0xB) && !setflags {
@@ -1176,12 +1184,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         let rn = ((raw >> 16) & 0xF) as u8;
         let rd = ((raw >> 12) & 0xF) as u8;
-        let is_imm = (raw & (1 << 25)) != 0;
-        let shifter_sets_carry = if is_imm {
-            ((raw >> 8) & 0xF) != 0
-        } else {
-            (raw & (1 << 4)) != 0 || ((raw >> 5) & 0x7F) != 0
-        };
         let need_carry = is_logical
             && setflags
             && shifter_sets_carry
