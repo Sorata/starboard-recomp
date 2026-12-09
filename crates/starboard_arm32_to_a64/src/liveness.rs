@@ -54,17 +54,30 @@ const fn operand2_register_reads(raw: u32) -> u16 {
 }
 
 #[inline]
+const fn operand2_preserves_carry(raw: u32) -> bool {
+    if (raw & (1 << 25)) != 0 {
+        ((raw >> 8) & 0xF) == 0
+    } else {
+        (raw & (1 << 4)) == 0 && ((raw >> 5) & 0x7F) == 0
+    }
+}
+
+#[inline]
 const fn operand2_reads_carry(raw: u32, logical_flags: bool) -> bool {
     if (raw & (1 << 25)) != 0 {
-        let rotate = ((raw >> 8) & 0xF) * 2;
-        return logical_flags && rotate == 0;
+        // AX2: rotate==0 preserves C without modifying it (handled via flag_writes=FLAG_NZ);
+        // rotate!=0 unconditionally overwrites C without reading it.
+        return false;
     }
     let shift_type = (raw >> 5) & 3;
     if (raw & (1 << 4)) != 0 {
+        // Register shift: (rs & 0xFF)==0 preserves C while !=0 writes C -> keep conservative.
         return logical_flags;
     }
     let amount = (raw >> 7) & 0x1F;
-    (shift_type == 3 && amount == 0) || (logical_flags && amount == 0)
+    // RRX (shift_type==3, amount==0) genuinely reads C as bit 31 of the shifted value.
+    // LSL #0 preserves C without modifying it (handled via flag_writes=FLAG_NZ).
+    shift_type == 3 && amount == 0
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -294,7 +307,15 @@ pub const fn instruction_effects_raw(raw: u32) -> InsnEffects {
             flag_reads |= FLAG_C;
         }
         if set_flags {
-            flag_writes = if logical { FLAG_NZC } else { FLAG_NZCV };
+            flag_writes = if logical {
+                if operand2_preserves_carry(raw) {
+                    FLAG_NZ
+                } else {
+                    FLAG_NZC
+                }
+            } else {
+                FLAG_NZCV
+            };
         }
         return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, predicated, barrier: false };
     }

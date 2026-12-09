@@ -319,6 +319,7 @@ pub trait A64EmitExt: EmitA64 {
     #[inline] fn cmp_w(&mut self, rn: u32, rm: u32) { self.subs_w(WZR, rn, rm); }
     #[inline] fn cmp_w_sh(&mut self, rn: u32, rm: u32, sh: ShiftKind, amt: u32) { self.subs_w_sh(WZR, rn, rm, sh, amt); }
     #[inline] fn cmp_x(&mut self, rn: u32, rm: u32) { self.word(enc_add_sub_shifted(1, 1, 1, XZR, rn, rm, ShiftKind::Lsl, 0).unwrap()); }
+    #[inline] fn cmp_x_sh(&mut self, rn: u32, rm: u32, sh: ShiftKind, amt: u32) { self.word(enc_add_sub_shifted(1, 1, 1, XZR, rn, rm, sh, amt).unwrap()); }
     #[inline] fn cmp_x_sxtw(&mut self, rn: u32, rm: u32) { self.word(enc_add_sub_extended(1, 1, 1, XZR, rn, rm, ExtendKind::Sxtw, 0).unwrap()); }
     #[inline] fn cmn_w(&mut self, rn: u32, rm: u32) { self.adds_w(WZR, rn, rm); }
     #[inline] fn cmn_w_sh(&mut self, rn: u32, rm: u32, sh: ShiftKind, amt: u32) { self.adds_w_sh(WZR, rn, rm, sh, amt); }

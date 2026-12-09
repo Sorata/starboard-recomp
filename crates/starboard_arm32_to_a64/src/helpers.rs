@@ -1142,6 +1142,7 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
     // 1. sm3dl_afast_indirect
     {
         let hit = b.new_label();
+        let resume_hit = b.new_label();
         let dispatch = b.new_label();
         let miss = b.new_label();
         let ext = b.new_label();
@@ -1151,24 +1152,26 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         if let Some(s) = sp {
             emit_sp_inc(b, s.counts, 7, 9, 10);
         }
-        b.cbz_lbl(0, 3, miss);
+        // AX3: All callers write 32-bit `w3` (zero-extending `x3[63:32]==0`); PC==0 never has a
+        // compiled entry so empty cache slot `0ULL` hits `cbz w11, ext` without a leading `cbz w3`.
         b.eor_w_sh(9, 3, 3, ShiftKind::Lsr, 11);
         b.ubfx_w(9, 9, 2, 11);
         b.adrp_sym(10, sym_fcache);
         b.add_lo12_sym(10, 10, sym_fcache);
         b.add_x_lsl(13, 10, 9, 4);
         b.ldp_x(11, 12, 13, 0);
-        b.lsr_x_imm(9, 11, 32);
-        b.cmp_w(9, 3);
+        b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
         b.b_cond_lbl(CC_EQ, hit);
-        b.lsr_x_imm(9, 12, 32);
-        b.cmp_w(9, 3);
+        b.cmp_x_sh(3, 12, ShiftKind::Lsr, 32);
         b.b_cond_lbl(CC_NE, miss);
         b.mov_w(11, 12);
         b.bind(hit);
         b.cbz_lbl(0, 11, ext);
-        b.and_w_imm(12, 11, 1);
-        b.orr_x(0, 0, 12);
+        b.tbnz_lbl(11, 0, resume_hit);
+        b.add_x_sxtw(16, 10, 11, 0);
+        b.br(16);
+        b.bind(resume_hit);
+        b.orr_x_imm(0, 0, 1);
         b.and_w_imm(11, 11, 0xFFFF_FFFE);
         b.add_x_sxtw(16, 10, 11, 0);
         b.br(16);
@@ -1235,18 +1238,15 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         if let Some(s) = sp {
             emit_sp_inc(b, s.counts, 8, 9, 10);
         }
-        b.cbz_lbl(0, 3, miss);
         b.eor_w_sh(9, 3, 3, ShiftKind::Lsr, 11);
         b.ubfx_w(9, 9, 2, 11);
         b.adrp_sym(10, sym_fcache);
         b.add_lo12_sym(10, 10, sym_fcache);
         b.add_x_lsl(13, 10, 9, 4);
         b.ldp_x(11, 12, 13, 0);
-        b.lsr_x_imm(9, 11, 32);
-        b.cmp_w(9, 3);
+        b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
         b.b_cond_lbl(CC_EQ, hit);
-        b.lsr_x_imm(9, 12, 32);
-        b.cmp_w(9, 3);
+        b.cmp_x_sh(3, 12, ShiftKind::Lsr, 32);
         b.b_cond_lbl(CC_NE, miss);
         b.mov_w(11, 12);
         b.bind(hit);
@@ -1293,6 +1293,7 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         let run_call_entry = b.new_label();
         let do_blr = b.new_label();
         let hit = b.new_label();
+        let resume_hit = b.new_label();
         let miss = b.new_label();
         let done = b.new_label();
         b.align(4);
@@ -1327,31 +1328,31 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.cmp_w_imm(9, 1);
         b.b_cond_lbl(CC_HI, done);
         b.cbz_lbl(0, 4, done);
-        b.lsr_x_imm(9, 0, 32);
-        b.cmp_w(9, 22);
+        b.lsr_x_imm(3, 0, 32);
+        b.cmp_w(3, 22);
         b.b_cond_lbl(CC_EQ, done);
-        b.mov_w(3, 9);
         if let Some(s) = sp {
             emit_sp_inc(b, s.counts, 13, 9, 10);
         }
-        b.cbz_lbl(0, 3, miss);
         b.eor_w_sh(9, 3, 3, ShiftKind::Lsr, 11);
         b.ubfx_w(9, 9, 2, 11);
         b.adrp_sym(10, sym_fcache);
         b.add_lo12_sym(10, 10, sym_fcache);
         b.add_x_lsl(13, 10, 9, 4);
         b.ldp_x(11, 12, 13, 0);
-        b.lsr_x_imm(9, 11, 32);
-        b.cmp_w(9, 3);
+        b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
         b.b_cond_lbl(CC_EQ, hit);
-        b.lsr_x_imm(9, 12, 32);
-        b.cmp_w(9, 3);
+        b.cmp_x_sh(3, 12, ShiftKind::Lsr, 32);
         b.b_cond_lbl(CC_NE, miss);
         b.mov_w(11, 12);
         b.bind(hit);
         b.cbz_lbl(0, 11, done);
-        b.and_w_imm(12, 11, 1);
-        b.orr_x(0, 19, 12);
+        b.tbnz_lbl(11, 0, resume_hit);
+        b.mov_x(0, 19);
+        b.add_x_sxtw(16, 10, 11, 0);
+        b.b_lbl(do_blr);
+        b.bind(resume_hit);
+        b.orr_x_imm(0, 19, 1);
         b.and_w_imm(11, 11, 0xFFFF_FFFE);
         b.add_x_sxtw(16, 10, 11, 0);
         b.b_lbl(do_blr);

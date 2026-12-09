@@ -460,6 +460,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().stp_q(0, 1, 12, off as i32);
                 off += 32;
             }
+            let mut c_off = 0u32;
+            if off + 16 == tail_src_off
+                && chunk_bytes >= 16
+                && (off & 15) == 0
+                && off <= 1008
+            {
+                // AX5: Fuse final 16B pre-tail + first 16B chunk into single 32B ldp/stp q0,q1 + str q1.
+                self.hot().ldp_q(0, 1, 9, off as i32);
+                self.hot().stp_q(0, 1, 12, off as i32);
+                self.hot().str_q(1, state_ptr, state_imm_base);
+                off += 16;
+                c_off = 16;
+            }
             while off + 16 <= tail_src_off {
                 self.hot().ldr_q(0, 9, off);
                 self.hot().str_q(0, 12, off);
@@ -470,7 +483,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().str_x(10, 12, off);
                 off += 8;
             }
-            let mut c_off = 0u32;
             while c_off + 32 <= chunk_bytes {
                 let src_o = tail_src_off + c_off;
                 if (src_o & 15) == 0 {
@@ -632,7 +644,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 for (raw_k, pc_k) in [(ld_raw, ld_pc), (st_raw, st_pc)] {
                     self.scratch.cold.load_u32(0, raw_k);
                     self.scratch.cold.load_u32(1, pc_k);
-                    self.scratch.cold.ldr_x(2, SP, self.frame_spill_off);
+                    let foff = self.frame_spill_read_off();
+        self.scratch.cold.ldr_x(2, SP, foff);
                     self.scratch.cold.bl_lbl(sh_lbl);
                     self.scratch.cold.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
                     self.scratch.cold.tst_w_imm(0, 0xFF);
@@ -3051,7 +3064,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.bind(vfp_cpp_lbl);
         self.scratch.cold.load_u32(0, raw1);
         self.scratch.cold.load_u32(1, vpush_insn.pc);
-        self.scratch.cold.ldr_x(2, SP, self.frame_spill_off);
+        let foff = self.frame_spill_read_off();
+        self.scratch.cold.ldr_x(2, SP, foff);
         self.scratch.cold.bl_lbl(sh_vfp_lbl);
         self.scratch.cold.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
         if self.plan.needs_mem_reads {
@@ -3401,7 +3415,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.bind(vfp_cpp_lbl);
         self.scratch.cold.load_u32(0, raw0);
         self.scratch.cold.load_u32(1, vpop_insn.pc);
-        self.scratch.cold.ldr_x(2, SP, self.frame_spill_off);
+        let foff = self.frame_spill_read_off();
+        self.scratch.cold.ldr_x(2, SP, foff);
         self.scratch.cold.bl_lbl(sh_vfp_lbl);
         self.scratch.cold.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
         self.scratch.cold.tst_w_imm(0, 0xFF);

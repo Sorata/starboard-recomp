@@ -2450,6 +2450,7 @@ pub struct FnEmitter<'a, 'b> {
     pub saved_regs: Vec<u8>,
     pub saved_d_regs: Vec<u8>,
     pub frame_spill_off: u32,
+    pub used_frame_spill: bool,
     pub spill0_off: u32,
     pub spill1_off: u32,
     pub fpscr_spill_off: i32,
@@ -3158,6 +3159,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             saved_regs,
             saved_d_regs,
             frame_spill_off,
+            used_frame_spill: false,
             spill0_off,
             spill1_off,
             fpscr_spill_off,
@@ -3233,6 +3235,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     // -----------------------------------------------------------------------
     // Stream accessors & label allocation
     // -----------------------------------------------------------------------
+
+    #[inline]
+    pub fn frame_spill_read_off(&mut self) -> u32 {
+        self.used_frame_spill = true;
+        self.frame_spill_off
+    }
 
     #[inline]
     pub fn hot(&mut self) -> HotStream<'_> {
@@ -4492,13 +4500,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mangled_name = mangle_execute_symbol(&self.func.symbol);
 
         // Emit body prologue (after frame push, which we emit into `obj` once uses_w24 is known).
-        if self.fast_abi {
-            if !extra_entries.is_empty() {
-                self.scratch.body.and_w_imm(12, 0, 1);
-                self.scratch.body.and_x_imm(0, 0, !1u64);
-            }
-            self.scratch.body.str_x(0, SP, self.frame_spill_off);
-        } else {
+        if !self.fast_abi {
             self.scratch.body.str_x(0, SP, self.frame_spill_off);
             self.scratch.body.mov_x(20, 1);
             self.scratch.body.mov_x(21, 2);
@@ -4527,7 +4529,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.scratch.body.ldr_x(22, 22, OFF_MEM_FLAT_READ as u32);
             }
         }
-        if self.plan.needs_guest {
+        if !self.fast_abi && self.plan.needs_guest {
             self.scratch.body.ldr_x(23, 0, 0);
             self.emit_refresh_fpscr_cache(false);
             let vfp_items = self.flush_promoted_vfp_items(0xFFFF_FFFF);
@@ -4545,8 +4547,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if self.fast_abi {
             if !extra_entries.is_empty() {
                 let resume_lbl = self.new_label();
-                Self::append_cold_cbnz_to(&mut self.scratch.body, self.obj, self.small_function, 0, 12, resume_lbl);
+                if self.tiny_function {
+                    // AX1: 1-insn hot resume check (bit 0 of x0 == 0 on 99.999% normal calls).
+                    // `resume_lbl` is bound at offset 0 of `.cold`, so displacement <= body_bytes+256 <= 28.3 KB < 32 KB.
+                    self.scratch.body.tbnz_lbl(0, 0, resume_lbl);
+                } else {
+                    let cont = self.new_label();
+                    self.scratch.body.tbz_lbl(0, 0, cont);
+                    self.scratch.body.b_lbl(resume_lbl);
+                    self.scratch.body.bind(cont);
+                }
                 self.emit_cold_resume_switch(resume_lbl, fn_entry, &extra_entries, true);
+            }
+            if self.plan.needs_guest {
+                // `x0` has bit 0 == 0 here (resume path already branched to `resume_lbl`).
+                self.scratch.body.ldr_x(23, 0, 0);
+                self.emit_refresh_fpscr_cache(false);
+                let vfp_items = self.flush_promoted_vfp_items(0xFFFF_FFFF);
+                Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_items, true);
             }
             if self.hoist_x3_gen && self.x3_need.contains(&fn_entry) {
                 self.scratch.body.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
@@ -4937,7 +4955,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.emit_flush_flags(true);
                 self.scratch.cold.str_w(4, 20, OFF_CTX_BLOCKS_REM);
                 self.scratch.cold.mov_x(0, 20);
-                self.scratch.cold.ldr_x(1, SP, self.frame_spill_off);
+                let foff = self.frame_spill_read_off();
+                self.scratch.cold.ldr_x(1, SP, foff);
                 self.scratch.cold.mov_x(2, 21);
                 self.scratch.cold.load_u32(3, bpc);
                 self.scratch.cold.bl_sym(run_hook_sym);
@@ -5430,7 +5449,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let vfp_f = self.flush_promoted_vfp_items(self.written_promoted_vfp);
             Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_f, false);
             self.emit_csgpr_flush_call_to(true);
-            self.scratch.cold.ldr_x(2, SP, self.frame_spill_off);
+            let foff = self.frame_spill_read_off();
+            self.scratch.cold.ldr_x(2, SP, foff);
             self.scratch.cold.bl_lbl(sh_lbl);
             self.scratch.cold.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
             if self.plan.needs_mem_reads {
@@ -5648,6 +5668,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.obj.str_d(d0 as u32, SP, off);
             self.obj.cfi_offset(64 + d0 as u32, -((fs - off) as i32));
             save_pairs.push((off, true, d0, None));
+        }
+
+        if self.fast_abi
+            && (self.used_frame_spill || !self.tail_labels.is_empty() || self.tail_ind_lbl.is_some())
+        {
+            self.obj.str_x(0, SP, self.frame_spill_off);
         }
 
         // Flush hot body (popping redundant trailing `b epi` if it falls right into epilogue!)

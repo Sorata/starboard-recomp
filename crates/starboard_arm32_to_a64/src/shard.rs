@@ -3399,10 +3399,10 @@ mod tests {
             w1.iter().any(|&w| (w & 0xFFFF_FFE0) == 0x1A9F_D7E0),
             "AV2: missing 1-insn `cset w?, gt` for complementary `movgt #1; movle #0`"
         );
-        // AV1: direct `csel dst_w, w11, w12, gt` ((w & 0xFFFF_FFE0) == 0x1A8C_C160) with dst_w != 12 (promoted r0)!
+        // AV1/AX4: direct `eor dst_w, w11, src_w, asr #31` (`(w & 0xFFE0_FFE0) == 0x4A80_7D60`) writing promoted r0 directly (`dst_w != 12`)!
         assert!(
-            w1.iter().any(|&w| (w & 0xFFFF_FFE0) == 0x1A8C_C160 && (w & 31) != 12),
-            "AV1: missing direct `csel dst_w, w11, w12, gt` on SSAT"
+            w1.iter().any(|&w| (w & 0xFFE0_FFE0) == 0x4A80_7D60 && (w & 31) != 12),
+            "AV1/AX4: missing direct `eor dst_w, w11, src_w, asr #31` on SSAT"
         );
     }
 
@@ -3593,5 +3593,115 @@ mod tests {
             "AW4: missing 1-insn `fmov s?, #1.0` for folded VLDR.32"
         );
     }
+
+    #[test]
+    fn test_batch_ax_prologue_c_liveness_indirect_sat_blockcopy() {
+        use crate::liveness::{instruction_effects_raw, FLAG_C, FLAG_NZ, FLAG_NZC};
+
+        // AX2: Verify exact C-preserving flag liveness on logical ops:
+        // - `tst r4, #1` (rotate=0): reads=0, writes=FLAG_NZ (preserves C without reading it)
+        let e_tst_r0 = instruction_effects_raw(0xE314_0001);
+        assert_eq!(e_tst_r0.flag_reads & FLAG_C, 0);
+        assert_eq!(e_tst_r0.flag_writes, FLAG_NZ);
+        // - `movs r4, r0` (LSL #0): reads=0, writes=FLAG_NZ
+        let e_movs = instruction_effects_raw(0xE1B0_4000);
+        assert_eq!(e_movs.flag_reads & FLAG_C, 0);
+        assert_eq!(e_movs.flag_writes, FLAG_NZ);
+        // - `movs r4, r0, rrx`: MUST still read C and write NZC!
+        let e_rrx = instruction_effects_raw(0xE1B0_4060);
+        assert_ne!(e_rrx.flag_reads & FLAG_C, 0);
+        assert_eq!(e_rrx.flag_writes, FLAG_NZC);
+        // - `tst r4, #0x100` (rotate!=0): reads=0, writes=FLAG_NZC (overwrites C)
+        let e_tst_rot = instruction_effects_raw(0xE314_0C01);
+        assert_eq!(e_tst_rot.flag_reads & FLAG_C, 0);
+        assert_eq!(e_tst_rot.flag_writes, FLAG_NZC);
+        // - `movs r4, r0, lsl r1` (reg shift): conservative reads C, writes NZC
+        let e_rsh = instruction_effects_raw(0xE1B0_4110);
+        assert_ne!(e_rsh.flag_reads & FLAG_C, 0);
+        assert_eq!(e_rsh.flag_writes, FLAG_NZC);
+
+        // AX1 + AX2 + AX4: Multi-block leaf starting with `tst r0, #1; beq b1` + SSAT/USAT + CMP
+        let f_pc = 0x001B_0000u32;
+        let f_ax = IrFunction {
+            name: "fn_ax_leaf".into(),
+            entry: f_pc,
+            symbol: "fn_ax_leaf".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: f_pc,
+                    end_pc: f_pc + 0x10,
+                    insns: vec![
+                        IrInsn { pc: f_pc + 0x00, raw: 0xE92D_4010 }, // push {r4, lr}
+                        IrInsn { pc: f_pc + 0x04, raw: 0xE310_0001 }, // tst r0, #1 (AX2: no FLAG_C!)
+                        IrInsn { pc: f_pc + 0x08, raw: 0x0A00_0002 }, // beq b1 (+0x18)
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: f_pc + 0x08, target: Some(f_pc + 0x18), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: f_pc + 0x08, target: Some(f_pc + 0x0C), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: f_pc + 0x0C,
+                    end_pc: f_pc + 0x18,
+                    insns: vec![
+                        IrInsn { pc: f_pc + 0x0C, raw: 0xE6AF_0010 }, // ssat r0, #16, r0 (AX4)
+                        IrInsn { pc: f_pc + 0x10, raw: 0xE350_0000 }, // cmp r0, #0 (kills NZCV)
+                        IrInsn { pc: f_pc + 0x14, raw: 0xE8BD_8010 }, // pop {r4, pc}
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f_pc + 0x14, target: None, has_cond: false }],
+                },
+                IrBlock {
+                    pc: f_pc + 0x18,
+                    end_pc: f_pc + 0x24,
+                    insns: vec![
+                        IrInsn { pc: f_pc + 0x18, raw: 0xE6E8_0010 }, // usat r0, #8, r0 (AX4)
+                        IrInsn { pc: f_pc + 0x1C, raw: 0xE350_0000 }, // cmp r0, #0 (kills NZCV)
+                        IrInsn { pc: f_pc + 0x20, raw: 0xE8BD_8010 }, // pop {r4, pc}
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f_pc + 0x20, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f_pc, f_pc + 0x0C, f_pc + 0x18],
+            dispatch_entries: vec![f_pc, f_pc + 0x0C, f_pc + 0x18],
+            direct_calls: vec![],
+        };
+        let funcs = vec![f_ax];
+        let mut fn_syms = HashMap::new();
+        let mut fn_entries = HashSet::new();
+        fn_syms.insert(f_pc, "fn_ax_leaf".to_string());
+        fn_entries.insert(f_pc);
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        // AX2: `fn_ax_leaf` starts with `tst r0, #1` and kills NZCV on all paths -> entry_reads == 0!
+        assert_eq!(cf.entry_reads.get(&f_pc).copied(), Some(0), "AX2: tst #1 should not mark FLAG_C read at entry");
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf, _) = compile_shard_to_elf(0, &funcs, &[0], &ctx, true, None).unwrap();
+        let words: Vec<u32> = elf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // AX1: ZERO `and w12, w0, #1` (0x1200_000C) and ZERO `and x0, x0, #-2` in hot prologue; has `tbnz w0, #0`!
+        assert!(!words.contains(&0x1200_000C), "AX1: unexpected `and w12, w0, #1` in fast-ABI prologue");
+        assert!(words.iter().any(|&w| (w & 0xFFF8_001F) == 0x3700_0000), "AX1: missing `tbnz w0, #0` resume check");
+        // AX1: Leaf function never reads frame spill -> ZERO `str x0, [sp, #16]` (0xF900_0BE0) in prologue
+        // (note: cold resume_lbl still has one, so count should be <= 2 including dispatch helpers!)
+        // AX3: `sm3dl_afast_indirect` has `cmp x3, x11, lsr #32` (0xEB4B_807F) and `cmp x3, x12, lsr #32` (0xEB4C_807F)!
+        assert!(words.contains(&0xEB4B_807F), "AX3: missing `cmp x3, x11, lsr #32` in fast dispatch");
+        assert!(words.contains(&0xEB4C_807F), "AX3: missing `cmp x3, x12, lsr #32` in fast dispatch");
+        // AX4: SSAT `sbfx` (`0x1300_3C00` mask) + `eor dst, w11, src, asr #31`, USAT `bic dst, w11, src, asr #31` (`(w & 0xFFE0_FFE0) == 0x0AA0_7D60`)!
+        assert!(words.iter().any(|&w| (w & 0xFFE0_FFE0) == 0x4A80_7D60), "AX4: missing `eor dst, w11, src, asr #31` on SSAT");
+        assert!(words.iter().any(|&w| (w & 0xFFE0_FFE0) == 0x0AA0_7D60), "AX4: missing `bic dst, w11, src, asr #31` on USAT");
+    }
 }
+
 

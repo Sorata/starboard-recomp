@@ -38,7 +38,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if !restore_x3 {
             self.x3_gen_valid = false;
         }
-        let frame_off = self.frame_spill_off;
+        let frame_off = self.frame_spill_read_off();
         let vfp_mode = self.ctx.cfg.vfp_mode as u32;
         self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
         self.hot().load_u32(0, raw);
@@ -212,6 +212,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && extra_entries.iter().any(|e| self.x3_need.contains(e));
 
         self.scratch.cold.bind(resume_lbl);
+        if load_entry {
+            // AX1: Fast-ABI prologue jumps here via `tbnz w0, #0, resume_lbl` without masking `x0`
+            // on the hot path. Clean bit 0 of `x0`, refresh frame spill, and load guest VFP state.
+            self.scratch.cold.and_x_imm(0, 0, !1u64);
+            self.scratch.cold.str_x(0, SP, self.frame_spill_off);
+            if self.plan.needs_guest {
+                self.scratch.cold.ldr_x(23, 0, 0);
+                self.emit_refresh_fpscr_cache(true);
+                let vfp_items = self.flush_promoted_vfp_items(0xFFFF_FFFF);
+                Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_items, true);
+            }
+        }
         if self.main_entry_flags_dead && !self.entry_flags_dead {
             self.emit_reload_flags(true);
         }
@@ -318,7 +330,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let raw = item.raw;
         let pc = item.pc;
         let cond = (raw >> 28) & 0xF;
-        let frame_off = self.frame_spill_off;
 
         // Hints overlapping loads to r15
         if raw == 0xF57F_F01F
@@ -478,6 +489,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
                 let is_fast_call = self.fast_abi
                     && self.ctx.program_info.map_or(false, |p| p.asm_entries.contains(&target));
+                let frame_off = self.frame_spill_read_off();
                 if is_fast_call {
                     let fname = fast_execute_symbol(target);
                     let sym = self.intern_sym(&fname);
@@ -844,6 +856,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 self.emit_flush_flags(false);
             }
+            let frame_off = self.frame_spill_read_off();
             if self.fast_indirect {
                 let sym = self.intern_sym("sm3dl_afast_indirect");
                 self.hot().ldr_x(0, SP, frame_off);
@@ -932,6 +945,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else {
                     self.emit_flush_flags(false);
                 }
+                let frame_off = self.frame_spill_read_off();
                 if self.fast_indirect {
                     let sym = self.intern_sym("sm3dl_afast_indirect");
                     self.hot().mov_w(3, 14);

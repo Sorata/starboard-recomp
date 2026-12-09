@@ -2360,37 +2360,45 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             self.commit_dst(dst_w, rd);
                             self.hot().cmp_w_imm(src_w, 0);
                             self.emit_set_q_flag_cold(CC_EQ);
-                        } else {
-                            if src_w == dst_w {
-                                self.hot().mov_w(9, src_w);
-                                src_w = 9;
-                            }
-                            let high_u32 = if signed {
-                                let low_u32 = (-(1i64 << (bits - 1))) as u32;
-                                self.hot().load_u32(10, low_u32);
-                                self.hot().cmp_w(src_w, 10);
-                                self.hot().csel_w(12, 10, src_w, CC_LT);
-                                (1u32 << (bits - 1)) - 1
+                        } else if signed {
+                            // AX4: SSAT `bits` in 1..=31 (`low = !high` in two's complement).
+                            // Non-sat check `src == sbfx(src, 0, bits)` exits in 3 hot insns (was 9);
+                            // sat path computes `high ^ (src >> 31)` + Q flag inline in 5 insns (was 12).
+                            let done = self.new_label();
+                            let chk_w = if dst_w != src_w { dst_w } else { 12 };
+                            self.hot().sbfx_w(chk_w, src_w, 0, bits);
+                            self.hot().cmp_w(src_w, chk_w);
+                            self.hot().b_cond_lbl(CC_EQ, done);
+                            if bits == 1 {
+                                self.hot().asr_w_imm(dst_w, src_w, 31);
                             } else {
-                                self.hot().cmp_w_imm(src_w, 0);
-                                self.hot().csel_w(12, WZR, src_w, CC_LT);
-                                ((1u64 << bits) - 1) as u32
-                            };
-                            if !(!signed && bits == 31) {
-                                if high_u32 <= 0xFFF {
-                                    self.hot().cmp_w_imm(12, high_u32);
-                                    self.hot().movz_w(11, high_u32, 0);
-                                } else {
-                                    self.hot().load_u32(11, high_u32);
-                                    self.hot().cmp_w(12, 11);
-                                }
-                                self.hot().csel_w(dst_w, 11, 12, CC_GT);
-                            } else if dst_w != 12 {
-                                self.hot().mov_w(dst_w, 12);
+                                let high_u32 = (1u32 << (bits - 1)) - 1;
+                                self.hot().orr_w_imm(11, WZR, high_u32);
+                                self.hot().eor_w_sh(dst_w, 11, src_w, ShiftKind::Asr, 31);
                             }
+                            self.hot().ldr_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                            self.hot().orr_w_imm(14, 14, 0x0800_0000);
+                            self.hot().str_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                            self.hot().bind(done);
                             self.commit_dst(dst_w, rd);
-                            self.hot().cmp_w(dst_w, src_w);
-                            self.emit_set_q_flag_cold(CC_EQ);
+                        } else {
+                            // AX4: USAT `bits` in 1..=31 (`high = (1<<bits)-1`, `!high` is valid A64 bitmask imm).
+                            // Non-sat check `(src & !high) == 0` exits in 2..3 hot insns (was 9);
+                            // sat path computes `high & ~(src >> 31)` + Q flag inline in 5 insns (was 12).
+                            let done = self.new_label();
+                            let high_u32 = ((1u64 << bits) - 1) as u32;
+                            if dst_w != src_w {
+                                self.hot().mov_w(dst_w, src_w);
+                            }
+                            self.hot().tst_w_imm(src_w, !high_u32);
+                            self.hot().b_cond_lbl(CC_EQ, done);
+                            self.hot().orr_w_imm(11, WZR, high_u32);
+                            self.hot().bic_w_sh(dst_w, 11, src_w, ShiftKind::Asr, 31);
+                            self.hot().ldr_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                            self.hot().orr_w_imm(14, 14, 0x0800_0000);
+                            self.hot().str_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                            self.hot().bind(done);
+                            self.commit_dst(dst_w, rd);
                         }
                     } else if matches!(raw & 0x0FF0_0FF0, 0x06A0_0F30 | 0x06E0_0F30) {
                         let is_signed = (raw & 0x0FF0_0000) == 0x06A0_0000;
