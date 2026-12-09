@@ -103,7 +103,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if self.next_block_pc == Some(target) {
                 return;
             }
-            let lbl = self.blk_label(target);
+            let lbl = self.branch_target_label(target);
             self.hot().b_lbl(lbl);
         } else if self.ctx.function_symbols.contains_key(&target) {
             let nf = self.uses_flags
@@ -611,7 +611,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     && self.single_pred_blocks.contains(&ft_pc)
                     && self.block_order.get(&ft_pc).copied().unwrap_or(0) > cur_ord;
 
-                if self.nzcv_in_hw_only && target <= block.pc && self.hw_backedge_safe.contains(&target) {
+                if self.nzcv_in_hw_only
+                    && target <= block.pc
+                    && self.hw_backedge_safe.contains(&target)
+                    && !(self.loop_fwd_labels.contains_key(&target)
+                        && cur_ord < self.block_order.get(&target).copied().unwrap_or(0))
+                {
                     self.hw_entry_targets.insert(target);
                     let ft_lbl = self.new_label();
                     let blim_hw = self.blim_hw_label(target);
@@ -659,7 +664,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         && self.block_order.get(&target).copied().unwrap_or(0) > cur_ord;
                     let tgt_ok = tgt_hw || tgt_dead;
                     let ft_ok = ft_hw || ft_dead;
-                    let tgt_lbl = self.blk_label(target);
+                    let tgt_lbl = self.branch_target_label(target);
                     if tgt_ok && ft_ok {
                         if tgt_hw {
                             self.direct_hw_blim_blocks.insert(target);
@@ -695,7 +700,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             self.direct_hw_blim_blocks.insert(ft_pc);
                             self.hw_entry_targets.insert(ft_pc);
                         }
-                        let ft_lbl = self.blk_label(ft_pc);
+                        let ft_lbl = self.branch_target_label(ft_pc);
                         self.scratch.body.b_cond_lbl(invert_cond(cond), ft_lbl);
                         self.clear_recent();
                         self.emit_materialize_nzcv();
@@ -706,7 +711,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                 }
                 self.emit_materialize_nzcv();
-                let tgt_lbl = self.blk_label(target);
+                let tgt_lbl = self.branch_target_label(target);
                 if self.hw_nzcv_valid {
                     self.hot().b_cond_lbl(cond, tgt_lbl);
                 } else if self.hw_nz_valid && matches!(cond, 0 | 1 | 4 | 5) {
@@ -1421,7 +1426,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if let Some(rd) = mov_dst {
                     self.emit_store_guest_reg(src_w, rd);
                 }
-                let tgt_lbl = self.blk_label(target);
+                let tgt_lbl = self.branch_target_label(target);
                 if tcond == 0 {
                     self.hot().cbz_lbl(0, src_w, tgt_lbl);
                 } else {
@@ -1440,7 +1445,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if let Some(rd) = mov_dst {
                     self.emit_store_guest_reg(src_w, rd);
                 }
-                let tgt_lbl = self.blk_label(target);
+                let tgt_lbl = self.branch_target_label(target);
                 if matches!(tcond, 5 | 10) {
                     // PL / GE -> sign bit == 0
                     self.hot().tbz_lbl(src_w, 31, tgt_lbl);
@@ -1468,7 +1473,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hw_nzcv_valid = false;
                 self.hw_nz_valid = false;
                 let src_w = self.reg_or_load(9, rn, insn.pc);
-                let tgt_lbl = self.blk_label(target);
+                let tgt_lbl = self.branch_target_label(target);
                 if tcond == 0 {
                     self.hot().tbz_lbl(src_w, bit, tgt_lbl);
                 } else {

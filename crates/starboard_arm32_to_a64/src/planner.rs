@@ -80,6 +80,8 @@ pub fn plan_function_resources(
     let mut needs_mem_reads = false;
     let mut needs_mem_writes = false;
     let mut read_weight = 0u32;
+    let mut loop_write_count = 0u32;
+    let mut same_base_wr_hits = 0u32;
     let mut guarded_vfp_count = 0u32;
     let mut loop_guarded_vfp_count = 0u32;
     let mut reg_call_weight = [0u32; 16];
@@ -142,6 +144,7 @@ pub fn plan_function_resources(
         let n_ins = blk.insns.len();
         let mut blk_seen_gprs = 0u16;
         let mut blk_read_first_gprs = 0u16;
+        let mut blk_wr_base = [0u16; 16];
 
         for (ii, insn) in blk.insns.iter().enumerate() {
             let raw = insn.raw;
@@ -217,6 +220,11 @@ pub fn plan_function_resources(
                             } else if matches!(op8, 0x18 | 0x1C | 0x1E) {
                                 needs_guest = true;
                                 needs_mem_writes = true;
+                                if in_loop { loop_write_count += 1; }
+                                if rn_w < 15 {
+                                    if blk_wr_base[rn_w] >= 1 { same_base_wr_hits += 1; }
+                                    blk_wr_base[rn_w] = blk_wr_base[rn_w].saturating_add(1);
+                                }
                                 let rt = (raw & 0xF) as usize;
                                 counts[rt] += w;
                                 if in_loop { loop_counts[rt] += w; }
@@ -238,6 +246,11 @@ pub fn plan_function_resources(
                                     read_weight += w;
                                 } else {
                                     needs_mem_writes = true;
+                                    if in_loop { loop_write_count += 1; }
+                                    if rn_w < 15 {
+                                        if blk_wr_base[rn_w] >= 1 { same_base_wr_hits += 1; }
+                                        blk_wr_base[rn_w] = blk_wr_base[rn_w].saturating_add(1);
+                                    }
                                 }
                             }
                             let rn_add = if wb_ex { w + w } else { w };
@@ -274,6 +287,11 @@ pub fn plan_function_resources(
                             read_weight += w;
                         } else {
                             needs_mem_writes = true;
+                            if in_loop { loop_write_count += 1; }
+                            if rn_w < 15 {
+                                if blk_wr_base[rn_w] >= 1 { same_base_wr_hits += 1; }
+                                blk_wr_base[rn_w] = blk_wr_base[rn_w].saturating_add(1);
+                            }
                         }
                     }
                     let rn_add = if wb_s { w + w } else { w };
@@ -309,6 +327,11 @@ pub fn plan_function_resources(
                             read_weight += w;
                         } else {
                             needs_mem_writes = true;
+                            if in_loop { loop_write_count += 1; }
+                            if rn_w < 15 {
+                                if blk_wr_base[rn_w] >= 1 { same_base_wr_hits += 1; }
+                                blk_wr_base[rn_w] = blk_wr_base[rn_w].saturating_add(1);
+                            }
                         }
                         counts[rn_w] += w;
                         if in_loop { loop_counts[rn_w] += w; }
@@ -335,6 +358,11 @@ pub fn plan_function_resources(
                             read_weight += w;
                         } else {
                             needs_mem_writes = true;
+                            if in_loop { loop_write_count += 1; }
+                            if rn_w < 15 {
+                                if blk_wr_base[rn_w] >= 1 { same_base_wr_hits += 1; }
+                                blk_wr_base[rn_w] = blk_wr_base[rn_w].saturating_add(1);
+                            }
                         }
                         counts[rn_w] += w;
                         if in_loop { loop_counts[rn_w] += w; }
@@ -429,6 +457,12 @@ pub fn plan_function_resources(
                             read_weight += w;
                         } else {
                             needs_mem_writes = true;
+                            if in_loop { loop_write_count += 1; }
+                            let rn_w = ((raw >> 16) & 0xF) as usize;
+                            if rn_w < 15 {
+                                if blk_wr_base[rn_w] >= 1 { same_base_wr_hits += 1; }
+                                blk_wr_base[rn_w] = blk_wr_base[rn_w].saturating_add(1);
+                            }
                         }
                     } else if (raw & 0x0F00_0000) == 0x0B00_0000 && (raw >> 28) != 0xF {
                         let cond_bl = (raw >> 28) & 0xF;
@@ -461,7 +495,10 @@ pub fn plan_function_resources(
                                 needs_mem_reads = true;
                                 read_weight += w;
                             }
-                            if lf.writes_mem { needs_mem_writes = true; }
+                            if lf.writes_mem {
+                                needs_mem_writes = true;
+                                if in_loop { loop_write_count += 1; }
+                            }
                             for (r, &c) in lf.gpr_counts.iter().enumerate() {
                                 if c != 0 {
                                     counts[r] += c * w;
@@ -544,7 +581,15 @@ pub fn plan_function_resources(
     let mut csgpr_pool: Vec<u8> = Vec::with_capacity(7);
     if !block_entry_hooks {
         if !use_fpscr_cache { csgpr_pool.push(8); }
-        csgpr_pool.extend_from_slice(&[6, 7, 5, 17]);
+        csgpr_pool.push(6);
+        // AT3: Reserve wcache registers (`w17`, `x5` fp_reg, `x7` ptr_reg) in multi-store loops
+        // (`loop_write_count >= 2`) and non-leaf functions with same-base multi-store clusters
+        // (`total_call_sites > 0 && same_base_wr_hits >= 2`), where callee-saved `pool` already
+        // covers the top GPRs and `wcache` directly eliminates repeated write-page lookups.
+        let reserve_wcache = loop_write_count >= 2 || (total_call_sites > 0 && same_base_wr_hits >= 2);
+        if !reserve_wcache {
+            csgpr_pool.extend_from_slice(&[7, 5, 17]);
+        }
         if !needs_mem_reads {
             csgpr_pool.extend_from_slice(&[15, 16]);
         }

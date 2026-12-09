@@ -254,7 +254,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
         self.scratch.cold.bl_lbl(rc_lbl);
-        self.scratch.cold.cbz_lbl(0, 12, finish_lbl);
+        if delta == 0 && self.cur_in_loop {
+            let cpp_lbl = self.new_label();
+            self.scratch.cold.cbnz_lbl(0, 12, cpp_lbl);
+            self.scratch.cold.and_w_imm(16, 1, 0xFFF);
+            self.scratch.cold.add_x_uxtw(15, 11, 1, 0);
+            self.scratch.cold.b_lbl(finish_lbl);
+            self.scratch.cold.bind(cpp_lbl);
+        } else {
+            self.scratch.cold.cbz_lbl(0, 12, finish_lbl);
+        }
         self.append_shard_mem_call(sh, pc, true);
         self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
         self.scratch.cold.bind(finish_lbl);
@@ -495,6 +504,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         self.append_shard_mem_call(cold_sh, pc, true);
         self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+        if delta == 0 && size < 8 && self.cur_in_loop {
+            let skip_reseed = self.new_label();
+            self.scratch.cold.cbz_lbl(1, 11, skip_reseed);
+            self.scratch.cold.mov_x(fp_c, 0);
+            self.scratch.cold.mov_w(17, 10);
+            if let Some(ptr_c) = ptr_c_opt {
+                self.scratch.cold.add_x_uxtw(ptr_c as u32, 11, 10, 0);
+            }
+            self.scratch.cold.bind(skip_reseed);
+        }
         if had_w8 {
             self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
         }

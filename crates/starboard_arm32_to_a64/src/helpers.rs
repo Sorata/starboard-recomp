@@ -377,12 +377,12 @@ fn emit_try_wr(b: &mut A64ObjectBuilder, lbl: LabelId, size: u32, fallback_lbl: 
     }
     b.ubfx_x(11, 1, 12, 8);
     b.add_x_lsl(0, 0, 11, 5);
-    b.ldr_x(12, 0, 8);
-    b.cbz_lbl(1, 12, fallback_lbl);
+    b.ldr_x(11, 0, 8);
+    b.cbz_lbl(1, 11, fallback_lbl);
     match size {
-        1 => b.strb_uxtw(2, 12, 10),
-        2 => b.strh_uxtw(2, 12, 10),
-        4 => b.str_w_uxtw(2, 12, 10),
+        1 => b.strb_uxtw(2, 11, 10),
+        2 => b.strh_uxtw(2, 11, 10),
+        4 => b.str_w_uxtw(2, 11, 10),
         _ => unreachable!(),
     }
     b.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
@@ -549,6 +549,7 @@ fn emit_wr_n(b: &mut A64ObjectBuilder, lbl: LabelId, c_sym: SymId, sp: Option<Sa
     b.ldp_w(14, 4, SP, 16);
     b.ldr_x(9, 20, OFF_CTX_MEMORY);
     b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
+    b.mov_x(11, XZR);
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
     b.movz_w(17, 0x2000, 0);

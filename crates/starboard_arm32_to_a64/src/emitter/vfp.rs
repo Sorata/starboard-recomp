@@ -164,12 +164,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 8
             };
-            if require_fz {
-                self.emit_cold_cbnz(0, reg, slow_lbl);
-            } else {
-                self.hot().bic_w_imm(10, reg, 0x0100_0000);
-                self.emit_cold_cbnz(0, 10, slow_lbl);
-            }
+            let _ = require_fz;
+            // AT2: `reg = (fpscr ^ 0x0100_0000) & 0x0137_9F00` is always 0 in standard FZ=1 mode,
+            // so `cbnz reg, slow_lbl` saves 1 hot `bic` insn on every VCMP/VABS/VNEG/VCVT while
+            // remaining bit-exact for FZ=0 via `slow_lbl`.
+            self.emit_cold_cbnz(0, reg, slow_lbl);
             return;
         }
         self.hot().ldr_w(13, 23, OFF_GUEST_FPSCR);

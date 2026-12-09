@@ -2804,5 +2804,218 @@ mod tests {
         assert!(words_vfp.contains(&0x7A40_0964), "AS4b: missing `ccmp w11, #0, #4, eq` in VCVT.F64.F32");
         assert!(words_vfp.contains(&0xFA40_2924), "AS4b: missing `ccmp x9, #0, #4, hs` in VCVT.F32.F64");
     }
+
+    #[test]
+    fn test_batch_at_caseb_reseed_w8_loop_fpscr_wcache_vfp64copy() {
+        // 1. AT1a + AT1b + AT3: 5-GPR leaf write+read loop with ZERO preheader touches on r0/r1.
+        //    - AT3 reserves x5/x7/w17 for wcache despite 5 live GPRs in a leaf function!
+        //    - AT1b Case B locks rcache=(r0, 0) & wcache=(r1, 0) with forward-entry poison!
+        //    - AT1a reseeds x15/w16 (RcRd* delta==0) and fp_c/ptr_c/w17 (TryWr* delta==0 & wc_miss_lbl)!
+        let f1_pc = 0x0017_0000u32;
+        let b0 = f1_pc;
+        let b1 = f1_pc + 0x08;
+        let b2 = f1_pc + 0x2C;
+        let f_caseb = IrFunction {
+            name: "fn_at_caseb_leaf".into(),
+            entry: f1_pc,
+            symbol: "fn_at_caseb_leaf".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: b0,
+                    end_pc: b1,
+                    insns: vec![
+                        IrInsn { pc: b0 + 0x00, raw: 0xE352_0000 }, // cmp r2, #0
+                        IrInsn { pc: b0 + 0x04, raw: 0xDA00_0008 }, // ble b2
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: b0 + 0x04, target: Some(b2), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: b0 + 0x04, target: Some(b1), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: b1,
+                    end_pc: b2,
+                    insns: vec![
+                        IrInsn { pc: b1 + 0x00, raw: 0xE590_3000 }, // ldr r3, [r0, #0] (standalone delta==0 reseed)
+                        IrInsn { pc: b1 + 0x04, raw: 0xE084_4003 }, // add r4, r4, r3
+                        IrInsn { pc: b1 + 0x08, raw: 0xE581_4000 }, // str r4, [r1, #0] (standalone delta==0 reseed)
+                        IrInsn { pc: b1 + 0x0C, raw: 0xE590_5004 }, // ldr r5, [r0, #4] (rcache hit)
+                        IrInsn { pc: b1 + 0x10, raw: 0xE084_4005 }, // add r4, r4, r5
+                        IrInsn { pc: b1 + 0x14, raw: 0xE581_4004 }, // str r4, [r1, #4] (wcache hit)
+                        IrInsn { pc: b1 + 0x18, raw: 0xE581_5008 }, // str r5, [r1, #8] (coalesced store run)
+                        IrInsn { pc: b1 + 0x1C, raw: 0xE581_300C }, // str r3, [r1, #12]
+                        IrInsn { pc: b1 + 0x20, raw: 0xE252_2001 }, // subs r2, r2, #1
+                        IrInsn { pc: b1 + 0x24, raw: 0x1AFF_FFF5 }, // bne b1
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: b1 + 0x24, target: Some(b1), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: b1 + 0x24, target: Some(b2), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: b2,
+                    end_pc: b2 + 0x08,
+                    insns: vec![
+                        IrInsn { pc: b2 + 0x00, raw: 0xE1A0_0004 }, // mov r0, r4
+                        IrInsn { pc: b2 + 0x04, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: b2 + 0x04, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![b0, b1, b2],
+            dispatch_entries: vec![b0, b1, b2],
+            direct_calls: vec![],
+        };
+
+        // 2. AT1c + AT1d + AT2: High-GPR-pressure VFP loop (10 live GPRs -> fpscr_bad_reg=None -> w8 spill!)
+        //    with VLDR, VABS, VADD, VCMP+VMRS, and VSTR (testing AT1d opposite-direction VSTR preserving rcache!).
+        let f2_pc = 0x0017_1000u32;
+        let v0 = f2_pc;
+        let v1 = f2_pc + 0x18;
+        let v2 = f2_pc + 0x4C;
+        let f_w8 = IrFunction {
+            name: "fn_at_w8_vfp_loop".into(),
+            entry: f2_pc,
+            symbol: "fn_at_w8_vfp_loop".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: v0,
+                    end_pc: v1,
+                    insns: vec![
+                        IrInsn { pc: v0 + 0x00, raw: 0xE92D_43F0 }, // push {r4-r9, lr}
+                        IrInsn { pc: v0 + 0x04, raw: 0xE3A0_4001 }, // mov r4, #1
+                        IrInsn { pc: v0 + 0x08, raw: 0xE3A0_5002 }, // mov r5, #2
+                        IrInsn { pc: v0 + 0x0C, raw: 0xE3A0_6003 }, // mov r6, #3
+                        IrInsn { pc: v0 + 0x10, raw: 0xE3A0_7004 }, // mov r7, #4
+                        IrInsn { pc: v0 + 0x14, raw: 0xE352_0000 }, // cmp r2, #0
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: v0 + 0x14, target: Some(v1), has_cond: false }],
+                },
+                IrBlock {
+                    pc: v1,
+                    end_pc: v2,
+                    insns: vec![
+                        IrInsn { pc: v1 + 0x00, raw: 0xED90_0A00 }, // vldr s0, [r0, #0]
+                        IrInsn { pc: v1 + 0x04, raw: 0xEEB0_1AC0 }, // vabs.f32 s2, s0 (!require_fz -> AT2 drops bic)
+                        IrInsn { pc: v1 + 0x08, raw: 0xEE31_1A00 }, // vadd.f32 s2, s2, s0
+                        IrInsn { pc: v1 + 0x0C, raw: 0xEEB4_1A40 }, // vcmp.f32 s2, s0 (!require_fz -> AT2 drops bic)
+                        IrInsn { pc: v1 + 0x10, raw: 0xEEF1_FA10 }, // vmrs apsr_nzcv, fpscr
+                        IrInsn { pc: v1 + 0x14, raw: 0xED81_1A00 }, // vstr s2, [r1, #0] (AT1d: preserves rcache!)
+                        IrInsn { pc: v1 + 0x18, raw: 0xE084_4005 }, // add r4, r4, r5
+                        IrInsn { pc: v1 + 0x1C, raw: 0xE086_6007 }, // add r6, r6, r7
+                        IrInsn { pc: v1 + 0x20, raw: 0xE088_8009 }, // add r8, r8, r9
+                        IrInsn { pc: v1 + 0x24, raw: 0xE083_3008 }, // add r3, r3, r8
+                        IrInsn { pc: v1 + 0x28, raw: 0xE089_9004 }, // add r9, r9, r4
+                        IrInsn { pc: v1 + 0x2C, raw: 0xE252_2001 }, // subs r2, r2, #1
+                        IrInsn { pc: v1 + 0x30, raw: 0x1AFF_FFF2 }, // bne v1
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: v1 + 0x30, target: Some(v1), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: v1 + 0x30, target: Some(v2), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: v2,
+                    end_pc: v2 + 0x0C,
+                    insns: vec![
+                        IrInsn { pc: v2 + 0x00, raw: 0xE084_0006 }, // add r0, r4, r6
+                        IrInsn { pc: v2 + 0x04, raw: 0xE080_0003 }, // add r0, r0, r3
+                        IrInsn { pc: v2 + 0x08, raw: 0xE8BD_83F0 }, // pop {r4-r9, pc}
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: v2 + 0x08, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![v0, v1, v2],
+            dispatch_entries: vec![v0, v1, v2],
+            direct_calls: vec![],
+        };
+
+        // 3. AT4: VLDR.64 / VSTR.64 copy run (4 doubles -> ldp q0, q1 + stp q0, q1 + Rd64/Wr64 cold).
+        let f3_pc = 0x0017_2000u32;
+        let f_vfp64 = IrFunction {
+            name: "fn_at4_vfp64_copy".into(),
+            entry: f3_pc,
+            symbol: "fn_at4_vfp64_copy".into(),
+            blocks: vec![IrBlock {
+                pc: f3_pc,
+                end_pc: f3_pc + 0x24,
+                insns: vec![
+                    IrInsn { pc: f3_pc + 0x00, raw: 0xED90_5B00 }, // vldr d5, [r0, #0]
+                    IrInsn { pc: f3_pc + 0x04, raw: 0xED81_5B00 }, // vstr d5, [r1, #0]
+                    IrInsn { pc: f3_pc + 0x08, raw: 0xED90_6B02 }, // vldr d6, [r0, #8]
+                    IrInsn { pc: f3_pc + 0x0C, raw: 0xED81_6B02 }, // vstr d6, [r1, #8]
+                    IrInsn { pc: f3_pc + 0x10, raw: 0xED90_7B04 }, // vldr d7, [r0, #16]
+                    IrInsn { pc: f3_pc + 0x14, raw: 0xED81_7B04 }, // vstr d7, [r1, #16]
+                    IrInsn { pc: f3_pc + 0x18, raw: 0xED90_8B06 }, // vldr d8, [r0, #24]
+                    IrInsn { pc: f3_pc + 0x1C, raw: 0xED81_8B06 }, // vstr d8, [r1, #24]
+                    IrInsn { pc: f3_pc + 0x20, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: f3_pc + 0x20, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![f3_pc],
+            dispatch_entries: vec![f3_pc],
+            direct_calls: vec![],
+        };
+
+        let funcs = vec![f_caseb, f_w8, f_vfp64];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+
+        // AT3: Verify planner reserved 2-register wcache (x5/x7/w17) on the 5-GPR leaf write loop!
+        let plan0 = crate::planner::plan_function_resources(
+            &funcs[0], true, 2, Some(&pinfo), false, &fn_entries, &ext_access,
+        );
+        assert_eq!(plan0.wcache_fp_reg, Some(5), "AT3: leaf write loop should reserve x5 for wcache_fp_reg");
+        assert_eq!(plan0.wcache_ptr_reg, Some(7), "AT3: leaf write loop should reserve x7 for wcache_ptr_reg");
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // AT1a + AT1b check on f_caseb:
+        let (elf0, _) = compile_shard_to_elf(0, &funcs, &[0], &ctx, true, None).unwrap();
+        let words0: Vec<u32> = elf0.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // cmp w16, #... (rcache hit in loop) and cmp w17, #... (wcache hit in loop)
+        assert!(words0.iter().any(|&w| (w & 0xFF80_03FF) == 0x7100_021F), "AT1b: missing rcache cmp w16 inside Case-B loop");
+        assert!(words0.iter().any(|&w| (w & 0xFF80_03FF) == 0x7100_023F), "AT1b: missing wcache cmp w17 inside Case-B loop");
+        // AT1a cold rcache reseed: `and w16, w1, #0xfff` (0x1200_2C30) + `add x15, x11, w1, uxtw` (0x8B21_416F)
+        assert!(words0.contains(&0x1200_2C30), "AT1a: missing cold rcache reseed `and w16, w1, #0xfff`");
+        assert!(words0.contains(&0x8B21_416F), "AT1a: missing cold rcache reseed `add x15, x11, w1, uxtw`");
+        // AT1a cold wcache reseed: `mov w17, w10` (0x2A0A_03F1) + `mov x11, xzr` in emit_wr_n (0xAA1F_03EB)
+        assert!(words0.contains(&0x2A0A_03F1), "AT1a: missing cold wcache reseed `mov w17, w10`");
+        assert!(words0.contains(&0xAA1F_03EB), "AT1a: missing `mov x11, xzr` in emit_wr_n");
+
+        // AT1c + AT2 check on f_w8:
+        let plan1 = crate::planner::plan_function_resources(
+            &funcs[1], true, 2, Some(&pinfo), false, &fn_entries, &ext_access,
+        );
+        assert!(plan1.use_fpscr_cache && plan1.fpscr_bad_reg.is_none(), "AT1c test requires w8 spill");
+        let (elf1, _) = compile_shard_to_elf(0, &funcs, &[1], &ctx, true, None).unwrap();
+        let words1: Vec<u32> = elf1.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // AT2: ZERO `bic w10, w8, #0x01000000` (0x1208_790A) on cached-FPSCR !require_fz guards!
+        assert!(!words1.contains(&0x1208_790A), "AT2: cached-FPSCR guard should not emit bic w10, w8, #0x01000000");
+
+        // AT4 check on f_vfp64:
+        let (elf2, _) = compile_shard_to_elf(0, &funcs, &[2], &ctx, true, None).unwrap();
+        let words2: Vec<u32> = elf2.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // ldp q0, q1, [x9, #0] = 0xAD40_0520, stp q0, q1, [x12, #0] = 0xAD00_0580
+        assert!(words2.contains(&0xAD40_0520), "AT4: missing `ldp q0, q1, [x9, #0]` for 4x VLDR.64/VSTR.64 copy run");
+        assert!(words2.contains(&0xAD00_0580), "AT4: missing `stp q0, q1, [x12, #0]` for 4x VLDR.64/VSTR.64 copy run");
+        assert!(elf2.windows(18).any(|w| w == b"sm3dl_hlp_s00_rd64"), "AT4: missing Rd64 cold fallback");
+        assert!(elf2.windows(18).any(|w| w == b"sm3dl_hlp_s00_wr64"), "AT4: missing Wr64 cold fallback");
+    }
 }
 

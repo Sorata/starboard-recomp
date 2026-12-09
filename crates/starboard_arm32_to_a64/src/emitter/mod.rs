@@ -1024,6 +1024,16 @@ fn decode_cache_events(insns: &[IrInsn], is_write: bool) -> Vec<CacheEvent> {
         }
 
         // Non-access instructions: selective clobbers, base shifts, or full barrier.
+        if top == 3 && (raw & 0x0F20_0E00) == 0x0D00_0A00 {
+            // AT1d: Opposite-direction native VLDR/VSTR (F32 & F64 D0..D15, not VSTR [pc])
+            // never modifies GPRs or clears the opposite cache!
+            let is_double = (raw & (1 << 8)) != 0;
+            let rn = ((raw >> 16) & 0xF) as u8;
+            let is_load = (raw & (1 << 20)) != 0;
+            if (!is_double || (raw & (1 << 22)) == 0) && (is_load || rn != 15) {
+                continue;
+            }
+        }
         if top == 3
             && ((raw & 0x0FBF_0E00) == 0x0D2D_0A00
                 || (raw & 0x0FBF_0E00) == 0x0CBD_0A00
@@ -1201,6 +1211,7 @@ fn has_block_copy_pair(insns: &[IrInsn]) -> bool {
         if ((r0 & 0xFFF0_0000) == 0xE590_0000 && (r1 & 0xFFF0_0000) == 0xE580_0000)
             || ((r0 & 0xFFF0_0FFF) == 0xE490_0004 && (r1 & 0xFFF0_0FFF) == 0xE480_0004)
             || ((r0 & 0xFFB0_0F00) == 0xED90_0A00 && (r1 & 0xFFB0_0F00) == 0xED80_0A00)
+            || ((r0 & 0xFFF0_0F00) == 0xED90_0B00 && (r1 & 0xFFF0_0F00) == 0xED80_0B00)
         {
             return true;
         }
@@ -1289,7 +1300,48 @@ fn is_loop_cache_safe_top3(raw: u32, vfp_mode: u8) -> bool {
     false
 }
 
-fn loop_body_preserves_cache(
+/// Shared conservative whitelist for natural-loop cache & `w8` preservation:
+/// returns `Some(gpr_writes)` iff `raw` never calls `begin_cond`, `emit_exec_helper`,
+/// `clear_mem_caches`, `BL`/`BLX`, `LDM`/`STM`, `VLDM`/`VSTM`, `LDREX`/`STREX`, or `VMSR`.
+fn loop_safe_insn_gpr_writes(raw: u32, vfp_mode: u8) -> Option<u16> {
+    if (raw & 0x0F00_0000) == 0x0A00_0000 && (raw >> 28) != 0xF {
+        return Some(0);
+    }
+    if (raw >> 28) != 0xE {
+        return None;
+    }
+    let top = (raw >> 26) & 3;
+    if top == 2 {
+        return None; // LDM/STM/BL/etc.
+    }
+    if top == 0
+        && ((raw & 0x0FB0_F000) == 0x0320_F000
+            || (raw & 0x0FBF_0FFF) == 0x010F_0000
+            || (raw & 0x0FB0_FFF0) == 0x0120_F000
+            || (raw & 0x0FF0_0090) == 0x0120_0080
+            || (raw & 0x0F80_0FF0) == 0x0180_0F90)
+    {
+        return None; // MSR #imm / MRS / MSR reg / hints / SMULWy / SMLAWy / LDREX* / STREX*
+    }
+    if top == 1 && (raw & 0x0200_0010) == 0x0200_0010 {
+        // Media instructions: allow only natively-emitted REV/SXT/UXT handled without exec_helper
+        let is_rev_ext = matches!(raw & 0x0FFF_0FF0, 0x06BF_0F30 | 0x06BF_0FB0 | 0x06FF_0FB0)
+            || matches!(raw & 0x0FF0_00F0, 0x06A0_0070 | 0x06B0_0070 | 0x06E0_0070 | 0x06F0_0070);
+        if !is_rev_ext {
+            return None;
+        }
+    }
+    if top == 3 && !is_loop_cache_safe_top3(raw, vfp_mode) {
+        return None;
+    }
+    let (_, gw, _, _, may_throw) = crate::program_info::insn_gpr_vfp_rw(raw);
+    if may_throw {
+        return None;
+    }
+    Some(gw)
+}
+
+fn loop_body_preserves_cache_hits(
     blocks: &[IrBlock],
     pc_to_idx: &HashMap<u32, usize>,
     decoded: &[Vec<CacheEvent>],
@@ -1297,15 +1349,68 @@ fn loop_body_preserves_cache(
     rn: u8,
     off: i32,
     vfp_mode: u8,
-) -> bool {
-    let mut any_hit = false;
+) -> usize {
+    let mut hits = 0usize;
     let rn_bit = 1u16 << rn;
     for &xpc in body {
-        let Some(&xi) = pc_to_idx.get(&xpc) else { return false };
+        let Some(&xi) = pc_to_idx.get(&xpc) else { return 0 };
         let blk = &blocks[xi];
         if has_block_copy_pair(&blk.insns) {
+            return 0;
+        }
+        let has_succ_in_body = blk
+            .successors
+            .iter()
+            .filter_map(|e| e.target)
+            .any(|t| body.contains(&t));
+        if has_succ_in_body && !rcache_terminal_preserves_cache(blk) {
+            return 0;
+        }
+        for insn in &blk.insns {
+            let Some(gw) = loop_safe_insn_gpr_writes(insn.raw, vfp_mode) else {
+                return 0;
+            };
+            if (gw & rn_bit) != 0 {
+                return 0;
+            }
+        }
+        for &ev in &decoded[xi] {
+            match ev {
+                CacheEvent::ClearAll => return 0,
+                CacheEvent::Clobber(mask) if (mask & rn_bit) != 0 => return 0,
+                CacheEvent::Shift { rn: srn, .. } if srn == rn => return 0,
+                CacheEvent::Access { rn: arn, off: aoff, sz, post_shift, clobbers, is_block_op, .. } => {
+                    if (clobbers & rn_bit) != 0 || (arn == rn && post_shift != 0) {
+                        return 0;
+                    }
+                    if cache_event_hits(rn, off, arn, aoff, sz, is_block_op) {
+                        hits += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    hits
+}
+
+/// AT1c: Conservative verifier guaranteeing `w8_has_fpscr_bad` remains `true` across every
+/// back-edge of a natural loop body (no calls, no `begin_cond`, no `emit_exec_helper`, no `VMSR`,
+/// no `inlined_bl_targets`, no `LDM`/`STM`).
+fn loop_body_preserves_w8(
+    blocks: &[IrBlock],
+    pc_to_idx: &HashMap<u32, usize>,
+    body: &HashSet<u32>,
+    w8_disallowed: &HashSet<u32>,
+    inlined_bl_targets: &HashMap<u32, u32>,
+    vfp_mode: u8,
+) -> bool {
+    for &xpc in body {
+        if w8_disallowed.contains(&xpc) || inlined_bl_targets.contains_key(&xpc) {
             return false;
         }
+        let Some(&xi) = pc_to_idx.get(&xpc) else { return false };
+        let blk = &blocks[xi];
         let has_succ_in_body = blk
             .successors
             .iter()
@@ -1315,59 +1420,80 @@ fn loop_body_preserves_cache(
             return false;
         }
         for insn in &blk.insns {
-            let raw = insn.raw;
-            if (raw & 0x0F00_0000) == 0x0A00_0000 && (raw >> 28) != 0xF {
-                continue;
-            }
-            if (raw >> 28) != 0xE {
+            if loop_safe_insn_gpr_writes(insn.raw, vfp_mode).is_none() {
                 return false;
-            }
-            let top = (raw >> 26) & 3;
-            if top == 2 {
-                return false; // LDM/STM/BL/etc.
-            }
-            if top == 0
-                && ((raw & 0x0FB0_F000) == 0x0320_F000
-                    || (raw & 0x0FBF_0FFF) == 0x010F_0000
-                    || (raw & 0x0FB0_FFF0) == 0x0120_F000
-                    || (raw & 0x0FF0_0090) == 0x0120_0080)
-            {
-                return false; // MSR #imm / MRS / MSR reg / hints / SMULWy / SMLAWy
-            }
-            if top == 1 && (raw & 0x0200_0010) == 0x0200_0010 {
-                // Media instructions: allow only natively-emitted REV/SXT/UXT/PKH/SSAT/USAT etc. handled without exec_helper
-                let is_rev_ext = matches!(raw & 0x0FFF_0FF0, 0x06BF_0F30 | 0x06BF_0FB0 | 0x06FF_0FB0)
-                    || matches!(raw & 0x0FF0_00F0, 0x06A0_0070 | 0x06B0_0070 | 0x06E0_0070 | 0x06F0_0070);
-                if !is_rev_ext {
-                    return false;
-                }
-            }
-            if top == 3 && !is_loop_cache_safe_top3(raw, vfp_mode) {
-                return false;
-            }
-            let (_, gw, _, _, may_throw) = crate::program_info::insn_gpr_vfp_rw(raw);
-            if may_throw || (gw & rn_bit) != 0 {
-                return false;
-            }
-        }
-        for &ev in &decoded[xi] {
-            match ev {
-                CacheEvent::ClearAll => return false,
-                CacheEvent::Clobber(mask) if (mask & rn_bit) != 0 => return false,
-                CacheEvent::Shift { rn: srn, .. } if srn == rn => return false,
-                CacheEvent::Access { rn: arn, off: aoff, sz, post_shift, clobbers, is_block_op, .. } => {
-                    if (clobbers & rn_bit) != 0 || (arn == rn && post_shift != 0) {
-                        return false;
-                    }
-                    if cache_event_hits(rn, off, arn, aoff, sz, is_block_op) {
-                        any_hit = true;
-                    }
-                }
-                _ => {}
             }
         }
     }
-    any_hit
+    true
+}
+
+/// AT1b: Pick the highest-scoring loop-invariant `(rn, anchor_off)` for Case-B loop-header
+/// cache carrying (when no preheader seed matched). Choosing the minimum concrete offset of `rn`
+/// in the header block (falling back to the minimum in `body` for top-tested `while` loops)
+/// guarantees `delta == 0` / `d_min == 0`, so iteration 0 reseeds in `.cold` and iterations 1..N-1
+/// hit the cache in hot path with zero extra instructions inside the loop.
+fn pick_case_b_loop_anchor(
+    blocks: &[IrBlock],
+    pc_to_idx: &HashMap<u32, usize>,
+    decoded: &[Vec<CacheEvent>],
+    header_pc: u32,
+    body: &HashSet<u32>,
+    is_write: bool,
+    vfp_mode: u8,
+) -> Option<(u8, i32)> {
+    let mut header_min: [Option<i32>; 15] = [None; 15];
+    let mut body_min: [Option<i32>; 15] = [None; 15];
+    let update_min = |arr: &mut [Option<i32>; 15], evs: &[CacheEvent]| {
+        for &ev in evs {
+            if let CacheEvent::Access { rn, off, sz, post_shift, clobbers, is_block_op, .. } = ev {
+                if rn < 15
+                    && !is_block_op
+                    && off != i32::MIN
+                    && post_shift == 0
+                    && (-512..=512).contains(&off)
+                    && (clobbers & (1u16 << rn)) == 0
+                    && (!is_write || sz < 8)
+                {
+                    let slot = &mut arr[rn as usize];
+                    *slot = Some(match *slot {
+                        Some(prev) => prev.min(off),
+                        None => off,
+                    });
+                }
+            }
+        }
+    };
+    if let Some(&hi) = pc_to_idx.get(&header_pc) {
+        update_min(&mut header_min, &decoded[hi]);
+    }
+    for &xpc in body {
+        if let Some(&xi) = pc_to_idx.get(&xpc) {
+            update_min(&mut body_min, &decoded[xi]);
+        }
+    }
+
+    let mut best: Option<((u8, usize, i32, i32), (u8, i32))> = None;
+    for rn in 0..15u8 {
+        let (in_header, anchor_off) = if let Some(off) = header_min[rn as usize] {
+            (1u8, off)
+        } else if let Some(off) = body_min[rn as usize] {
+            (0u8, off)
+        } else {
+            continue;
+        };
+        let hits = loop_body_preserves_cache_hits(
+            blocks, pc_to_idx, decoded, body, rn, anchor_off, vfp_mode,
+        );
+        if hits == 0 {
+            continue;
+        }
+        let key = (in_header, hits, -anchor_off.abs(), -(rn as i32));
+        if best.map_or(true, |(bk, _)| key > bk) {
+            best = Some((key, (rn, anchor_off)));
+        }
+    }
+    best.map(|(_, cand)| cand)
 }
 
 /// AM1b + AP1 + AS1: Single-slot eviction-aware simulation over `events` (with optional forward-successor
@@ -1485,9 +1611,9 @@ fn scan_fn_cache_seeds(
     rcache_loop_headers: &HashMap<u32, LoopCarryHeader>,
     is_write: bool,
     vfp_mode: u8,
-) -> (HashSet<u32>, HashMap<u32, (u8, i32)>) {
+) -> (HashSet<u32>, HashMap<u32, (u8, i32, bool)>) {
     let mut seeds = HashSet::new();
-    let mut verified_loops: HashMap<u32, (u8, i32)> = HashMap::new();
+    let mut verified_loops: HashMap<u32, (u8, i32, bool)> = HashMap::new();
     let mut locked_blocks: HashMap<u32, (u8, i32, Vec<u32>)> = HashMap::new();
     let decoded: Vec<Vec<CacheEvent>> = blocks
         .iter()
@@ -1523,17 +1649,38 @@ fn scan_fn_cache_seeds(
             locked = true;
             Some(lk.clone())
         } else if let Some(lh) = rcache_loop_headers.get(&blk.pc) {
-            if let Some((rn, off, pcs)) = join_preds(&lh.fwd_preds, &out_slot) {
-                let no_conflict = lh.body.iter().all(|x| !locked_blocks.contains_key(x));
-                if no_conflict
-                    && loop_body_preserves_cache(blocks, &pc_to_idx, &decoded, &lh.body, rn, off, vfp_mode)
-                {
-                    verified_loops.insert(blk.pc, (rn, off));
+            let no_conflict = lh.body.iter().all(|x| !locked_blocks.contains_key(x));
+            let case_a = if no_conflict {
+                join_preds(&lh.fwd_preds, &out_slot).and_then(|(rn, off, pcs)| {
+                    if loop_body_preserves_cache_hits(blocks, &pc_to_idx, &decoded, &lh.body, rn, off, vfp_mode) > 0 {
+                        Some((rn, off, pcs))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            if let Some((rn, off, pcs)) = case_a {
+                verified_loops.insert(blk.pc, (rn, off, false));
+                for &x in &lh.body {
+                    locked_blocks.insert(x, (rn, off, pcs.clone()));
+                }
+                locked = true;
+                Some((rn, off, pcs))
+            } else if no_conflict {
+                // AT1b Case B: No matching preheader seed -> lock best loop-invariant anchor
+                // and poison w16/w17 on forward entry so iteration 0 reseeds in `.cold` and
+                // iterations 1..N-1 hit the cache in `.hot` with zero extra loop insns.
+                if let Some((rn, off)) = pick_case_b_loop_anchor(
+                    blocks, &pc_to_idx, &decoded, blk.pc, &lh.body, is_write, vfp_mode,
+                ) {
+                    verified_loops.insert(blk.pc, (rn, off, true));
                     for &x in &lh.body {
-                        locked_blocks.insert(x, (rn, off, pcs.clone()));
+                        locked_blocks.insert(x, (rn, off, Vec::new()));
                     }
                     locked = true;
-                    Some((rn, off, pcs))
+                    Some((rn, off, Vec::new()))
                 } else {
                     None
                 }
@@ -1590,7 +1737,7 @@ pub fn scan_fn_rcache_seeds(
     rcache_forward_preds: &HashMap<u32, Vec<u32>>,
     rcache_loop_headers: &HashMap<u32, LoopCarryHeader>,
     vfp_mode: u8,
-) -> (HashSet<u32>, HashMap<u32, (u8, i32)>) {
+) -> (HashSet<u32>, HashMap<u32, (u8, i32, bool)>) {
     scan_fn_cache_seeds(blocks, rcache_forward_preds, rcache_loop_headers, false, vfp_mode)
 }
 
@@ -1610,7 +1757,7 @@ pub fn scan_fn_wcache_seeds(
     rcache_forward_preds: &HashMap<u32, Vec<u32>>,
     rcache_loop_headers: &HashMap<u32, LoopCarryHeader>,
     vfp_mode: u8,
-) -> (HashSet<u32>, HashMap<u32, (u8, i32)>) {
+) -> (HashSet<u32>, HashMap<u32, (u8, i32, bool)>) {
     scan_fn_cache_seeds(blocks, rcache_forward_preds, rcache_loop_headers, true, vfp_mode)
 }
 
@@ -1785,6 +1932,7 @@ pub struct FnEmitter<'a, 'b> {
     // Block / function labels
     pub blk_labels: HashMap<u32, LabelId>,
     pub blk_body_labels: HashMap<u32, LabelId>,
+    pub loop_fwd_labels: HashMap<u32, LabelId>,
     pub blim_labels: HashMap<u32, LabelId>,
     pub blim_hw_labels: HashMap<u32, LabelId>,
     pub hook_labels: HashMap<u32, LabelId>,
@@ -1816,6 +1964,7 @@ pub struct FnEmitter<'a, 'b> {
     pub epi_nf_reached: bool,
     pub tail_flag_reached: BTreeSet<u32>,
     pub tail_ind_flag_reached: bool,
+    pub cur_block_pc: u32,
     pub next_block_pc: Option<u32>,
     pub rcache: Option<(u8, i32)>,
     pub rcache_seed_pcs: HashSet<u32>,
@@ -2486,6 +2635,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             has_cs_reload,
             blk_labels,
             blk_body_labels,
+            loop_fwd_labels: HashMap::new(),
             blim_labels,
             blim_hw_labels,
             hook_labels,
@@ -2515,6 +2665,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             epi_nf_reached: false,
             tail_flag_reached: BTreeSet::new(),
             tail_ind_flag_reached: false,
+            cur_block_pc: 0,
             next_block_pc: None,
             rcache: None,
             rcache_seed_pcs: HashSet::new(),
@@ -2596,6 +2747,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     #[inline]
     pub fn blk_label(&self, pc: u32) -> LabelId {
         self.blk_labels[&pc]
+    }
+
+    #[inline]
+    pub fn branch_target_label(&self, target: u32) -> LabelId {
+        if let Some(&fwd_lbl) = self.loop_fwd_labels.get(&target) {
+            let cur_ord = self.block_order.get(&self.cur_block_pc).copied().unwrap_or(0);
+            let tgt_ord = self.block_order.get(&target).copied().unwrap_or(0);
+            if cur_ord < tgt_ord {
+                return fwd_lbl;
+            }
+        }
+        self.blk_label(target)
     }
 
     #[inline]
@@ -3591,7 +3754,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if self.next_block_pc == Some(target) {
                 return;
             }
-            let lbl = self.blk_label(target);
+            let lbl = self.branch_target_label(target);
             self.hot().b_lbl(lbl);
         } else {
             self.emit_return_flow_imm(1, target, 0);
@@ -3913,6 +4076,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mut out_wcache: HashMap<u32, (u8, i32)> = HashMap::new();
         let mut active_wc_locked: HashMap<u32, (u8, i32)> = HashMap::new();
         let mut active_wc_headers: Vec<(u32, (u8, i32))> = Vec::new();
+        // AT1b: Allocate forward-entry poison labels for every Case-B loop header before emitting
+        // any predecessor block so forward edges (`cur_ord < tgt_ord`) route through `fwd_lbl`.
+        self.loop_fwd_labels.clear();
+        for (&hpc, &(_, _, needs_fwd_poison)) in &verified_rc_loops {
+            if needs_fwd_poison {
+                let lbl = self.new_label();
+                self.loop_fwd_labels.insert(hpc, lbl);
+            }
+        }
+        for (&hpc, &(_, _, needs_fwd_poison)) in &verified_wc_loops {
+            if needs_fwd_poison && !self.loop_fwd_labels.contains_key(&hpc) {
+                let lbl = self.new_label();
+                self.loop_fwd_labels.insert(hpc, lbl);
+            }
+        }
         let can_prop_w8 = !self.ctx.cfg.block_entry_hooks
             && self.plan.use_fpscr_cache
             && self.plan.fpscr_bad_reg.is_none()
@@ -3934,20 +4112,26 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
         let mut blk_out_w8: HashMap<u32, bool> = HashMap::new();
+        let mut active_w8_locked: HashSet<u32> = HashSet::new();
+        let mut active_w8_headers: Vec<u32> = Vec::new();
 
         for idx in 0..n_blocks {
             let block = &blocks[idx];
             let bpc = block.pc;
+            self.cur_block_pc = bpc;
             self.next_block_pc = blocks.get(idx + 1).map(|b| b.pc);
             let mut rc_locked = false;
+            let mut rc_needs_fwd_poison = false;
             self.rcache = if use_fn_rcache {
                 if let Some(&lk) = active_rc_locked.get(&bpc) {
                     rc_locked = true;
                     Some(lk)
-                } else if let Some(&expected) = verified_rc_loops.get(&bpc) {
+                } else if let Some(&(rn, off, needs_fwd_poison)) = verified_rc_loops.get(&bpc) {
+                    let expected = (rn, off);
                     let lh = &self.rcache_loop_headers[&bpc];
-                    let preds_match = !lh.fwd_preds.is_empty()
-                        && lh.fwd_preds.iter().all(|p| out_rcache.get(p) == Some(&expected));
+                    let preds_match = needs_fwd_poison
+                        || (!lh.fwd_preds.is_empty()
+                            && lh.fwd_preds.iter().all(|p| out_rcache.get(p) == Some(&expected)));
                     let no_conflict = lh.body.iter().all(|x| !active_rc_locked.contains_key(x));
                     if preds_match && no_conflict {
                         for &x in &lh.body {
@@ -3955,6 +4139,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                         active_rc_headers.push((bpc, expected));
                         rc_locked = true;
+                        rc_needs_fwd_poison = needs_fwd_poison;
                         Some(expected)
                     } else {
                         None
@@ -3973,14 +4158,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 None
             };
             let mut wc_locked = false;
+            let mut wc_needs_fwd_poison = false;
             self.wcache = if use_fn_wcache {
                 if let Some(&lk) = active_wc_locked.get(&bpc) {
                     wc_locked = true;
                     Some(lk)
-                } else if let Some(&expected) = verified_wc_loops.get(&bpc) {
+                } else if let Some(&(rn, off, needs_fwd_poison)) = verified_wc_loops.get(&bpc) {
+                    let expected = (rn, off);
                     let lh = &self.rcache_loop_headers[&bpc];
-                    let preds_match = !lh.fwd_preds.is_empty()
-                        && lh.fwd_preds.iter().all(|p| out_wcache.get(p) == Some(&expected));
+                    let preds_match = needs_fwd_poison
+                        || (!lh.fwd_preds.is_empty()
+                            && lh.fwd_preds.iter().all(|p| out_wcache.get(p) == Some(&expected)));
                     let no_conflict = lh.body.iter().all(|x| !active_wc_locked.contains_key(x));
                     if preds_match && no_conflict {
                         for &x in &lh.body {
@@ -3988,6 +4176,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                         active_wc_headers.push((bpc, expected));
                         wc_locked = true;
+                        wc_needs_fwd_poison = needs_fwd_poison;
                         Some(expected)
                     } else {
                         None
@@ -4011,18 +4200,44 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             // emit_reload_flags, emit_paired_gpr_ops (w8 excluded from csgpr_pool when
             // use_fpscr_cache), emit_cold_resume_switch, nor emit_pc_switch modifies w8.
             // Thus any block whose in-function predecessors all leave w8 valid also has valid
-            // w8 when entered via resume/dispatch.
+            // w8 when entered via resume/dispatch (extended across safe natural loops in AT1c).
             self.w8_has_fpscr_bad = if can_prop_w8 && !w8_disallowed.contains(&bpc) {
-                match w8_preds.get(&bpc) {
-                    None => bpc == fn_entry,
-                    Some(ps) if ps.is_empty() => bpc == fn_entry,
-                    Some(ps) => ps.iter().all(|p| blk_out_w8.get(p) == Some(&true)),
+                if active_w8_locked.contains(&bpc) {
+                    true
+                } else if let Some(lh) = self.rcache_loop_headers.get(&bpc) {
+                    let fwd_ok = !lh.fwd_preds.is_empty()
+                        && lh.fwd_preds.iter().all(|p| blk_out_w8.get(p) == Some(&true));
+                    if fwd_ok
+                        && loop_body_preserves_w8(
+                            blocks,
+                            &self.block_order,
+                            &lh.body,
+                            &w8_disallowed,
+                            &self.plan.inlined_bl_targets,
+                            self.ctx.cfg.vfp_mode,
+                        )
+                    {
+                        for &x in &lh.body {
+                            active_w8_locked.insert(x);
+                        }
+                        active_w8_headers.push(bpc);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    match w8_preds.get(&bpc) {
+                        None => bpc == fn_entry,
+                        Some(ps) if ps.is_empty() => bpc == fn_entry,
+                        Some(ps) => ps.iter().all(|p| blk_out_w8.get(p) == Some(&true)),
+                    }
                 }
             } else {
                 false
             };
             self.x3_gen_valid = self.hoist_x3_gen && self.x3_need.contains(&bpc);
-            self.cur_in_loop = self.plan.loop_pcs.contains(&bpc);
+            self.cur_in_loop = self.plan.loop_pcs.contains(&bpc)
+                || self.rcache_loop_headers.values().any(|lh| lh.body.contains(&bpc));
             self.flags_dirty_in_block = if self.ctx.cfg.block_entry_hooks || !self.uses_flags {
                 true
             } else {
@@ -4071,6 +4286,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let blk_lbl = self.blk_label(bpc);
             let body_lbl = self.blk_body_label(bpc);
             let blim_lbl = self.blim_label(bpc);
+            if let Some(&fwd_lbl) = self.loop_fwd_labels.get(&bpc) {
+                self.scratch.body.bind(fwd_lbl);
+                if rc_needs_fwd_poison {
+                    self.scratch.body.movz_w(16, 0x2000, 0);
+                }
+                if wc_needs_fwd_poison {
+                    self.scratch.body.movz_w(17, 0x2000, 0);
+                }
+            }
             if self.ctx.cfg.block_entry_hooks {
                 let hook_lbl = self.hook_labels[&bpc];
                 let hook_done = self.new_label();
@@ -4357,10 +4581,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         continue;
                     }
                 }
-                // Coalesced LDR/STR copy run
+                // Coalesced LDR/STR / VLDR/VSTR (F32 & F64) copy run
                 if bi + 3 < coal_limit
                     && ((raw & 0xFFF0_0000) == 0xE590_0000
                         || (raw & 0xFFB0_0F00) == 0xED90_0A00
+                        || (raw & 0xFFF0_0F00) == 0xED90_0B00
                         || (raw & 0xFFF0_0FFF) == 0xE490_0004)
                 {
                     let consumed = self.try_emit_coalesced_copy_run(insns, bi, coal_limit);
@@ -4494,6 +4719,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     Some(expected),
                     "AS1b wcache back-edge mismatch: header=0x{hpc:08x} back_pred=0x{bp:08x} expected={expected:?} got={:?}",
                     out_wcache.get(&bp)
+                );
+            }
+        }
+        for hpc in &active_w8_headers {
+            for &bp in &self.rcache_loop_headers[hpc].back_preds {
+                debug_assert_eq!(
+                    blk_out_w8.get(&bp),
+                    Some(&true),
+                    "AT1c w8 back-edge mismatch: header=0x{hpc:08x} back_pred=0x{bp:08x} got={:?}",
+                    blk_out_w8.get(&bp)
                 );
             }
         }
