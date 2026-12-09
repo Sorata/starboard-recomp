@@ -1133,6 +1133,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if li + 1 < n_non_ctrl
                     && ((lraw & 0xFF60_0000) == 0xE500_0000
                         || (lraw & 0xFF20_0F00) == 0xED00_0A00
+                        || (lraw & 0xFF60_0F00) == 0xED00_0B00
                         || (lraw & 0xFFE0_0FFF) == 0xE480_0004)
                 {
                     let consumed = self.try_emit_coalesced_mem_run(l_insns, li, n_non_ctrl);

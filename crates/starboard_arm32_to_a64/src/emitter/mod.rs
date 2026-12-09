@@ -3858,6 +3858,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     && ((raw & 0xFF20_0000) == 0xE500_0000
                         || (raw & 0xFF60_0090) == 0xE140_0090
                         || (raw & 0xFF20_0F00) == 0xED00_0A00
+                        || (raw & 0xFF60_0F00) == 0xED00_0B00
                         || (raw & 0xFFF0_0FFF) == 0xE480_0004)
                 {
                     let consumed = self.try_emit_coalesced_init_stores(insns, bi, coal_limit);
@@ -3870,6 +3871,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if bi + 1 < coal_limit
                     && ((raw & 0xFF60_0000) == 0xE500_0000
                         || (raw & 0xFF20_0F00) == 0xED00_0A00
+                        || (raw & 0xFF60_0F00) == 0xED00_0B00
                         || (raw & 0xFFE0_0FFF) == 0xE480_0004)
                 {
                     let consumed = self.try_emit_coalesced_mem_run(insns, bi, coal_limit);
@@ -4061,23 +4063,43 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             .filter(|&(l, _)| (self.written_promoted_vfp & (1 << l)) != 0)
             .collect();
 
-        // If any cs_shard_wrappers exist, ensure the mini-helpers they call are emitted.
-        if !self.cs_shard_wrappers.is_empty() {
-            let has_v = !csvfp_flush_items.is_empty();
-            let has_g = !csgpr_flush_items.is_empty();
-            if has_v && has_g {
-                self.used_cs_flush = true;
-            } else if has_v {
-                self.used_csvfp_flush = true;
-            } else if has_g {
-                self.used_csgpr_flush = true;
+        let paired_ops_count = |items: &[(u8, u8)]| -> usize {
+            let mut i = 0;
+            let mut c = 0;
+            while i < items.len() {
+                if i + 1 < items.len() && items[i + 1].0 == items[i].0 + 1 {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                c += 1;
             }
-            if self.has_csvfp && self.has_csgpr {
-                self.used_cs_reload = true;
-            } else if self.has_csvfp {
-                self.used_csvfp_reload = true;
-            } else if self.has_csgpr {
-                self.used_csgpr_reload = true;
+            c
+        };
+        let csw_inline_flush = paired_ops_count(&csvfp_flush_items) + paired_ops_count(&csgpr_flush_items) <= 2;
+        let csw_inline_reload = paired_ops_count(&self.csvfp_items) + paired_ops_count(&self.csgpr_items) <= 2;
+
+        // If any cs_shard_wrappers exist and need > 2 flush/reload ops, ensure the mini-helpers are emitted.
+        if !self.cs_shard_wrappers.is_empty() {
+            if !csw_inline_flush {
+                let has_v = !csvfp_flush_items.is_empty();
+                let has_g = !csgpr_flush_items.is_empty();
+                if has_v && has_g {
+                    self.used_cs_flush = true;
+                } else if has_v {
+                    self.used_csvfp_flush = true;
+                } else if has_g {
+                    self.used_csgpr_flush = true;
+                }
+            }
+            if !csw_inline_reload {
+                if self.has_csvfp && self.has_csgpr {
+                    self.used_cs_reload = true;
+                } else if self.has_csvfp {
+                    self.used_csvfp_reload = true;
+                } else if self.has_csgpr {
+                    self.used_csgpr_reload = true;
+                }
             }
         }
 
@@ -4496,18 +4518,25 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.obj.cfi_def_cfa_offset(16);
             self.obj.cfi_offset(29, -16);
             self.obj.cfi_offset(30, -8);
-            // Inline call to flush helper
-            let has_v = !csvfp_flush_items.is_empty();
-            let has_g = !csgpr_flush_items.is_empty();
-            if has_v && has_g {
-                self.obj.bl_lbl(self.cs_flush_lbl);
-            } else if has_v {
-                self.obj.bl_lbl(self.csvfp_flush_lbl);
-            } else if has_g {
-                self.obj.bl_lbl(self.csgpr_flush_lbl);
+            if csw_inline_flush {
+                Self::emit_paired_vfp_ops(self.obj, &csvfp_flush_items, false);
+                Self::emit_paired_gpr_ops(self.obj, &csgpr_flush_items, false);
+            } else {
+                let has_v = !csvfp_flush_items.is_empty();
+                let has_g = !csgpr_flush_items.is_empty();
+                if has_v && has_g {
+                    self.obj.bl_lbl(self.cs_flush_lbl);
+                } else if has_v {
+                    self.obj.bl_lbl(self.csvfp_flush_lbl);
+                } else if has_g {
+                    self.obj.bl_lbl(self.csgpr_flush_lbl);
+                }
             }
             self.obj.bl_lbl(target_lbl);
-            if self.has_csvfp && self.has_csgpr {
+            if csw_inline_reload {
+                Self::emit_paired_vfp_ops(self.obj, &self.csvfp_items, true);
+                Self::emit_paired_gpr_ops(self.obj, &self.csgpr_items, true);
+            } else if self.has_csvfp && self.has_csgpr {
                 self.obj.bl_lbl(self.cs_reload_lbl);
             } else if self.has_csvfp {
                 self.obj.bl_lbl(self.csvfp_reload_lbl);

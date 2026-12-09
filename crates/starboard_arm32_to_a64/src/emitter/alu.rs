@@ -477,6 +477,107 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 return true;
             }
         }
+        // AR4: Predicated REV / REV16 / REVSH -> branch-free csel
+        let rev_op = raw & 0x0FFF_0FF0;
+        if matches!(rev_op, 0x06BF_0F30 | 0x06BF_0FB0 | 0x06FF_0FB0) {
+            let rd = ((raw >> 12) & 0xF) as u8;
+            let rm = (raw & 0xF) as u8;
+            if rd < 15 && rm < 15 {
+                self.invalidate_rcache_reg(rd);
+                let (a64_cond, _) = self.emit_cond_to_hw_cc(cond);
+                if let Some(wp) = self.plan.reg_map[rd as usize] {
+                    let wp = wp as u32;
+                    let rm_w = self.reg_or_load(9, rm, pc);
+                    if rev_op == 0x06BF_0F30 {
+                        self.hot().rev_w(12, rm_w);
+                    } else if rev_op == 0x06BF_0FB0 {
+                        self.hot().rev16_w(12, rm_w);
+                    } else {
+                        self.hot().rev16_w(12, rm_w);
+                        self.hot().sxth_w(12, 12);
+                    }
+                    self.hot().csel_w(wp, 12, wp, a64_cond);
+                } else {
+                    let (old_rd, cand) = if self.recent_gpr[rd as usize] == 12 {
+                        (12u32, 11u32)
+                    } else {
+                        (self.reg_or_load(11, rd, pc), 12u32)
+                    };
+                    let rm_w = if rm == rd { old_rd } else { self.reg_or_load(9, rm, pc) };
+                    if rev_op == 0x06BF_0F30 {
+                        self.hot().rev_w(cand, rm_w);
+                    } else if rev_op == 0x06BF_0FB0 {
+                        self.hot().rev16_w(cand, rm_w);
+                    } else {
+                        self.hot().rev16_w(cand, rm_w);
+                        self.hot().sxth_w(cand, cand);
+                    }
+                    self.hot().csel_w(12, cand, old_rd, a64_cond);
+                    self.hot().str_w(12, 21, OFF_STATE_R + (rd as u32) * 4);
+                }
+                return true;
+            }
+        }
+        // AR4: Predicated SXTB / SXTH / UXTB / UXTH and SXTAB / SXTAH / UXTAB / UXTAH -> branch-free csel
+        let ext_op = raw & 0x0FF0_00F0;
+        if matches!(ext_op, 0x06A0_0070 | 0x06B0_0070 | 0x06E0_0070 | 0x06F0_0070) {
+            let rd = ((raw >> 12) & 0xF) as u8;
+            let rn = ((raw >> 16) & 0xF) as u8;
+            let rm = (raw & 0xF) as u8;
+            if rd < 15 && rm < 15 {
+                self.invalidate_rcache_reg(rd);
+                let rot = ((raw >> 10) & 3) * 8;
+                let (a64_cond, _) = self.emit_cond_to_hw_cc(cond);
+                let unprom = self.plan.reg_map[rd as usize].is_none();
+                let (old_rd, cand) = if unprom {
+                    if self.recent_gpr[rd as usize] == 12 {
+                        (12u32, 11u32)
+                    } else {
+                        (self.reg_or_load(11, rd, pc), 12u32)
+                    }
+                } else {
+                    (0u32, 12u32)
+                };
+                let mut src_w = if unprom && rm == rd {
+                    old_rd
+                } else {
+                    self.reg_or_load(9, rm, pc)
+                };
+                if rot != 0 {
+                    self.hot().ror_w_imm(9, src_w, rot);
+                    src_w = 9;
+                }
+                if rn != 15 {
+                    let rn_w = if unprom && rn == rd {
+                        old_rd
+                    } else {
+                        self.reg_or_load(10, rn, pc)
+                    };
+                    let ext_kind = match ext_op {
+                        0x06A0_0070 => ExtendKind::Sxtb,
+                        0x06B0_0070 => ExtendKind::Sxth,
+                        0x06E0_0070 => ExtendKind::Uxtb,
+                        _ => ExtendKind::Uxth,
+                    };
+                    self.hot().add_w_ext(cand, rn_w, src_w, ext_kind, 0);
+                } else {
+                    match ext_op {
+                        0x06A0_0070 => self.hot().sxtb_w(cand, src_w),
+                        0x06B0_0070 => self.hot().sxth_w(cand, src_w),
+                        0x06E0_0070 => self.hot().uxtb_w(cand, src_w),
+                        _ => self.hot().uxth_w(cand, src_w),
+                    }
+                }
+                if let Some(wp) = self.plan.reg_map[rd as usize] {
+                    let wp = wp as u32;
+                    self.hot().csel_w(wp, cand, wp, a64_cond);
+                } else {
+                    self.hot().csel_w(12, cand, old_rd, a64_cond);
+                    self.hot().str_w(12, 21, OFF_STATE_R + (rd as u32) * 4);
+                }
+                return true;
+            }
+        }
         if (raw & 0x0C00_0000) != 0 {
             return false;
         }
@@ -517,6 +618,54 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().str_w(12, 21, OFF_STATE_R + (rd as u32) * 4);
             }
             return true;
+        }
+        // AR4: Predicated MOVT rd, #imm16 -> branch-free mov+movk+csel
+        if (raw & 0x0FF0_0000) == 0x0340_0000 {
+            self.invalidate_rcache_reg(rd);
+            let imm16 = ((raw >> 4) & 0xF000) | (raw & 0xFFF);
+            let (a64_cond, _) = self.emit_cond_to_hw_cc(cond);
+            if let Some(wp) = self.plan.reg_map[rd as usize] {
+                let wp = wp as u32;
+                self.hot().mov_w(12, wp);
+                self.hot().movk_w(12, imm16, 16);
+                self.hot().csel_w(wp, 12, wp, a64_cond);
+            } else {
+                let (old_rd, cand) = if self.recent_gpr[rd as usize] == 12 {
+                    (12u32, 11u32)
+                } else {
+                    (self.reg_or_load(11, rd, pc), 12u32)
+                };
+                self.hot().mov_w(cand, old_rd);
+                self.hot().movk_w(cand, imm16, 16);
+                self.hot().csel_w(12, cand, old_rd, a64_cond);
+                self.hot().str_w(12, 21, OFF_STATE_R + (rd as u32) * 4);
+            }
+            return true;
+        }
+        // AR4: Predicated CLZ rd, rm -> branch-free clz+csel
+        if (raw & 0x0FFF_0FF0) == 0x016F_0F10 {
+            let rm = (raw & 0xF) as u8;
+            if rm < 15 {
+                self.invalidate_rcache_reg(rd);
+                let (a64_cond, _) = self.emit_cond_to_hw_cc(cond);
+                if let Some(wp) = self.plan.reg_map[rd as usize] {
+                    let wp = wp as u32;
+                    let rm_w = self.reg_or_load(9, rm, pc);
+                    self.hot().clz_w(12, rm_w);
+                    self.hot().csel_w(wp, 12, wp, a64_cond);
+                } else {
+                    let (old_rd, cand) = if self.recent_gpr[rd as usize] == 12 {
+                        (12u32, 11u32)
+                    } else {
+                        (self.reg_or_load(11, rd, pc), 12u32)
+                    };
+                    let rm_w = if rm == rd { old_rd } else { self.reg_or_load(9, rm, pc) };
+                    self.hot().clz_w(cand, rm_w);
+                    self.hot().csel_w(12, cand, old_rd, a64_cond);
+                    self.hot().str_w(12, 21, OFF_STATE_R + (rd as u32) * 4);
+                }
+                return true;
+            }
         }
 
         if (raw & (1 << 20)) != 0 {

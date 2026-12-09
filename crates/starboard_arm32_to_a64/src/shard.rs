@@ -2387,5 +2387,198 @@ mod tests {
             "AQ3: missing branch-free 64-bit csel_x for VMOVNE.F64"
         );
     }
+
+    #[test]
+    fn test_batch_ar_vldr_summary_csw_inline_coal64_pred_csel() {
+        use crate::program_info::insn_gpr_vfp_rw;
+
+        // AR1b: VLDR/VSTR with imm8=0 MUST report exact VFP lane masks (never 0xFFFF_FFFF!).
+        assert_eq!(insn_gpr_vfp_rw(0xED90_1A00), (1 << 0, 0, 0, 1 << 2, false)); // vldr s2, [r0, #0]
+        assert_eq!(insn_gpr_vfp_rw(0xED80_2B00), (1 << 0, 0, 3 << 4, 0, false)); // vstr.64 d2, [r0, #0]
+        assert_eq!(insn_gpr_vfp_rw(0xEDD0_3A04), (1 << 0, 0, 0, 1 << 7, false)); // vldr s7, [r0, #16]
+        // AR1a: Exact masks for MLS, UMAAL, SMULxy, SMLAxy, SMLALxy.
+        assert_eq!(insn_gpr_vfp_rw(0xE060_3291), ((1 << 1) | (1 << 2) | (1 << 3), 1 << 0, 0, 0, false)); // mls r0, r1, r2, r3
+        assert_eq!(insn_gpr_vfp_rw(0xE041_0392), ((1 << 0) | (1 << 1) | (1 << 2) | (1 << 3), (1 << 0) | (1 << 1), 0, 0, false)); // umaal r0, r1, r2, r3
+        assert_eq!(insn_gpr_vfp_rw(0xE160_0281), ((1 << 1) | (1 << 2), 1 << 0, 0, 0, false)); // smulbb r0, r1, r2
+        assert_eq!(insn_gpr_vfp_rw(0xE100_3281), ((1 << 1) | (1 << 2) | (1 << 3), 1 << 0, 0, 0, false)); // smlabb r0, r1, r2, r3
+        assert_eq!(insn_gpr_vfp_rw(0xE141_0382), ((1 << 0) | (1 << 1) | (1 << 2) | (1 << 3), (1 << 0) | (1 << 1), 0, 0, false)); // smlalbb r0, r1, r2, r3
+
+        // AR1 callee summary test: VLDR s0, [r0, #0]; VSTR s1, [r0, #4]; MLS r0, r1, r2, r3; BX lr
+        let f_leaf_pc = 0x0015_0000u32;
+        let f_leaf = IrFunction {
+            name: "fn_ar1_leaf".into(),
+            entry: f_leaf_pc,
+            symbol: "fn_ar1_leaf".into(),
+            blocks: vec![IrBlock {
+                pc: f_leaf_pc,
+                end_pc: f_leaf_pc + 0x10,
+                insns: vec![
+                    IrInsn { pc: f_leaf_pc + 0x00, raw: 0xED90_0A00 }, // vldr s0, [r0, #0]
+                    IrInsn { pc: f_leaf_pc + 0x04, raw: 0xEDC0_0A01 }, // vstr s1, [r0, #4]
+                    IrInsn { pc: f_leaf_pc + 0x08, raw: 0xE060_3291 }, // mls r0, r1, r2, r3
+                    IrInsn { pc: f_leaf_pc + 0x0C, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: f_leaf_pc + 0x0C, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![f_leaf_pc],
+            dispatch_entries: vec![f_leaf_pc],
+            direct_calls: vec![],
+        };
+
+        // AR2: Framed function with <=2 caller-saved VFP ops inlines flush/reload directly in csw
+        // (no separate sm3dl_csvf_/sm3dl_csvr_ helper symbols emitted).
+        let f_csw_pc = 0x0015_1000u32;
+        let f_csw = IrFunction {
+            name: "fn_ar2_csw_inline".into(),
+            entry: f_csw_pc,
+            symbol: "fn_ar2_csw_inline".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: f_csw_pc,
+                    end_pc: f_csw_pc + 0x08,
+                    insns: vec![
+                        IrInsn { pc: f_csw_pc + 0x00, raw: 0xE350_0000 }, // cmp r0, #0
+                        IrInsn { pc: f_csw_pc + 0x04, raw: 0x0A00_0003 }, // beq ret (+0x14)
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: f_csw_pc + 0x04, target: Some(f_csw_pc + 0x18), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: f_csw_pc + 0x04, target: Some(f_csw_pc + 0x08), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: f_csw_pc + 0x08,
+                    end_pc: f_csw_pc + 0x18,
+                    insns: vec![
+                        IrInsn { pc: f_csw_pc + 0x08, raw: 0xE590_1000 }, // ldr r1, [r0]
+                        IrInsn { pc: f_csw_pc + 0x0C, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2
+                        IrInsn { pc: f_csw_pc + 0x10, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2
+                        IrInsn { pc: f_csw_pc + 0x14, raw: 0xE080_0001 }, // add r0, r0, r1
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: f_csw_pc + 0x14, target: Some(f_csw_pc + 0x18), has_cond: false }],
+                },
+                IrBlock {
+                    pc: f_csw_pc + 0x18,
+                    end_pc: f_csw_pc + 0x1C,
+                    insns: vec![IrInsn { pc: f_csw_pc + 0x18, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f_csw_pc + 0x18, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f_csw_pc],
+            dispatch_entries: vec![f_csw_pc],
+            direct_calls: vec![],
+        };
+
+        // AR3 + AR4:
+        // - Coalesced VLDR.64 / VSTR.64 pair (ldp x9, x10 / stp x9, x10)
+        // - PostLdr & PostStr runs hitting rcache / wcache
+        // - Mixed init_stores with LDRD / ADD / STRD / VLDR.64 / VSTR.64
+        // - Predicated MOVTNE, CLZNE, REVNE, REV16NE, REVSHNE, UXTBNE, SXTABNE (branch-free csel)
+        let f_main_pc = 0x0015_2000u32;
+        let f_main = IrFunction {
+            name: "fn_ar34_main".into(),
+            entry: f_main_pc,
+            symbol: "fn_ar34_main".into(),
+            blocks: vec![IrBlock {
+                pc: f_main_pc,
+                end_pc: f_main_pc + 0x60,
+                insns: vec![
+                    // Coalesced VLDR.64 pair (ldp x9, x10) & VSTR.64 pair (stp x9, x10)
+                    IrInsn { pc: f_main_pc + 0x00, raw: 0xED90_0B00 }, // vldr.64 d0, [r0, #0]
+                    IrInsn { pc: f_main_pc + 0x04, raw: 0xED90_1B02 }, // vldr.64 d1, [r0, #8]
+                    IrInsn { pc: f_main_pc + 0x08, raw: 0xED81_0B00 }, // vstr.64 d0, [r1, #0]
+                    IrInsn { pc: f_main_pc + 0x0C, raw: 0xED81_1B02 }, // vstr.64 d1, [r1, #8]
+                    // PostLdr run hitting rcache seeded by VLDR.64 on r0, PostStr hitting wcache seeded by VSTR.64 on r1
+                    IrInsn { pc: f_main_pc + 0x10, raw: 0xE490_2004 }, // ldr r2, [r0], #4
+                    IrInsn { pc: f_main_pc + 0x14, raw: 0xE490_3004 }, // ldr r3, [r0], #4
+                    IrInsn { pc: f_main_pc + 0x18, raw: 0xE481_2004 }, // str r2, [r1], #4
+                    IrInsn { pc: f_main_pc + 0x1C, raw: 0xE481_3004 }, // str r3, [r1], #4
+                    // Mixed init_stores on r4 with LDRD + ADD + STRD + VLDR.64 + VSTR.64
+                    IrInsn { pc: f_main_pc + 0x20, raw: 0xE1C4_60D0 }, // ldrd r6, r7, [r4, #0]
+                    IrInsn { pc: f_main_pc + 0x24, raw: 0xE286_6001 }, // add r6, r6, #1
+                    IrInsn { pc: f_main_pc + 0x28, raw: 0xE1C4_60F8 }, // strd r6, r7, [r4, #8]
+                    IrInsn { pc: f_main_pc + 0x2C, raw: 0xED94_2B04 }, // vldr.64 d2, [r4, #16]
+                    IrInsn { pc: f_main_pc + 0x30, raw: 0xED84_2B06 }, // vstr.64 d2, [r4, #24]
+                    // AR4 predicated csel ops
+                    IrInsn { pc: f_main_pc + 0x34, raw: 0xE352_0000 }, // cmp r2, #0
+                    IrInsn { pc: f_main_pc + 0x38, raw: 0x1341_6234 }, // movtne r6, #0x1234
+                    IrInsn { pc: f_main_pc + 0x3C, raw: 0x116F_7F16 }, // clzne r7, r6
+                    IrInsn { pc: f_main_pc + 0x40, raw: 0x16BF_6F37 }, // revne r6, r7
+                    IrInsn { pc: f_main_pc + 0x44, raw: 0x16BF_7FB6 }, // rev16ne r7, r6
+                    IrInsn { pc: f_main_pc + 0x48, raw: 0x16FF_6FB7 }, // revshne r6, r7
+                    IrInsn { pc: f_main_pc + 0x4C, raw: 0x16EF_7076 }, // uxtbne r7, r6
+                    IrInsn { pc: f_main_pc + 0x50, raw: 0x16A6_6477 }, // sxtabne r6, r6, r7, ror #8
+                    IrInsn { pc: f_main_pc + 0x54, raw: 0xE086_0007 }, // add r0, r6, r7
+                    IrInsn { pc: f_main_pc + 0x58, raw: 0xE080_0002 }, // add r0, r0, r2
+                    IrInsn { pc: f_main_pc + 0x5C, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: f_main_pc + 0x5C, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![f_main_pc],
+            dispatch_entries: vec![f_main_pc],
+            direct_calls: vec![],
+        };
+
+        let funcs = vec![f_leaf, f_csw, f_main];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+
+        // AR1: Callee summary on f_leaf MUST have exact vfp_writes == 1 (NOT 0xFFFF_FFFF!) and gpr_writes == 1 (NOT 0x7FFF!).
+        let sm_leaf = pinfo.callee_summaries.get(&f_leaf_pc).expect("missing f_leaf summary");
+        assert_eq!(sm_leaf.vfp_writes, 1 << 0, "AR1b: VLDR s0, [r0, #0] must only write s0");
+        assert_eq!(sm_leaf.vfp_reads, 1 << 1, "AR1b: VSTR s1, [r0, #4] must only read s1");
+        assert_eq!(sm_leaf.gpr_writes, 1 << 0, "AR1a: MLS r0 must only write r0");
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // AR2: <=2 caller-saved VFP ops inlined inside sm3dl_csw_00151000_* without sm3dl_csvf_/sm3dl_csvr_!
+        let (elf_csw, _) = compile_shard_to_elf(0, &funcs, &[1], &ctx, true, None).unwrap();
+        assert!(
+            elf_csw.windows(18).any(|w| w == b"sm3dl_csw_00151000"),
+            "AR2: missing sm3dl_csw_00151000_*"
+        );
+        assert!(
+            !elf_csw.windows(19).any(|w| w == b"sm3dl_csvf_00151000"),
+            "AR2: <=2-op csw should inline VFP flush instead of emitting sm3dl_csvf_00151000"
+        );
+        assert!(
+            !elf_csw.windows(19).any(|w| w == b"sm3dl_csvr_00151000"),
+            "AR2: <=2-op csw should inline VFP reload instead of emitting sm3dl_csvr_00151000"
+        );
+
+        // AR3 + AR4 verification on f_main
+        let (elf_main, _) = compile_shard_to_elf(0, &funcs, &[2], &ctx, true, None).unwrap();
+        let words: Vec<u32> = elf_main.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // AR3a: ldp x9, x10, [xbase, #0] -> (w & 0xFFFF_FC1F) == 0xA940_2809; stp x9, x10, [xbase, #0] -> 0xA900_2809
+        assert!(words.iter().any(|&w| (w & 0xFFFF_FC1F) == 0xA940_2809), "AR3a: missing ldp x9, x10 for VLDR.64 pair");
+        assert!(words.iter().any(|&w| (w & 0xFFFF_FC1F) == 0xA900_2809), "AR3a: missing stp x9, x10 for VSTR.64 pair");
+        // AR3a: PostLdr hit rcache (cmp w16) and PostStr hit wcache (cmp w17)
+        assert!(words.iter().any(|&w| (w & 0xFF80_03FF) == 0x7100_021F), "AR3a: PostLdr missed rcache hit (cmp w16)");
+        assert!(words.iter().any(|&w| (w & 0xFF80_03FF) == 0x7100_023F), "AR3a: PostStr missed wcache hit (cmp w17)");
+        // AR4: movk w, #0x1234, lsl #16 (0x72A2_4680 mask), clz (0x5AC0_1000), rev (0x5AC0_0800), rev16 (0x5AC0_0400),
+        //      uxtb (0x5300_1C00), add sxtb (0x0B20_8000), and >=7 csel_w (0x1A80_0000 mask 0xFFE0_0C00)!
+        assert!(words.iter().any(|&w| (w & 0xFFFF_FFE0) == 0x72A2_4680), "AR4: missing movk for predicated MOVTNE");
+        assert!(words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x5AC0_1000), "AR4: missing clz for predicated CLZNE");
+        assert!(words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x5AC0_0800), "AR4: missing rev for predicated REVNE");
+        assert!(words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x5AC0_0400), "AR4: missing rev16 for predicated REV16NE/REVSHNE");
+        assert!(words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x5300_1C00), "AR4: missing uxtb for predicated UXTBNE");
+        assert!(words.iter().any(|&w| (w & 0xFFE0_FC00) == 0x0B20_8000), "AR4: missing add sxtb for predicated SXTABNE");
+        let csel_cnt = words.iter().filter(|&&w| (w & 0xFFE0_0C00) == 0x1A80_0000).count();
+        assert!(csel_cnt >= 7, "AR4: expected >=7 csel_w for predicated ops, got {csel_cnt}");
+    }
 }
 

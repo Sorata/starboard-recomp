@@ -13,8 +13,12 @@ use crate::ir::IrInsn;
 enum InitItem {
     Ldr { pc: u32, sz: u32, rt: u8, off: i32, signed: bool },
     Str { pc: u32, sz: u32, rt: u8, off: i32 },
+    Ldr64 { pc: u32, rt: u8, off: i32 },
+    Str64 { pc: u32, rt: u8, off: i32 },
     Vldr { pc: u32, vt: u8, off: i32 },
     Vstr { pc: u32, vt: u8, off: i32 },
+    Vldr64 { pc: u32, dbl: u8, off: i32 },
+    Vstr64 { pc: u32, dbl: u8, off: i32 },
     Lit { rd: u8, val: u32, addr: u32 },
     Movwt { is_movt: bool, rd: u8, imm16: u32 },
     DpImm { opcode: u32, rd: u8, rn: u8, imm: u32 },
@@ -24,7 +28,17 @@ enum InitItem {
 impl InitItem {
     #[inline]
     fn is_mem(&self) -> bool {
-        matches!(self, Self::Ldr { .. } | Self::Str { .. } | Self::Vldr { .. } | Self::Vstr { .. })
+        matches!(
+            self,
+            Self::Ldr { .. }
+                | Self::Str { .. }
+                | Self::Ldr64 { .. }
+                | Self::Str64 { .. }
+                | Self::Vldr { .. }
+                | Self::Vstr { .. }
+                | Self::Vldr64 { .. }
+                | Self::Vstr64 { .. }
+        )
     }
 }
 
@@ -977,11 +991,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         let raw0 = insns[start].raw;
         #[derive(Clone, Copy, PartialEq, Eq)]
-        enum Kind { Vldr, Vstr, Ldr, Str, PostStr, PostLdr }
+        enum Kind { Vldr, Vstr, Vldr64, Vstr64, Ldr, Str, PostStr, PostLdr }
         let kind = if (raw0 & 0xFF30_0F00) == 0xED10_0A00 {
             Kind::Vldr
         } else if (raw0 & 0xFF30_0F00) == 0xED00_0A00 {
             Kind::Vstr
+        } else if (raw0 & 0xFF70_0F00) == 0xED10_0B00 {
+            Kind::Vldr64
+        } else if (raw0 & 0xFF70_0F00) == 0xED00_0B00 {
+            Kind::Vstr64
         } else if (raw0 & 0xFF70_0000) == 0xE510_0000 {
             Kind::Ldr
         } else if (raw0 & 0xFF70_0000) == 0xE500_0000 {
@@ -999,8 +1017,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return 0;
         }
         let is_vfp = matches!(kind, Kind::Vldr | Kind::Vstr);
+        let is_vfp64 = matches!(kind, Kind::Vldr64 | Kind::Vstr64);
         let is_post_inc = matches!(kind, Kind::PostStr | Kind::PostLdr);
-        let is_load = matches!(kind, Kind::Vldr | Kind::Ldr | Kind::PostLdr);
+        let is_load = matches!(kind, Kind::Vldr | Kind::Vldr64 | Kind::Ldr | Kind::PostLdr);
+        let elem_sz = if is_vfp64 { 8i32 } else { 4i32 };
 
         let mut run: Vec<(u32, i32, u8)> = Vec::new();
         let mut min_off: i32;
@@ -1027,9 +1047,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             min_off = 0;
             max_off = ((run.len() - 1) * 4) as i32;
-            rn_overwritten = true;
+            rn_overwritten = false;
         } else {
-            let mask = if is_vfp { 0xFF30_0F00 } else { 0xFF70_0000 };
+            let mask = if is_vfp {
+                0xFF30_0F00
+            } else if is_vfp64 {
+                0xFF70_0F00
+            } else {
+                0xFF70_0000
+            };
             let pat = raw0 & mask;
             let decode_item = |raw: u32| -> Option<(u8, i32)> {
                 if (raw & mask) != pat || ((raw >> 16) & 0xF) as u8 != rn {
@@ -1037,6 +1063,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 let (reg, imm) = if is_vfp {
                     let r = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as u8;
+                    (r, ((raw & 0xFF) * 4) as i32)
+                } else if is_vfp64 {
+                    let r = ((raw >> 12) & 0xF) as u8;
                     (r, ((raw & 0xFF) * 4) as i32)
                 } else {
                     let r = ((raw >> 12) & 0xF) as u8;
@@ -1061,7 +1090,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 let new_min = min_off.min(off_k);
                 let new_max = max_off.max(off_k);
-                if (new_max + 4) - new_min > 256 {
+                if (new_max + elem_sz) - new_min > 256 {
                     break;
                 }
                 run.push((insns[idx].pc, off_k, reg_k));
@@ -1080,16 +1109,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let count = run.len();
         debug_assert!(self.needs_memory_reg);
         let had_w8 = self.w8_has_fpscr_bad;
+        let span_i = (max_off + elem_sz) - min_off;
+        let span = span_i as u32;
         let mut reuse_rcache = false;
         let mut cache_base_off = min_off;
         let mut reuse_wcache = false;
         let mut wcache_base_off = min_off;
-        if is_load && !is_post_inc && self.in_cond_depth == 0 {
+        if is_load && self.in_cond_depth == 0 {
             if let Some((rc_rn, c_off)) = self.rcache {
                 if rc_rn == rn {
                     let d_min = min_off - c_off;
-                    let d_max = (max_off + 4) - c_off;
-                    let span_i = (max_off + 4) - min_off;
+                    let d_max = (max_off + elem_sz) - c_off;
                     let pos_ok = d_min >= 0 && d_max <= 4096 && d_min <= 512;
                     let neg_ok = d_min < 0 && (-d_min) <= 512 && span_i <= 4096;
                     if pos_ok || neg_ok {
@@ -1098,12 +1128,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                 }
             }
-        } else if !is_load && !is_post_inc && self.in_cond_depth == 0 && self.plan.wcache_fp_reg.is_some() {
+        } else if !is_load && self.in_cond_depth == 0 && self.plan.wcache_fp_reg.is_some() {
             if let Some((wc_rn, c_off)) = self.wcache {
                 if wc_rn == rn {
                     let d_min = min_off - c_off;
-                    let d_max = (max_off + 4) - c_off;
-                    let span_i = (max_off + 4) - min_off;
+                    let d_max = (max_off + elem_sz) - c_off;
                     let pos_ok = d_min >= 0 && d_max <= 4096 && (d_min & 3) == 0 && d_min <= 512;
                     let neg_ok = d_min < 0 && (-d_min) <= 512 && span_i <= 4096;
                     if pos_ok || neg_ok {
@@ -1114,22 +1143,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
         if is_load {
-            if !is_vfp {
+            if !is_vfp && !is_vfp64 {
                 for &(_, _, reg_k) in &run {
                     self.invalidate_rcache_reg(reg_k);
                 }
             }
-            if is_post_inc {
-                self.invalidate_rcache_reg(rn);
-            }
-        } else if is_post_inc {
-            self.invalidate_rcache_reg(rn);
+        }
+        if is_post_inc {
+            self.shift_caches_on_rn_delta(rn, span_i);
         }
         self.emit_materialize_nzcv();
         self.hw_nzcv_valid = false;
         self.hw_nz_valid = false;
 
-        let span = ((max_off + 4) - min_off) as u32;
         let pc0 = run[0].0;
         let addr_w = if !reuse_rcache && !reuse_wcache {
             if min_off == 0 {
@@ -1160,10 +1186,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         if is_load {
             debug_assert!(self.plan.needs_mem_reads);
+            let post_rcache_off = if is_post_inc { -span_i } else { min_off };
             let seed_rcache = !reuse_rcache
-                && !is_post_inc
                 && !rn_overwritten
-                && (-512..=512).contains(&min_off)
+                && (-512..=512).contains(&post_rcache_off)
                 && self.in_cond_depth == 0
                 && run.iter().any(|&(pc_k, _, _)| self.rcache_seed_pcs.contains(&pc_k));
             let mut rc_miss_info: Option<(LabelId, LabelId, bool)> = None;
@@ -1173,7 +1199,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let load_lbl = self.new_label();
                 let (bp, reseed_x15) = if d_min_i >= 0 {
                     let d_min = d_min_i as u32;
-                    let d_max = ((max_off + 4) - cache_base_off) as u32;
+                    let d_max = ((max_off + elem_sz) - cache_base_off) as u32;
                     self.hot().cmp_w_imm(16, 4096 - d_max);
                     self.emit_cold_b(CC_HI, rc_miss_lbl);
                     if d_min == 0 {
@@ -1205,6 +1231,29 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let (_, off0, reg0) = run[k];
                 let rel0 = (off0 - min_off) as i32;
                 let mut paired = false;
+                if is_vfp64 {
+                    if k + 1 < count && (rel0 & 7) == 0 {
+                        let (_, off1, reg1) = run[k + 1];
+                        if (off1 - min_off) == rel0 + 8 && reg1 != reg0 {
+                            self.hot().ldp_x(9, 10, base_ptr, rel0);
+                            self.hot().stur_x(9, 23, (OFF_GUEST_VFP + (reg0 as u32) * 8) as i32);
+                            self.hot().stur_x(10, 23, (OFF_GUEST_VFP + (reg1 as u32) * 8) as i32);
+                            paired = true;
+                        }
+                    }
+                    if paired {
+                        k += 2;
+                    } else {
+                        if (rel0 & 7) == 0 {
+                            self.hot().ldr_x(9, base_ptr, rel0 as u32);
+                        } else {
+                            self.hot().ldur_x(9, base_ptr, rel0);
+                        }
+                        self.hot().stur_x(9, 23, (OFF_GUEST_VFP + (reg0 as u32) * 8) as i32);
+                        k += 1;
+                    }
+                    continue;
+                }
                 if k + 1 < count {
                     let (_, off1, reg1) = run[k + 1];
                     let rel1 = (off1 - min_off) as i32;
@@ -1275,19 +1324,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if let Some(h) = reg_map[rn as usize] {
                     self.hot().add_w_imm(h as u32, h as u32, span);
                 } else {
-                    self.hot().add_w_imm(14, addr_w, span);
+                    if reuse_rcache {
+                        self.hot().ldr_w(14, 21, OFF_STATE_R + (rn as u32) * 4);
+                        self.hot().add_w_imm(14, 14, span);
+                    } else {
+                        self.hot().add_w_imm(14, addr_w, span);
+                    }
                     self.hot().str_w(14, 21, OFF_STATE_R + (rn as u32) * 4);
                 }
             }
             self.hot().bind(done_lbl);
             if seed_rcache {
-                self.rcache = Some((rn, min_off));
+                self.rcache = Some((rn, post_rcache_off));
             } else if reuse_rcache && rn_overwritten {
                 self.rcache = None;
             }
 
             // AH1c: Cold single-page flat-read recovery on reuse_rcache misses
-            // (avoids N x C++ Rd32 calls and preserves/reseeds x15/w16 on cross-page runs).
+            // (avoids N x C++ Rd32/Rd64 calls and preserves/reseeds x15/w16 on cross-page runs).
             if let Some((rc_miss_lbl, load_lbl, reseed_x15)) = rc_miss_info {
                 self.scratch.cold.bind(rc_miss_lbl);
                 if let Some(h) = reg_map[rn as usize] {
@@ -1328,7 +1382,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.scratch.cold.b_lbl(load_lbl);
             }
 
-            let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::TryRd32);
+            let rd_sh = if is_vfp64 { ShardHelper::Rd64 } else { ShardHelper::TryRd32 };
+            let _ = self.scratch.helpers.get_or_alloc(self.obj, rd_sh);
             let fault_epi = self.fault_epilogue_label();
             self.scratch.cold.bind(slow_lbl);
             if kind == Kind::Ldr {
@@ -1354,9 +1409,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.scratch.cold.sub_w_imm(1, 1, (-off_k) as u32);
                     }
                 }
-                self.append_shard_mem_call(ShardHelper::TryRd32, pc_k, true);
+                self.append_shard_mem_call(rd_sh, pc_k, true);
                 self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
-                if is_vfp {
+                if is_vfp64 {
+                    self.scratch.cold.stur_x(0, 23, (OFF_GUEST_VFP + (reg_k as u32) * 8) as i32);
+                } else if is_vfp {
                     if let Some(s) = vfp_map[reg_k as usize] {
                         self.scratch.cold.fmov_s_w(s as u32, 0);
                     } else {
@@ -1386,9 +1443,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         // Coalesced store run
         debug_assert!(self.plan.needs_mem_writes);
-        let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::TryWr32);
+        let wr_sh = if is_vfp64 { ShardHelper::Wr64 } else { ShardHelper::TryWr32 };
+        let _ = self.scratch.helpers.get_or_alloc(self.obj, wr_sh);
+        let post_wcache_off = if is_post_inc { -span_i } else { min_off };
         let seed_wcache = !reuse_wcache
-            && !is_post_inc
+            && (-512..=512).contains(&post_wcache_off)
             && self.in_cond_depth == 0
             && self.plan.wcache_fp_reg.is_some()
             && run.iter().any(|&(pc_k, _, _)| self.wcache_seed_pcs.contains(&pc_k));
@@ -1397,7 +1456,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let d_min_i = min_off - wcache_base_off;
             let bp = if d_min_i >= 0 {
                 let d_min = d_min_i as u32;
-                let d_max = ((max_off + 4) - wcache_base_off) as u32;
+                let d_max = ((max_off + elem_sz) - wcache_base_off) as u32;
                 self.hot().cmp_w_imm(17, 4096 - d_max);
                 self.emit_cold_b(CC_HI, slow_lbl);
                 if let Some(ptr_c) = self.plan.wcache_ptr_reg {
@@ -1456,6 +1515,29 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         while k < count {
             let (_, off0, reg0) = run[k];
             let rel0 = (off0 - min_off) as i32;
+            if is_vfp64 {
+                if k + 1 < count && (rel0 & 7) == 0 && (run[k + 1].1 - min_off) == rel0 + 8 {
+                    let reg1 = run[k + 1].2;
+                    self.hot().ldur_x(9, 23, (OFF_GUEST_VFP + (reg0 as u32) * 8) as i32);
+                    let r1 = if reg1 == reg0 {
+                        9
+                    } else {
+                        self.hot().ldur_x(10, 23, (OFF_GUEST_VFP + (reg1 as u32) * 8) as i32);
+                        10
+                    };
+                    self.hot().stp_x(9, r1, base_ptr, rel0);
+                    k += 2;
+                } else {
+                    self.hot().ldur_x(9, 23, (OFF_GUEST_VFP + (reg0 as u32) * 8) as i32);
+                    if (rel0 & 7) == 0 {
+                        self.hot().str_x(9, base_ptr, rel0 as u32);
+                    } else {
+                        self.hot().stur_x(9, base_ptr, rel0);
+                    }
+                    k += 1;
+                }
+                continue;
+            }
             if k + 1 < count && (run[k + 1].1 - min_off) == rel0 + 4 {
                 let reg1 = run[k + 1].2;
                 if is_vfp {
@@ -1531,13 +1613,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if let Some(h) = reg_map[rn as usize] {
                 self.hot().add_w_imm(h as u32, h as u32, span);
             } else {
-                self.hot().add_w_imm(14, addr_w, span);
+                if reuse_wcache {
+                    self.hot().ldr_w(14, 21, OFF_STATE_R + (rn as u32) * 4);
+                    self.hot().add_w_imm(14, 14, span);
+                } else {
+                    self.hot().add_w_imm(14, addr_w, span);
+                }
                 self.hot().str_w(14, 21, OFF_STATE_R + (rn as u32) * 4);
             }
             self.hot().bind(done_lbl);
         }
         if seed_wcache {
-            self.wcache = Some((rn, min_off));
+            self.wcache = Some((rn, post_wcache_off));
         }
 
         let fault_epi = self.fault_epilogue_label();
@@ -1555,7 +1642,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.scratch.cold.sub_w_imm(1, 1, (-off_k) as u32);
                 }
             }
-            if is_vfp {
+            if is_vfp64 {
+                self.scratch.cold.ldur_x(2, 23, (OFF_GUEST_VFP + (reg_k as u32) * 8) as i32);
+            } else if is_vfp {
                 if let Some(s) = vfp_map[reg_k as usize] {
                     self.scratch.cold.fmov_w_s(2, s as u32);
                 } else {
@@ -1566,7 +1655,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 self.scratch.cold.ldr_w(2, 21, OFF_STATE_R + (reg_k as u32) * 4);
             }
-            self.append_shard_mem_call(ShardHelper::TryWr32, pc_k, true);
+            self.append_shard_mem_call(wr_sh, pc_k, true);
             self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
             if is_post_inc {
                 if let Some(h) = reg_map[rn as usize] {
@@ -1619,6 +1708,23 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if (raw & 0xFF60_0090) == 0xE140_0090 {
                 let is_load = (raw & (1 << 20)) != 0;
                 let op = (raw >> 5) & 3;
+                let rt = ((raw >> 12) & 0xF) as u8;
+                let rn_s = ((raw >> 16) & 0xF) as u8;
+                let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
+                let off = if (raw & (1 << 23)) != 0 { imm } else { -imm };
+                if !is_load && (op == 2 || op == 3) {
+                    // LDRD (op=2) / STRD (op=3)
+                    let is_ld64 = op == 2;
+                    if (rt & 1) != 0 || rt >= 14 || rn_s == 15 || (is_ld64 && (rt == rn_s || rt + 1 == rn_s)) {
+                        return None;
+                    }
+                    let it = if is_ld64 {
+                        InitItem::Ldr64 { pc, rt, off }
+                    } else {
+                        InitItem::Str64 { pc, rt, off }
+                    };
+                    return Some((it, rn_s, off, off + 8, !is_ld64));
+                }
                 let (sz, signed) = if !is_load {
                     if op != 1 { return None; }
                     (2u32, false)
@@ -1630,13 +1736,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         _ => return None,
                     }
                 };
-                let rt = ((raw >> 12) & 0xF) as u8;
-                let rn_s = ((raw >> 16) & 0xF) as u8;
                 if rt == 15 || rn_s == 15 || (is_load && rt == rn_s) {
                     return None;
                 }
-                let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
-                let off = if (raw & (1 << 23)) != 0 { imm } else { -imm };
                 let it = if is_load {
                     InitItem::Ldr { pc, sz, rt, off, signed }
                 } else {
@@ -1659,6 +1761,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     InitItem::Vstr { pc, vt, off }
                 };
                 return Some((it, rn_s, off, off + 4, !is_load));
+            }
+            if allow_vfp && (raw & 0xFF60_0F00) == 0xED00_0B00 {
+                let rn_s = ((raw >> 16) & 0xF) as u8;
+                if rn_s == 15 {
+                    return None;
+                }
+                let is_load = (raw & (1 << 20)) != 0;
+                let dbl = ((raw >> 12) & 0xF) as u8;
+                let imm = ((raw & 0xFF) * 4) as i32;
+                let off = if (raw & (1 << 23)) != 0 { imm } else { -imm };
+                let it = if is_load {
+                    InitItem::Vldr64 { pc, dbl, off }
+                } else {
+                    InitItem::Vstr64 { pc, dbl, off }
+                };
+                return Some((it, rn_s, off, off + 8, !is_load));
             }
             None
         };
@@ -1811,6 +1929,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if items.iter().all(|it| matches!(it, InitItem::Vstr { .. })) {
                 return 0;
             }
+            if items.iter().all(|it| matches!(it, InitItem::Vstr64 { .. })) {
+                return 0;
+            }
             if items.iter().all(|it| matches!(it, InitItem::Str { sz: 4, .. })) {
                 return 0;
             }
@@ -1848,6 +1969,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 | InitItem::DpImm { rd, .. }
                 | InitItem::DpReg { rd, .. } => self.invalidate_rcache_reg(rd),
                 InitItem::Ldr { rt, .. } => self.invalidate_rcache_reg(rt),
+                InitItem::Ldr64 { rt, .. } => {
+                    self.invalidate_rcache_reg(rt);
+                    self.invalidate_rcache_reg(rt + 1);
+                }
                 _ => {}
             }
         }
@@ -1877,11 +2002,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         };
 
         let items_want_wcache = items.iter().any(|it| match *it {
-            InitItem::Str { pc, .. } | InitItem::Vstr { pc, .. } => self.wcache_seed_pcs.contains(&pc),
+            InitItem::Str { pc, .. }
+            | InitItem::Str64 { pc, .. }
+            | InitItem::Vstr { pc, .. }
+            | InitItem::Vstr64 { pc, .. } => self.wcache_seed_pcs.contains(&pc),
             _ => false,
         });
         let seed_wcache = !reuse_wcache
             && !is_post_inc
+            && (-512..=512).contains(&min_off)
             && self.plan.wcache_fp_reg.is_some()
             && items_want_wcache;
 
@@ -2178,6 +2307,89 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     k += 1;
                 }
+                InitItem::Ldr64 { rt, off, .. } => {
+                    let rel = (off - min_off) as i32;
+                    let d0 = reg_map[rt as usize].map_or(9u32, |h| h as u32);
+                    let d1 = reg_map[(rt + 1) as usize].map_or(10u32, |h| h as u32);
+                    if (rel & 3) == 0 {
+                        self.hot().ldp_w(d0, d1, base_ptr, rel);
+                    } else {
+                        self.hot().ldur_w(d0, base_ptr, rel);
+                        self.hot().ldur_w(d1, base_ptr, rel + 4);
+                    }
+                    if d0 == 9 && d1 == 10 {
+                        self.hot().stp_w(9, 10, 21, (OFF_STATE_R + (rt as u32) * 4) as i32);
+                    } else {
+                        if d0 == 9 {
+                            self.hot().str_w(9, 21, OFF_STATE_R + (rt as u32) * 4);
+                        }
+                        if d1 == 10 {
+                            self.hot().str_w(10, 21, OFF_STATE_R + ((rt + 1) as u32) * 4);
+                        }
+                    }
+                    if d0 == 9 {
+                        hot_state[0] = Some(rt);
+                    } else if hot_state[0] == Some(rt) || hot_state[0] == Some(rt + 1) {
+                        hot_state[0] = None;
+                    }
+                    if hot_state[1] == Some(rt) || hot_state[1] == Some(rt + 1) {
+                        hot_state[1] = None;
+                    }
+                    k += 1;
+                }
+                InitItem::Str64 { rt, off, .. } => {
+                    let rel = (off - min_off) as i32;
+                    let s0 = if let Some(h) = reg_map[rt as usize] {
+                        h as u32
+                    } else if hot_state[0] == Some(rt) {
+                        9
+                    } else if hot_state[1] == Some(rt) {
+                        WZR
+                    } else {
+                        self.hot().ldr_w(9, 21, OFF_STATE_R + (rt as u32) * 4);
+                        hot_state[0] = Some(rt);
+                        9
+                    };
+                    let s1 = if let Some(h) = reg_map[(rt + 1) as usize] {
+                        h as u32
+                    } else if hot_state[0] == Some(rt + 1) {
+                        9
+                    } else if hot_state[1] == Some(rt + 1) {
+                        WZR
+                    } else {
+                        self.hot().ldr_w(10, 21, OFF_STATE_R + ((rt + 1) as u32) * 4);
+                        10
+                    };
+                    if (rel & 3) == 0 {
+                        self.hot().stp_w(s0, s1, base_ptr, rel);
+                    } else {
+                        self.hot().stur_w(s0, base_ptr, rel);
+                        self.hot().stur_w(s1, base_ptr, rel + 4);
+                    }
+                    k += 1;
+                }
+                InitItem::Vldr64 { dbl, off, .. } => {
+                    let rel = (off - min_off) as i32;
+                    if (rel & 7) == 0 {
+                        self.hot().ldr_x(9, base_ptr, rel as u32);
+                    } else {
+                        self.hot().ldur_x(9, base_ptr, rel);
+                    }
+                    self.hot().stur_x(9, 23, (OFF_GUEST_VFP + (dbl as u32) * 8) as i32);
+                    hot_state[0] = None;
+                    k += 1;
+                }
+                InitItem::Vstr64 { dbl, off, .. } => {
+                    let rel = (off - min_off) as i32;
+                    self.hot().ldur_x(9, 23, (OFF_GUEST_VFP + (dbl as u32) * 8) as i32);
+                    if (rel & 7) == 0 {
+                        self.hot().str_x(9, base_ptr, rel as u32);
+                    } else {
+                        self.hot().stur_x(9, base_ptr, rel);
+                    }
+                    hot_state[0] = None;
+                    k += 1;
+                }
                 _ => unreachable!(),
             }
         }
@@ -2209,8 +2421,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let off_k = match it {
                 InitItem::Ldr { off, .. }
                 | InitItem::Str { off, .. }
+                | InitItem::Ldr64 { off, .. }
+                | InitItem::Str64 { off, .. }
                 | InitItem::Vldr { off, .. }
-                | InitItem::Vstr { off, .. } => off,
+                | InitItem::Vstr { off, .. }
+                | InitItem::Vldr64 { off, .. }
+                | InitItem::Vstr64 { off, .. } => off,
                 _ => unreachable!(),
             };
             if let Some(h) = reg_map[rn as usize] {
@@ -2244,6 +2460,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.scratch.cold.str_w(0, 21, OFF_STATE_R + (rt_k as u32) * 4);
                     }
                 }
+                InitItem::Ldr64 { pc: pc_k, rt: rt_k, .. } => {
+                    self.append_shard_mem_call(ShardHelper::Rd64, pc_k, true);
+                    self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+                    if let Some(h) = reg_map[rt_k as usize] {
+                        self.scratch.cold.mov_w(h as u32, 0);
+                    } else {
+                        self.scratch.cold.str_w(0, 21, OFF_STATE_R + (rt_k as u32) * 4);
+                    }
+                    self.scratch.cold.lsr_x_imm(9, 0, 32);
+                    if let Some(h) = reg_map[(rt_k + 1) as usize] {
+                        self.scratch.cold.mov_w(h as u32, 9);
+                    } else {
+                        self.scratch.cold.str_w(9, 21, OFF_STATE_R + ((rt_k + 1) as u32) * 4);
+                    }
+                }
                 InitItem::Vldr { pc: pc_k, vt: rt_k, .. } => {
                     self.append_shard_mem_call(ShardHelper::TryRd32, pc_k, true);
                     self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
@@ -2253,6 +2484,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.scratch.cold.str_w(0, 23, OFF_GUEST_VFP + (rt_k as u32) * 4);
                     }
                 }
+                InitItem::Vldr64 { pc: pc_k, dbl, .. } => {
+                    self.append_shard_mem_call(ShardHelper::Rd64, pc_k, true);
+                    self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+                    self.scratch.cold.stur_x(0, 23, (OFF_GUEST_VFP + (dbl as u32) * 8) as i32);
+                }
                 InitItem::Vstr { pc: pc_k, vt: rt_k, .. } => {
                     if let Some(s) = vfp_map[rt_k as usize] {
                         self.scratch.cold.fmov_w_s(2, s as u32);
@@ -2260,6 +2496,37 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.scratch.cold.ldr_w(2, 23, OFF_GUEST_VFP + (rt_k as u32) * 4);
                     }
                     self.append_shard_mem_call(ShardHelper::TryWr32, pc_k, true);
+                    self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+                }
+                InitItem::Vstr64 { pc: pc_k, dbl, .. } => {
+                    self.scratch.cold.ldur_x(2, 23, (OFF_GUEST_VFP + (dbl as u32) * 8) as i32);
+                    self.append_shard_mem_call(ShardHelper::Wr64, pc_k, true);
+                    self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+                }
+                InitItem::Str64 { pc: pc_k, rt: rt_k, .. } => {
+                    let s0 = if let Some(h) = reg_map[rt_k as usize] {
+                        h as u32
+                    } else if cold_state[0] == Some(rt_k) {
+                        9
+                    } else if cold_state[1] == Some(rt_k) {
+                        WZR
+                    } else {
+                        self.scratch.cold.ldr_w(10, 21, OFF_STATE_R + (rt_k as u32) * 4);
+                        10
+                    };
+                    let s1 = if let Some(h) = reg_map[(rt_k + 1) as usize] {
+                        h as u32
+                    } else if cold_state[0] == Some(rt_k + 1) {
+                        9
+                    } else if cold_state[1] == Some(rt_k + 1) {
+                        WZR
+                    } else {
+                        self.scratch.cold.ldr_w(11, 21, OFF_STATE_R + ((rt_k + 1) as u32) * 4);
+                        11
+                    };
+                    self.scratch.cold.mov_w(2, s0);
+                    self.scratch.cold.orr_x_lsl(2, 2, s1, 32);
+                    self.append_shard_mem_call(ShardHelper::Wr64, pc_k, true);
                     self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
                 }
                 InitItem::Str { pc: pc_k, sz: sz_k, rt: rt_k, .. } => {

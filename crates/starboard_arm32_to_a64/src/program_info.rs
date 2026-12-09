@@ -203,6 +203,30 @@ pub const fn insn_gpr_vfp_rw(raw: u32) -> (u16, u16, u32, u32, bool) {
             return (gr, gw, 0, 0, false);
         }
         if (raw & 0x90) != 0x90 {
+            if (raw & 0x0FF0_0090) == 0x0160_0080 {
+                // SMULxy: rd = (rm * rs)
+                let rd = (raw >> 16) & 0xF;
+                let rs = (raw >> 8) & 0xF;
+                let rm = raw & 0xF;
+                return (gbit(rm) | gbit(rs), gbit(rd), 0, 0, false);
+            }
+            if (raw & 0x0FF0_0090) == 0x0100_0080 {
+                // SMLAxy: rd = (rm * rs) + ra
+                let rd = (raw >> 16) & 0xF;
+                let ra = (raw >> 12) & 0xF;
+                let rs = (raw >> 8) & 0xF;
+                let rm = raw & 0xF;
+                return (gbit(rm) | gbit(rs) | gbit(ra), gbit(rd), 0, 0, false);
+            }
+            if (raw & 0x0FF0_0090) == 0x0140_0080 {
+                // SMLALxy: {rdhi, rdlo} += rm * rs
+                let rdhi = (raw >> 16) & 0xF;
+                let rdlo = (raw >> 12) & 0xF;
+                let rs = (raw >> 8) & 0xF;
+                let rm = raw & 0xF;
+                let pair = gbit(rdhi) | gbit(rdlo);
+                return (gbit(rm) | gbit(rs) | pair, pair, 0, 0, false);
+            }
             if (raw & 0x0190_0000) == 0x0100_0000 {
                 return (0x7FFF, 0x7FFF, 0, 0, false);
             }
@@ -224,6 +248,23 @@ pub const fn insn_gpr_vfp_rw(raw: u32) -> (u16, u16, u32, u32, bool) {
             let rm = raw & 0xF;
             let gr = gbit(rm) | gbit(rs) | if (raw & (1 << 21)) != 0 { gbit(rn) } else { 0 };
             return (gr, gbit(rd), 0, 0, false);
+        }
+        if (raw & 0x0FF0_00F0) == 0x0060_0090 {
+            // MLS: rd = ra - rm * rs
+            let rd = (raw >> 16) & 0xF;
+            let ra = (raw >> 12) & 0xF;
+            let rs = (raw >> 8) & 0xF;
+            let rm = raw & 0xF;
+            return (gbit(rm) | gbit(rs) | gbit(ra), gbit(rd), 0, 0, false);
+        }
+        if (raw & 0x0FF0_00F0) == 0x0040_0090 {
+            // UMAAL: {rdhi, rdlo} = rm * rs + rdlo + rdhi
+            let rdhi = (raw >> 16) & 0xF;
+            let rdlo = (raw >> 12) & 0xF;
+            let rs = (raw >> 8) & 0xF;
+            let rm = raw & 0xF;
+            let pair = gbit(rdhi) | gbit(rdlo);
+            return (gbit(rm) | gbit(rs) | pair, pair, 0, 0, false);
         }
         if (raw & 0x0F80_00F0) == 0x0080_0090 {
             let rdhi = (raw >> 16) & 0xF;
@@ -378,6 +419,10 @@ pub const fn insn_gpr_vfp_rw(raw: u32) -> (u16, u16, u32, u32, bool) {
         let gpair = gbit(rt) | gbit(rt2);
         return if (raw & (1 << 20)) != 0 { (0, gpair, vbits, 0, false) } else { (gpair, 0, 0, vbits, false) };
     }
+    if matches!(raw & 0x0F30_0E00, 0x0D00_0A00 | 0x0D10_0A00) {
+        let (vr, vw) = vfp_insn_rw_masks(raw);
+        return (gbit((raw >> 16) & 0xF), 0, vr, vw, false);
+    }
     let is_vp = matches!(raw & 0x0FBF_0E00, 0x0D2D_0A00 | 0x0CBD_0A00);
     if is_vp || (raw & 0x0E00_0E00) == 0x0C00_0A00 {
         let rn = if is_vp { 13 } else { (raw >> 16) & 0xF };
@@ -397,10 +442,6 @@ pub const fn insn_gpr_vfp_rw(raw: u32) -> (u16, u16, u32, u32, bool) {
         let gr = gbit(rn);
         let gw = if wb { gr } else { 0 };
         return (gr, gw, if load { 0 } else { vbits }, if load { vbits } else { 0 }, false);
-    }
-    if matches!(raw & 0x0F30_0E00, 0x0D00_0A00 | 0x0D10_0A00) {
-        let (vr, vw) = vfp_insn_rw_masks(raw);
-        return (gbit((raw >> 16) & 0xF), 0, vr, vw, false);
     }
     if (raw & 0x0FE0_0F7F) == 0x0E00_0A10 {
         let rt = (raw >> 12) & 0xF;
