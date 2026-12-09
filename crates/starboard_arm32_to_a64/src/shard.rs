@@ -1043,8 +1043,10 @@ mod tests {
         let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
         let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
         let dt = build_dispatch_table_data(&funcs);
+        let mut cfg_ai = EmitConfig::default();
+        cfg_ai.enable_za_outline = true;
         let ctx = ShardContext {
-            cfg: EmitConfig::default(),
+            cfg: cfg_ai,
             function_symbols: &fn_syms,
             function_entries: &fn_entries,
             external_entries: &ext_set,
@@ -1517,11 +1519,11 @@ mod tests {
             "--no-wcache must suppress w17 bounds checks"
         );
 
-        // Verify `--no-za-outline` keeps non-loop VFP zero-aware checks inline (no Za* helper symbol).
-        let mut cfg_nza = EmitConfig::default();
-        cfg_nza.enable_za_outline = false;
-        let ctx_nza = ShardContext {
-            cfg: cfg_nza,
+        // Verify default keeps non-loop VFP zero-aware checks inline while opt-in `--za-outline` outlines them.
+        let mut cfg_za = EmitConfig::default();
+        cfg_za.enable_za_outline = true;
+        let ctx_za = ShardContext {
+            cfg: cfg_za,
             function_symbols: &fn_syms,
             function_entries: &fn_entries,
             external_entries: &ext_set,
@@ -1530,11 +1532,11 @@ mod tests {
             callee_flags: Some(&cf),
             program_info: Some(&pinfo),
         };
-        let (elf_nza, _) = compile_shard_to_elf(0, &funcs, &[0, 1], &ctx_nza, true, Some(&dt)).unwrap();
-        assert_eq!(&elf_nza[0..4], b"\x7fELF");
+        let (elf_za, _) = compile_shard_to_elf(0, &funcs, &[0, 1], &ctx_za, true, Some(&dt)).unwrap();
+        assert_eq!(&elf_za[0..4], b"\x7fELF");
         assert!(
-            elf_nza.len() != elf.len(),
-            "--no-za-outline should inline non-loop Za checks in fn2"
+            elf_za.len() != elf.len(),
+            "opt-in --za-outline should outline non-loop Za checks in fn2 differently from default inline"
         );
     }
 
@@ -2124,4 +2126,266 @@ mod tests {
             "AP4: missing direct fast tail target symbol sm3dl_afast_00131000"
         );
     }
+
+    #[test]
+    fn test_batch_aq_symbols_extra_wb_alu_inline_vfp64() {
+        // AQ4 callee 1: pure VFP64 function -> exact CalleeSummary (not all-regs/writes_fpscr_mode).
+        let f_vfp64_pc = 0x0014_0000u32;
+        let f_vfp64 = IrFunction {
+            name: "fn_aq4_vfp64".into(),
+            entry: f_vfp64_pc,
+            symbol: "fn_aq4_vfp64".into(),
+            blocks: vec![IrBlock {
+                pc: f_vfp64_pc,
+                end_pc: f_vfp64_pc + 0x0C,
+                insns: vec![
+                    IrInsn { pc: f_vfp64_pc + 0x00, raw: 0xEE30_2B01 }, // vadd.f64 d2, d0, d1
+                    IrInsn { pc: f_vfp64_pc + 0x04, raw: 0xEEB0_0B42 }, // vmov.f64 d0, d2
+                    IrInsn { pc: f_vfp64_pc + 0x08, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: f_vfp64_pc + 0x08, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![f_vfp64_pc],
+            dispatch_entries: vec![f_vfp64_pc],
+            direct_calls: vec![],
+        };
+
+        // AQ4 callee 2: tiny inlineable leaf with VLDR.64 + VMOV.F64 + VSTR.64 + LDRD + STRD + PKHBT.
+        let f_leaf_pc = 0x0014_0100u32;
+        let f_leaf = IrFunction {
+            name: "fn_aq4_leaf".into(),
+            entry: f_leaf_pc,
+            symbol: "fn_aq4_leaf".into(),
+            blocks: vec![IrBlock {
+                pc: f_leaf_pc,
+                end_pc: f_leaf_pc + 0x1C,
+                insns: vec![
+                    IrInsn { pc: f_leaf_pc + 0x00, raw: 0xED90_2B00 }, // vldr.64 d2, [r0]
+                    IrInsn { pc: f_leaf_pc + 0x04, raw: 0xEEB0_3B42 }, // vmov.f64 d3, d2
+                    IrInsn { pc: f_leaf_pc + 0x08, raw: 0xED81_3B00 }, // vstr.64 d3, [r1]
+                    IrInsn { pc: f_leaf_pc + 0x0C, raw: 0xE1C0_20D8 }, // ldrd r2, r3, [r0, #8]
+                    IrInsn { pc: f_leaf_pc + 0x10, raw: 0xE682_2813 }, // pkhbt r2, r2, r3, lsl #16
+                    IrInsn { pc: f_leaf_pc + 0x14, raw: 0xE1C1_20F8 }, // strd r2, r3, [r1, #8]
+                    IrInsn { pc: f_leaf_pc + 0x18, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: f_leaf_pc + 0x18, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![f_leaf_pc],
+            dispatch_entries: vec![f_leaf_pc],
+            direct_calls: vec![],
+        };
+
+        // AQ1 + AQ2 + AQ3 + AQ4 caller:
+        // - calls f_leaf (inlined via AQ4!) and f_vfp64 (uses AQ1 named cs_flush/cs_reload!)
+        // - has VADD.F32 (AQ1 .cold cbz without cbnz+b pair!)
+        // - has pre-index & post-index LDRH/STRH/LDRD/STRD (AQ2 rcache/wcache!)
+        // - has register-shifted LSL/ASR + predicated VMOV.F64/VMOV Sn<->Rt/ADDNE #1/RSBNE #0/MVNNE (AQ3!)
+        let f_main_pc = 0x0014_1000u32;
+        let bl_leaf_off = (((f_leaf_pc.wrapping_sub(f_main_pc + 0x00 + 8)) >> 2) & 0x00FF_FFFF) | 0xEB00_0000;
+        let bl_vfp64_off = (((f_vfp64_pc.wrapping_sub(f_main_pc + 0x04 + 8)) >> 2) & 0x00FF_FFFF) | 0xEB00_0000;
+        let f_main = IrFunction {
+            name: "fn_aq_main".into(),
+            entry: f_main_pc,
+            symbol: "fn_aq_main".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: f_main_pc,
+                    end_pc: f_main_pc + 0x04,
+                    insns: vec![IrInsn { pc: f_main_pc, raw: bl_leaf_off }],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: f_main_pc, target: Some(f_leaf_pc), has_cond: false },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: f_main_pc, target: Some(f_main_pc + 0x04), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: f_main_pc + 0x04,
+                    end_pc: f_main_pc + 0x08,
+                    insns: vec![IrInsn { pc: f_main_pc + 0x04, raw: bl_vfp64_off }],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: f_main_pc + 0x04, target: Some(f_vfp64_pc), has_cond: false },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: f_main_pc + 0x04, target: Some(f_main_pc + 0x08), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: f_main_pc + 0x08,
+                    end_pc: f_main_pc + 0x64,
+                    insns: vec![
+                        IrInsn { pc: f_main_pc + 0x08, raw: 0xE1F0_20B2 }, // ldrh r2, [r0, #2]!
+                        IrInsn { pc: f_main_pc + 0x0C, raw: 0xE1F0_30B2 }, // ldrh r3, [r0, #2]! (AQ2 rcache hit!)
+                        IrInsn { pc: f_main_pc + 0x10, raw: 0xE0C1_20B2 }, // strh r2, [r1], #2
+                        IrInsn { pc: f_main_pc + 0x14, raw: 0xE0C1_30B2 }, // strh r3, [r1], #2 (AQ2 wcache hit!)
+                        IrInsn { pc: f_main_pc + 0x18, raw: 0xE1E0_40D8 }, // ldrd r4, r5, [r0, #8]! (AQ2 rcache hit!)
+                        IrInsn { pc: f_main_pc + 0x1C, raw: 0xE1E1_40F8 }, // strd r4, r5, [r1, #8]! (AQ2 wcache hit!)
+                        IrInsn { pc: f_main_pc + 0x20, raw: 0xE1A0_6213 }, // lsl r6, r3, r2 (AQ3 tst #0xE0)
+                        IrInsn { pc: f_main_pc + 0x24, raw: 0xE1A0_7254 }, // asr r7, r4, r2 (AQ3 tst #0xE0)
+                        IrInsn { pc: f_main_pc + 0x28, raw: 0xE088_8006 }, // add r8, r8, r6
+                        IrInsn { pc: f_main_pc + 0x2C, raw: 0xE089_9007 }, // add r9, r9, r7
+                        IrInsn { pc: f_main_pc + 0x30, raw: 0xE088_8009 }, // add r8, r8, r9
+                        IrInsn { pc: f_main_pc + 0x34, raw: 0xE089_9008 }, // add r9, r9, r8
+                        IrInsn { pc: f_main_pc + 0x38, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2 (AQ1 za_lbl cbz!)
+                        IrInsn { pc: f_main_pc + 0x3C, raw: 0xE356_0000 }, // cmp r6, #0
+                        IrInsn { pc: f_main_pc + 0x40, raw: 0x1EB0_4B45 }, // vmovne.f64 d4, d5 (AQ3 csel_x)
+                        IrInsn { pc: f_main_pc + 0x44, raw: 0x1E00_6A10 }, // vmovne s0, r6 (AQ3)
+                        IrInsn { pc: f_main_pc + 0x48, raw: 0x1E10_7A10 }, // vmovne r7, s0 (AQ3)
+                        IrInsn { pc: f_main_pc + 0x4C, raw: 0x1286_7001 }, // addne r7, r6, #1 (AQ3 csinc rn!=rd)
+                        IrInsn { pc: f_main_pc + 0x50, raw: 0x1266_5000 }, // rsbne r5, r6, #0 (AQ3 csneg rn!=rd)
+                        IrInsn { pc: f_main_pc + 0x54, raw: 0x11E0_4007 }, // mvnne r4, r7 (AQ3 csinv)
+                        IrInsn { pc: f_main_pc + 0x58, raw: 0xE084_0005 }, // add r0, r4, r5
+                        IrInsn { pc: f_main_pc + 0x5C, raw: 0xE080_0008 }, // add r0, r0, r8
+                        IrInsn { pc: f_main_pc + 0x60, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f_main_pc + 0x60, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f_main_pc],
+            dispatch_entries: vec![f_main_pc],
+            direct_calls: vec![(f_main_pc, f_leaf_pc), (f_main_pc + 0x04, f_vfp64_pc)],
+        };
+
+        // AQ1 dedicated test function: 2-block framed leaf with 9 hot GPRs + VFP + LDR ->
+        // promotes caller-saved GPRs & VFP and emits named sm3dl_csf_/sm3dl_csr_/sm3dl_csw_ symbols!
+        let f_csw_pc = 0x0014_2000u32;
+        let f_csw = IrFunction {
+            name: "fn_aq1_csw".into(),
+            entry: f_csw_pc,
+            symbol: "fn_aq1_csw".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: f_csw_pc,
+                    end_pc: f_csw_pc + 0x08,
+                    insns: vec![
+                        IrInsn { pc: f_csw_pc + 0x00, raw: 0xE350_0000 }, // cmp r0, #0
+                        IrInsn { pc: f_csw_pc + 0x04, raw: 0x0A00_000D }, // beq ret_blk (+0x3C)
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: f_csw_pc + 0x04, target: Some(f_csw_pc + 0x40), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: f_csw_pc + 0x04, target: Some(f_csw_pc + 0x08), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: f_csw_pc + 0x08,
+                    end_pc: f_csw_pc + 0x40,
+                    insns: vec![
+                        IrInsn { pc: f_csw_pc + 0x08, raw: 0xE590_1000 }, // ldr r1, [r0]
+                        IrInsn { pc: f_csw_pc + 0x0C, raw: 0xE082_2001 }, // add r2, r2, r1
+                        IrInsn { pc: f_csw_pc + 0x10, raw: 0xE083_3002 }, // add r3, r3, r2
+                        IrInsn { pc: f_csw_pc + 0x14, raw: 0xE084_4003 }, // add r4, r4, r3
+                        IrInsn { pc: f_csw_pc + 0x18, raw: 0xE085_5004 }, // add r5, r5, r4
+                        IrInsn { pc: f_csw_pc + 0x1C, raw: 0xE086_6005 }, // add r6, r6, r5
+                        IrInsn { pc: f_csw_pc + 0x20, raw: 0xE087_7006 }, // add r7, r7, r6
+                        IrInsn { pc: f_csw_pc + 0x24, raw: 0xE088_8007 }, // add r8, r8, r7
+                        IrInsn { pc: f_csw_pc + 0x28, raw: 0xE082_2008 }, // add r2, r2, r8
+                        IrInsn { pc: f_csw_pc + 0x2C, raw: 0xE086_6008 }, // add r6, r6, r8
+                        IrInsn { pc: f_csw_pc + 0x30, raw: 0xE087_7002 }, // add r7, r7, r2
+                        IrInsn { pc: f_csw_pc + 0x34, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2
+                        IrInsn { pc: f_csw_pc + 0x38, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2
+                        IrInsn { pc: f_csw_pc + 0x3C, raw: 0xE080_0007 }, // add r0, r0, r7
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: f_csw_pc + 0x3C, target: Some(f_csw_pc + 0x40), has_cond: false }],
+                },
+                IrBlock {
+                    pc: f_csw_pc + 0x40,
+                    end_pc: f_csw_pc + 0x44,
+                    insns: vec![IrInsn { pc: f_csw_pc + 0x40, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f_csw_pc + 0x40, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f_csw_pc],
+            dispatch_entries: vec![f_csw_pc],
+            direct_calls: vec![],
+        };
+
+        let funcs = vec![f_vfp64, f_leaf, f_main, f_csw];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+
+        // AQ4: Verify exact VFP64 callee summary and inline leaf classification with vfp_aliased!
+        let sm64 = pinfo.callee_summaries.get(&f_vfp64_pc).expect("missing f_vfp64 summary");
+        assert_eq!(sm64.gpr_reads, 1 << 14, "AQ4: VFP64 callee must only read LR (r14)");
+        assert_eq!(sm64.gpr_writes, 0, "AQ4: VFP64 callee must have 0 gpr_writes");
+        assert!(!sm64.writes_fpscr_mode, "AQ4: VFP64 callee must not mark writes_fpscr_mode");
+        assert_eq!(sm64.vfp_reads, 0b111111, "AQ4: VFP64 callee vfp_reads mismatch");
+        assert_eq!(sm64.vfp_writes, 0b110011, "AQ4: VFP64 callee vfp_writes mismatch");
+
+        let leaf_info = pinfo.inline_leaves.get(&f_leaf_pc).expect("AQ4: f_leaf must be inlineable");
+        assert_eq!(leaf_info.vfp_aliased, (3u32 << 4) | (3u32 << 6), "AQ4: d2/d3 must be marked vfp_aliased");
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        let (elf_csw, _) = compile_shard_to_elf(0, &funcs, &[3], &ctx, true, None).unwrap();
+        // AQ1: Named local symbols emitted for per-function cs_flush/cs_reload and cs_shard_wrapper!
+        assert!(
+            elf_csw.windows(18).any(|w| w == b"sm3dl_csw_00142000"),
+            "AQ1: missing named local ELF symbol sm3dl_csw_00142000_*"
+        );
+        assert!(
+            elf_csw.windows(18).any(|w| w == b"sm3dl_csf_00142000")
+                || elf_csw.windows(19).any(|w| w == b"sm3dl_csgf_00142000"),
+            "AQ1: missing named local ELF symbol sm3dl_csf_/sm3dl_csgf_00142000"
+        );
+        assert!(
+            elf_csw.windows(18).any(|w| w == b"sm3dl_csr_00142000")
+                || elf_csw.windows(19).any(|w| w == b"sm3dl_csgr_00142000"),
+            "AQ1: missing named local ELF symbol sm3dl_csr_/sm3dl_csgr_00142000"
+        );
+
+        let (elf, _) = compile_shard_to_elf(0, &funcs, &[2], &ctx, true, None).unwrap();
+        let words: Vec<u32> = elf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+
+        // AQ0: Default (`enable_za_outline = false`) keeps non-loop VFP zero-aware checks inline (no Za* helper)!
+        assert!(
+            !elf.windows(15).any(|w| w == b"sm3dl_hlp_s00_z"),
+            "AQ0: default za_outline=false must not emit Za* helper symbols"
+        );
+        // AQ1 (with opt-in `--za-outline`): Verify ZERO `cbnz w10, +8; b ...` skip-over pairs after Za* call!
+        let mut cfg_za = cfg;
+        cfg_za.enable_za_outline = true;
+        let ctx_za = ShardContext {
+            cfg: cfg_za,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf_za, _) = compile_shard_to_elf(0, &funcs, &[2], &ctx_za, true, None).unwrap();
+        let words_za: Vec<u32> = elf_za.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(
+            elf_za.windows(16).any(|w| w == b"sm3dl_hlp_s00_za"),
+            "AQ1: opt-in --za-outline should emit named Za* helper symbol"
+        );
+        let has_cbnz_w10_skip = words_za.windows(2).any(|w| w[0] == 0x3500_004A && (w[1] & 0xFC00_0000) == 0x1400_0000);
+        assert!(!has_cbnz_w10_skip, "AQ1: found legacy cbnz w10, +8; b skip-over pair after Za* call!");
+        // AQ2: Expect >=2 rcache hits (cmp w16) and >=2 wcache hits (cmp w17) from writeback LDRH/LDRD & STRH/STRD.
+        let cmp_w16 = words.iter().filter(|&&w| (w & 0xFF80_03FF) == 0x7100_021F).count();
+        let cmp_w17 = words.iter().filter(|&&w| (w & 0xFF80_03FF) == 0x7100_023F).count();
+        assert!(cmp_w16 >= 2, "AQ2: expected >=2 rcache hits (cmp w16), got {cmp_w16}");
+        assert!(cmp_w17 >= 2, "AQ2: expected >=2 wcache hits (cmp w17), got {cmp_w17}");
+        // AQ3: Verify `tst wN, #0xE0` (0x721B_081F mask: sf=0, opc=11, immr=27, imms=2, rd=31 -> 0x721B_081F)
+        let tst_e0 = words.iter().filter(|&&w| (w & 0xFFFF_FC1F) == 0x721B_081F).count();
+        assert!(tst_e0 >= 2, "AQ3: expected >=2 `tst w, #0xE0` for register-shifted LSL/ASR, got {tst_e0}");
+        // AQ3: Verify `csel x10, x9, x10, cond` (`0x9A8A_012A` ignoring cond bits [15:12]) for VMOVNE.F64!
+        assert!(
+            words.iter().any(|&w| (w & 0xFFFF_0FFF) == 0x9A8A_012A),
+            "AQ3: missing branch-free 64-bit csel_x for VMOVNE.F64"
+        );
+    }
 }
+

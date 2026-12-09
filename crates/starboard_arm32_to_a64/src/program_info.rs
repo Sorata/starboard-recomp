@@ -23,6 +23,7 @@ pub struct InlineLeafInfo {
     pub writes_flags: bool,
     pub gpr_writes: u16,
     pub vfp_writes: u32,
+    pub vfp_aliased: u32,
     pub gpr_counts: [u32; 15],
     pub vfp_counts: [u32; 32],
     pub write_rns: Vec<u8>,
@@ -407,7 +408,7 @@ pub const fn insn_gpr_vfp_rw(raw: u32) -> (u16, u16, u32, u32, bool) {
         let gb = gbit(rt);
         return if (raw & (1 << 20)) != 0 { (0, gb, vr, vw, false) } else { (gb, 0, vr, vw, false) };
     }
-    if (raw & 0x0F00_0F10) == 0x0E00_0A00 {
+    if (raw & 0x0F00_0E10) == 0x0E00_0A00 {
         let (vr, vw) = vfp_insn_rw_masks(raw);
         return (0, 0, vr, vw, false);
     }
@@ -442,7 +443,7 @@ pub const fn insn_writes_fpscr_mode(raw: u32) -> bool {
     if (raw & 0x0FE0_0F7F) == 0x0E00_0A10 {
         return false;
     }
-    if (raw & 0x0F00_0F10) == 0x0E00_0A00 {
+    if (raw & 0x0F00_0E10) == 0x0E00_0A00 {
         return false;
     }
     true
@@ -467,6 +468,7 @@ fn classify_inline_leaf(func: &IrFunction, external_entries: &HashSet<u32>) -> O
     let mut writes_flags = false;
     let mut gpr_writes = 0u16;
     let mut vfp_writes = 0u32;
+    let mut vfp_aliased = 0u32;
     let mut body_insns = 0usize;
     let mut mem_ops = 0usize;
     let mut gpr_counts = [0u32; 16];
@@ -648,12 +650,15 @@ fn classify_inline_leaf(func: &IrFunction, external_entries: &HashSet<u32>) -> O
                     {
                         let op = (raw >> 5) & 3;
                         let enc_load = (raw & (1 << 20)) != 0;
-                        if (op == 2 || op == 3) && !enc_load { return None; }
+                        let dbl = (op == 2 || op == 3) && !enc_load;
+                        let is_load = enc_load || (dbl && op == 2);
                         let rd = ((raw >> 12) & 0xF) as usize;
                         let rn = ((raw >> 16) & 0xF) as usize;
                         let wb = (raw & (1 << 21)) != 0 || (raw & (1 << 24)) == 0;
-                        if rd == 15 || (rn == 15 && (!enc_load || wb)) { return None; }
-                        if enc_load {
+                        if rd == 15 || (rn == 15 && (!is_load || wb)) { return None; }
+                        if dbl && (rd >= 14 || (rd & 1) != 0) { return None; }
+                        if (raw & (1 << 22)) == 0 && (raw & 0xF) == 15 { return None; }
+                        if is_load {
                             reads_mem = true;
                             mem_entries.push((2, rn as u8));
                         } else {
@@ -663,6 +668,7 @@ fn classify_inline_leaf(func: &IrFunction, external_entries: &HashSet<u32>) -> O
                         }
                         gpr_counts[rn] += if wb { 2 } else { 1 };
                         gpr_counts[rd] += 1;
+                        if dbl { gpr_counts[rd + 1] += 1; }
                         if (raw & (1 << 22)) == 0 {
                             gpr_counts[(raw & 0xF) as usize] += 1;
                         }
@@ -679,6 +685,15 @@ fn classify_inline_leaf(func: &IrFunction, external_entries: &HashSet<u32>) -> O
                             if rn != 15 { gpr_counts[rn] += 1; }
                             gpr_counts[rd] += 1;
                             gpr_counts[(raw & 0xF) as usize] += 1;
+                            continue;
+                        }
+                        if matches!(raw & 0x0FF0_0070, 0x0680_0010 | 0x0680_0050) {
+                            let rn = ((raw >> 16) & 0xF) as usize;
+                            let rm = (raw & 0xF) as usize;
+                            if rn == 15 || rm == 15 { return None; }
+                            gpr_counts[rn] += 1;
+                            gpr_counts[rd] += 1;
+                            gpr_counts[rm] += 1;
                             continue;
                         }
                         if (raw & 0x0FA0_0070) == 0x07A0_0050 {
@@ -734,22 +749,41 @@ fn classify_inline_leaf(func: &IrFunction, external_entries: &HashSet<u32>) -> O
                     }
                 }
                 3 => {
-                    if matches!(raw & 0x0F30_0F00, 0x0D00_0A00 | 0x0D10_0A00) {
+                    if matches!(raw & 0x0F30_0E00, 0x0D00_0A00 | 0x0D10_0A00) {
+                        let is_dbl = (raw & (1 << 8)) != 0;
                         let rn = ((raw >> 16) & 0xF) as usize;
                         let is_ld = (raw & (1 << 20)) != 0;
-                        if rn == 15 && !is_ld { return None; }
+                        if (rn == 15 && !is_ld) || (is_dbl && (raw & (1 << 22)) != 0) {
+                            return None;
+                        }
                         uses_vfp = true;
-                        let lane = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
-                        vfp_counts[lane] += 1;
+                        if is_dbl {
+                            let dl = ((raw >> 12) & 0xF) * 2;
+                            vfp_aliased |= 3u32 << dl;
+                        } else {
+                            let lane = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
+                            vfp_counts[lane] += 1;
+                        }
                         gpr_counts[rn] += 1;
                         if is_ld {
                             reads_mem = true;
-                            mem_entries.push((if cond == 0xE && rn != 15 { 8 } else { 0 }, rn as u8));
+                            mem_entries.push((if !is_dbl && cond == 0xE && rn != 15 { 8 } else { 0 }, rn as u8));
                         } else {
                             writes_mem = true;
                             write_rns.push(rn as u8);
-                            mem_entries.push((if cond == 0xE { 9 } else { 1 }, rn as u8));
+                            mem_entries.push((if !is_dbl && cond == 0xE { 9 } else { 1 }, rn as u8));
                         }
+                        continue;
+                    }
+                    if matches!(raw & 0x0FF0_0FD0, 0x0C40_0B10 | 0x0C50_0B10) {
+                        let rt = ((raw >> 12) & 0xF) as usize;
+                        let rt2 = ((raw >> 16) & 0xF) as usize;
+                        let dm = (raw & 0xF) + (((raw >> 5) & 1) * 16);
+                        if rt == 15 || rt2 == 15 || dm >= 16 { return None; }
+                        uses_vfp = true;
+                        vfp_aliased |= 3u32 << (dm * 2);
+                        gpr_counts[rt] += 1;
+                        gpr_counts[rt2] += 1;
                         continue;
                     }
                     if (raw & 0x0FE0_0F7F) == 0x0E00_0A10 {
@@ -761,12 +795,20 @@ fn classify_inline_leaf(func: &IrFunction, external_entries: &HashSet<u32>) -> O
                         gpr_counts[rt] += 1;
                         continue;
                     }
-                    if (raw & 0x0FBF_0FD0) == 0x0EB0_0A40 {
-                        uses_vfp = true;
-                        let dst = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
-                        let src = (((raw & 0xF) * 2) + ((raw >> 5) & 1)) as usize;
-                        vfp_counts[dst] += 1;
-                        vfp_counts[src] += 1;
+                    if (raw & 0x0FBF_0ED0) == 0x0EB0_0A40 {
+                        if (raw & (1 << 8)) != 0 {
+                            if (raw & ((1 << 22) | (1 << 5))) != 0 { return None; }
+                            uses_vfp = true;
+                            let dl = ((raw >> 12) & 0xF) * 2;
+                            let sl = (raw & 0xF) * 2;
+                            vfp_aliased |= (3u32 << dl) | (3u32 << sl);
+                        } else {
+                            uses_vfp = true;
+                            let dst = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
+                            let src = (((raw & 0xF) * 2) + ((raw >> 5) & 1)) as usize;
+                            vfp_counts[dst] += 1;
+                            vfp_counts[src] += 1;
+                        }
                         continue;
                     }
                     return None;
@@ -800,6 +842,7 @@ fn classify_inline_leaf(func: &IrFunction, external_entries: &HashSet<u32>) -> O
         writes_flags,
         gpr_writes,
         vfp_writes,
+        vfp_aliased,
         gpr_counts: gc15,
         vfp_counts,
         write_rns,

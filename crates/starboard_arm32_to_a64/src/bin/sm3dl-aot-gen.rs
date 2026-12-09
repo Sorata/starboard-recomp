@@ -71,7 +71,8 @@ fn print_usage() {
          \x20 --no-literal-folding        Disable immutable PC-relative literal folding\n\
          \x20 --aot-sample-profile        Emit opt-in 500us sampling profiler + slow-path counters (also via SM3DL_AOT_SAMPLE_PROFILE=1)\n\
          \x20 --no-wcache                 Disable write-page cache registers (also via SM3DL_AOT_NO_WCACHE=1)\n\
-         \x20 --no-za-outline             Keep non-loop zero-aware VFP checks inline instead of cold Za* helpers (also via SM3DL_AOT_NO_ZA_OUTLINE=1)\n\
+         \x20 --za-outline                Opt-in: outline non-loop zero-aware VFP checks to shared Za* helpers (also via SM3DL_AOT_ZA_OUTLINE=1; default off)\n\
+         \x20 --no-za-outline             Keep non-loop zero-aware VFP checks inline (default; also via SM3DL_AOT_NO_ZA_OUTLINE=1)\n\
          \x20 --no-sm3dl-defaults         Disable built-in SM3DL external access & excluded literal ranges\n\
          \x20 --code-base ADDR            Guest code base address (default: 0x00100000)\n\
          \x20 --exclude-literal START:LEN Exclude host-written text range from literal folding\n\
@@ -196,7 +197,9 @@ fn run() -> Result<(), String> {
     };
     opts.emit.sample_profile = explicit_sample_profile.unwrap_or_else(|| env_flag("SM3DL_AOT_SAMPLE_PROFILE"));
     opts.emit.enable_wcache = explicit_wcache.unwrap_or_else(|| !env_flag("SM3DL_AOT_NO_WCACHE"));
-    opts.emit.enable_za_outline = explicit_za_outline.unwrap_or_else(|| !env_flag("SM3DL_AOT_NO_ZA_OUTLINE"));
+    opts.emit.enable_za_outline = explicit_za_outline.unwrap_or_else(|| {
+        env_flag("SM3DL_AOT_ZA_OUTLINE") && !env_flag("SM3DL_AOT_NO_ZA_OUTLINE")
+    });
 
     if use_sm3dl_defaults {
         opts.external_access = sm3dl_default_external_access();

@@ -475,6 +475,13 @@ pub fn plan_function_resources(
                                     vfp_counts[s] += c * vw;
                                 }
                             }
+                            if lf.vfp_aliased != 0 {
+                                for s in 0..32 {
+                                    if (lf.vfp_aliased & (1u32 << s)) != 0 {
+                                        vfp_aliased[s] = true;
+                                    }
+                                }
+                            }
                             continue;
                         }
                         blk_has_non_inlined_call = true;

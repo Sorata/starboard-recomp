@@ -40,7 +40,8 @@ pub struct EmitConfig {
     pub sample_profile: bool,
     /// Enable zero-spill write-page cache (`wcache`; `--no-wcache` / `SM3DL_AOT_NO_WCACHE=1` disables).
     pub enable_wcache: bool,
-    /// Outline non-loop zero-aware VFP arithmetic checks into `.cold` (`--no-za-outline` / `SM3DL_AOT_NO_ZA_OUTLINE=1` disables).
+    /// Opt-in: outline non-loop zero-aware VFP arithmetic checks into `.cold` calling shared `Za*` helpers
+    /// (off by default: 0.0f results are frequent in 3D matrix/vector code; `--za-outline` / `SM3DL_AOT_ZA_OUTLINE=1` enables).
     pub enable_za_outline: bool,
 }
 
@@ -55,7 +56,7 @@ impl Default for EmitConfig {
             fold_literals: true,
             sample_profile: false,
             enable_wcache: true,
-            enable_za_outline: true,
+            enable_za_outline: false,
         }
     }
 }
@@ -632,46 +633,58 @@ fn decode_cache_events(insns: &[IrInsn], is_write: bool) -> Vec<CacheEvent> {
                     });
                     continue;
                 }
-            } else if top == 0 && (raw & 0x0F70_0090) == 0x0150_0090 {
+            } else if top == 0 && (raw & 0x0E50_0090) == 0x0050_0090 {
                 let sh = (raw >> 5) & 3;
-                if sh != 0 {
+                let pre_index = (raw & (1 << 24)) != 0;
+                let w_bit = (raw & (1 << 21)) != 0;
+                if sh != 0 && (pre_index || !w_bit) {
+                    let writeback = w_bit || !pre_index;
                     let rn = ((raw >> 16) & 0xF) as u8;
                     let rd = ((raw >> 12) & 0xF) as u8;
-                    if rn != 15 && rd != 15 {
+                    if rn != 15 && rd != 15 && (!writeback || rd != rn) {
                         let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
-                        let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                        let signed_imm = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
                         let sz = if sh == 2 { 1 } else { 2 };
+                        let off = if pre_index { signed_imm } else { 0 };
+                        let post_shift = if writeback { signed_imm } else { 0 };
                         out.push(CacheEvent::Access {
                             pc: insn.pc,
                             rn,
                             off,
                             sz,
-                            post_shift: 0,
+                            post_shift,
                             clobbers: 1u16 << rd,
-                            allow_seed: rd != rn && (-512..=512).contains(&off),
+                            allow_seed: rd != rn,
                             is_block_op: false,
                         });
                         continue;
                     }
                 }
-            } else if top == 0 && (raw & 0x0F70_00F0) == 0x0140_00D0 {
-                let rn = ((raw >> 16) & 0xF) as u8;
-                let rd = ((raw >> 12) & 0xF) as u8;
-                if rn != 15 && rd < 14 && (rd & 1) == 0 {
-                    let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
-                    let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+            } else if top == 0 && (raw & 0x0E50_00F0) == 0x0040_00D0 {
+                let pre_index = (raw & (1 << 24)) != 0;
+                let w_bit = (raw & (1 << 21)) != 0;
+                if pre_index || !w_bit {
+                    let writeback = w_bit || !pre_index;
+                    let rn = ((raw >> 16) & 0xF) as u8;
+                    let rd = ((raw >> 12) & 0xF) as u8;
                     let clobbers_rn = rd == rn || rd + 1 == rn;
-                    out.push(CacheEvent::Access {
-                        pc: insn.pc,
-                        rn,
-                        off,
-                        sz: 8,
-                        post_shift: 0,
-                        clobbers: (1u16 << rd) | (1u16 << (rd + 1)),
-                        allow_seed: !clobbers_rn && (-512..=512).contains(&off),
-                        is_block_op: false,
-                    });
-                    continue;
+                    if rn != 15 && rd < 14 && (rd & 1) == 0 && (!writeback || !clobbers_rn) {
+                        let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
+                        let signed_imm = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                        let off = if pre_index { signed_imm } else { 0 };
+                        let post_shift = if writeback { signed_imm } else { 0 };
+                        out.push(CacheEvent::Access {
+                            pc: insn.pc,
+                            rn,
+                            off,
+                            sz: 8,
+                            post_shift,
+                            clobbers: (1u16 << rd) | (1u16 << (rd + 1)),
+                            allow_seed: !clobbers_rn,
+                            is_block_op: false,
+                        });
+                        continue;
+                    }
                 }
             } else if top == 3 && (raw & 0x0F30_0E00) == 0x0D10_0A00 {
                 let is_double = (raw & 0x100) != 0;
@@ -817,41 +830,56 @@ fn decode_cache_events(insns: &[IrInsn], is_write: bool) -> Vec<CacheEvent> {
                     });
                     continue;
                 }
-            } else if top == 0 && (raw & 0x0F70_00F0) == 0x0140_00B0 {
-                let rn = ((raw >> 16) & 0xF) as u8;
-                let rd = ((raw >> 12) & 0xF) as u8;
-                if rn != 15 && rd != 15 {
-                    let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
-                    let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
-                    out.push(CacheEvent::Access {
-                        pc: insn.pc,
-                        rn,
-                        off,
-                        sz: 2,
-                        post_shift: 0,
-                        clobbers: 0,
-                        allow_seed: (-512..=512).contains(&off),
-                        is_block_op: false,
-                    });
-                    continue;
+            } else if top == 0 && (raw & 0x0E50_00F0) == 0x0040_00B0 {
+                let pre_index = (raw & (1 << 24)) != 0;
+                let w_bit = (raw & (1 << 21)) != 0;
+                if pre_index || !w_bit {
+                    let writeback = w_bit || !pre_index;
+                    let rn = ((raw >> 16) & 0xF) as u8;
+                    let rd = ((raw >> 12) & 0xF) as u8;
+                    if rn != 15 && rd != 15 && (!pre_index || !writeback || rd != rn) {
+                        let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
+                        let signed_imm = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                        let off = if pre_index { signed_imm } else { 0 };
+                        let post_shift = if writeback { signed_imm } else { 0 };
+                        out.push(CacheEvent::Access {
+                            pc: insn.pc,
+                            rn,
+                            off,
+                            sz: 2,
+                            post_shift,
+                            clobbers: 0,
+                            allow_seed: true,
+                            is_block_op: false,
+                        });
+                        continue;
+                    }
                 }
-            } else if top == 0 && (raw & 0x0F70_00F0) == 0x0140_00F0 {
-                let rn = ((raw >> 16) & 0xF) as u8;
-                let rd = ((raw >> 12) & 0xF) as u8;
-                if rn != 15 && rd < 14 && (rd & 1) == 0 {
-                    let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
-                    let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
-                    out.push(CacheEvent::Access {
-                        pc: insn.pc,
-                        rn,
-                        off,
-                        sz: 8,
-                        post_shift: 0,
-                        clobbers: 0,
-                        allow_seed: (-512..=512).contains(&off),
-                        is_block_op: false,
-                    });
-                    continue;
+            } else if top == 0 && (raw & 0x0E50_00F0) == 0x0040_00F0 {
+                let pre_index = (raw & (1 << 24)) != 0;
+                let w_bit = (raw & (1 << 21)) != 0;
+                if pre_index || !w_bit {
+                    let writeback = w_bit || !pre_index;
+                    let rn = ((raw >> 16) & 0xF) as u8;
+                    let rd = ((raw >> 12) & 0xF) as u8;
+                    let aliases_rn = rd == rn || rd + 1 == rn;
+                    if rn != 15 && rd < 14 && (rd & 1) == 0 && (!pre_index || !writeback || !aliases_rn) {
+                        let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
+                        let signed_imm = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                        let off = if pre_index { signed_imm } else { 0 };
+                        let post_shift = if writeback { signed_imm } else { 0 };
+                        out.push(CacheEvent::Access {
+                            pc: insn.pc,
+                            rn,
+                            off,
+                            sz: 8,
+                            post_shift,
+                            clobbers: 0,
+                            allow_seed: true,
+                            is_block_op: false,
+                        });
+                        continue;
+                    }
                 }
             } else if top == 3 && (raw & 0x0F30_0E00) == 0x0D00_0A00 {
                 let is_double = (raw & 0x100) != 0;
@@ -1018,7 +1046,7 @@ fn decode_cache_events(insns: &[IrInsn], is_write: bool) -> Vec<CacheEvent> {
                     if rd_hi < 15 { cmask |= 1u16 << rd_hi; }
                     if rd_lo < 15 { cmask |= 1u16 << rd_lo; }
                 }
-                if (raw & 0x0110_00F0) == 0x0100_00D0 && rd_lo + 1 < 15 {
+                if (raw & 0x0010_00F0) == 0x0000_00D0 && rd_lo + 1 < 15 {
                     cmask |= 1u16 << (rd_lo + 1);
                 }
                 if cmask != 0 {
@@ -4053,39 +4081,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
-        if self.used_cs_flush {
-            self.scratch.cold.bind(self.cs_flush_lbl);
-            Self::emit_paired_vfp_ops(&mut self.scratch.cold, &csvfp_flush_items, false);
-            self.scratch.cold.bind(self.csgpr_flush_lbl);
-            Self::emit_paired_gpr_ops(&mut self.scratch.cold, &csgpr_flush_items, false);
-            self.scratch.cold.ret();
-        } else if self.used_csgpr_flush {
-            self.scratch.cold.bind(self.csgpr_flush_lbl);
-            Self::emit_paired_gpr_ops(&mut self.scratch.cold, &csgpr_flush_items, false);
-            self.scratch.cold.ret();
-        }
-        if self.used_csvfp_flush {
-            self.scratch.cold.bind(self.csvfp_flush_lbl);
-            Self::emit_paired_vfp_ops(&mut self.scratch.cold, &csvfp_flush_items, false);
-            self.scratch.cold.ret();
-        }
-        if self.used_cs_reload {
-            self.scratch.cold.bind(self.cs_reload_lbl);
-            Self::emit_paired_vfp_ops(&mut self.scratch.cold, &self.csvfp_items, true);
-            self.scratch.cold.bind(self.csgpr_reload_lbl);
-            Self::emit_paired_gpr_ops(&mut self.scratch.cold, &self.csgpr_items, true);
-            self.scratch.cold.ret();
-        } else if self.used_csgpr_reload {
-            self.scratch.cold.bind(self.csgpr_reload_lbl);
-            Self::emit_paired_gpr_ops(&mut self.scratch.cold, &self.csgpr_items, true);
-            self.scratch.cold.ret();
-        }
-        if self.used_csvfp_reload {
-            self.scratch.cold.bind(self.csvfp_reload_lbl);
-            Self::emit_paired_vfp_ops(&mut self.scratch.cold, &self.csvfp_items, true);
-            self.scratch.cold.ret();
-        }
-
         // Determine final saved_regs (pruning x24 if never touched!)
         let uses_w24 = !self.uses_flags
             || !self.entry_flags_dead
@@ -4414,7 +4409,73 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.obj.cfi_endproc();
         self.obj.end_sym_size(body_sym);
 
-        // Out-of-line caller-saved shard wrappers (each with own CFI FDE)
+        // AQ1: Emit per-function caller-saved flush/reload mini-helpers and
+        // cs_shard_wrappers with dedicated local ELF STT_FUNC symbols so
+        // objdump and sample profilers attribute every `bl` cleanly.
+        if self.used_cs_flush {
+            let fsym = self.obj.define_local_func_sym(&format!("sm3dl_csf_{fn_entry:08x}"));
+            self.obj.bind(self.cs_flush_lbl);
+            Self::emit_paired_vfp_ops(self.obj, &csvfp_flush_items, false);
+            if self.used_csgpr_flush {
+                self.obj.end_sym_size(fsym);
+                let gsym = self.obj.define_local_func_sym(&format!("sm3dl_csgf_{fn_entry:08x}"));
+                self.obj.bind(self.csgpr_flush_lbl);
+                Self::emit_paired_gpr_ops(self.obj, &csgpr_flush_items, false);
+                self.obj.ret();
+                self.obj.end_sym_size(gsym);
+            } else {
+                self.obj.bind(self.csgpr_flush_lbl);
+                Self::emit_paired_gpr_ops(self.obj, &csgpr_flush_items, false);
+                self.obj.ret();
+                self.obj.end_sym_size(fsym);
+            }
+        } else if self.used_csgpr_flush {
+            let gsym = self.obj.define_local_func_sym(&format!("sm3dl_csgf_{fn_entry:08x}"));
+            self.obj.bind(self.csgpr_flush_lbl);
+            Self::emit_paired_gpr_ops(self.obj, &csgpr_flush_items, false);
+            self.obj.ret();
+            self.obj.end_sym_size(gsym);
+        }
+        if self.used_csvfp_flush {
+            let vsym = self.obj.define_local_func_sym(&format!("sm3dl_csvf_{fn_entry:08x}"));
+            self.obj.bind(self.csvfp_flush_lbl);
+            Self::emit_paired_vfp_ops(self.obj, &csvfp_flush_items, false);
+            self.obj.ret();
+            self.obj.end_sym_size(vsym);
+        }
+        if self.used_cs_reload {
+            let rsym = self.obj.define_local_func_sym(&format!("sm3dl_csr_{fn_entry:08x}"));
+            self.obj.bind(self.cs_reload_lbl);
+            Self::emit_paired_vfp_ops(self.obj, &self.csvfp_items, true);
+            if self.used_csgpr_reload {
+                self.obj.end_sym_size(rsym);
+                let gsym = self.obj.define_local_func_sym(&format!("sm3dl_csgr_{fn_entry:08x}"));
+                self.obj.bind(self.csgpr_reload_lbl);
+                Self::emit_paired_gpr_ops(self.obj, &self.csgpr_items, true);
+                self.obj.ret();
+                self.obj.end_sym_size(gsym);
+            } else {
+                self.obj.bind(self.csgpr_reload_lbl);
+                Self::emit_paired_gpr_ops(self.obj, &self.csgpr_items, true);
+                self.obj.ret();
+                self.obj.end_sym_size(rsym);
+            }
+        } else if self.used_csgpr_reload {
+            let gsym = self.obj.define_local_func_sym(&format!("sm3dl_csgr_{fn_entry:08x}"));
+            self.obj.bind(self.csgpr_reload_lbl);
+            Self::emit_paired_gpr_ops(self.obj, &self.csgpr_items, true);
+            self.obj.ret();
+            self.obj.end_sym_size(gsym);
+        }
+        if self.used_csvfp_reload {
+            let vsym = self.obj.define_local_func_sym(&format!("sm3dl_csvr_{fn_entry:08x}"));
+            self.obj.bind(self.csvfp_reload_lbl);
+            Self::emit_paired_vfp_ops(self.obj, &self.csvfp_items, true);
+            self.obj.ret();
+            self.obj.end_sym_size(vsym);
+        }
+
+        // Out-of-line caller-saved shard wrappers (each with own local ELF symbol & CFI FDE)
         let cs_wraps: Vec<((ShardHelper, u16), LabelId)> =
             self.cs_shard_wrappers.iter().map(|(&k, &v)| (k, v)).collect();
         for ((sh, hi16), wlbl) in cs_wraps {
@@ -4423,6 +4484,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 self.scratch.helpers.get_or_alloc_hi16(self.obj, sh, hi16)
             };
+            let wname = if hi16 == 0 {
+                format!("sm3dl_csw_{fn_entry:08x}_{}", sh.short_name())
+            } else {
+                format!("sm3dl_csw_{fn_entry:08x}_{}_hi{hi16:04x}", sh.short_name())
+            };
+            let wsym = self.obj.define_local_func_sym(&wname);
             self.obj.bind(wlbl);
             self.obj.cfi_startproc();
             self.obj.stp_x_pre(FP, LR, SP, -16);
@@ -4451,6 +4518,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.obj.cfi_def_cfa_offset(0);
             self.obj.ret();
             self.obj.cfi_endproc();
+            self.obj.end_sym_size(wsym);
         }
         None
     }

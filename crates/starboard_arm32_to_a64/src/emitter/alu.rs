@@ -101,23 +101,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             match shift_type {
                 3 => self.hot().ror_w_reg(dst_w, rm_w, rs_w),
                 0 => {
-                    self.hot().and_w_imm(13, rs_w, 0xFF);
-                    self.hot().cmp_w_imm(13, 32);
-                    self.hot().lsl_w_reg(12, rm_w, 13);
-                    self.hot().csel_w(dst_w, WZR, 12, CC_HS);
+                    self.hot().tst_w_imm(rs_w, 0xE0);
+                    self.hot().lsl_w_reg(12, rm_w, rs_w);
+                    self.hot().csel_w(dst_w, WZR, 12, CC_NE);
                 }
                 1 => {
-                    self.hot().and_w_imm(13, rs_w, 0xFF);
-                    self.hot().cmp_w_imm(13, 32);
-                    self.hot().lsr_w_reg(12, rm_w, 13);
-                    self.hot().csel_w(dst_w, WZR, 12, CC_HS);
+                    self.hot().tst_w_imm(rs_w, 0xE0);
+                    self.hot().lsr_w_reg(12, rm_w, rs_w);
+                    self.hot().csel_w(dst_w, WZR, 12, CC_NE);
                 }
                 _ => {
-                    self.hot().and_w_imm(13, rs_w, 0xFF);
-                    self.hot().cmp_w_imm(13, 32);
+                    self.hot().tst_w_imm(rs_w, 0xE0);
                     self.hot().asr_w_imm(14, rm_w, 31);
-                    self.hot().asr_w_reg(12, rm_w, 13);
-                    self.hot().csel_w(dst_w, 14, 12, CC_HS);
+                    self.hot().asr_w_reg(12, rm_w, rs_w);
+                    self.hot().csel_w(dst_w, 14, 12, CC_NE);
                 }
             }
             return CarryMode::Old;
@@ -417,6 +414,69 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             return true;
         }
+        // AQ3: Predicated VMOV{cond}.F64 Dd, Dm -> branch-free 64-bit csel
+        if (raw & 0x0FBF_0FD0) == 0x0EB0_0B40
+            && (raw & ((1 << 22) | (1 << 5))) == 0
+            && self.plan.needs_guest
+        {
+            let d_dst = ((raw >> 12) & 0xF) as usize;
+            let d_src = (raw & 0xF) as usize;
+            if d_dst == d_src {
+                return true;
+            }
+            debug_assert!(self.plan.vfp_map[d_dst * 2].is_none() && self.plan.vfp_map[d_dst * 2 + 1].is_none());
+            debug_assert!(self.plan.vfp_map[d_src * 2].is_none() && self.plan.vfp_map[d_src * 2 + 1].is_none());
+            let (a64_cond, _) = self.emit_cond_to_hw_cc(cond);
+            let src_off = (OFF_GUEST_VFP + (d_src as u32) * 8) as i32;
+            let dst_off = (OFF_GUEST_VFP + (d_dst as u32) * 8) as i32;
+            self.hot().ldur_x(9, 23, src_off);
+            self.hot().ldur_x(10, 23, dst_off);
+            self.hot().csel_x(10, 9, 10, a64_cond);
+            self.hot().stur_x(10, 23, dst_off);
+            return true;
+        }
+        // AQ3: Predicated VMOV{cond} Sn, Rt -> branch-free fcsel/csel
+        if (raw & 0x0FF0_0F7F) == 0x0E00_0A10 && self.plan.needs_guest {
+            let core = ((raw >> 12) & 0xF) as u8;
+            if core < 15 {
+                let lane = ((((raw >> 16) & 0xF) * 2) + ((raw >> 7) & 1)) as u8;
+                let (a64_cond, _) = self.emit_cond_to_hw_cc(cond);
+                let src_w = self.reg_or_load(9, core, pc);
+                if let Some(sp) = self.plan.vfp_map[lane as usize] {
+                    self.hot().fmov_s_w(0, src_w);
+                    self.hot().fcsel_s(sp as u32, 0, sp as u32, a64_cond);
+                } else {
+                    let dst_off = OFF_GUEST_VFP + (lane as u32) * 4;
+                    self.hot().ldr_w(10, 23, dst_off);
+                    self.hot().csel_w(10, src_w, 10, a64_cond);
+                    self.hot().str_w(10, 23, dst_off);
+                }
+                return true;
+            }
+        }
+        // AQ3: Predicated VMOV{cond} Rt, Sn -> branch-free csel
+        if (raw & 0x0FF0_0F7F) == 0x0E10_0A10 && self.plan.needs_guest {
+            let core = ((raw >> 12) & 0xF) as u8;
+            if core < 15 {
+                self.invalidate_rcache_reg(core);
+                let lane = ((((raw >> 16) & 0xF) * 2) + ((raw >> 7) & 1)) as u8;
+                let (a64_cond, _) = self.emit_cond_to_hw_cc(cond);
+                if let Some(sp) = self.plan.vfp_map[lane as usize] {
+                    self.hot().fmov_w_s(9, sp as u32);
+                } else {
+                    self.hot().ldr_w(9, 23, OFF_GUEST_VFP + (lane as u32) * 4);
+                }
+                if let Some(wp) = self.plan.reg_map[core as usize] {
+                    let wp = wp as u32;
+                    self.hot().csel_w(wp, 9, wp, a64_cond);
+                } else {
+                    let old_rd = self.reg_or_load(11, core, pc);
+                    self.hot().csel_w(12, 9, old_rd, a64_cond);
+                    self.hot().str_w(12, 21, OFF_STATE_R + (core as u32) * 4);
+                }
+                return true;
+            }
+        }
         if (raw & 0x0C00_0000) != 0 {
             return false;
         }
@@ -505,11 +565,29 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else if opcode == 0xF && imm_val == 0 {
                     self.hot().csinv_w(wp, wp, WZR, inv_cond);
                     return true;
-                } else if opcode == 0x4 && rn == rd && imm_val == 1 {
-                    self.hot().csinc_w(wp, wp, wp, inv_cond);
+                } else if opcode == 0x4 && rn < 15 && imm_val == 1 {
+                    let src_rn = self.reg_or_load(9, rn, pc);
+                    self.hot().csinc_w(wp, wp, src_rn, inv_cond);
                     return true;
-                } else if opcode == 0x3 && rn == rd && imm_val == 0 {
-                    self.hot().csneg_w(wp, wp, wp, inv_cond);
+                } else if opcode == 0x3 && rn < 15 && imm_val == 0 {
+                    let src_rn = self.reg_or_load(9, rn, pc);
+                    self.hot().csneg_w(wp, wp, src_rn, inv_cond);
+                    return true;
+                }
+            }
+            if self.plan.reg_map[rd as usize].is_none() {
+                if opcode == 0x4 && rn < 15 && imm_val == 1 {
+                    let src_rn = self.reg_or_load(9, rn, pc);
+                    let old_rd = if rn == rd { src_rn } else { self.reg_or_load(11, rd, pc) };
+                    self.hot().csinc_w(12, old_rd, src_rn, inv_cond);
+                    self.hot().str_w(12, 21, OFF_STATE_R + (rd as u32) * 4);
+                    return true;
+                }
+                if opcode == 0x3 && rn < 15 && imm_val == 0 {
+                    let src_rn = self.reg_or_load(9, rn, pc);
+                    let old_rd = if rn == rd { src_rn } else { self.reg_or_load(11, rd, pc) };
+                    self.hot().csneg_w(12, old_rd, src_rn, inv_cond);
+                    self.hot().str_w(12, 21, OFF_STATE_R + (rd as u32) * 4);
                     return true;
                 }
             }
@@ -602,16 +680,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let rm = (raw & 0xF) as u8;
         let unshifted = shift_type == 0 && amount == 0;
         if unshifted {
-            if let (Some(wp), Some(wm)) = (self.plan.reg_map[rd as usize], self.plan.reg_map[rm as usize]) {
-                let (wp, wm) = (wp as u32, wm as u32);
+            if let Some(wp) = self.plan.reg_map[rd as usize] {
+                let wp = wp as u32;
                 if opcode == 0xD {
+                    let wm = self.reg_or_load(10, rm, pc);
                     self.hot().csel_w(wp, wm, wp, a64_cond);
                     return true;
                 }
                 if opcode == 0xF {
+                    let wm = self.reg_or_load(10, rm, pc);
                     self.hot().csinv_w(wp, wp, wm, inv_cond);
                     return true;
                 }
+            } else if opcode == 0xF {
+                let src_rm = self.reg_or_load(10, rm, pc);
+                let old_rd = if rm == rd { src_rm } else { self.reg_or_load(11, rd, pc) };
+                self.hot().csinv_w(12, old_rd, src_rm, inv_cond);
+                self.hot().str_w(12, 21, OFF_STATE_R + (rd as u32) * 4);
+                return true;
             }
         }
         let (old_rd_unprom, cand_dst) = if self.plan.reg_map[rd as usize].is_none() {

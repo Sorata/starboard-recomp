@@ -1092,34 +1092,166 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
+        // AQ2: Post-index `[rn], #±imm` and pre-index writeback `[rn, #±imm]!`
+        // `LDRH/LDRSB/LDRSH/LDRD` and `STRH/STRD` rcache/wcache hit + shift.
+        if immediate
+            && writeback
+            && (pre_index || (raw & (1 << 21)) == 0)
+            && rn != 15
+            && rd != 15
+            && (!dbl || (rd < 14 && (rd & 1) == 0))
+            && self.in_cond_depth == 0
+        {
+            let aliases_rn = rd == rn || (dbl && rd + 1 == rn);
+            if !aliases_rn || (!pre_index && !load) {
+                let imm = ((raw >> 4) & 0xF0) | (raw & 0xF);
+                let signed_imm = if add_offset { imm as i32 } else { -(imm as i32) };
+                let access_off = if pre_index { signed_imm } else { 0 };
+                if load {
+                    let saved_rc = self.rcache;
+                    let saved_wc = self.wcache;
+                    let hit = if dbl {
+                        if self.try_emit_cached_read(8, pc, rn, access_off, 0, None, false) {
+                            self.emit_store_guest_reg(0, rd);
+                            self.hot().lsr_x_imm(9, 0, 32);
+                            self.emit_store_guest_reg(9, rd + 1);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        let size = if op == 2 { 1 } else { 2 };
+                        let signed = matches!(op, 2 | 3);
+                        let dst_w = self.dst_reg(0, rd);
+                        if self.try_emit_cached_read(size, pc, rn, access_off, dst_w, None, signed) {
+                            self.commit_dst(dst_w, rd);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if hit {
+                        let wc_after_rd = if let Some((w_rn, _)) = saved_wc {
+                            if w_rn == rd || (dbl && w_rn == rd + 1) { None } else { saved_wc }
+                        } else {
+                            None
+                        };
+                        if imm != 0 {
+                            if let Some(h) = self.plan.reg_map[rn as usize] {
+                                let h = h as u32;
+                                if add_offset {
+                                    self.hot().add_w_imm(h, h, imm);
+                                } else {
+                                    self.hot().sub_w_imm(h, h, imm);
+                                }
+                            } else {
+                                let base = self.reg_or_load(14, rn, pc);
+                                if add_offset {
+                                    self.hot().add_w_imm(14, base, imm);
+                                } else {
+                                    self.hot().sub_w_imm(14, base, imm);
+                                }
+                                self.emit_store_guest_reg(14, rn);
+                            }
+                        }
+                        self.rcache = saved_rc;
+                        self.wcache = wc_after_rd;
+                        self.shift_caches_on_rn_delta(rn, signed_imm);
+                        return;
+                    }
+                } else {
+                    let saved_rc = self.rcache;
+                    let saved_wc = self.wcache;
+                    let hit = if dbl {
+                        if self.can_hit_wcache(8, rn, access_off) {
+                            let lo_w = self.reg_or_load(9, rd, pc);
+                            let hi_w = self.reg_or_load(10, rd + 1, pc);
+                            self.hot().orr_x_lsl(2, lo_w, hi_w, 32);
+                            self.try_emit_cached_write(8, pc, rn, access_off, 2, None)
+                        } else {
+                            false
+                        }
+                    } else if self.can_hit_wcache(2, rn, access_off) {
+                        let src_w = self.reg_or_load(2, rd, pc);
+                        self.try_emit_cached_write(2, pc, rn, access_off, src_w, None)
+                    } else {
+                        false
+                    };
+                    if hit {
+                        if imm != 0 {
+                            if let Some(h) = self.plan.reg_map[rn as usize] {
+                                let h = h as u32;
+                                if add_offset {
+                                    self.hot().add_w_imm(h, h, imm);
+                                } else {
+                                    self.hot().sub_w_imm(h, h, imm);
+                                }
+                            } else {
+                                let base = self.reg_or_load(14, rn, pc);
+                                if add_offset {
+                                    self.hot().add_w_imm(14, base, imm);
+                                } else {
+                                    self.hot().sub_w_imm(14, base, imm);
+                                }
+                                self.emit_store_guest_reg(14, rn);
+                            }
+                        }
+                        self.rcache = saved_rc;
+                        self.wcache = saved_wc;
+                        self.shift_caches_on_rn_delta(rn, signed_imm);
+                        return;
+                    }
+                }
+            }
+        }
+
         let mut seed_rcache: Option<(u8, i32)> = None;
+        let mut postinc_rcache_shift: Option<(u8, i32)> = None;
         let mut seed_wcache: Option<(u8, i32)> = None;
+        let mut postinc_wcache_shift: Option<(u8, i32)> = None;
         let addr_w = if immediate {
             let imm = ((raw >> 4) & 0xF0) | (raw & 0xF);
-            if load
-                && pre_index
-                && !writeback
-                && rn != 15
-                && rd != 15
-                && rd != rn
-                && (!dbl || (rd < 14 && rd + 1 != rn))
-                && self.in_cond_depth == 0
-                && self.rcache_seed_pcs.contains(&pc)
-            {
-                let off = if add_offset { imm as i32 } else { -(imm as i32) };
-                seed_rcache = Some((rn, off));
-            } else if !load
-                && pre_index
-                && !writeback
+            let signed_imm = if add_offset { imm as i32 } else { -(imm as i32) };
+            let aliases_rn = rd == rn || (dbl && rd + 1 == rn);
+            if pre_index && !writeback {
+                if load
+                    && rn != 15
+                    && rd != 15
+                    && !aliases_rn
+                    && (!dbl || (rd < 14 && (rd & 1) == 0))
+                    && self.in_cond_depth == 0
+                    && self.rcache_seed_pcs.contains(&pc)
+                {
+                    seed_rcache = Some((rn, signed_imm));
+                } else if !load
+                    && rn != 15
+                    && rd != 15
+                    && (!dbl || (rd < 14 && (rd & 1) == 0))
+                    && self.in_cond_depth == 0
+                    && self.plan.wcache_fp_reg.is_some()
+                    && self.wcache_seed_pcs.contains(&pc)
+                {
+                    seed_wcache = Some((rn, signed_imm));
+                }
+            } else if writeback
+                && (pre_index || (raw & (1 << 21)) == 0)
                 && rn != 15
                 && rd != 15
                 && (!dbl || (rd < 14 && (rd & 1) == 0))
                 && self.in_cond_depth == 0
-                && self.plan.wcache_fp_reg.is_some()
-                && self.wcache_seed_pcs.contains(&pc)
             {
-                let off = if add_offset { imm as i32 } else { -(imm as i32) };
-                seed_wcache = Some((rn, off));
+                let post_off = if pre_index { 0 } else { -signed_imm };
+                if load && !aliases_rn && self.rcache_seed_pcs.contains(&pc) {
+                    seed_rcache = Some((rn, 0));
+                    postinc_rcache_shift = Some((rn, post_off));
+                } else if !load
+                    && (!pre_index || !aliases_rn)
+                    && self.plan.wcache_fp_reg.is_some()
+                    && self.wcache_seed_pcs.contains(&pc)
+                {
+                    seed_wcache = Some((rn, 0));
+                    postinc_wcache_shift = Some((rn, post_off));
+                }
             }
             if pre_index && !writeback && imm == 0 {
                 self.reg_or_load(13, rn, pc)
@@ -1185,6 +1317,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         if writeback {
             self.emit_store_guest_reg(14, rn);
+            if let Some(rc) = postinc_rcache_shift {
+                self.rcache = Some(rc);
+            }
+            if let Some(wc) = postinc_wcache_shift {
+                self.wcache = Some(wc);
+            }
         }
     }
 

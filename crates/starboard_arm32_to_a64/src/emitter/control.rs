@@ -70,7 +70,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.emit_reload_flags(false);
             self.flags_dirty_in_block = true;
         }
-        let ok_lbl = self.new_label();
         let err_epi = if reload_flags {
             self.epi_reached = true;
             self.epi_lbl
@@ -78,9 +77,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.fault_epilogue_label()
         };
         self.hot().tst_w_imm(0, 0xFF);
-        self.hot().b_cond_lbl(CC_EQ, ok_lbl);
-        self.hot().b_lbl(err_epi);
-        self.hot().bind(ok_lbl);
+        self.emit_cold_b(CC_NE, err_epi);
         if restore_x3 {
             self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
         }
@@ -176,13 +173,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.emit_materialize_nzcv();
             self.hw_nzcv_valid = false;
             self.hw_nz_valid = false;
-            let skip = self.new_label();
             let blbl = self.blk_label(t);
             self.hot().load_u32(9, t);
             self.hot().cmp_w(wreg, 9);
-            self.hot().b_cond_lbl(CC_NE, skip);
-            self.hot().b_lbl(blbl);
-            self.hot().bind(skip);
+            if self.small_function {
+                self.hot().b_cond_lbl(CC_EQ, blbl);
+            } else {
+                let skip = self.new_label();
+                self.hot().b_cond_lbl(CC_NE, skip);
+                self.hot().b_lbl(blbl);
+                self.hot().bind(skip);
+            }
         }
         self.emit_return_flow_reg(default_kind, wreg);
     }

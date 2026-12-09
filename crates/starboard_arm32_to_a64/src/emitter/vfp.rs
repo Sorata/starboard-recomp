@@ -1399,14 +1399,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().add_w_imm(10, 9, 0x0080_0000);
                     self.hot().tst_w_imm(10, 0x7F00_0000);
                     if use_za {
-                        // AI1: Outside loops (or under sample_profile), outline `use_za` into `.cold`
-                        // calling shared leaf `ShardHelper::Za*` (compact straight-line `.hot`, huge
-                        // NRO `.text` savings, and `za_hit` sampler attribution). Inside hot loops
-                        // (`cur_in_loop`), keep `use_za` inline in `.hot` so `0.0`-heavy 3D affine
-                        // matrix loops (`mat34`) avoid jumping out past `ret` and back into the middle
-                        // of the loop (preserving single-header loop CFG and Cortex-A57 I-cache).
+                        // Keep `use_za` inline by default (and always inside hot loops): 0.0f
+                        // results are frequent (~600k/s) in 3D affine/vector code, so cross-function
+                        // `bl ShardHelper::Za*` adds heavy call/return overhead. Opt-in `--za-outline`
+                        // outlines non-loop sites into `.cold` for `.text`-size experiments.
                         let ok_lbl = self.new_label();
-                        if (self.cur_in_loop || !self.ctx.cfg.enable_za_outline) && !self.ctx.cfg.sample_profile {
+                        if self.cur_in_loop || !self.ctx.cfg.enable_za_outline {
                             self.hot().b_cond_lbl(CC_NE, ok_lbl);
                             self.hot().tst_w_imm(9, 0x7FFF_FFFF);
                             self.emit_cold_b(CC_NE, slow_lbl);
@@ -1545,8 +1543,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                     self.scratch.cold.bl_lbl(sh_lbl);
                                 }
                             }
-                            self.scratch.cold.cbnz_lbl(0, 10, slow_lbl);
-                            self.scratch.cold.b_lbl(ok_lbl);
+                            if self.small_function {
+                                self.scratch.cold.cbz_lbl(0, 10, ok_lbl);
+                            } else {
+                                self.scratch.cold.cbnz_lbl(0, 10, slow_lbl);
+                                self.scratch.cold.b_lbl(ok_lbl);
+                            }
                         }
                         self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
                         return;
