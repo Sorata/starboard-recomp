@@ -38,12 +38,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if !restore_x3 {
             self.x3_gen_valid = false;
         }
-        let frame_off = self.frame_spill_read_off();
         let vfp_mode = self.ctx.cfg.vfp_mode as u32;
         self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
         self.hot().load_u32(0, raw);
         self.hot().load_u32(1, pc);
-        self.hot().ldr_x(2, SP, frame_off);
+        self.emit_load_frame_ptr(2, false);
         self.hot().mov_x(3, 20);
         self.hot().mov_x(4, 21);
         if pass_native_vfp {
@@ -212,13 +211,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && extra_entries.iter().any(|e| self.x3_need.contains(e));
 
         self.scratch.cold.bind(resume_lbl);
-        if load_entry {
-            // AX1/AY1: Fast-ABI prologue jumps here via `tbnz w0, #0, resume_lbl` without masking `x0`
-            // on the hot path. Clean bit 0 of `x0` and refresh frame spill (x23/VFP/FPSCR are already
-            // initialized before `tbnz` because x23 is pinned across fast_abi).
-            self.scratch.cold.and_x_imm(0, 0, !1u64);
-            self.scratch.cold.str_x(0, SP, self.frame_spill_off);
-        }
         if self.main_entry_flags_dead && !self.entry_flags_dead {
             self.emit_reload_flags(true);
         }
@@ -484,18 +476,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
                 let is_fast_call = self.fast_abi
                     && self.ctx.program_info.map_or(false, |p| p.asm_entries.contains(&target));
-                let frame_off = self.frame_spill_read_off();
                 if is_fast_call {
                     let fname = fast_execute_symbol(target);
                     let sym = self.intern_sym(&fname);
-                    self.hot().ldr_x(0, SP, frame_off);
+                    if self.ctx.program_info.map_or(true, |p| p.has_resume_entries.contains(&target)) {
+                        self.hot().mov_w(0, WZR);
+                    }
                     self.hot().bl_sym(sym);
                 } else {
                     self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
                     if let Some(fn_sym_base) = self.ctx.function_symbols.get(&target) {
                         let callee = mangle_execute_symbol(fn_sym_base);
                         let sym = self.intern_sym(&callee);
-                        self.hot().ldr_x(0, SP, frame_off);
+                        self.emit_load_frame_ptr(0, false);
                         self.hot().mov_x(1, 20);
                         self.hot().mov_x(2, 21);
                         self.hot().load_u32(3, target);
@@ -506,7 +499,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let sym = self.intern_sym("sm3dl_asm_call_external");
                         self.hot().mov_x(0, 20);
                         self.hot().load_u32(1, target);
-                        self.hot().ldr_x(2, SP, frame_off);
+                        self.emit_load_frame_ptr(2, false);
                         self.hot().mov_x(3, 21);
                         self.hot().bl_sym(sym);
                         self.hot().and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
@@ -543,7 +536,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if !is_fast_call && self.fast_abi {
                     self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
                 }
-                self.emit_check_call_return(return_pc, abn_lbl);
+                // AZ3: Callees provably never modifying r14 and returning only via BX/MOV pc, lr
+                // always produce flow.pc == return_pc whenever flow.kind == 0 (w0 == 0).
+                let skip_ret_pc_check = self.fast_abi
+                    && !self.ctx.cfg.block_entry_hooks
+                    && is_fast_call
+                    && self.ctx.program_info.map_or(false, |p| p.returns_entry_lr.contains(&target));
+                if skip_ret_pc_check {
+                    let tgt = abn_lbl.unwrap_or(self.epi_raw_lbl);
+                    self.emit_cold_cbnz(0, 0, tgt);
+                } else {
+                    self.emit_check_call_return(return_pc, abn_lbl);
+                }
                 if !self.fast_abi {
                     self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
                 }
@@ -851,10 +855,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 self.emit_flush_flags(false);
             }
-            let frame_off = self.frame_spill_read_off();
             if self.fast_indirect {
                 let sym = self.intern_sym("sm3dl_afast_indirect");
-                self.hot().ldr_x(0, SP, frame_off);
                 self.hot().bl_sym(sym);
             } else {
                 let sym_name = if self.ctx.cfg.lean_stats {
@@ -865,7 +867,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let sym = self.intern_sym(sym_name);
                 self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
                 self.hot().mov_w(0, 14);
-                self.hot().ldr_x(1, SP, frame_off);
+                self.emit_load_frame_ptr(1, false);
                 self.hot().mov_x(2, 20);
                 self.hot().mov_x(3, 21);
                 self.hot().bl_sym(sym);
@@ -940,11 +942,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else {
                     self.emit_flush_flags(false);
                 }
-                let frame_off = self.frame_spill_read_off();
                 if self.fast_indirect {
                     let sym = self.intern_sym("sm3dl_afast_indirect");
                     self.hot().mov_w(3, 14);
-                    self.hot().ldr_x(0, SP, frame_off);
                     self.hot().bl_sym(sym);
                 } else {
                     let sym_name = if self.ctx.cfg.lean_stats {
@@ -955,7 +955,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let sym = self.intern_sym(sym_name);
                     self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
                     self.hot().mov_w(0, 14);
-                    self.hot().ldr_x(1, SP, frame_off);
+                    self.emit_load_frame_ptr(1, false);
                     self.hot().mov_x(2, 20);
                     self.hot().mov_x(3, 21);
                     self.hot().bl_sym(sym);

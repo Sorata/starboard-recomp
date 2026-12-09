@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::abi::ExternalAccess;
 use crate::ir::{EdgeKind, IrBlock, IrFunction};
 
 pub const FLAG_NONE: u8 = 0;
@@ -492,6 +493,16 @@ pub fn compute_interprocedural_flags(
     external_call_targets: &HashSet<u32>,
     all_returns_live: bool,
 ) -> InterproceduralFlags {
+    let empty_ext = HashMap::new();
+    compute_interprocedural_flags_with_ext(functions, external_call_targets, &empty_ext, all_returns_live)
+}
+
+pub fn compute_interprocedural_flags_with_ext(
+    functions: &[IrFunction],
+    external_call_targets: &HashSet<u32>,
+    external_access: &HashMap<u32, ExternalAccess>,
+    all_returns_live: bool,
+) -> InterproceduralFlags {
     let n_fns = functions.len();
     let mut entry_to_idx: HashMap<u32, usize> = HashMap::with_capacity(n_fns);
     for (i, f) in functions.iter().enumerate() {
@@ -645,7 +656,9 @@ pub fn compute_interprocedural_flags(
                             for &r_idx in &resumes {
                                 call_resumes[fi].push((Some(ci), r_idx));
                             }
-                        } else {
+                        } else if !e.target.map_or(false, |t| external_access.contains_key(&t)) {
+                            // AZ1: Known leaf external overrides return directly to their caller
+                            // and never dispatch to another compiled function.
                             for &r_idx in &resumes {
                                 call_resumes[fi].push((None, r_idx));
                             }
@@ -657,7 +670,9 @@ pub fn compute_interprocedural_flags(
                                 if !tail_targets[fi].contains(&ci) {
                                     tail_targets[fi].push(ci);
                                 }
-                            } else {
+                            } else if !e.target.and_then(|t| external_access.get(&t))
+                                .map_or(false, |ext| !ext.in_flags && !ext.out_flags)
+                            {
                                 untracked_tail[fi] = true;
                             }
                         } else {
@@ -680,6 +695,16 @@ pub fn compute_interprocedural_flags(
                         if let Some(ci) = e.target.and_then(|t| entry_to_idx.get(&t).copied()) {
                             if !callee_list.contains(&ci) {
                                 callee_list.push(ci);
+                            }
+                        } else if let Some(ext) = e.target.and_then(|t| external_access.get(&t)) {
+                            if ext.in_flags {
+                                fixed_mask = FLAG_NZCV;
+                            } else if e.kind == EdgeKind::Branch {
+                                if !ext.out_flags {
+                                    uses_ret = true;
+                                } else {
+                                    fixed_mask = FLAG_NZCV;
+                                }
                             }
                         } else {
                             fixed_mask = FLAG_NZCV;
@@ -931,11 +956,14 @@ pub fn compute_interprocedural_flags(
 
     let mut el_map = HashMap::with_capacity(n_fns);
     let mut ret_map = HashMap::with_capacity(n_fns);
-    let mut er_map = HashMap::with_capacity(n_fns);
+    let mut er_map = HashMap::with_capacity(n_fns + external_access.len());
     for (fi, f) in functions.iter().enumerate() {
         el_map.insert(f.entry, entry_live[fi]);
         ret_map.insert(f.entry, returns[root_of[fi]] | shared);
         er_map.insert(f.entry, entry_reads[fi]);
+    }
+    for (&t, ext) in external_access {
+        er_map.entry(t).or_insert(if ext.in_flags { FLAG_NZCV } else { 0 });
     }
     InterproceduralFlags {
         entry_live: el_map,

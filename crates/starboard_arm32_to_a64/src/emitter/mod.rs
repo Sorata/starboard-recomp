@@ -2450,7 +2450,7 @@ pub struct FnEmitter<'a, 'b> {
     pub saved_regs: Vec<u8>,
     pub saved_d_regs: Vec<u8>,
     pub frame_spill_off: u32,
-    pub used_frame_spill: bool,
+    pub x23_save_off: Option<u32>,
     pub spill0_off: u32,
     pub spill1_off: u32,
     pub fpscr_spill_off: i32,
@@ -3041,13 +3041,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         saved_d_regs.dedup();
 
         let frame_spill_off = 16u32;
-        let spill0_off = 24u32;
-        let spill1_off = 28u32;
-        let mut spill_end = 32u32;
+        let (spill0_off, spill1_off, mut spill_end) = if fast_abi {
+            (16u32, 20u32, 24u32)
+        } else {
+            (24u32, 28u32, 32u32)
+        };
         let mut fpscr_spill_off = -1i32;
         if plan.use_fpscr_cache && plan.fpscr_bad_reg.is_none() {
-            fpscr_spill_off = 32;
-            spill_end = 40;
+            fpscr_spill_off = spill_end as i32;
+            spill_end += 8;
         }
         let mut sample_prev_off = -1i32;
         if ctx.cfg.sample_profile {
@@ -3055,6 +3057,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             spill_end += 8;
         }
         let saved_regs_base_off = spill_end;
+        // AZ2: In a fast_abi leaf function, x23 may be borrowed for a promoted GPR (saved in
+        // `saved_regs` at a fixed slot before x24, so pruning x24 never changes its offset).
+        let x23_save_off = if fast_abi {
+            saved_regs
+                .iter()
+                .position(|&r| r == 23)
+                .map(|pos| saved_regs_base_off + (pos as u32) * 8)
+        } else {
+            None
+        };
 
         let mut written_promoted_gprs = 0u16;
         for (r, h) in plan.reg_map.iter().enumerate() {
@@ -3162,7 +3174,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             saved_regs,
             saved_d_regs,
             frame_spill_off,
-            used_frame_spill: false,
+            x23_save_off,
             spill0_off,
             spill1_off,
             fpscr_spill_off,
@@ -3239,10 +3251,41 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     // Stream accessors & label allocation
     // -----------------------------------------------------------------------
 
-    #[inline]
-    pub fn frame_spill_read_off(&mut self) -> u32 {
-        self.used_frame_spill = true;
-        self.frame_spill_off
+    /// AZ2: Materialize a `Sm3dlWholeAotFrame*` into `dst_x` for cold/C++ boundary calls.
+    /// Under `fast_abi`, writes `&Guest` (from pinned `x23` or `[sp, #x23_save_off]` in leaves
+    /// that borrowed `x23`) into `[sp, #spill0_off]` and sets `dst_x = sp + spill0_off`.
+    pub fn emit_load_frame_ptr_raw<E: EmitA64 + ?Sized>(
+        out: &mut E,
+        fast_abi: bool,
+        frame_spill_off: u32,
+        spill0_off: u32,
+        x23_save_off: Option<u32>,
+        dst_x: u32,
+    ) {
+        if fast_abi {
+            if let Some(off) = x23_save_off {
+                out.ldr_x(dst_x, SP, off);
+                out.str_x(dst_x, SP, spill0_off);
+            } else {
+                out.str_x(23, SP, spill0_off);
+            }
+            out.add_x_imm(dst_x, SP, spill0_off);
+        } else {
+            out.ldr_x(dst_x, SP, frame_spill_off);
+        }
+    }
+
+    pub fn emit_load_frame_ptr(&mut self, dst_x: u32, to_cold: bool) {
+        let fast_abi = self.fast_abi;
+        let foff = self.frame_spill_off;
+        let soff = self.spill0_off;
+        let x23_off = self.x23_save_off;
+        if to_cold {
+            Self::emit_load_frame_ptr_raw(&mut self.scratch.cold, fast_abi, foff, soff, x23_off, dst_x);
+        } else {
+            let mut h = self.hot();
+            Self::emit_load_frame_ptr_raw(&mut h, fast_abi, foff, soff, x23_off, dst_x);
+        }
     }
 
     #[inline]
@@ -4553,12 +4596,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if !extra_entries.is_empty() {
                 let resume_lbl = self.new_label();
                 if self.tiny_function {
-                    // AX1: 1-insn hot resume check (bit 0 of x0 == 0 on 99.999% normal calls).
+                    // AX1/AZ2: 1-insn hot resume check (w0 == 0 on normal calls, 1 on resume).
                     // `resume_lbl` is bound at offset 0 of `.cold`, so displacement <= body_bytes+256 <= 28.3 KB < 32 KB.
                     self.scratch.body.tbnz_lbl(0, 0, resume_lbl);
+                } else if self.small_function {
+                    // AZ2: Medium functions (28-960 KB) also get 1-insn `cbnz w0, resume_lbl`!
+                    self.scratch.body.cbnz_lbl(0, 0, resume_lbl);
                 } else {
                     let cont = self.new_label();
-                    self.scratch.body.tbz_lbl(0, 0, cont);
+                    self.scratch.body.cbz_lbl(0, 0, cont);
                     self.scratch.body.b_lbl(resume_lbl);
                     self.scratch.body.bind(cont);
                 }
@@ -4953,8 +4999,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.emit_flush_flags(true);
                 self.scratch.cold.str_w(4, 20, OFF_CTX_BLOCKS_REM);
                 self.scratch.cold.mov_x(0, 20);
-                let foff = self.frame_spill_read_off();
-                self.scratch.cold.ldr_x(1, SP, foff);
+                self.emit_load_frame_ptr(1, true);
                 self.scratch.cold.mov_x(2, 21);
                 self.scratch.cold.load_u32(3, bpc);
                 self.scratch.cold.bl_sym(run_hook_sym);
@@ -5447,8 +5492,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let vfp_f = self.flush_promoted_vfp_items(self.written_promoted_vfp);
             Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_f, false);
             self.emit_csgpr_flush_call_to(true);
-            let foff = self.frame_spill_read_off();
-            self.scratch.cold.ldr_x(2, SP, foff);
             self.scratch.cold.bl_lbl(sh_lbl);
             self.scratch.cold.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
             if self.plan.needs_mem_reads {
@@ -5533,6 +5576,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else {
             self.saved_regs.clone()
         };
+        debug_assert_eq!(
+            self.x23_save_off,
+            if self.fast_abi {
+                final_saved_regs
+                    .iter()
+                    .position(|&r| r == 23)
+                    .map(|pos| self.saved_regs_base_off + (pos as u32) * 8)
+            } else {
+                None
+            }
+        );
         let final_saved_d = self.saved_d_regs.clone();
         let fs: u32 = (self.saved_regs_base_off + ((final_saved_regs.len() + final_saved_d.len()) as u32) * 8 + 15) & !15;
 
@@ -5603,7 +5657,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.obj.mov_x(1, XZR);
                 self.obj.ret();
             } else {
-                let same_lbl = self.obj.new_label();
                 self.obj.stp_x_pre(FP, LR, SP, -64);
                 self.obj.cfi_def_cfa_offset(64);
                 self.obj.cfi_offset(29, -64);
@@ -5626,9 +5679,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.obj.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
                 self.obj.load_u32(9, fn_entry);
                 self.obj.cmp_w(3, 9);
-                self.obj.b_cond_lbl(CC_EQ, same_lbl);
-                self.obj.orr_x_imm(0, 0, 1);
-                self.obj.bind(same_lbl);
+                self.obj.cset_w(0, CC_NE);
                 self.obj.bl_sym(fast_sym_ref);
                 self.obj.str_w(4, 20, OFF_CTX_BLOCKS_REM);
                 self.obj.ldr_x(23, SP, 48);
@@ -5688,12 +5739,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.obj.str_d(d0 as u32, SP, off);
             self.obj.cfi_offset(64 + d0 as u32, -((fs - off) as i32));
             save_pairs.push((off, true, d0, None));
-        }
-
-        if self.fast_abi
-            && (self.used_frame_spill || !self.tail_labels.is_empty() || self.tail_ind_lbl.is_some())
-        {
-            self.obj.str_x(0, SP, self.frame_spill_off);
         }
 
         // Flush hot body (popping redundant trailing `b epi` if it falls right into epilogue!)
@@ -5780,7 +5825,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if is_fast_tail {
                 let fast_tgt_name = fast_execute_symbol(tpc);
                 let tgt_sym = self.scratch.intern_sym(self.obj, &fast_tgt_name);
-                self.obj.ldr_x(0, SP, self.frame_spill_off);
+                if self.ctx.program_info.map_or(true, |p| p.has_resume_entries.contains(&tpc)) {
+                    self.obj.mov_w(0, WZR);
+                }
                 if let Some((sym_pc, prev_off)) = sample_sym_pc {
                     Self::emit_sample_restore_raw(self.obj, sym_pc, prev_off);
                 }
@@ -5793,7 +5840,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else if self.fast_abi {
                 let callee_name = mangle_execute_symbol(&self.ctx.function_symbols[&tpc]);
                 let callee_sym = self.scratch.intern_sym(self.obj, &callee_name);
-                self.obj.ldr_x(0, SP, self.frame_spill_off);
+                Self::emit_load_frame_ptr_raw(
+                    self.obj,
+                    true,
+                    self.frame_spill_off,
+                    self.spill0_off,
+                    self.x23_save_off,
+                    0,
+                );
                 self.obj.mov_x(1, 20);
                 self.obj.mov_x(2, 21);
                 self.obj.load_u32(3, tpc);
@@ -5840,7 +5894,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if self.fast_indirect {
                 let tgt_sym = self.scratch.intern_sym(self.obj, "sm3dl_afast_tail_indirect");
                 self.obj.mov_w(3, 9);
-                self.obj.ldr_x(0, SP, self.frame_spill_off);
                 if let Some((sym_pc, prev_off)) = sample_sym_pc {
                     Self::emit_sample_restore_raw(self.obj, sym_pc, prev_off);
                 }
@@ -5852,7 +5905,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else if self.fast_abi {
                 let tgt_sym = self.scratch.intern_sym(self.obj, MANGLED_TAIL_INDIRECT);
                 self.obj.mov_w(0, 9);
-                self.obj.ldr_x(1, SP, self.frame_spill_off);
+                Self::emit_load_frame_ptr_raw(
+                    self.obj,
+                    true,
+                    self.frame_spill_off,
+                    self.spill0_off,
+                    self.x23_save_off,
+                    1,
+                );
                 self.obj.mov_x(2, 20);
                 self.obj.mov_x(3, 21);
                 self.obj.bl_sym(tgt_sym);

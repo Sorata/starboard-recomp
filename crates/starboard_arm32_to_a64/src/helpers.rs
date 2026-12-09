@@ -818,7 +818,10 @@ fn emit_vfp_helper(
     mode: u32,
     sp: Option<SampleSyms>,
 ) {
-    let vfp_fs: i32 = if sp.is_some() { 32 } else { 16 };
+    // AZ2: Always allocate 32 bytes: [sp, #16] holds temporary Sm3dlWholeAotFrame{Guest = x23},
+    // [sp, #24] holds optional sampler previous-PC slot. Eliminates `ldr x2, [sp, #foff]` at
+    // every VFP slow-path caller (`needs_guest == true` guarantees x23 == &Guest).
+    let vfp_fs: i32 = 32;
     b.bind(lbl);
     b.cfi_startproc();
     b.stp_x_pre(FP, LR, SP, -vfp_fs);
@@ -826,7 +829,9 @@ fn emit_vfp_helper(
     b.cfi_offset(FP, -vfp_fs);
     b.cfi_offset(LR, -(vfp_fs - 8));
     b.mov_sp(FP, SP);
-    emit_sp_enter(b, sp, 0, Some(4), 16);
+    emit_sp_enter(b, sp, 0, Some(4), 24);
+    b.str_x(23, SP, 16);
+    b.add_x_imm(2, SP, 16);
     b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
     b.mov_x(3, 20);
     b.mov_x(4, 21);
@@ -841,7 +846,7 @@ fn emit_vfp_helper(
     b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
     b.movz_w(16, 0x2000, 0);
     b.movz_w(17, 0x2000, 0);
-    emit_sp_leave(b, sp, 16);
+    emit_sp_leave(b, sp, 24);
     b.ldp_x_post(FP, LR, SP, vfp_fs);
     b.cfi_def_cfa_offset(0);
     b.ret();
@@ -1140,6 +1145,8 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
     b.switch_section(".text.sm3dl_afast_dispatch", SHF_ALLOC | SHF_EXECINSTR, 4);
 
     // 1. sm3dl_afast_indirect
+    // AZ2: Zero `x0` input; sets `w0 = 0` (main entry) or `1` (resume entry) for callee,
+    // and builds a temporary `Sm3dlWholeAotFrame{Guest = x23}` on cold stack for `ext`.
     {
         let hit = b.new_label();
         let resume_hit = b.new_label();
@@ -1168,10 +1175,11 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.bind(hit);
         b.cbz_lbl(0, 11, ext);
         b.tbnz_lbl(11, 0, resume_hit);
+        b.mov_w(0, WZR);
         b.add_x_sxtw(16, 10, 11, 0);
         b.br(16);
         b.bind(resume_hit);
-        b.orr_x_imm(0, 0, 1);
+        b.movz_w(0, 1, 0);
         b.and_w_imm(11, 11, 0xFFFF_FFFE);
         b.add_x_sxtw(16, 10, 11, 0);
         b.br(16);
@@ -1179,8 +1187,7 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.ldr_w(12, 11, 4);
         b.ldr_x(16, 11, 8);
         b.cmp_w(12, 3);
-        b.orr_x_imm(13, 0, 1);
-        b.csel_x(0, 0, 13, CC_EQ);
+        b.cset_w(0, CC_NE);
         b.br(16);
         b.bind(miss);
         b.cfi_remember_state();
@@ -1189,35 +1196,34 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.cfi_offset(FP, -32);
         b.cfi_offset(LR, -24);
         b.mov_sp(FP, SP);
-        b.str_x(0, SP, 16);
-        b.stp_w(3, 4, SP, 24);
+        b.stp_w(3, 4, SP, 16);
         b.mov_w(0, 3);
         b.bl_sym(sym_find);
         b.mov_x(11, 0);
-        b.ldr_x(0, SP, 16);
-        b.ldp_w(3, 4, SP, 24);
+        b.ldp_w(3, 4, SP, 16);
         b.ldp_x_post(FP, LR, SP, 32);
         b.cfi_def_cfa_offset(0);
         b.cbnz_lbl(1, 11, dispatch);
         b.cfi_restore_state();
         b.bind(ext);
-        let ext_fs: i32 = if sp.is_some() { 32 } else { 16 };
+        let ext_fs: i32 = 32;
         b.cfi_remember_state();
         b.stp_x_pre(FP, LR, SP, -ext_fs);
         b.cfi_def_cfa_offset(ext_fs as u32);
         b.cfi_offset(FP, -ext_fs);
         b.cfi_offset(LR, -(ext_fs - 8));
         b.mov_sp(FP, SP);
-        emit_sp_enter(b, sp, 12, None, 16);
+        emit_sp_enter(b, sp, 12, None, 24);
+        b.str_x(23, SP, 16);
+        b.add_x_imm(2, SP, 16);
         b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
-        b.mov_x(2, 0);
         b.mov_w(1, 3);
         b.mov_x(0, 20);
         b.mov_x(3, 21);
         b.bl_sym(sym_ext);
         b.and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
         b.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
-        emit_sp_leave(b, sp, 16);
+        emit_sp_leave(b, sp, 24);
         b.ldp_x_post(FP, LR, SP, ext_fs);
         b.cfi_def_cfa_offset(0);
         b.ret();
@@ -1227,6 +1233,7 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
     }
 
     // 2. sm3dl_afast_tail_indirect
+    // AZ2: Zero `x0` input; sets `w0 = 0` before tail-jumping to main entry.
     {
         let hit = b.new_label();
         let dispatch = b.new_label();
@@ -1252,6 +1259,7 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.bind(hit);
         b.cbz_lbl(0, 11, branch_ret);
         b.tbnz_lbl(11, 0, branch_ret);
+        b.mov_w(0, WZR);
         b.add_x_sxtw(16, 10, 11, 0);
         b.br(16);
         b.bind(dispatch);
@@ -1259,6 +1267,7 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.cmp_w(12, 3);
         b.b_cond_lbl(CC_NE, branch_ret);
         b.ldr_x(16, 11, 8);
+        b.mov_w(0, WZR);
         b.br(16);
         b.bind(miss);
         b.cfi_remember_state();
@@ -1267,13 +1276,11 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.cfi_offset(FP, -32);
         b.cfi_offset(LR, -24);
         b.mov_sp(FP, SP);
-        b.str_x(0, SP, 16);
-        b.stp_w(3, 4, SP, 24);
+        b.stp_w(3, 4, SP, 16);
         b.mov_w(0, 3);
         b.bl_sym(sym_find);
         b.mov_x(11, 0);
-        b.ldr_x(0, SP, 16);
-        b.ldp_w(3, 4, SP, 24);
+        b.ldp_w(3, 4, SP, 16);
         b.ldp_x_post(FP, LR, SP, 32);
         b.cfi_def_cfa_offset(0);
         b.cbnz_lbl(1, 11, dispatch);
@@ -1299,30 +1306,27 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.align(4);
         let sym = b.define_func_sym("sm3dl_afast_run_loop", true);
         b.cfi_startproc();
-        // AY1: Pin x19 = flat_read_table, x22 = memory + OFF_MEM_FAST_GROUPS, x23 = frame->guest
-        // once at outer entry; hold frame in x25 and stop_pc in w26 across loop iterations.
-        b.stp_x_pre(FP, LR, SP, -112);
-        b.cfi_def_cfa_offset(112);
-        b.cfi_offset(FP, -112);
-        b.cfi_offset(LR, -104);
+        // AY1/AZ2: Pin x19 = flat_read_table, x22 = memory + OFF_MEM_FAST_GROUPS, x23 = frame->guest
+        // once at outer entry; hold stop_pc in w26 across loop iterations (no frame register needed!).
+        b.stp_x_pre(FP, LR, SP, -96);
+        b.cfi_def_cfa_offset(96);
+        b.cfi_offset(FP, -96);
+        b.cfi_offset(LR, -88);
         b.mov_sp(FP, SP);
         b.stp_x(19, 20, SP, 16);
-        b.cfi_offset(19, -96);
-        b.cfi_offset(20, -88);
+        b.cfi_offset(19, -80);
+        b.cfi_offset(20, -72);
         b.stp_x(21, 22, SP, 32);
-        b.cfi_offset(21, -80);
-        b.cfi_offset(22, -72);
-        b.stp_x(23, 25, SP, 48);
-        b.cfi_offset(23, -64);
-        b.cfi_offset(25, -56);
-        b.str_x(26, SP, 64);
-        b.cfi_offset(26, -48);
-        b.mov_x(25, 0);
+        b.cfi_offset(21, -64);
+        b.cfi_offset(22, -56);
+        b.stp_x(23, 26, SP, 48);
+        b.cfi_offset(23, -48);
+        b.cfi_offset(26, -40);
         b.mov_x(20, 1);
         b.mov_x(21, 2);
         b.mov_w(26, 4);
         b.mov_x(11, 5);
-        b.ldr_x(23, 25, 0);
+        b.ldr_x(23, 0, 0);
         b.ldr_x(9, 20, OFF_CTX_MEMORY);
         b.ldr_x(19, 9, OFF_MEM_FLAT_READ as u32);
         b.add_x_imm(22, 9, OFF_MEM_FAST_GROUPS as u32);
@@ -1331,8 +1335,7 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.ldr_w(12, 11, 4);
         b.ldr_x(16, 11, 8);
         b.cmp_w(12, 3);
-        b.orr_x_imm(13, 25, 1);
-        b.csel_x(0, 25, 13, CC_EQ);
+        b.cset_w(0, CC_NE);
         b.bind(do_blr);
         b.blr(16);
         b.and_w_imm(9, 0, 0xFF);
@@ -1359,22 +1362,22 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.bind(hit);
         b.cbz_lbl(0, 11, done);
         b.tbnz_lbl(11, 0, resume_hit);
-        b.mov_x(0, 25);
+        b.mov_w(0, WZR);
         b.add_x_sxtw(16, 10, 11, 0);
         b.b_lbl(do_blr);
         b.bind(resume_hit);
-        b.orr_x_imm(0, 25, 1);
+        b.movz_w(0, 1, 0);
         b.and_w_imm(11, 11, 0xFFFF_FFFE);
         b.add_x_sxtw(16, 10, 11, 0);
         b.b_lbl(do_blr);
         b.bind(miss);
-        b.stp_x(0, 1, SP, 80);
-        b.stp_w(3, 4, SP, 96);
+        b.stp_x(0, 1, SP, 64);
+        b.stp_w(3, 4, SP, 80);
         b.mov_w(0, 3);
         b.bl_sym(sym_find);
         b.mov_x(11, 0);
-        b.ldp_x(0, 1, SP, 80);
-        b.ldp_w(3, 4, SP, 96);
+        b.ldp_x(0, 1, SP, 64);
+        b.ldp_w(3, 4, SP, 80);
         b.cbnz_lbl(1, 11, run_call_entry);
         b.bind(done);
         if let Some(s) = sp {
@@ -1383,11 +1386,10 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
             b.str_w(WZR, 9, 0);
         }
         b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
-        b.ldr_x(26, SP, 64);
-        b.ldp_x(23, 25, SP, 48);
+        b.ldp_x(23, 26, SP, 48);
         b.ldp_x(21, 22, SP, 32);
         b.ldp_x(19, 20, SP, 16);
-        b.ldp_x_post(FP, LR, SP, 112);
+        b.ldp_x_post(FP, LR, SP, 96);
         b.cfi_def_cfa_offset(0);
         b.ret();
         b.cfi_endproc();
@@ -1421,8 +1423,7 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.ldr_w(12, 4, 4);
         b.ldr_x(16, 4, 8);
         b.cmp_w(12, 3);
-        b.orr_x_imm(13, 0, 1);
-        b.csel_x(0, 0, 13, CC_EQ);
+        b.cset_w(0, CC_NE);
         b.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
         b.blr(16);
         b.str_w(4, 20, OFF_CTX_BLOCKS_REM);

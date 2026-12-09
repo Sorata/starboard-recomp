@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::abi::{branch_target, is_prefetch};
+use crate::abi::{branch_target, is_prefetch, ExternalAccess};
 use crate::ir::{EdgeKind, IrBlock, IrFunction};
 use crate::liveness::instruction_effects_raw;
 
@@ -43,6 +43,13 @@ pub struct AsmProgramInfo {
     pub inline_leaves: HashMap<u32, InlineLeafInfo>,
     pub callee_summaries: HashMap<u32, CalleeSummary>,
     pub asm_entries: HashSet<u32>,
+    /// AZ2: Fast-ABI entries that have >= 1 extra dispatch (resume) entry != `func.entry`
+    /// and therefore inspect `w0` (`is_resume`) in their prologue.
+    pub has_resume_entries: HashSet<u32>,
+    /// AZ3: Compiled entries provably guaranteed never to modify `r14` (`lr`) and to produce
+    /// `Sm3dlWholeAotFlowKind::Returned` (kind == 0) ONLY via `BX{cond} lr` / `MOV{cond} pc, lr`
+    /// (or a direct tail-call chain of such functions). Direct `BL` callers can check `cbnz w0`.
+    pub returns_entry_lr: HashSet<u32>,
 }
 
 /// Conservative `(vfp_reads_mask, vfp_writes_mask)` over `s0..s31` for a `top == 3` insn.
@@ -935,6 +942,16 @@ pub fn compute_asm_program_info(
     external_entries: &HashSet<u32>,
     asm_entries: HashSet<u32>,
 ) -> AsmProgramInfo {
+    let empty_ext = HashMap::new();
+    compute_asm_program_info_with_ext(functions, external_entries, &empty_ext, asm_entries)
+}
+
+pub fn compute_asm_program_info_with_ext(
+    functions: &[IrFunction],
+    external_entries: &HashSet<u32>,
+    external_access: &HashMap<u32, ExternalAccess>,
+    asm_entries: HashSet<u32>,
+) -> AsmProgramInfo {
     let n = functions.len();
     let mut entry_to_idx: HashMap<u32, usize> = HashMap::with_capacity(n);
     for (i, f) in functions.iter().enumerate() {
@@ -942,6 +959,7 @@ pub fn compute_asm_program_info(
     }
 
     let mut inline_leaves: HashMap<u32, InlineLeafInfo> = HashMap::new();
+    let mut has_resume_entries: HashSet<u32> = HashSet::new();
     let mut gpr_r = vec![0u16; n];
     let mut gpr_w = vec![0u16; n];
     let mut vfp_r = vec![0u32; n];
@@ -949,10 +967,15 @@ pub fn compute_asm_program_info(
     let mut may_throw = vec![false; n];
     let mut writes_fpscr = vec![false; n];
     let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut ret_lr_ok = vec![true; n];
+    let mut ret_lr_tail_callers: Vec<Vec<usize>> = vec![Vec::new(); n];
 
     for (fi, func) in functions.iter().enumerate() {
         if let Some(leaf) = classify_inline_leaf(func, external_entries) {
             inline_leaves.insert(func.entry, leaf);
+        }
+        if func.effective_dispatch_entries().iter().any(|&e| e != func.entry) {
+            has_resume_entries.insert(func.entry);
         }
         let mut gr = 0u16;
         let mut gw = 0u16;
@@ -960,23 +983,50 @@ pub fn compute_asm_program_info(
         let mut vw = 0u32;
         let mut mt = external_entries.contains(&func.entry);
         let mut wf = mt;
+        let mut lr_ok = !mt && !func.blocks.is_empty();
         let block_pcs: HashSet<u32> = func.blocks.iter().map(|b| b.pc).collect();
         let mut cset: Vec<usize> = Vec::new();
+        let mut lr_tails: Vec<usize> = Vec::new();
 
         for blk in &func.blocks {
             if blk.successors.is_empty() {
                 mt = true;
+                lr_ok = false;
             }
+            let term_raw = blk.insns.last().map(|i| i.raw).unwrap_or(0);
             for e in &blk.successors {
                 match e.kind {
                     EdgeKind::Branch | EdgeKind::Fallthrough | EdgeKind::Resume => {
                         match e.target {
-                            None => mt = true,
+                            None => {
+                                mt = true;
+                                lr_ok = false;
+                            }
                             Some(t) if !block_pcs.contains(&t) => {
                                 if !external_entries.contains(&t) {
                                     if let Some(&ti) = entry_to_idx.get(&t) {
                                         if !cset.contains(&ti) {
                                             cset.push(ti);
+                                        }
+                                        if e.kind == EdgeKind::Branch {
+                                            if !lr_tails.contains(&ti) {
+                                                lr_tails.push(ti);
+                                            }
+                                        } else {
+                                            lr_ok = false;
+                                        }
+                                        continue;
+                                    }
+                                }
+                                if e.kind == EdgeKind::Branch {
+                                    // AZ1: Known leaf external tail-call override (e.g. Mtx3x4CopyIfDistinct).
+                                    if let Some(ext) = external_access.get(&t) {
+                                        gr |= ext.in_gpr_mask | (1 << 14);
+                                        gw |= ext.out_gpr_mask;
+                                        if ext.touches_vfp {
+                                            vr = 0xFFFF_FFFF;
+                                            vw = 0xFFFF_FFFF;
+                                            wf = true;
                                         }
                                     } else {
                                         mt = true;
@@ -984,19 +1034,30 @@ pub fn compute_asm_program_info(
                                 } else {
                                     mt = true;
                                 }
+                                lr_ok = false;
                             }
                             _ => {}
                         }
                     }
                     EdgeKind::DirectCall => {
+                        lr_ok = false;
                         if let Some(t) = e.target {
                             if !external_entries.contains(&t) {
                                 if let Some(&ti) = entry_to_idx.get(&t) {
                                     if !cset.contains(&ti) {
                                         cset.push(ti);
                                     }
-                                } else {
-                                    mt = true;
+                                    continue;
+                                }
+                            }
+                            if let Some(ext) = external_access.get(&t) {
+                                // AZ1: Known leaf external override (e.g. Mtx3x4Multiply / Mtx3x4CopyIfDistinct).
+                                gr |= ext.in_gpr_mask | (1 << 14);
+                                gw |= ext.out_gpr_mask | (1 << 14);
+                                if ext.touches_vfp {
+                                    vr = 0xFFFF_FFFF;
+                                    vw = 0xFFFF_FFFF;
+                                    wf = true;
                                 }
                             } else {
                                 mt = true;
@@ -1005,18 +1066,36 @@ pub fn compute_asm_program_info(
                             mt = true;
                         }
                     }
-                    EdgeKind::Return => {}
-                    _ => mt = true,
+                    EdgeKind::Return => {
+                        if !matches!(term_raw & 0x0FFF_FFFF, 0x012F_FF1E | 0x01A0_F00E) {
+                            lr_ok = false;
+                        }
+                    }
+                    _ => {
+                        mt = true;
+                        lr_ok = false;
+                    }
                 }
             }
             for insn in &blk.insns {
-                let (igr, igw, ivr, ivw, imt) = insn_gpr_vfp_rw(insn.raw);
+                let raw = insn.raw;
+                let (igr, igw, ivr, ivw, imt) = insn_gpr_vfp_rw(raw);
                 gr |= igr;
                 gw |= igw;
                 vr |= ivr;
                 vw |= ivw;
                 if imt { mt = true; }
-                if !wf && insn_writes_fpscr_mode(insn.raw) { wf = true; }
+                if !wf && insn_writes_fpscr_mode(raw) { wf = true; }
+                if lr_ok {
+                    // Reject any instruction that can write r14 (lr), or LDM/LDR writing pc.
+                    let cond = (raw >> 28) & 0xF;
+                    let writes_lr = (igw & (1 << 14)) != 0;
+                    let loads_pc = cond != 0xF
+                        && ((raw & 0x0E10_8000) == 0x0810_8000 || (raw & 0x0C10_F000) == 0x0410_F000);
+                    if writes_lr || loads_pc {
+                        lr_ok = false;
+                    }
+                }
             }
         }
 
@@ -1033,8 +1112,14 @@ pub fn compute_asm_program_info(
         vfp_w[fi] = vw;
         may_throw[fi] = mt;
         writes_fpscr[fi] = wf;
+        ret_lr_ok[fi] = lr_ok;
         for ti in cset {
             callers[ti].push(fi);
+        }
+        if lr_ok {
+            for ti in lr_tails {
+                ret_lr_tail_callers[ti].push(fi);
+            }
         }
     }
 
@@ -1073,6 +1158,23 @@ pub fn compute_asm_program_info(
         }
     }
 
+    // AZ3: Greatest fixed point for `returns_entry_lr` across direct tail-call chains.
+    let mut bad_lr: Vec<usize> = (0..n).filter(|&i| !ret_lr_ok[i]).collect();
+    while let Some(cur) = bad_lr.pop() {
+        for &caller in &ret_lr_tail_callers[cur] {
+            if ret_lr_ok[caller] {
+                ret_lr_ok[caller] = false;
+                bad_lr.push(caller);
+            }
+        }
+    }
+    let mut returns_entry_lr: HashSet<u32> = HashSet::new();
+    for (fi, f) in functions.iter().enumerate() {
+        if ret_lr_ok[fi] {
+            returns_entry_lr.insert(f.entry);
+        }
+    }
+
     let mut callee_summaries = HashMap::with_capacity(n);
     for (fi, f) in functions.iter().enumerate() {
         callee_summaries.insert(
@@ -1092,5 +1194,7 @@ pub fn compute_asm_program_info(
         inline_leaves,
         callee_summaries,
         asm_entries,
+        has_resume_entries,
+        returns_entry_lr,
     }
 }

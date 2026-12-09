@@ -524,7 +524,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let pinned_fast = self.omit_cpp_wrapper;
         let guest_reg: u32 = if pinned_fast { 23 } else { 8 };
         let fgroups_reg: u32 = if pinned_fast { 22 } else { 6 };
-        let preserve_x0 = !matches!(term, LeafTerm::RetLr) || (!pinned_fast && has_vfp);
+        // AZ2: Under `pinned_fast`, `x0` is NOT a frame pointer (`x23` already holds `&Guest`),
+        // so `x0` never needs to be preserved across the leaf (even for DirectTail / TailIndirect / VFP).
+        let preserve_x0 = !pinned_fast && (!matches!(term, LeafTerm::RetLr) || has_vfp);
         let mut leaf_pool: Vec<u8> = vec![15, 16, 17, 3];
         if pinned_fast || !has_vfp {
             leaf_pool.push(8);
@@ -538,7 +540,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if pinned_fast || (!has_mem_read && !has_mem_write) {
             leaf_pool.push(5);
         }
-        if !preserve_x0 && !self.ctx.cfg.block_entry_hooks {
+        if !preserve_x0 && (pinned_fast || !self.ctx.cfg.block_entry_hooks) {
             leaf_pool.push(0);
         }
 
@@ -776,14 +778,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.scratch.cold.cfi_offset(29, -32);
                 self.scratch.cold.cfi_offset(30, -24);
                 self.scratch.cold.mov_sp(FP, SP);
-                self.scratch.cold.str_x(0, SP, 16);
+                self.scratch.cold.str_x(23, SP, 16);
                 self.scratch.cold.str_w(4, 20, OFF_CTX_BLOCKS_REM);
-                self.scratch.cold.mov_x(1, 0);
+                self.scratch.cold.add_x_imm(1, SP, 16);
                 self.scratch.cold.mov_x(0, 20);
                 self.scratch.cold.mov_x(2, 21);
                 self.scratch.cold.load_u32(3, fn_entry);
                 self.scratch.cold.bl_sym(run_hook);
-                self.scratch.cold.ldr_x(0, SP, 16);
                 self.scratch.cold.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
                 self.scratch.cold.ldp_x_post(FP, LR, SP, 32);
                 self.scratch.cold.cfi_def_cfa_offset(0);
@@ -1810,6 +1811,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             LeafTerm::DirectTail(target) => {
                 debug_assert!(self.omit_cpp_wrapper);
                 let tgt = self.scratch.intern_sym(self.obj, &fast_execute_symbol(target));
+                if self.ctx.program_info.map_or(true, |p| p.has_resume_entries.contains(&target)) {
+                    self.obj.mov_w(0, WZR);
+                }
                 self.obj.b_sym(tgt);
             }
             LeafTerm::TailIndirect(term_rm) => {
@@ -1821,19 +1825,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let tgt = self.scratch.intern_sym(self.obj, MANGLED_TAIL_INDIRECT);
                     leaf_load_reg(self.obj, state_reg, &cache_map, last_reg, 9, term_rm);
                     self.obj.str_w(4, 20, OFF_CTX_BLOCKS_REM);
-                    self.obj.stp_x_pre(FP, LR, SP, -16);
-                    self.obj.cfi_def_cfa_offset(16);
-                    self.obj.cfi_offset(29, -16);
-                    self.obj.cfi_offset(30, -8);
+                    self.obj.stp_x_pre(FP, LR, SP, -32);
+                    self.obj.cfi_def_cfa_offset(32);
+                    self.obj.cfi_offset(29, -32);
+                    self.obj.cfi_offset(30, -24);
                     self.obj.mov_sp(FP, SP);
+                    self.obj.str_x(23, SP, 16);
+                    self.obj.add_x_imm(1, SP, 16);
                     self.obj.mov_x(3, 21);
                     self.obj.mov_x(2, 20);
-                    self.obj.mov_x(1, 0);
                     self.obj.mov_w(0, 9);
                     self.obj.bl_sym(tgt);
                     self.obj.and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
                     self.obj.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
-                    self.obj.ldp_x_post(FP, LR, SP, 16);
+                    self.obj.ldp_x_post(FP, LR, SP, 32);
                     self.obj.cfi_def_cfa_offset(0);
                     self.obj.ret();
                 } else {
@@ -1856,21 +1861,23 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.obj.align(4);
             let fsym = self.obj.define_func_sym(&fast_sym_name, true);
             self.obj.cfi_startproc();
-            if matches!(term, LeafTerm::RetLr) {
+            if matches!(term, LeafTerm::RetLr) && !has_vfp && !self.ctx.cfg.block_entry_hooks {
                 self.obj.mov_x(1, 20);
                 self.obj.mov_x(2, 21);
                 self.obj.b_lbl(blk_lbl);
             } else {
-                self.obj.stp_x_pre(FP, LR, SP, -16);
-                self.obj.cfi_def_cfa_offset(16);
-                self.obj.cfi_offset(29, -16);
-                self.obj.cfi_offset(30, -8);
+                self.obj.stp_x_pre(FP, LR, SP, -32);
+                self.obj.cfi_def_cfa_offset(32);
+                self.obj.cfi_offset(29, -32);
+                self.obj.cfi_offset(30, -24);
                 self.obj.mov_sp(FP, SP);
+                self.obj.str_x(23, SP, 16);
+                self.obj.add_x_imm(0, SP, 16);
                 self.obj.mov_x(1, 20);
                 self.obj.mov_x(2, 21);
                 self.obj.bl_lbl(blk_lbl);
                 self.obj.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
-                self.obj.ldp_x_post(FP, LR, SP, 16);
+                self.obj.ldp_x_post(FP, LR, SP, 32);
                 self.obj.cfi_def_cfa_offset(0);
                 self.obj.ret();
             }

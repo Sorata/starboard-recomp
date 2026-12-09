@@ -949,8 +949,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_f, false);
                 self.scratch.cold.load_u32(0, raw);
                 self.scratch.cold.load_u32(1, pc);
-                let foff = self.frame_spill_read_off();
-                self.scratch.cold.ldr_x(2, SP, foff);
                 self.scratch.cold.bl_lbl(sh_lbl);
                 self.scratch.cold.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
                 Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);

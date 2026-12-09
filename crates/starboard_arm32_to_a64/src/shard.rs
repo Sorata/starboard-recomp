@@ -17,8 +17,8 @@ use crate::abi::{sm3dl_default_external_access, ExternalAccess};
 use crate::emitter::{EmitConfig, FnEmitter, ShardContext, ShardScratch};
 use crate::helpers::emit_fast_dispatch_helpers;
 use crate::ir::{IrFunction, LiteralImage};
-use crate::liveness::compute_interprocedural_flags;
-use crate::program_info::compute_asm_program_info;
+use crate::liveness::compute_interprocedural_flags_with_ext;
+use crate::program_info::compute_asm_program_info_with_ext;
 use crate::registry::{
     build_dispatch_table_data, emit_dispatch_tables_elf, render_header, render_internal_header,
     render_manifest_json, render_registry_source, DispatchTableData, ShardManifestRecord,
@@ -149,8 +149,18 @@ pub fn compile_program_to_dir(
     };
 
     // Global interprocedural flag liveness, program info, and sorted dispatch table.
-    let callee_flags = compute_interprocedural_flags(functions, &external_set, cfg.block_entry_hooks);
-    let program_info = compute_asm_program_info(functions, &external_set, function_entries.clone());
+    let callee_flags = compute_interprocedural_flags_with_ext(
+        functions,
+        &external_set,
+        &opts.external_access,
+        cfg.block_entry_hooks,
+    );
+    let program_info = compute_asm_program_info_with_ext(
+        functions,
+        &external_set,
+        &opts.external_access,
+        function_entries.clone(),
+    );
     let dispatch_data = build_dispatch_table_data(functions);
 
     let shard_ctx = ShardContext {
@@ -336,6 +346,8 @@ fn write_if_changed(path: &Path, data: &[u8]) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::ir::{EdgeKind, IrBlock, IrEdge, IrInsn};
+    use crate::liveness::compute_interprocedural_flags;
+    use crate::program_info::compute_asm_program_info;
 
     #[test]
     fn test_stable_shard_index_matches_python() {
@@ -3390,8 +3402,11 @@ mod tests {
         let w1: Vec<u32> = elf1.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         // AV4: ZERO `and x9, x0, #0xFFFF_FFFF_0000_00FF` (0x9260_9C09) on fast-ABI BL!
         assert!(!w1.contains(&0x9260_9C09), "AV4: unexpected `and x9, x0, #0xFFFF_FFFF_0000_00FF` on fast BL");
-        // AV4: direct `cmp x0, x10` (0xEB0A_001F) present!
-        assert!(w1.contains(&0xEB0A_001F), "AV4: missing direct `cmp x0, x10` on fast BL return check");
+        // AV4/AZ3: direct `cmp x0, x10` (0xEB0A_001F) or AZ3 1-insn `cbnz w0` ((w & 0xFF00_001F) == 0x3500_0000)!
+        assert!(
+            w1.contains(&0xEB0A_001F) || w1.iter().any(|&w| (w & 0xFF00_001F) == 0x3500_0000),
+            "AV4/AZ3: missing direct `cmp x0, x10` or 1-insn `cbnz w0` on fast BL return check"
+        );
         // AV3: ZERO `mov w10, w0` (0x2A00_03EA) before `add w?, w?, w0`!
         assert!(!w1.contains(&0x2A00_03EA), "AV3: unexpected redundant `mov w10, w0` after unpromoted LDR");
         // AV2: `cset w?, gt` (`csinc w?, wzr, wzr, le` = (w & 0xFFFF_FFE0) == 0x1A9F_D7E0)!
@@ -3909,6 +3924,315 @@ mod tests {
         assert!(
             !w0.iter().any(|&w| (w & 0x7F00_0000) == 0x6A00_0000),
             "AY2a: carry-preserving MOVS with only C live should skip flag-setting `ands`"
+        );
+    }
+
+    #[test]
+    fn test_batch_az_ext_access_zero_frame_and_lr_leaf() {
+        let enc_b = |pc: u32, tgt: u32| -> u32 {
+            0xEA00_0000 | ((tgt.wrapping_sub(pc.wrapping_add(8)) >> 2) & 0x00FF_FFFF)
+        };
+        let enc_bl = |pc: u32, tgt: u32| -> u32 {
+            0xEB00_0000 | ((tgt.wrapping_sub(pc.wrapping_add(8)) >> 2) & 0x00FF_FFFF)
+        };
+        let ext_mul: u32 = 0x0036_C174; // Mtx3x4Multiply in sm3dl_default_external_access()
+        let mid_pc: u32 = 0x0013_9000;
+        let leaf_lr_pc: u32 = 0x0013_9100;
+        let mod_lr_pc: u32 = 0x0013_9200;
+        let pop_pc_pc: u32 = 0x0013_9300;
+        let tail_ok_pc: u32 = 0x0013_9400;
+        let tail_bad_pc: u32 = 0x0013_9500;
+        let caller_ok_pc: u32 = 0x0013_9600;
+        let caller_bad_pc: u32 = 0x0013_9700;
+        let unrelated_pc: u32 = 0x0013_9800;
+
+        let f_mid = IrFunction {
+            name: "az_mid_ext".into(),
+            symbol: "ExecuteFunction_00139000".into(),
+            entry: mid_pc,
+            blocks: vec![
+                IrBlock {
+                    pc: mid_pc,
+                    end_pc: mid_pc + 8,
+                    insns: vec![
+                        IrInsn { pc: mid_pc, raw: 0xE92D_4010 },                   // push {r4, lr}
+                        IrInsn { pc: mid_pc + 4, raw: enc_bl(mid_pc + 4, ext_mul) }, // bl ext_mul
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: mid_pc + 4, target: Some(ext_mul), has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: mid_pc + 4, target: Some(mid_pc + 8), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: mid_pc + 8,
+                    end_pc: mid_pc + 12,
+                    insns: vec![IrInsn { pc: mid_pc + 8, raw: 0xE8BD_8010 }], // pop {r4, pc}
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: mid_pc + 8, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![mid_pc, mid_pc + 8],
+            dispatch_entries: vec![mid_pc, mid_pc + 8],
+            direct_calls: vec![(mid_pc + 4, ext_mul)],
+        };
+
+        // Single-entry leaf returning entry LR (no resume entries)
+        let f_leaf_lr = IrFunction {
+            name: "az_leaf_lr".into(),
+            symbol: "ExecuteFunction_00139100".into(),
+            entry: leaf_lr_pc,
+            blocks: vec![IrBlock {
+                pc: leaf_lr_pc,
+                end_pc: leaf_lr_pc + 8,
+                insns: vec![
+                    IrInsn { pc: leaf_lr_pc, raw: 0xE280_0001 },     // add r0, r0, #1
+                    IrInsn { pc: leaf_lr_pc + 4, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: leaf_lr_pc + 4, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![leaf_lr_pc],
+            dispatch_entries: vec![leaf_lr_pc],
+            direct_calls: vec![],
+        };
+
+        // Modifies LR -> MUST NOT be in returns_entry_lr
+        let f_mod_lr = IrFunction {
+            name: "az_mod_lr".into(),
+            symbol: "ExecuteFunction_00139200".into(),
+            entry: mod_lr_pc,
+            blocks: vec![IrBlock {
+                pc: mod_lr_pc,
+                end_pc: mod_lr_pc + 8,
+                insns: vec![
+                    IrInsn { pc: mod_lr_pc, raw: 0xE28E_E004 },     // add lr, lr, #4
+                    IrInsn { pc: mod_lr_pc + 4, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: mod_lr_pc + 4, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![mod_lr_pc],
+            dispatch_entries: vec![mod_lr_pc],
+            direct_calls: vec![],
+        };
+
+        // Returns via POP {r4, pc} -> MUST NOT be in returns_entry_lr
+        let f_pop_pc = IrFunction {
+            name: "az_pop_pc".into(),
+            symbol: "ExecuteFunction_00139300".into(),
+            entry: pop_pc_pc,
+            blocks: vec![IrBlock {
+                pc: pop_pc_pc,
+                end_pc: pop_pc_pc + 8,
+                insns: vec![
+                    IrInsn { pc: pop_pc_pc, raw: 0xE92D_4010 },     // push {r4, lr}
+                    IrInsn { pc: pop_pc_pc + 4, raw: 0xE8BD_8010 }, // pop {r4, pc}
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: pop_pc_pc + 4, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![pop_pc_pc],
+            dispatch_entries: vec![pop_pc_pc],
+            direct_calls: vec![],
+        };
+
+        // Direct tail-call to leaf_lr -> IN returns_entry_lr
+        let f_tail_ok = IrFunction {
+            name: "az_tail_ok".into(),
+            symbol: "ExecuteFunction_00139400".into(),
+            entry: tail_ok_pc,
+            blocks: vec![IrBlock {
+                pc: tail_ok_pc,
+                end_pc: tail_ok_pc + 4,
+                insns: vec![IrInsn { pc: tail_ok_pc, raw: enc_b(tail_ok_pc, leaf_lr_pc) }],
+                successors: vec![IrEdge { kind: EdgeKind::Branch, site: tail_ok_pc, target: Some(leaf_lr_pc), has_cond: false }],
+            }],
+            resume_entries: vec![tail_ok_pc],
+            dispatch_entries: vec![tail_ok_pc],
+            direct_calls: vec![],
+        };
+
+        // Direct tail-call to mod_lr -> NOT in returns_entry_lr
+        let f_tail_bad = IrFunction {
+            name: "az_tail_bad".into(),
+            symbol: "ExecuteFunction_00139500".into(),
+            entry: tail_bad_pc,
+            blocks: vec![IrBlock {
+                pc: tail_bad_pc,
+                end_pc: tail_bad_pc + 4,
+                insns: vec![IrInsn { pc: tail_bad_pc, raw: enc_b(tail_bad_pc, mod_lr_pc) }],
+                successors: vec![IrEdge { kind: EdgeKind::Branch, site: tail_bad_pc, target: Some(mod_lr_pc), has_cond: false }],
+            }],
+            resume_entries: vec![tail_bad_pc],
+            dispatch_entries: vec![tail_bad_pc],
+            direct_calls: vec![],
+        };
+
+        // Caller calling single-entry tail_ok (AZ2: no mov w0, wzr; AZ3: 1-insn cbnz w0)
+        // and multi-entry mid_pc (AZ2: mov w0, wzr; AZ1: preserves VFP/flags across mid_pc!)
+        let f_caller_ok = IrFunction {
+            name: "az_caller_ok".into(),
+            symbol: "ExecuteFunction_00139600".into(),
+            entry: caller_ok_pc,
+            blocks: vec![
+                IrBlock {
+                    pc: caller_ok_pc,
+                    end_pc: caller_ok_pc + 12,
+                    insns: vec![
+                        IrInsn { pc: caller_ok_pc, raw: 0xE92D_4010 },                              // push {r4, lr}
+                        IrInsn { pc: caller_ok_pc + 4, raw: 0xE350_0007 },                          // cmp r0, #7
+                        IrInsn { pc: caller_ok_pc + 8, raw: enc_bl(caller_ok_pc + 8, tail_ok_pc) }, // bl tail_ok
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: caller_ok_pc + 8, target: Some(tail_ok_pc), has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: caller_ok_pc + 8, target: Some(caller_ok_pc + 12), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: caller_ok_pc + 12,
+                    end_pc: caller_ok_pc + 16,
+                    insns: vec![IrInsn { pc: caller_ok_pc + 12, raw: enc_bl(caller_ok_pc + 12, mid_pc) }], // bl mid
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: caller_ok_pc + 12, target: Some(mid_pc), has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: caller_ok_pc + 12, target: Some(caller_ok_pc + 16), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: caller_ok_pc + 16,
+                    end_pc: caller_ok_pc + 24,
+                    insns: vec![
+                        IrInsn { pc: caller_ok_pc + 16, raw: 0x0280_0001 }, // addeq r0, r0, #1
+                        IrInsn { pc: caller_ok_pc + 20, raw: 0xE8BD_8010 }, // pop {r4, pc}
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: caller_ok_pc + 20, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![caller_ok_pc, caller_ok_pc + 12, caller_ok_pc + 16],
+            dispatch_entries: vec![caller_ok_pc, caller_ok_pc + 12, caller_ok_pc + 16],
+            direct_calls: vec![(caller_ok_pc + 8, tail_ok_pc), (caller_ok_pc + 12, mid_pc)],
+        };
+
+        // Caller calling tail_bad (MUST emit full `cmp x0, x10`, NOT `cbnz w0`)
+        let f_caller_bad = IrFunction {
+            name: "az_caller_bad".into(),
+            symbol: "ExecuteFunction_00139700".into(),
+            entry: caller_bad_pc,
+            blocks: vec![
+                IrBlock {
+                    pc: caller_bad_pc,
+                    end_pc: caller_bad_pc + 8,
+                    insns: vec![
+                        IrInsn { pc: caller_bad_pc, raw: 0xE92D_4010 },                                // push {r4, lr}
+                        IrInsn { pc: caller_bad_pc + 4, raw: enc_bl(caller_bad_pc + 4, tail_bad_pc) }, // bl tail_bad
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: caller_bad_pc + 4, target: Some(tail_bad_pc), has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: caller_bad_pc + 4, target: Some(caller_bad_pc + 8), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: caller_bad_pc + 8,
+                    end_pc: caller_bad_pc + 12,
+                    insns: vec![IrInsn { pc: caller_bad_pc + 8, raw: 0xE8BD_8010 }], // pop {r4, pc}
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: caller_bad_pc + 8, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![caller_bad_pc, caller_bad_pc + 8],
+            dispatch_entries: vec![caller_bad_pc, caller_bad_pc + 8],
+            direct_calls: vec![(caller_bad_pc + 4, tail_bad_pc)],
+        };
+
+        // Unrelated function verifying `mid` calling `ext_mul` did NOT poison global `shared` return flags!
+        let f_unrelated = IrFunction {
+            name: "az_unrelated".into(),
+            symbol: "ExecuteFunction_00139800".into(),
+            entry: unrelated_pc,
+            blocks: vec![IrBlock {
+                pc: unrelated_pc,
+                end_pc: unrelated_pc + 8,
+                insns: vec![
+                    IrInsn { pc: unrelated_pc, raw: 0xE290_0001 },     // adds r0, r0, #1
+                    IrInsn { pc: unrelated_pc + 4, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: unrelated_pc + 4, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![unrelated_pc],
+            dispatch_entries: vec![unrelated_pc],
+            direct_calls: vec![],
+        };
+
+        let funcs = vec![
+            f_mid, f_leaf_lr, f_mod_lr, f_pop_pc, f_tail_ok, f_tail_bad,
+            f_caller_ok, f_caller_bad, f_unrelated,
+        ];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let mut ext_set = HashSet::new();
+        ext_set.insert(ext_mul);
+        let ext_access = sm3dl_default_external_access();
+
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+
+        // AZ1 checks:
+        let mid_sum = pinfo.callee_summaries[&mid_pc];
+        assert!(!mid_sum.may_throw, "AZ1: mid calling Mtx3x4Multiply must have !may_throw");
+        assert_eq!(mid_sum.vfp_writes, 0, "AZ1: mid calling Mtx3x4Multiply must have vfp_writes == 0");
+        assert!(!mid_sum.writes_fpscr_mode, "AZ1: mid calling Mtx3x4Multiply must not write fpscr_mode");
+        assert_eq!(cf.entry_reads[&mid_pc], 0, "AZ1: mid calling Mtx3x4Multiply must have entry_reads == 0");
+        assert_eq!(
+            cf.returns_live[&unrelated_pc], 0,
+            "AZ1: known leaf external_access call must not poison global shared return flags"
+        );
+
+        // AZ2 has_resume_entries checks:
+        assert!(pinfo.has_resume_entries.contains(&mid_pc));
+        assert!(!pinfo.has_resume_entries.contains(&leaf_lr_pc));
+        assert!(!pinfo.has_resume_entries.contains(&tail_ok_pc));
+
+        // AZ3 returns_entry_lr checks:
+        assert!(pinfo.returns_entry_lr.contains(&leaf_lr_pc));
+        assert!(pinfo.returns_entry_lr.contains(&tail_ok_pc));
+        assert!(!pinfo.returns_entry_lr.contains(&mod_lr_pc));
+        assert!(!pinfo.returns_entry_lr.contains(&pop_pc_pc));
+        assert!(!pinfo.returns_entry_lr.contains(&tail_bad_pc));
+        assert!(!pinfo.returns_entry_lr.contains(&mid_pc));
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // Compile caller_ok (index 6) and caller_bad (index 7) separately in shard 1:
+        let (elf_ok, _) = compile_shard_to_elf(1, &funcs, &[6], &ctx, true, None).unwrap();
+        let w_ok: Vec<u32> = elf_ok.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let (elf_bad, _) = compile_shard_to_elf(1, &funcs, &[7], &ctx, true, None).unwrap();
+        let w_bad: Vec<u32> = elf_bad.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+
+        // AZ2: ZERO `str x0, [sp, #16]` (0xF900_0BE0) and ZERO `ldr x0, [sp, #16]` (0xF940_0BE0)!
+        assert!(!w_ok.contains(&0xF900_0BE0), "AZ2: fast_abi prologue must not emit `str x0, [sp, #16]`");
+        assert!(!w_ok.contains(&0xF940_0BE0), "AZ2: fast_abi BL must not emit `ldr x0, [sp, #16]`");
+        assert!(!w_bad.contains(&0xF900_0BE0), "AZ2: fast_abi prologue must not emit `str x0, [sp, #16]`");
+        assert!(!w_bad.contains(&0xF940_0BE0), "AZ2: fast_abi BL must not emit `ldr x0, [sp, #16]`");
+        // AZ2: caller_ok calls 1 single-entry + 1 multi-entry callee vs caller_bad calling 1 single-entry callee
+        // (both share identical LDM/STM shard helpers), so caller_ok has exactly +1 `mov w0, wzr` (0x2A1F_03E0)!
+        let mov_w0_ok = w_ok.iter().filter(|&&w| w == 0x2A1F_03E0).count();
+        let mov_w0_bad = w_bad.iter().filter(|&&w| w == 0x2A1F_03E0).count();
+        assert_eq!(mov_w0_ok, mov_w0_bad + 1, "AZ2: multi-entry BL must add +1 `mov w0, wzr`, single-entry BL adds 0");
+        // AZ3: caller_ok emits `cbnz w0` ((w & 0xFF00_001F) == 0x3500_0000) for tail_ok!
+        assert!(
+            w_ok.iter().any(|&w| (w & 0xFF00_001F) == 0x3500_0000),
+            "AZ3: caller_ok must emit 1-insn `cbnz w0` for returns_entry_lr callee"
+        );
+        // AZ3 negative: caller_bad MUST emit full `cmp x0, x10` (0xEB0A_001F), NOT `cbnz w0`!
+        assert!(w_bad.contains(&0xEB0A_001F), "AZ3 negative: caller_bad must emit full `cmp x0, x10`");
+        assert!(
+            !w_bad.iter().any(|&w| (w & 0xFF00_001F) == 0x3500_0000),
+            "AZ3 negative: caller_bad must NOT emit `cbnz w0` for non-returns_entry_lr callee"
         );
     }
 }
