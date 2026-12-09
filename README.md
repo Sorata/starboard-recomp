@@ -9,19 +9,20 @@ All crates in this workspace use **only the Rust standard library (`std`)** — 
 | `crates/starboard_a64_elf` | `starboard-a64-as` | Pure-Rust AArch64 instruction encoder, programmatic `A64ObjectBuilder`, DWARF `.eh_frame` CIE/FDE writer, ELF64 relocatable `.o` writer, and GNU `as` `.S` frontend |
 | `crates/starboard_arm32` | — | Pure-bitfield ARMv6/ARMv7/VFPv2/VFPv3 instruction decoder & SHA-256 |
 | `crates/starboard_ctr_discover` | `starboard-ctr-discover` | 3DS ExHeader + `code.bin` CFG, switch-table, literal, and function-closure recovery + exact `aot_program.json` / `functions.json` / `inventory.csv` writers |
-| `crates/starboard_arm32_to_a64` | `sm3dl-aot-gen` | Full Batch-AE ARM32 → AArch64 static AOT compiler emitting ELF64 `.o` shards directly in parallel (`std::thread::scope`), plus the C++ dispatch registry & manifest |
+| `crates/starboard_arm32_to_a64` | `sm3dl-aot-gen` | Full ARM32 → AArch64 static AOT compiler emitting ELF64 `.o` shards directly in parallel (`std::thread::scope`), portable C++20 shards (`--emit-cpp`), optional `--aot-sample-profile` instrumentation, and the C++ dispatch registry & manifest |
+| `crates/starboard_kit_tools` | `starboard-kit-tools` | Pure-Rust build-kit CLI (`extract-dump`, `runtime-fingerprint`, `generated-digest`, `process-manifest`, `patch-unwind`, `ninja-progress`) |
 
 ## Building & Testing
 
 ```bash
-cd tools/sm3dl/native_a32_runtime/rust_aot
-cargo test --workspace
-cargo build --release --workspace --all-targets
+bash kit/build-rust-aot.sh --strip
+cargo test --manifest-path tools/sm3dl/native_a32_runtime/rust_aot/Cargo.toml
 ```
 
 Release binaries are written to `target/release/`:
-- `target/release/sm3dl-aot-gen` — one-shot discover + direct ELF64 `.o` shard compiler (also accepts `--program`/`--selection` JSON inputs as a drop-in replacement for `generate_whole_aot_cpp.py`)
-- `target/release/starboard-ctr-discover` — standalone 3DS CFG/function discovery CLI (byte-for-byte compatible with `discover_functions.py`)
+- `target/release/sm3dl-aot-gen` — one-shot discover + direct ELF64 `.o` shard compiler (also supports `--emit-cpp` for portable C++20 shards and `--program`/`--selection` JSON inputs)
+- `target/release/starboard-kit-tools` — pure-Rust build-kit helper CLI (dump extraction, SHA-256 fingerprinting, process manifest, libgcc unwind patching, ninja progress)
+- `target/release/starboard-ctr-discover` — standalone 3DS CFG/function discovery CLI
 - `target/release/starboard-a64-as` — standalone AArch64 `.S` → `.o` assembler
 
 ## Usage
@@ -37,18 +38,19 @@ target/release/sm3dl-aot-gen \
   --out-dir /path/to/generated
 ```
 
-### Drop-in JSON mode (`aot_program.json` + `functions.json`)
+### Portable C++20 shards (`--emit-cpp`, for desktop/Linux or comparison builds)
 ```bash
 target/release/sm3dl-aot-gen \
-  --program /path/to/aot_program.json \
-  --selection /path/to/functions.json \
+  --emit-cpp \
   --code /path/to/code.bin \
-  --shards 16 \
-  --out-dir /path/to/generated
+  --exheader /path/to/exheader.bin \
+  --profile title \
+  --shards 256 \
+  --out-dir /path/to/generated-cpp
 ```
 
 Game-specific defaults (external override access summaries & host-written `.text` literal exclusions) live solely in the CLI preset and can be disabled for any other 3DS title via `--no-sm3dl-defaults` (with custom exclusions passed via `--exclude-literal START:LEN`).
 
 ## Build Kit Integration
 
-`kit/inside.sh` automatically uses a runnable `sm3dl-aot-gen` binary (checked at `$SM3DL_AOT_GEN`, `/opt/sm3dl-aot/sm3dl-aot-gen`, or `rust_aot/target/release/sm3dl-aot-gen`) whenever `WHOLE_AOT_ASM_MODE=all` (default) and `ASM_DEBUG!=1`. Pass `WHOLE_AOT_RUST=0` to fall back to the Python `.S` pipeline at any time. `CMake/sm3dl/prebuilt_switch.cmake`, `CMake/sm3dl/native_runtime.cmake`, and `port/jitmod/link-title-plugin.sh` consume pre-emitted `sm3dl_whole_aot_shard_*.o` files directly (`EXTERNAL_OBJECT TRUE`) with zero assembly step.
+`kit/build.sh` and `kit/inside.sh` compile all game code through `sm3dl-aot-gen` (either directly on native host cores when `cargo` / a host binary is available, or inside the container using `/opt/sm3dl-aot/sm3dl-aot-gen` / `$PREBUILT/bin/sm3dl-aot-gen`). `WHOLE_AOT_ASM_MODE=all` (default) emits ELF64 `.o` shards directly (`EXTERNAL_OBJECT TRUE` in `CMake/sm3dl/prebuilt_switch.cmake`, `CMake/sm3dl/native_runtime.cmake`, and `port/jitmod/link-title-plugin.sh`); `WHOLE_AOT_ASM_MODE=none` emits portable C++20 shards via `--emit-cpp`.

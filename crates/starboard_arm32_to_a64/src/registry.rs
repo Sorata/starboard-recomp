@@ -869,7 +869,8 @@ pub fn render_manifest_json(
 ) -> String {
     let mut s = String::with_capacity(functions.len() * 96 + 4096);
     s.push_str("{\n");
-    let _ = writeln!(s, "  \"aarch64_asm_mode\": \"all\",");
+    let asm_mode = if direct_elf_objects { "all" } else { "none" };
+    let _ = writeln!(s, "  \"aarch64_asm_mode\": \"{asm_mode}\",");
     if sample_profile {
         let _ = writeln!(s, "  \"aot_sample_profile\": true,");
     }
@@ -947,3 +948,25 @@ pub fn render_manifest_json(
     s.push_str("}\n");
     s
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_render_manifest_json_asm_modes() {
+        let hashes = BTreeMap::new();
+        let elf_manifest = render_manifest_json(
+            "prog", "sel", "code", 1, &[], &[], &[], &hashes, true, false,
+        );
+        assert!(elf_manifest.contains("\"aarch64_asm_mode\": \"all\""));
+        assert!(elf_manifest.contains("\"direct_elf_objects\": true"));
+
+        let cpp_manifest = render_manifest_json(
+            "prog", "sel", "code", 1, &[], &[], &[], &hashes, false, false,
+        );
+        assert!(cpp_manifest.contains("\"aarch64_asm_mode\": \"none\""));
+        assert!(!cpp_manifest.contains("\"direct_elf_objects\""));
+    }
+}
+
