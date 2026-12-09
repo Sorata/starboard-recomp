@@ -236,12 +236,41 @@ pub fn plan_function_resources(
                                 loop_counts[rn_w] += w;
                                 loop_counts[rd] += w;
                             }
+                        } else if matches!(
+                            raw & 0x0FF0_0090,
+                            0x0100_0080 | 0x0120_0080 | 0x0140_0080 | 0x0160_0080
+                        ) {
+                            // BB4: Signed halfword multiplies (SMLAxy / SMLAWy / SMULWy / SMLALxy / SMULxy)
+                            let form = raw & 0x0FF0_0090;
+                            let is_smulw = form == 0x0120_0080 && (raw & (1 << 5)) != 0;
+                            let rd = ((raw >> 16) & 0xF) as usize;
+                            let ra = ((raw >> 12) & 0xF) as usize;
+                            let rs = ((raw >> 8) & 0xF) as usize;
+                            let rm = (raw & 0xF) as usize;
+                            for r in [rd, rs, rm] {
+                                counts[r] += w;
+                                if in_loop { loop_counts[r] += w; }
+                            }
+                            if form != 0x0160_0080 && !is_smulw {
+                                counts[ra] += w;
+                                if in_loop { loop_counts[ra] += w; }
+                            }
+                        } else if matches!(
+                            raw & 0x0FF0_00F0,
+                            0x0100_0050 | 0x0120_0050 | 0x0140_0050 | 0x0160_0050
+                        ) {
+                            // BB4: QADD / QSUB / QDADD / QDSUB (not memory loads!)
+                            let rn_w = ((raw >> 16) & 0xF) as usize;
+                            let rd = ((raw >> 12) & 0xF) as usize;
+                            let rm = (raw & 0xF) as usize;
+                            for r in [rn_w, rd, rm] {
+                                counts[r] += w;
+                                if in_loop { loop_counts[r] += w; }
+                            }
                         } else {
                             let rn_w = ((raw >> 16) & 0xF) as usize;
                             let wb_ex = (raw & (1 << 21)) != 0 || (raw & (1 << 24)) == 0;
-                            if (raw & 0x60) != 0
-                                && !matches!(raw & 0x0FF0_0090, 0x0100_0080 | 0x0140_0080 | 0x0160_0080)
-                            {
+                            if (raw & 0x60) != 0 {
                                 if (raw & (1 << 20)) != 0 || (raw & 0x60) == 0x40 {
                                     needs_mem_reads = true;
                                     read_weight += w;

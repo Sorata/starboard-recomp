@@ -2753,7 +2753,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             let mut no_flag_reach: HashSet<u32> = blocks
                 .iter()
-                .filter(|b| !b_reads[&b.pc] && !b_writes[&b.pc])
+                .filter(|b| !b_reads[&b.pc] && !b_writes[&b.pc] && !dirty_in[&b.pc])
                 .map(|b| b.pc)
                 .collect();
             let mut changed2 = true;
@@ -2767,11 +2767,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                 }
             }
-            for bpc in no_flag_reach {
-                if !dirty_in[&bpc] {
-                    clean_passthrough.insert(bpc);
-                }
-            }
+            clean_passthrough = no_flag_reach;
             entry_flags_dead = std::iter::once(fn_entry)
                 .chain(func.effective_dispatch_entries().iter().copied())
                 .all(|e| {
@@ -4297,7 +4293,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     }
 
     pub fn fault_epilogue_label(&mut self) -> LabelId {
-        if self.uses_flags && !self.ctx.cfg.block_entry_hooks && !self.flags_dirty_in_block {
+        let w24_clean_untouched = self.entry_flags_dead
+            && !self.touched_w24
+            && !self.nzcv_in_hw_only
+            && !self.dirty_in.get(&self.cur_block_pc).copied().unwrap_or(true);
+        if self.uses_flags
+            && !self.ctx.cfg.block_entry_hooks
+            && (!self.flags_dirty_in_block || w24_clean_untouched)
+        {
             self.epi_nf_reached = true;
             self.epi_nf_lbl
         } else {
@@ -4442,12 +4445,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     }
 
     pub fn emit_set_q_flag_cold(&mut self, inv_cond: u32) {
+        let set_q = self.new_label();
         let done = self.new_label();
-        self.hot().b_cond_lbl(inv_cond, done);
-        self.hot().ldr_w(14, 21, OFF_STATE_PRESERVED_CPSR);
-        self.hot().orr_w_imm(14, 14, 0x0800_0000);
-        self.hot().str_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+        self.emit_cold_b(inv_cond ^ 1, set_q);
         self.hot().bind(done);
+        inv_gpr(&mut self.recent_gpr, 14);
+        self.scratch.cold.bind(set_q);
+        self.scratch.cold.ldr_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+        self.scratch.cold.orr_w_imm(14, 14, 0x0800_0000);
+        self.scratch.cold.str_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+        self.scratch.cold.b_lbl(done);
     }
 
     /// AO1: Emit `func` optimistically starting in `RangeMode::TinyAndSmall`, retrying

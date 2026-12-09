@@ -988,12 +988,40 @@ pub fn compute_asm_program_info_with_ext(
         let mut cset: Vec<usize> = Vec::new();
         let mut lr_tails: Vec<usize> = Vec::new();
 
+        let entry_push_count: Option<u32> = if !mt && !func.blocks.is_empty() {
+            let entry_reentered = func.blocks.iter().any(|b| {
+                b.successors.iter().any(|e| e.target == Some(func.entry))
+            });
+            if entry_reentered {
+                None
+            } else {
+                func.blocks
+                    .iter()
+                    .find(|b| b.pc == func.entry)
+                    .and_then(|b| b.insns.first())
+                    .and_then(|i| {
+                        // Unconditional STMDB sp!, {..., lr} with pc=0, sp=0, lr=1
+                        if (i.raw & 0xFFFF_E000) == 0xE92D_4000 {
+                            let cnt = (i.raw & 0xFFFF).count_ones();
+                            if cnt >= 1 { Some(cnt) } else { None }
+                        } else {
+                            None
+                        }
+                    })
+            }
+        } else {
+            None
+        };
+        let mut push_pop_lr_ok = entry_push_count.is_some();
+
         for blk in &func.blocks {
             if blk.successors.is_empty() {
                 mt = true;
                 lr_ok = false;
+                push_pop_lr_ok = false;
             }
             let term_raw = blk.insns.last().map(|i| i.raw).unwrap_or(0);
+            let mut blk_has_ret = false;
             for e in &blk.successors {
                 match e.kind {
                     EdgeKind::Branch | EdgeKind::Fallthrough | EdgeKind::Resume => {
@@ -1001,8 +1029,10 @@ pub fn compute_asm_program_info_with_ext(
                             None => {
                                 mt = true;
                                 lr_ok = false;
+                                push_pop_lr_ok = false;
                             }
                             Some(t) if !block_pcs.contains(&t) => {
+                                push_pop_lr_ok = false;
                                 if !external_entries.contains(&t) {
                                     if let Some(&ti) = entry_to_idx.get(&t) {
                                         if !cset.contains(&ti) {
@@ -1036,11 +1066,16 @@ pub fn compute_asm_program_info_with_ext(
                                 }
                                 lr_ok = false;
                             }
-                            _ => {}
+                            _ => {
+                                if e.kind == EdgeKind::Resume {
+                                    push_pop_lr_ok = false;
+                                }
+                            }
                         }
                     }
                     EdgeKind::DirectCall => {
                         lr_ok = false;
+                        push_pop_lr_ok = false;
                         if let Some(t) = e.target {
                             if !external_entries.contains(&t) {
                                 if let Some(&ti) = entry_to_idx.get(&t) {
@@ -1067,17 +1102,28 @@ pub fn compute_asm_program_info_with_ext(
                         }
                     }
                     EdgeKind::Return => {
+                        blk_has_ret = true;
                         if !matches!(term_raw & 0x0FFF_FFFF, 0x012F_FF1E | 0x01A0_F00E) {
                             lr_ok = false;
+                        }
+                        if let Some(pcnt) = entry_push_count {
+                            // LDMIA{cond} sp!, {..., pc} with sp=0, pc=1 and exact matching reg count
+                            let is_matching_pop = (term_raw >> 28) != 0xF
+                                && (term_raw & 0x0FFF_A000) == 0x08BD_8000
+                                && (term_raw & 0xFFFF).count_ones() == pcnt;
+                            if !is_matching_pop {
+                                push_pop_lr_ok = false;
+                            }
                         }
                     }
                     _ => {
                         mt = true;
                         lr_ok = false;
+                        push_pop_lr_ok = false;
                     }
                 }
             }
-            for insn in &blk.insns {
+            for (idx, insn) in blk.insns.iter().enumerate() {
                 let raw = insn.raw;
                 let (igr, igw, ivr, ivw, imt) = insn_gpr_vfp_rw(raw);
                 gr |= igr;
@@ -1096,6 +1142,22 @@ pub fn compute_asm_program_info_with_ext(
                         lr_ok = false;
                     }
                 }
+                if push_pop_lr_ok {
+                    let is_entry_push = blk.pc == func.entry && idx == 0;
+                    let is_term_pop = blk_has_ret && idx + 1 == blk.insns.len();
+                    if !is_entry_push && !is_term_pop {
+                        let writes_sp = (igw & (1 << 13)) != 0;
+                        let cond = (raw >> 28) & 0xF;
+                        let top = (raw >> 26) & 3;
+                        let writes_pc = cond == 0xF
+                            || ((raw & 0x0E10_8000) == 0x0810_8000)
+                            || ((raw & 0x0C10_F000) == 0x0410_F000)
+                            || (top == 0 && ((raw >> 12) & 0xF) == 15 && !matches!((raw >> 21) & 0xF, 0x8..=0xB));
+                        if imt || writes_sp || writes_pc || insn_may_write_memory(raw) {
+                            push_pop_lr_ok = false;
+                        }
+                    }
+                }
             }
         }
 
@@ -1112,7 +1174,7 @@ pub fn compute_asm_program_info_with_ext(
         vfp_w[fi] = vw;
         may_throw[fi] = mt;
         writes_fpscr[fi] = wf;
-        ret_lr_ok[fi] = lr_ok;
+        ret_lr_ok[fi] = lr_ok || push_pop_lr_ok;
         for ti in cset {
             callers[ti].push(fi);
         }
@@ -1198,3 +1260,43 @@ pub fn compute_asm_program_info_with_ext(
         returns_entry_lr,
     }
 }
+
+/// BB3: Conservative check for whether an ARM32 instruction can write guest memory.
+/// Used to verify zero-other-write `PUSH {..., lr} ... POP {..., pc}` leaf functions.
+fn insn_may_write_memory(raw: u32) -> bool {
+    let cond = (raw >> 28) & 0xF;
+    if cond == 0xF {
+        return true;
+    }
+    let top = (raw >> 26) & 3;
+    match top {
+        0 => {
+            if (raw & 0x0F00_00F0) == 0x0100_0090 {
+                return true; // SWP / SWPB / LDREX* / STREX*
+            }
+            if (raw & 0x0E00_0090) == 0x0000_0090
+                && (raw & 0x60) != 0
+                && !matches!(raw & 0x0FF0_0090, 0x0100_0080 | 0x0120_0080 | 0x0140_0080 | 0x0160_0080)
+            {
+                return (raw & (1 << 20)) == 0 && (raw & 0x60) != 0x40; // STRH / STRD
+            }
+            false
+        }
+        1 => {
+            if (raw & 0x0200_0010) == 0x0200_0010 {
+                return false; // media / sat / pack / rev / divide
+            }
+            (raw & (1 << 20)) == 0 // STR / STRB
+        }
+        2 => (raw & 0x0200_0000) == 0 && (raw & (1 << 20)) == 0, // STM*
+        _ => {
+            if (raw & 0x0E00_0000) == 0x0C00_0000 {
+                let core_pair = matches!(raw & 0x0FF0_0FD0, 0x0C40_0B10 | 0x0C50_0B10);
+                !core_pair && (raw & (1 << 20)) == 0 // VSTR / VSTM / VPUSH / STC
+            } else {
+                false
+            }
+        }
+    }
+}
+

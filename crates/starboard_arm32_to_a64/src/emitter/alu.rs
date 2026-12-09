@@ -6,7 +6,7 @@ use starboard_a64_elf::encode::{ExtendKind, ShiftKind};
 
 use crate::abi::*;
 use crate::emit_ops::*;
-use crate::emitter::FnEmitter;
+use crate::emitter::{inv_gpr, FnEmitter};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CarryMode {
@@ -1944,15 +1944,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let rn_w = self.reg_or_load_ro(10, rn, pc);
                 let dst_w = self.dst_reg(11, rd);
                 if double_right {
+                    let sat1 = self.new_label();
                     let ok1 = self.new_label();
                     self.hot().adds_w(12, rn_w, rn_w);
-                    self.hot().b_cond_lbl(CC_VC, ok1);
-                    self.hot().asr_w_imm(12, 12, 31);
-                    self.hot().eor_w_imm(12, 12, 0x8000_0000);
-                    self.hot().ldr_w(14, 21, OFF_STATE_PRESERVED_CPSR);
-                    self.hot().orr_w_imm(14, 14, 0x0800_0000);
-                    self.hot().str_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                    self.emit_cold_b(CC_VS, sat1);
                     self.hot().bind(ok1);
+                    inv_gpr(&mut self.recent_gpr, 12);
+                    inv_gpr(&mut self.recent_gpr, 14);
+                    self.scratch.cold.bind(sat1);
+                    self.scratch.cold.asr_w_imm(12, 12, 31);
+                    self.scratch.cold.eor_w_imm(12, 12, 0x8000_0000);
+                    self.scratch.cold.ldr_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                    self.scratch.cold.orr_w_imm(14, 14, 0x0800_0000);
+                    self.scratch.cold.str_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                    self.scratch.cold.b_lbl(ok1);
                     if subtract {
                         self.hot().subs_w(dst_w, rm_w, 12);
                     } else {
@@ -1963,15 +1968,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else {
                     self.hot().adds_w(dst_w, rm_w, rn_w);
                 }
+                let sat2 = self.new_label();
                 let ok2 = self.new_label();
-                self.hot().b_cond_lbl(CC_VC, ok2);
-                self.hot().asr_w_imm(dst_w, dst_w, 31);
-                self.hot().eor_w_imm(dst_w, dst_w, 0x8000_0000);
-                self.hot().ldr_w(14, 21, OFF_STATE_PRESERVED_CPSR);
-                self.hot().orr_w_imm(14, 14, 0x0800_0000);
-                self.hot().str_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                self.emit_cold_b(CC_VS, sat2);
                 self.hot().bind(ok2);
+                inv_gpr(&mut self.recent_gpr, 14);
+                inv_gpr(&mut self.recent_gpr, dst_w);
                 self.commit_dst(dst_w, rd);
+                self.scratch.cold.bind(sat2);
+                self.scratch.cold.asr_w_imm(dst_w, dst_w, 31);
+                self.scratch.cold.eor_w_imm(dst_w, dst_w, 0x8000_0000);
+                self.scratch.cold.ldr_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                self.scratch.cold.orr_w_imm(14, 14, 0x0800_0000);
+                self.scratch.cold.str_w(14, 21, OFF_STATE_PRESERVED_CPSR);
+                self.scratch.cold.b_lbl(ok2);
             } else if (raw & 0x0FFF_0FF0) == 0x016F_0F10 {
                 let rd = ((raw >> 12) & 0xF) as u8;
                 let rm = (raw & 0xF) as u8;
@@ -2400,8 +2410,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             self.emit_set_q_flag_cold(CC_EQ);
                         } else if signed {
                             // AX4: SSAT `bits` in 1..=31 (`low = !high` in two's complement).
-                            // Non-sat check `src == sbfx(src, 0, bits)` exits in 3 hot insns (was 9);
-                            // sat path computes `high ^ (src >> 31)` + Q flag inline in 5 insns (was 12).
+                            // Keep inline (zero `.cold` trace split) because narrow 8/16-bit clamping
+                            // saturates frequently in real DSP loops (e.g. after SMLAxy).
                             let done = self.new_label();
                             let chk_w = if dst_w != src_w { dst_w } else { 12 };
                             self.hot().sbfx_w(chk_w, src_w, 0, bits);
@@ -2421,8 +2431,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             self.commit_dst(dst_w, rd);
                         } else {
                             // AX4: USAT `bits` in 1..=31 (`high = (1<<bits)-1`, `!high` is valid A64 bitmask imm).
-                            // Non-sat check `(src & !high) == 0` exits in 2..3 hot insns (was 9);
-                            // sat path computes `high & ~(src >> 31)` + Q flag inline in 5 insns (was 12).
+                            // Keep inline (zero `.cold` trace split) for frequent narrow clamping.
                             let done = self.new_label();
                             let high_u32 = ((1u64 << bits) - 1) as u32;
                             if dst_w != src_w {

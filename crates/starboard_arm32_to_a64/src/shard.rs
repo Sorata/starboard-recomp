@@ -4013,19 +4013,20 @@ mod tests {
             direct_calls: vec![],
         };
 
-        // Returns via POP {r4, pc} -> MUST NOT be in returns_entry_lr
+        // Returns via POP {r4, pc} after a memory store (could overwrite saved LR!) -> MUST NOT be in returns_entry_lr
         let f_pop_pc = IrFunction {
             name: "az_pop_pc".into(),
             symbol: "ExecuteFunction_00139300".into(),
             entry: pop_pc_pc,
             blocks: vec![IrBlock {
                 pc: pop_pc_pc,
-                end_pc: pop_pc_pc + 8,
+                end_pc: pop_pc_pc + 12,
                 insns: vec![
                     IrInsn { pc: pop_pc_pc, raw: 0xE92D_4010 },     // push {r4, lr}
-                    IrInsn { pc: pop_pc_pc + 4, raw: 0xE8BD_8010 }, // pop {r4, pc}
+                    IrInsn { pc: pop_pc_pc + 4, raw: 0xE581_0000 }, // str r0, [r1]
+                    IrInsn { pc: pop_pc_pc + 8, raw: 0xE8BD_8010 }, // pop {r4, pc}
                 ],
-                successors: vec![IrEdge { kind: EdgeKind::Return, site: pop_pc_pc + 4, target: None, has_cond: false }],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: pop_pc_pc + 8, target: None, has_cond: false }],
             }],
             resume_entries: vec![pop_pc_pc],
             dispatch_entries: vec![pop_pc_pc],
@@ -4349,7 +4350,182 @@ mod tests {
         assert!(cpp.contains("Sm3dlAotSetSaturationFlag"), "BA3 C++: SMLAWy/SMLAxy/QADD must update sticky Q flag");
         assert!(cpp.contains(">> 16"), "BA3 C++: SMLAWy/SMULWy must shift 48-bit product by >> 16");
     }
+
+    #[test]
+    fn test_batch_bb_clean_passthrough_cold_q_pushpop_lr_and_dsp_planner() {
+        // BB1a: vwalk-style loop (entry -> loop header with BLX -> latch with SUBS+BNE back to header)
+        // Entry MUST load w24 (NOT clean_passthrough!) because header has dirty_in=true and flushes w24 before BLX!
+        let vwalk_pc = 0x0014_1000u32;
+        let f_vwalk = IrFunction {
+            name: "bb1a_vwalk".into(),
+            symbol: "ExecuteFunction_00141000".into(),
+            entry: vwalk_pc,
+            blocks: vec![
+                IrBlock {
+                    pc: vwalk_pc,
+                    end_pc: vwalk_pc + 8,
+                    insns: vec![
+                        IrInsn { pc: vwalk_pc, raw: 0xE92D_4010 },     // push {r4, lr}
+                        IrInsn { pc: vwalk_pc + 4, raw: 0xE1A0_4000 }, // mov r4, r0
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: vwalk_pc + 4, target: Some(vwalk_pc + 8), has_cond: false }],
+                },
+                IrBlock {
+                    pc: vwalk_pc + 8,
+                    end_pc: vwalk_pc + 12,
+                    insns: vec![IrInsn { pc: vwalk_pc + 8, raw: 0xE12F_FF31 }], // blx r1
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::IndirectCall, site: vwalk_pc + 8, target: None, has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: vwalk_pc + 8, target: Some(vwalk_pc + 12), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: vwalk_pc + 12,
+                    end_pc: vwalk_pc + 20,
+                    insns: vec![
+                        IrInsn { pc: vwalk_pc + 12, raw: 0xE254_4001 }, // subs r4, r4, #1
+                        IrInsn { pc: vwalk_pc + 16, raw: 0x1AFF_FFFC }, // bne vwalk_pc+8
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: vwalk_pc + 16, target: Some(vwalk_pc + 8), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: vwalk_pc + 16, target: Some(vwalk_pc + 20), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: vwalk_pc + 20,
+                    end_pc: vwalk_pc + 24,
+                    insns: vec![IrInsn { pc: vwalk_pc + 20, raw: 0xE8BD_8010 }], // pop {r4, pc}
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: vwalk_pc + 20, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![vwalk_pc, vwalk_pc + 8, vwalk_pc + 12, vwalk_pc + 20],
+            dispatch_entries: vec![vwalk_pc, vwalk_pc + 8, vwalk_pc + 12, vwalk_pc + 20],
+            direct_calls: vec![],
+        };
+
+        // BB1b + BB3 positive: zero-other-write PUSH {r4, lr}; CMP+ADDNE+ADDEQ; POP {r4, pc} leaf!
+        // Must qualify for returns_entry_lr AND prune dead `str x24, [sp, #24]`!
+        let leaf_pc = 0x0014_1100u32;
+        let f_pushpop = IrFunction {
+            name: "bb1b_bb3_leaf".into(),
+            symbol: "ExecuteFunction_00141100".into(),
+            entry: leaf_pc,
+            blocks: vec![IrBlock {
+                pc: leaf_pc,
+                end_pc: leaf_pc + 20,
+                insns: vec![
+                    IrInsn { pc: leaf_pc, raw: 0xE92D_4010 },      // push {r4, lr}
+                    IrInsn { pc: leaf_pc + 4, raw: 0xE350_0007 },  // cmp r0, #7
+                    IrInsn { pc: leaf_pc + 8, raw: 0x1280_0009 },  // addne r0, r0, #9
+                    IrInsn { pc: leaf_pc + 12, raw: 0x0280_000D }, // addeq r0, r0, #13
+                    IrInsn { pc: leaf_pc + 16, raw: 0xE8BD_8010 }, // pop {r4, pc}
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: leaf_pc + 16, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![leaf_pc],
+            dispatch_entries: vec![leaf_pc],
+            direct_calls: vec![],
+        };
+
+        // BB3 negative: PUSH {r4, lr}; STR r0, [r1]; POP {r4, pc} (store could clobber saved LR!)
+        let clob_pc = 0x0014_1200u32;
+        let f_clob = IrFunction {
+            name: "bb3_neg_store".into(),
+            symbol: "ExecuteFunction_00141200".into(),
+            entry: clob_pc,
+            blocks: vec![IrBlock {
+                pc: clob_pc,
+                end_pc: clob_pc + 12,
+                insns: vec![
+                    IrInsn { pc: clob_pc, raw: 0xE92D_4010 },     // push {r4, lr}
+                    IrInsn { pc: clob_pc + 4, raw: 0xE581_0000 }, // str r0, [r1]
+                    IrInsn { pc: clob_pc + 8, raw: 0xE8BD_8010 }, // pop {r4, pc}
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: clob_pc + 8, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![clob_pc],
+            dispatch_entries: vec![clob_pc],
+            direct_calls: vec![],
+        };
+
+        // BB2 + BB4: pure DSP leaf with SMLAWB + QADD + SSAT (ZERO memory accesses!)
+        // Planner must report !needs_mem_reads && !needs_mem_writes, and SMLAWB/SSAT must jump to `.cold` (`b.vs` / `b.ne`)!
+        let dsp_pc = 0x0014_1300u32;
+        let f_dsp = IrFunction {
+            name: "bb2_bb4_dsp".into(),
+            symbol: "ExecuteFunction_00141300".into(),
+            entry: dsp_pc,
+            blocks: vec![IrBlock {
+                pc: dsp_pc,
+                end_pc: dsp_pc + 16,
+                insns: vec![
+                    IrInsn { pc: dsp_pc, raw: 0xE120_3281 },      // smlawb r0, r1, r2, r3
+                    IrInsn { pc: dsp_pc + 4, raw: 0xE101_0050 },  // qadd r0, r0, r1
+                    IrInsn { pc: dsp_pc + 8, raw: 0xE6AF_0010 },  // ssat r0, #16, r0
+                    IrInsn { pc: dsp_pc + 12, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: dsp_pc + 12, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![dsp_pc],
+            dispatch_entries: vec![dsp_pc],
+            direct_calls: vec![],
+        };
+
+        let funcs = vec![f_vwalk, f_pushpop, f_clob, f_dsp];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+
+        // BB3 checks:
+        assert!(pinfo.returns_entry_lr.contains(&leaf_pc), "BB3: zero-other-write PUSH/POP leaf must be in returns_entry_lr");
+        assert!(!pinfo.returns_entry_lr.contains(&clob_pc), "BB3 neg: PUSH+STR+POP must NOT be in returns_entry_lr");
+
+        // BB4 planner check on pure DSP leaf: ZERO false needs_mem_reads / needs_mem_writes!
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let dsp_plan = crate::planner::plan_function_resources(
+            &funcs[3], false, 2, Some(&pinfo), false, &fn_entries, &ext_access, true,
+        );
+        assert!(!dsp_plan.needs_mem_reads, "BB4: QADD must not falsely set needs_mem_reads");
+        assert!(!dsp_plan.needs_mem_writes, "BB4: SMLAWy must not falsely set needs_mem_writes");
+
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // BB1a check: `f_vwalk` MUST load w24 (`ldr w11, [x21, #60]` = 0xB940_3EAB) in its prologue BEFORE `tbnz w0, #0`!
+        let (elf_vw, _) = compile_shard_to_elf(1, &funcs, &[0], &ctx, true, None).unwrap();
+        let w_vw: Vec<u32> = elf_vw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let ldr_pos = w_vw.iter().position(|&w| w == 0xB940_3EAB).expect("BB1a: missing prologue flag load");
+        let tbnz_pos = w_vw.iter().position(|&w| (w & 0xFFF8_001F) == 0x3700_0000).expect("BB1a: missing tbnz w0, #0");
+        assert!(ldr_pos < tbnz_pos, "BB1a: vwalk loop must load w24 in prologue BEFORE tbnz w0, #0 ({ldr_pos} vs {tbnz_pos})");
+
+        // BB1b check: `f_pushpop` (dead-flag CMP+CSEL leaf) MUST prune `str x24, [sp, #24]` (0xF900_0FF8) and `rbit w11, w24` (0x5AC0_030B)!
+        let (elf_pp, _) = compile_shard_to_elf(1, &funcs, &[1], &ctx, true, None).unwrap();
+        let w_pp: Vec<u32> = elf_pp.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(!w_pp.contains(&0xF900_0FF8), "BB1b: dead-flag CMP+CSEL leaf must prune `str x24, [sp, #24]`");
+        assert!(!w_pp.contains(&0x5AC0_030B), "BB1b: dead-flag CMP+CSEL leaf must not emit dead flag epilogue");
+
+        // BB2 check: `f_dsp` emits not-taken hot `b.vs` ((w & 0xFF00_001F) == 0x5400_0006) to `.cold` for SMLAWB + QADD!
+        let (elf_dsp, _) = compile_shard_to_elf(1, &funcs, &[3], &ctx, true, None).unwrap();
+        let w_dsp: Vec<u32> = elf_dsp.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(
+            w_dsp.iter().filter(|&&w| (w & 0xFF00_001F) == 0x5400_0006).count() >= 2,
+            "BB2: SMLAWB + QADD must emit not-taken hot `b.vs` to .cold"
+        );
+    }
 }
+
 
 
 
