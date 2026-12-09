@@ -1008,7 +1008,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     debug_assert!(self.plan.vfp_map[d_dst * 2].is_none() && self.plan.vfp_map[d_dst * 2 + 1].is_none());
                     let right_s = (((raw & 0xF) * 2) + ((raw >> 5) & 1)) as usize;
                     let slow_lbl = self.new_label();
-                    let ok_lbl = self.new_label();
                     let done_lbl = self.new_label();
                     self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
                     let src_p = self.plan.vfp_map[right_s];
@@ -1017,12 +1016,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     } else {
                         self.hot().ldr_w(9, 23, OFF_GUEST_VFP + (right_s as u32) * 4);
                     }
+                    // AS4b: Branch-free ccmp guard — normal and ±0.0f fall straight through (0 taken branches).
+                    self.hot().and_w_imm(11, 9, 0x7FFF_FFFF);
                     self.hot().add_w_imm(10, 9, 0x0080_0000);
                     self.hot().tst_w_imm(10, 0x7F00_0000);
-                    self.hot().b_cond_lbl(CC_NE, ok_lbl);
-                    self.hot().tst_w_imm(9, 0x7FFF_FFFF);
+                    self.hot().ccmp_w_imm(11, 0, 4, CC_EQ);
                     self.emit_cold_b(CC_NE, slow_lbl);
-                    self.hot().bind(ok_lbl);
                     let s_src = if let Some(sp) = src_p {
                         sp as u32
                     } else {
@@ -1042,17 +1041,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     debug_assert!(self.plan.vfp_map[d_right * 2].is_none() && self.plan.vfp_map[d_right * 2 + 1].is_none());
                     let dst_s = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
                     let slow_lbl = self.new_label();
-                    let ok_lbl = self.new_label();
                     let done_lbl = self.new_label();
                     self.emit_vfp_fpscr_mode_guard(slow_lbl, true);
                     self.hot().ldur_x(11, 23, right_off);
+                    // AS4b: Branch-free ccmp guard — normal in-range double and ±0.0 fall straight through.
+                    self.hot().and_x_imm(9, 11, 0x7FFF_FFFF_FFFF_FFFF);
                     self.hot().ubfx_x(10, 11, 52, 11);
                     self.hot().sub_w_imm(10, 10, 897);
                     self.hot().cmp_w_imm(10, 253);
-                    self.hot().b_cond_lbl(CC_LO, ok_lbl);
-                    self.hot().tst_x_imm(11, 0x7FFF_FFFF_FFFF_FFFF);
+                    self.hot().ccmp_x_imm(9, 0, 4, CC_HS);
                     self.emit_cold_b(CC_NE, slow_lbl);
-                    self.hot().bind(ok_lbl);
                     self.hot().fmov_d_x(0, 11);
                     let dst_reg = self.plan.vfp_map[dst_s].map_or(1u32, |dp| dp as u32);
                     self.hot().fcvt_s_d(dst_reg, 0);
@@ -1399,9 +1397,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().add_w_imm(10, 9, 0x0080_0000);
                     self.hot().tst_w_imm(10, 0x7F00_0000);
                     if use_za {
-                        // Keep `use_za` inline by default (and always inside hot loops): 0.0f
-                        // results are frequent (~600k/s) in 3D affine/vector code, so cross-function
-                        // `bl ShardHelper::Za*` adds heavy call/return overhead. Opt-in `--za-outline`
+                        // Keep `use_za` inline in `.hot` by default (and always inside loops): 0.0f
+                        // results are frequent (~600k/s in SM3DL 3x4 affine/vector code), and
+                        // bouncing `.hot -> .cold -> .hot` creates backward conditional edges that
+                        // regress `mat34` 2x (`30.6 -> 62.4 ms`) on ARMeilleure. Opt-in `--za-outline`
                         // outlines non-loop sites into `.cold` for `.text`-size experiments.
                         let ok_lbl = self.new_label();
                         if self.cur_in_loop || !self.ctx.cfg.enable_za_outline {

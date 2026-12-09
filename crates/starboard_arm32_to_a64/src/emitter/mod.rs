@@ -549,6 +549,10 @@ fn cache_event_hits(cur_rn: u8, cur_off: i32, rn: u8, off: i32, sz: u32, is_bloc
     if cur_rn != rn {
         return false;
     }
+    if off == i32::MIN {
+        // AS3b: Register-indexed `[rn, rm{, shift #amt}]` hits iff cache is anchored at `(rn, 0)`.
+        return cur_off == 0;
+    }
     let delta = off - cur_off;
     if is_block_op {
         if delta >= 0 {
@@ -574,7 +578,30 @@ fn decode_cache_events(insns: &[IrInsn], is_write: bool) -> Vec<CacheEvent> {
         }
         let top = (raw >> 26) & 3;
         if !is_write {
-            // Read accesses: LDR/LDRB, post-inc LDR/LDRB, LDRH/SB/SH, LDRD, VLDR.32/64, non-PC LDM.
+            // Read accesses: LDR/LDRB, reg-indexed LDR/LDRB, post-inc/pre-inc LDR/LDRB, LDRH/SB/SH, LDRD, VLDR.32/64, non-PC LDM.
+            if top == 1 && (raw & 0x03B0_0010) == 0x0390_0000 {
+                // AS3b: Register-indexed `LDR/LDRB rd, [rn, rm{, shift #amt}]`
+                let rn = ((raw >> 16) & 0xF) as u8;
+                let rd = ((raw >> 12) & 0xF) as u8;
+                let rm = (raw & 0xF) as u8;
+                let sh = (raw >> 5) & 3;
+                let amt = (raw >> 7) & 0x1F;
+                let can_fuse = sh == 0 || ((sh == 1 || sh == 2) && amt != 0);
+                if rn != 15 && rd != 15 && rm != 15 && can_fuse {
+                    let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
+                    out.push(CacheEvent::Access {
+                        pc: insn.pc,
+                        rn,
+                        off: i32::MIN,
+                        sz,
+                        post_shift: 0,
+                        clobbers: 1u16 << rd,
+                        allow_seed: false,
+                        is_block_op: false,
+                    });
+                    continue;
+                }
+            }
             if top == 1 && (raw & 0x0330_0000) == 0x0110_0000 {
                 let rn = ((raw >> 16) & 0xF) as u8;
                 let rd = ((raw >> 12) & 0xF) as u8;
@@ -771,7 +798,30 @@ fn decode_cache_events(insns: &[IrInsn], is_write: bool) -> Vec<CacheEvent> {
                 }
             }
         } else {
-            // Write accesses: STR/STRB, pre-inc/post-inc STR/STRB, STRH, STRD, VSTR.32/64, VPUSH/VSTMIA, STM/PUSH.
+            // Write accesses: STR/STRB, reg-indexed STR/STRB, pre-inc/post-inc STR/STRB, STRH, STRD, VSTR.32/64, VPUSH/VSTMIA, STM/PUSH.
+            if top == 1 && (raw & 0x03B0_0010) == 0x0380_0000 {
+                // AS3b: Register-indexed `STR/STRB rd, [rn, rm{, shift #amt}]`
+                let rn = ((raw >> 16) & 0xF) as u8;
+                let rd = ((raw >> 12) & 0xF) as u8;
+                let rm = (raw & 0xF) as u8;
+                let sh = (raw >> 5) & 3;
+                let amt = (raw >> 7) & 0x1F;
+                let can_fuse = sh == 0 || ((sh == 1 || sh == 2) && amt != 0);
+                if rn != 15 && rd != 15 && rm != 15 && can_fuse {
+                    let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
+                    out.push(CacheEvent::Access {
+                        pc: insn.pc,
+                        rn,
+                        off: i32::MIN,
+                        sz,
+                        post_shift: 0,
+                        clobbers: 0,
+                        allow_seed: false,
+                        is_block_op: false,
+                    });
+                    continue;
+                }
+            }
             if top == 1 && (raw & 0x0330_0000) == 0x0100_0000 {
                 let rn = ((raw >> 16) & 0xF) as u8;
                 let rd = ((raw >> 12) & 0xF) as u8;
@@ -1134,13 +1184,200 @@ fn count_future_cache_hits(
     hits
 }
 
-/// AM1b + AP1: Single-slot eviction-aware simulation over `events` (with optional forward-successor
+#[derive(Clone, Debug)]
+pub struct LoopCarryHeader {
+    pub fwd_preds: Vec<u32>,
+    pub back_preds: Vec<u32>,
+    pub body: HashSet<u32>,
+}
+
+fn has_block_copy_pair(insns: &[IrInsn]) -> bool {
+    if insns.len() < 4 {
+        return false;
+    }
+    for i in 0..insns.len() - 1 {
+        let r0 = insns[i].raw;
+        let r1 = insns[i + 1].raw;
+        if ((r0 & 0xFFF0_0000) == 0xE590_0000 && (r1 & 0xFFF0_0000) == 0xE580_0000)
+            || ((r0 & 0xFFF0_0FFF) == 0xE490_0004 && (r1 & 0xFFF0_0FFF) == 0xE480_0004)
+            || ((r0 & 0xFFB0_0F00) == 0xED90_0A00 && (r1 & 0xFFB0_0F00) == 0xED80_0A00)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_loop_cache_safe_top3(raw: u32, vfp_mode: u8) -> bool {
+    if (raw & 0x0F20_0E00) == 0x0D00_0A00 {
+        let is_dbl = (raw & (1 << 8)) != 0;
+        if is_dbl && (raw & (1 << 22)) != 0 {
+            return false;
+        }
+        let rn = (raw >> 16) & 0xF;
+        if rn == 15 && (raw & (1 << 20)) == 0 {
+            return false; // VSTR [pc, ...] is not natively emitted
+        }
+        return true; // VLDR / VSTR (F32 & F64 D0..D15)
+    }
+    if vfp_mode == 0 {
+        return false;
+    }
+    if raw == 0xEEF1_FA10 {
+        return true; // VMRS APSR_nzcv, FPSCR
+    }
+    if (raw & 0x0FE0_0F7F) == 0x0E00_0A10 && ((raw >> 12) & 0xF) < 15 {
+        return true; // VMOV Sn <-> Rt (Rt != pc)
+    }
+    if is_vfp_binary64_supported(raw) {
+        let unary = raw & 0x0FBF_0FD0;
+        let ternary = raw & 0x0FB0_0F50;
+        return matches!(
+            unary,
+            0x0EB1_0B40
+                | 0x0EB8_0BC0
+                | 0x0EBD_0BC0
+                | 0x0EBC_0BC0
+                | 0x0EB7_0AC0
+                | 0x0EB7_0BC0
+                | 0x0EB4_0B40
+                | 0x0EB4_0BC0
+                | 0x0EB1_0BC0
+        ) || matches!(
+            ternary,
+            0x0E00_0B00
+                | 0x0E00_0B40
+                | 0x0E20_0B00
+                | 0x0E30_0B00
+                | 0x0E30_0B40
+                | 0x0E80_0B00
+        );
+    }
+    if (raw & 0x0F00_0F10) == 0x0E00_0A00 {
+        let unary = raw & 0x0FBF_0FD0;
+        if matches!(
+            unary,
+            0x0EB0_0A40
+                | 0x0EB0_0AC0
+                | 0x0EB1_0A40
+                | 0x0EB1_0AC0
+                | 0x0EB4_0A40
+                | 0x0EB4_0AC0
+                | 0x0EB8_0A40
+                | 0x0EB8_0AC0
+                | 0x0EBC_0AC0
+                | 0x0EBD_0AC0
+        ) {
+            return true;
+        }
+        let ternary = raw & 0x0FB0_0F50;
+        if matches!(
+            ternary,
+            0x0E00_0A00
+                | 0x0E00_0A40
+                | 0x0E10_0A00
+                | 0x0E10_0A40
+                | 0x0E20_0A00
+                | 0x0E20_0A40
+                | 0x0E30_0A00
+                | 0x0E30_0A40
+                | 0x0E80_0A00
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn loop_body_preserves_cache(
+    blocks: &[IrBlock],
+    pc_to_idx: &HashMap<u32, usize>,
+    decoded: &[Vec<CacheEvent>],
+    body: &HashSet<u32>,
+    rn: u8,
+    off: i32,
+    vfp_mode: u8,
+) -> bool {
+    let mut any_hit = false;
+    let rn_bit = 1u16 << rn;
+    for &xpc in body {
+        let Some(&xi) = pc_to_idx.get(&xpc) else { return false };
+        let blk = &blocks[xi];
+        if has_block_copy_pair(&blk.insns) {
+            return false;
+        }
+        let has_succ_in_body = blk
+            .successors
+            .iter()
+            .filter_map(|e| e.target)
+            .any(|t| body.contains(&t));
+        if has_succ_in_body && !rcache_terminal_preserves_cache(blk) {
+            return false;
+        }
+        for insn in &blk.insns {
+            let raw = insn.raw;
+            if (raw & 0x0F00_0000) == 0x0A00_0000 && (raw >> 28) != 0xF {
+                continue;
+            }
+            if (raw >> 28) != 0xE {
+                return false;
+            }
+            let top = (raw >> 26) & 3;
+            if top == 2 {
+                return false; // LDM/STM/BL/etc.
+            }
+            if top == 0
+                && ((raw & 0x0FB0_F000) == 0x0320_F000
+                    || (raw & 0x0FBF_0FFF) == 0x010F_0000
+                    || (raw & 0x0FB0_FFF0) == 0x0120_F000
+                    || (raw & 0x0FF0_0090) == 0x0120_0080)
+            {
+                return false; // MSR #imm / MRS / MSR reg / hints / SMULWy / SMLAWy
+            }
+            if top == 1 && (raw & 0x0200_0010) == 0x0200_0010 {
+                // Media instructions: allow only natively-emitted REV/SXT/UXT/PKH/SSAT/USAT etc. handled without exec_helper
+                let is_rev_ext = matches!(raw & 0x0FFF_0FF0, 0x06BF_0F30 | 0x06BF_0FB0 | 0x06FF_0FB0)
+                    || matches!(raw & 0x0FF0_00F0, 0x06A0_0070 | 0x06B0_0070 | 0x06E0_0070 | 0x06F0_0070);
+                if !is_rev_ext {
+                    return false;
+                }
+            }
+            if top == 3 && !is_loop_cache_safe_top3(raw, vfp_mode) {
+                return false;
+            }
+            let (_, gw, _, _, may_throw) = crate::program_info::insn_gpr_vfp_rw(raw);
+            if may_throw || (gw & rn_bit) != 0 {
+                return false;
+            }
+        }
+        for &ev in &decoded[xi] {
+            match ev {
+                CacheEvent::ClearAll => return false,
+                CacheEvent::Clobber(mask) if (mask & rn_bit) != 0 => return false,
+                CacheEvent::Shift { rn: srn, .. } if srn == rn => return false,
+                CacheEvent::Access { rn: arn, off: aoff, sz, post_shift, clobbers, is_block_op, .. } => {
+                    if (clobbers & rn_bit) != 0 || (arn == rn && post_shift != 0) {
+                        return false;
+                    }
+                    if cache_event_hits(rn, off, arn, aoff, sz, is_block_op) {
+                        any_hit = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    any_hit
+}
+
+/// AM1b + AP1 + AS1: Single-slot eviction-aware simulation over `events` (with optional forward-successor
 /// `tail` lookahead). Keeps a hot multi-use base register resident across intervening 1-use accesses
-/// to another base, tracking all contributing seed PCs across diamond joins.
+/// to another base, tracking all contributing seed PCs across diamond joins and locked loop bodies.
 fn run_single_slot_cache_scan(
     events: &[CacheEvent],
     tail: &[CacheEvent],
     can_export: bool,
+    locked: bool,
     slot: &mut Option<(u8, i32, Vec<u32>)>,
     seeds: &mut HashSet<u32>,
 ) {
@@ -1170,7 +1407,7 @@ fn run_single_slot_cache_scan(
                         *slot = None;
                     }
                 }
-                if allow_seed {
+                if allow_seed && !locked {
                     let post_off = off - post_shift;
                     if (-512..=512).contains(&post_off) {
                         let cand_rem = count_future_cache_hits(events, i + 1, tail, rn, post_off);
@@ -1223,7 +1460,7 @@ pub fn scan_block_rcache_seeds(insns: &[IrInsn]) -> HashSet<u32> {
     }
     let events = decode_cache_events(insns, false);
     let mut slot = None;
-    run_single_slot_cache_scan(&events, &[], false, &mut slot, &mut seeds);
+    run_single_slot_cache_scan(&events, &[], false, false, &mut slot, &mut seeds);
     seeds
 }
 
@@ -1245,9 +1482,13 @@ pub fn rcache_terminal_preserves_cache(block: &IrBlock) -> bool {
 fn scan_fn_cache_seeds(
     blocks: &[IrBlock],
     rcache_forward_preds: &HashMap<u32, Vec<u32>>,
+    rcache_loop_headers: &HashMap<u32, LoopCarryHeader>,
     is_write: bool,
-) -> HashSet<u32> {
+    vfp_mode: u8,
+) -> (HashSet<u32>, HashMap<u32, (u8, i32)>) {
     let mut seeds = HashSet::new();
+    let mut verified_loops: HashMap<u32, (u8, i32)> = HashMap::new();
+    let mut locked_blocks: HashMap<u32, (u8, i32, Vec<u32>)> = HashMap::new();
     let decoded: Vec<Vec<CacheEvent>> = blocks
         .iter()
         .map(|b| decode_cache_events(&b.insns, is_write))
@@ -1258,33 +1499,62 @@ fn scan_fn_cache_seeds(
         .map(|(i, b)| (b.pc, i))
         .collect();
     let mut out_slot: HashMap<u32, (u8, i32, Vec<u32>)> = HashMap::new();
-    for (bi, blk) in blocks.iter().enumerate() {
-        let mut slot: Option<(u8, i32, Vec<u32>)> = rcache_forward_preds
-            .get(&blk.pc)
-            .and_then(|preds| {
-                let first = out_slot.get(&preds[0])?;
-                let (rn, off) = (first.0, first.1);
-                let mut pcs = first.2.clone();
-                for p in &preds[1..] {
-                    let s = out_slot.get(p)?;
-                    if s.0 != rn || s.1 != off {
-                        return None;
-                    }
-                    for &pc in &s.2 {
-                        if !pcs.contains(&pc) {
-                            pcs.push(pc);
-                        }
-                    }
+    let join_preds = |preds: &[u32], out_slot: &HashMap<u32, (u8, i32, Vec<u32>)>| -> Option<(u8, i32, Vec<u32>)> {
+        let first = out_slot.get(&preds[0])?;
+        let (rn, off) = (first.0, first.1);
+        let mut pcs = first.2.clone();
+        for p in &preds[1..] {
+            let s = out_slot.get(p)?;
+            if s.0 != rn || s.1 != off {
+                return None;
+            }
+            for &pc in &s.2 {
+                if !pcs.contains(&pc) {
+                    pcs.push(pc);
                 }
-                Some((rn, off, pcs))
-            });
+            }
+        }
+        Some((rn, off, pcs))
+    };
+
+    for (bi, blk) in blocks.iter().enumerate() {
+        let mut locked = false;
+        let mut slot: Option<(u8, i32, Vec<u32>)> = if let Some(lk) = locked_blocks.get(&blk.pc) {
+            locked = true;
+            Some(lk.clone())
+        } else if let Some(lh) = rcache_loop_headers.get(&blk.pc) {
+            if let Some((rn, off, pcs)) = join_preds(&lh.fwd_preds, &out_slot) {
+                let no_conflict = lh.body.iter().all(|x| !locked_blocks.contains_key(x));
+                if no_conflict
+                    && loop_body_preserves_cache(blocks, &pc_to_idx, &decoded, &lh.body, rn, off, vfp_mode)
+                {
+                    verified_loops.insert(blk.pc, (rn, off));
+                    for &x in &lh.body {
+                        locked_blocks.insert(x, (rn, off, pcs.clone()));
+                    }
+                    locked = true;
+                    Some((rn, off, pcs))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if let Some(preds) = rcache_forward_preds.get(&blk.pc) {
+            join_preds(preds, &out_slot)
+        } else {
+            None
+        };
         let preserves = rcache_terminal_preserves_cache(blk);
         let forward_succs: Vec<u32> = if preserves {
             blk.successors
                 .iter()
                 .filter(|e| matches!(e.kind, EdgeKind::Fallthrough | EdgeKind::Branch))
                 .filter_map(|e| e.target)
-                .filter(|t| rcache_forward_preds.get(t).map_or(false, |ps| ps.contains(&blk.pc)))
+                .filter(|t| {
+                    rcache_forward_preds.get(t).map_or(false, |ps| ps.contains(&blk.pc))
+                        || rcache_loop_headers.get(t).map_or(false, |lh| lh.fwd_preds.contains(&blk.pc))
+                })
                 .collect()
         } else {
             Vec::new()
@@ -1305,21 +1575,23 @@ fn scan_fn_cache_seeds(
             })
             .and_then(|t| pc_to_idx.get(&t))
             .map_or(&[], |&ti| decoded[ti].as_slice());
-        run_single_slot_cache_scan(&decoded[bi], tail_slice, can_export, &mut slot, &mut seeds);
+        run_single_slot_cache_scan(&decoded[bi], tail_slice, can_export, locked, &mut slot, &mut seeds);
         if let Some(s) = slot {
             if preserves {
                 out_slot.insert(blk.pc, s);
             }
         }
     }
-    seeds
+    (seeds, verified_loops)
 }
 
 pub fn scan_fn_rcache_seeds(
     blocks: &[IrBlock],
     rcache_forward_preds: &HashMap<u32, Vec<u32>>,
-) -> HashSet<u32> {
-    scan_fn_cache_seeds(blocks, rcache_forward_preds, false)
+    rcache_loop_headers: &HashMap<u32, LoopCarryHeader>,
+    vfp_mode: u8,
+) -> (HashSet<u32>, HashMap<u32, (u8, i32)>) {
+    scan_fn_cache_seeds(blocks, rcache_forward_preds, rcache_loop_headers, false, vfp_mode)
 }
 
 pub fn scan_block_wcache_seeds(insns: &[IrInsn]) -> HashSet<u32> {
@@ -1329,15 +1601,17 @@ pub fn scan_block_wcache_seeds(insns: &[IrInsn]) -> HashSet<u32> {
     }
     let events = decode_cache_events(insns, true);
     let mut slot = None;
-    run_single_slot_cache_scan(&events, &[], false, &mut slot, &mut seeds);
+    run_single_slot_cache_scan(&events, &[], false, false, &mut slot, &mut seeds);
     seeds
 }
 
 pub fn scan_fn_wcache_seeds(
     blocks: &[IrBlock],
     rcache_forward_preds: &HashMap<u32, Vec<u32>>,
-) -> HashSet<u32> {
-    scan_fn_cache_seeds(blocks, rcache_forward_preds, true)
+    rcache_loop_headers: &HashMap<u32, LoopCarryHeader>,
+    vfp_mode: u8,
+) -> (HashSet<u32>, HashMap<u32, (u8, i32)>) {
+    scan_fn_cache_seeds(blocks, rcache_forward_preds, rcache_loop_headers, true, vfp_mode)
 }
 
 pub fn scan_block_nz_only_hw_pcs(
@@ -1483,6 +1757,7 @@ pub struct FnEmitter<'a, 'b> {
     pub entry_not_reentered: bool,
     pub single_pred_blocks: HashSet<u32>,
     pub rcache_forward_preds: HashMap<u32, Vec<u32>>,
+    pub rcache_loop_headers: HashMap<u32, LoopCarryHeader>,
     pub block_order: HashMap<u32, usize>,
     pub direct_hw_blim_blocks: HashSet<u32>,
 
@@ -1923,18 +2198,33 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
-        // Single-predecessor & forward-edge predecessor maps (AP1: diamond joins)
+        // Single-predecessor, forward-edge predecessor (AP1/AS1a), and natural loop-header (AS1b) maps.
+        // AS1a: `emit_cold_resume_switch`, non-first-entry `emit_pc_switch`, and cold block-entry hooks
+        // all poison `w16 = 0x2000` and `w17 = 0x2000`, so every `rcache`/`wcache` bounds check misses
+        // safely on any resume/dispatch entry; thus `dispatch_entries` and `resume_entries` do NOT
+        // disallow cross-block `rcache`/`wcache` propagation (unlike `disallowed_single`, which guards
+        // `direct_hw_blim_blocks` hardware NZCV liveness and MUST keep `dispatch_entries`/`resume_entries`).
         let mut pred_counts: HashMap<u32, usize> = blocks.iter().map(|b| (b.pc, 0)).collect();
         let mut pred_list: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut rcache_disallowed: HashSet<u32> = HashSet::new();
         rcache_disallowed.insert(fn_entry);
-        for &e in &func.dispatch_entries { rcache_disallowed.insert(e); }
-        for &e in &func.resume_entries { rcache_disallowed.insert(e); }
         let mut disallowed_single: HashSet<u32> = HashSet::new();
         disallowed_single.insert(fn_entry);
         for &e in &func.dispatch_entries { disallowed_single.insert(e); }
         for &e in &func.resume_entries { disallowed_single.insert(e); }
         for blk in blocks {
+            if let Some(last) = blk.insns.last() {
+                if (last.raw & 0x0FFF_FFF0) == 0x008F_F100 && (last.raw & 0xF) != 15 {
+                    let base_pc = last.pc.wrapping_add(8);
+                    for k in 0..512u32 {
+                        let Some(target) = base_pc.checked_add(k * 4) else { break };
+                        if !block_pcs.contains(&target) {
+                            break;
+                        }
+                        rcache_disallowed.insert(target);
+                    }
+                }
+            }
             for e in &blk.successors {
                 if e.kind == EdgeKind::DirectCall { continue; }
                 let Some(ti) = e.target else { continue };
@@ -1958,14 +2248,71 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             .map(|(&bpc, _)| bpc)
             .collect();
         let block_order: HashMap<u32, usize> = blocks.iter().enumerate().map(|(i, b)| (b.pc, i)).collect();
-        let rcache_forward_preds: HashMap<u32, Vec<u32>> = pred_list
-            .into_iter()
-            .filter(|(bpc, ps)| {
-                !ps.is_empty()
-                    && !rcache_disallowed.contains(bpc)
-                    && ps.iter().all(|p| block_order[p] < block_order[bpc])
-            })
-            .collect();
+        let mut rcache_forward_preds: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut rcache_loop_headers: HashMap<u32, LoopCarryHeader> = HashMap::new();
+        for (&bpc, ps) in &pred_list {
+            if ps.is_empty() || rcache_disallowed.contains(&bpc) {
+                continue;
+            }
+            let h_ord = block_order[&bpc];
+            let mut fwd_preds = Vec::new();
+            let mut back_preds = Vec::new();
+            for &p in ps {
+                if block_order[&p] < h_ord {
+                    fwd_preds.push(p);
+                } else {
+                    back_preds.push(p);
+                }
+            }
+            if fwd_preds.is_empty() {
+                continue;
+            }
+            if back_preds.is_empty() {
+                rcache_forward_preds.insert(bpc, fwd_preds);
+                continue;
+            }
+            // AS1b: Reverse DFS from back-edge predecessors stopping at header `bpc`.
+            // If every node in the loop body has order >= h_ord and is not in `rcache_disallowed`,
+            // then `bpc` is the unique entry into `body` and is always visited first in layout order.
+            let mut body: HashSet<u32> = HashSet::new();
+            body.insert(bpc);
+            let mut stack: Vec<u32> = Vec::new();
+            for &bp in &back_preds {
+                if body.insert(bp) {
+                    stack.push(bp);
+                }
+            }
+            let mut valid_natural = true;
+            while let Some(cur) = stack.pop() {
+                if body.len() > 32
+                    || rcache_disallowed.contains(&cur)
+                    || block_order[&cur] < h_ord
+                {
+                    valid_natural = false;
+                    break;
+                }
+                if let Some(cps) = pred_list.get(&cur) {
+                    for &cp in cps {
+                        if body.insert(cp) {
+                            stack.push(cp);
+                        }
+                    }
+                } else {
+                    valid_natural = false;
+                    break;
+                }
+            }
+            if valid_natural && body.len() <= 32 {
+                rcache_loop_headers.insert(
+                    bpc,
+                    LoopCarryHeader {
+                        fwd_preds,
+                        back_preds,
+                        body,
+                    },
+                );
+            }
+        }
 
         // Callee-saved register list
         let needs_memory_reg = plan.needs_mem_reads || plan.needs_mem_writes;
@@ -2117,6 +2464,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             entry_not_reentered,
             single_pred_blocks,
             rcache_forward_preds,
+            rcache_loop_headers,
             block_order,
             direct_hw_blim_blocks: HashSet::new(),
             needs_memory_reg,
@@ -2902,12 +3250,55 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         Self::append_cold_cbnz_to(&mut self.scratch.cold, self.obj, self.small_function, sf, rt, target);
     }
 
+    #[inline]
+    pub fn paired_ops_len(items: &[(u8, u8)]) -> usize {
+        let mut i = 0;
+        let mut c = 0;
+        while i < items.len() {
+            if i + 1 < items.len() && items[i + 1].0 == items[i].0 + 1 {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            c += 1;
+        }
+        c
+    }
+
     pub fn emit_cs_flush_call_to(&mut self, to_cold: bool) {
         if self.in_frameless {
             return;
         }
-        let has_v = self.csvfp_items.iter().any(|&(l, _)| (self.written_promoted_vfp & (1 << l)) != 0);
-        let has_g = self.csgpr_items.iter().any(|&(r, _)| (self.written_promoted_gprs & (1 << r)) != 0);
+        let v_items: Vec<(u8, u8)> = self
+            .csvfp_items
+            .iter()
+            .copied()
+            .filter(|&(l, _)| (self.written_promoted_vfp & (1 << l)) != 0)
+            .collect();
+        let g_items: Vec<(u8, u8)> = self
+            .csgpr_items
+            .iter()
+            .copied()
+            .filter(|&(r, _)| (self.written_promoted_gprs & (1 << r)) != 0)
+            .collect();
+        let total_ops = Self::paired_ops_len(&v_items) + Self::paired_ops_len(&g_items);
+        if total_ops == 0 {
+            return;
+        }
+        let max_inline = if to_cold { 1 } else { 2 };
+        if total_ops <= max_inline {
+            if to_cold {
+                Self::emit_paired_vfp_ops(&mut self.scratch.cold, &v_items, false);
+                Self::emit_paired_gpr_ops(&mut self.scratch.cold, &g_items, false);
+            } else {
+                Self::emit_paired_vfp_ops(&mut self.scratch.body, &v_items, false);
+                Self::emit_paired_gpr_ops(&mut self.scratch.body, &g_items, false);
+                self.clear_recent();
+            }
+            return;
+        }
+        let has_v = !v_items.is_empty();
+        let has_g = !g_items.is_empty();
         let lbl = if has_v && has_g {
             self.used_cs_flush = true;
             self.used_csgpr_flush = true;
@@ -2915,11 +3306,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else if has_v {
             self.used_csvfp_flush = true;
             self.csvfp_flush_lbl
-        } else if has_g {
+        } else {
             self.used_csgpr_flush = true;
             self.csgpr_flush_lbl
-        } else {
-            return;
         };
         if to_cold {
             self.scratch.cold.bl_lbl(lbl);
@@ -2933,6 +3322,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if self.in_frameless {
             return;
         }
+        let total_ops = Self::paired_ops_len(&self.csvfp_items) + Self::paired_ops_len(&self.csgpr_items);
+        if total_ops == 0 {
+            return;
+        }
+        let max_inline = if to_cold { 1 } else { 2 };
+        if total_ops <= max_inline {
+            if to_cold {
+                Self::emit_paired_vfp_ops(&mut self.scratch.cold, &self.csvfp_items, true);
+                Self::emit_paired_gpr_ops(&mut self.scratch.cold, &self.csgpr_items, true);
+            } else {
+                Self::emit_paired_vfp_ops(&mut self.scratch.body, &self.csvfp_items, true);
+                Self::emit_paired_gpr_ops(&mut self.scratch.body, &self.csgpr_items, true);
+                self.clear_recent();
+            }
+            return;
+        }
         let lbl = if self.has_csvfp && self.has_csgpr {
             self.used_cs_reload = true;
             self.used_csgpr_reload = true;
@@ -2940,11 +3345,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else if self.has_csvfp {
             self.used_csvfp_reload = true;
             self.csvfp_reload_lbl
-        } else if self.has_csgpr {
+        } else {
             self.used_csgpr_reload = true;
             self.csgpr_reload_lbl
-        } else {
-            return;
         };
         if to_cold {
             self.scratch.cold.bl_lbl(lbl);
@@ -2956,8 +3359,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
     pub fn emit_csgpr_flush_call_to(&mut self, to_cold: bool) {
         if self.in_frameless { return; }
-        let has_g = self.csgpr_items.iter().any(|&(r, _)| (self.written_promoted_gprs & (1 << r)) != 0);
-        if !has_g { return; }
+        let g_items: Vec<(u8, u8)> = self
+            .csgpr_items
+            .iter()
+            .copied()
+            .filter(|&(r, _)| (self.written_promoted_gprs & (1 << r)) != 0)
+            .collect();
+        let ops = Self::paired_ops_len(&g_items);
+        if ops == 0 { return; }
+        let max_inline = if to_cold { 1 } else { 2 };
+        if ops <= max_inline {
+            if to_cold {
+                Self::emit_paired_gpr_ops(&mut self.scratch.cold, &g_items, false);
+            } else {
+                Self::emit_paired_gpr_ops(&mut self.scratch.body, &g_items, false);
+                self.clear_recent();
+            }
+            return;
+        }
         self.used_csgpr_flush = true;
         if to_cold { self.scratch.cold.bl_lbl(self.csgpr_flush_lbl); }
         else { self.scratch.body.bl_lbl(self.csgpr_flush_lbl); self.clear_recent(); }
@@ -2965,6 +3384,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
     pub fn emit_csgpr_reload_call_to(&mut self, to_cold: bool) {
         if self.in_frameless || !self.has_csgpr { return; }
+        let ops = Self::paired_ops_len(&self.csgpr_items);
+        let max_inline = if to_cold { 1 } else { 2 };
+        if ops <= max_inline {
+            if to_cold {
+                Self::emit_paired_gpr_ops(&mut self.scratch.cold, &self.csgpr_items, true);
+            } else {
+                Self::emit_paired_gpr_ops(&mut self.scratch.body, &self.csgpr_items, true);
+                self.clear_recent();
+            }
+            return;
+        }
         self.used_csgpr_reload = true;
         if to_cold { self.scratch.cold.bl_lbl(self.csgpr_reload_lbl); }
         else { self.scratch.body.bl_lbl(self.csgpr_reload_lbl); self.clear_recent(); }
@@ -2972,8 +3402,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
     pub fn emit_csvfp_flush_call_to(&mut self, to_cold: bool) {
         if self.in_frameless { return; }
-        let has_v = self.csvfp_items.iter().any(|&(l, _)| (self.written_promoted_vfp & (1 << l)) != 0);
-        if !has_v { return; }
+        let v_items: Vec<(u8, u8)> = self
+            .csvfp_items
+            .iter()
+            .copied()
+            .filter(|&(l, _)| (self.written_promoted_vfp & (1 << l)) != 0)
+            .collect();
+        let ops = Self::paired_ops_len(&v_items);
+        if ops == 0 { return; }
+        let max_inline = if to_cold { 1 } else { 2 };
+        if ops <= max_inline {
+            if to_cold {
+                Self::emit_paired_vfp_ops(&mut self.scratch.cold, &v_items, false);
+            } else {
+                Self::emit_paired_vfp_ops(&mut self.scratch.body, &v_items, false);
+                self.clear_recent();
+            }
+            return;
+        }
         self.used_csvfp_flush = true;
         if to_cold { self.scratch.cold.bl_lbl(self.csvfp_flush_lbl); }
         else { self.scratch.body.bl_lbl(self.csvfp_flush_lbl); self.clear_recent(); }
@@ -2981,6 +3427,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
     pub fn emit_csvfp_reload_call_to(&mut self, to_cold: bool) {
         if self.in_frameless || !self.has_csvfp { return; }
+        let ops = Self::paired_ops_len(&self.csvfp_items);
+        let max_inline = if to_cold { 1 } else { 2 };
+        if ops <= max_inline {
+            if to_cold {
+                Self::emit_paired_vfp_ops(&mut self.scratch.cold, &self.csvfp_items, true);
+            } else {
+                Self::emit_paired_vfp_ops(&mut self.scratch.body, &self.csvfp_items, true);
+                self.clear_recent();
+            }
+            return;
+        }
         self.used_csvfp_reload = true;
         if to_cold { self.scratch.cold.bl_lbl(self.csvfp_reload_lbl); }
         else { self.scratch.body.bl_lbl(self.csvfp_reload_lbl); self.clear_recent(); }
@@ -3429,19 +3886,33 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         let check_vcmp = self.ctx.cfg.vfp_mode != 0 && self.uses_flags;
         let use_fn_rcache = self.plan.needs_mem_reads && !self.has_pc_switches;
-        let fn_rcache_seeds = if use_fn_rcache {
-            scan_fn_rcache_seeds(blocks, &self.rcache_forward_preds)
+        let (fn_rcache_seeds, verified_rc_loops) = if use_fn_rcache {
+            scan_fn_rcache_seeds(
+                blocks,
+                &self.rcache_forward_preds,
+                &self.rcache_loop_headers,
+                self.ctx.cfg.vfp_mode,
+            )
         } else {
-            HashSet::new()
+            (HashSet::new(), HashMap::new())
         };
         let mut out_rcache: HashMap<u32, (u8, i32)> = HashMap::new();
+        let mut active_rc_locked: HashMap<u32, (u8, i32)> = HashMap::new();
+        let mut active_rc_headers: Vec<(u32, (u8, i32))> = Vec::new();
         let use_fn_wcache = self.plan.wcache_fp_reg.is_some() && !self.has_pc_switches;
-        let fn_wcache_seeds = if use_fn_wcache {
-            scan_fn_wcache_seeds(blocks, &self.rcache_forward_preds)
+        let (fn_wcache_seeds, verified_wc_loops) = if use_fn_wcache {
+            scan_fn_wcache_seeds(
+                blocks,
+                &self.rcache_forward_preds,
+                &self.rcache_loop_headers,
+                self.ctx.cfg.vfp_mode,
+            )
         } else {
-            HashSet::new()
+            (HashSet::new(), HashMap::new())
         };
         let mut out_wcache: HashMap<u32, (u8, i32)> = HashMap::new();
+        let mut active_wc_locked: HashMap<u32, (u8, i32)> = HashMap::new();
+        let mut active_wc_headers: Vec<(u32, (u8, i32))> = Vec::new();
         let can_prop_w8 = !self.ctx.cfg.block_entry_hooks
             && self.plan.use_fpscr_cache
             && self.plan.fpscr_bad_reg.is_none()
@@ -3468,27 +3939,69 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let block = &blocks[idx];
             let bpc = block.pc;
             self.next_block_pc = blocks.get(idx + 1).map(|b| b.pc);
+            let mut rc_locked = false;
             self.rcache = if use_fn_rcache {
-                self.rcache_forward_preds.get(&bpc).and_then(|preds| {
-                    let first = *out_rcache.get(&preds[0])?;
-                    if preds[1..].iter().all(|p| out_rcache.get(p) == Some(&first)) {
-                        Some(first)
+                if let Some(&lk) = active_rc_locked.get(&bpc) {
+                    rc_locked = true;
+                    Some(lk)
+                } else if let Some(&expected) = verified_rc_loops.get(&bpc) {
+                    let lh = &self.rcache_loop_headers[&bpc];
+                    let preds_match = !lh.fwd_preds.is_empty()
+                        && lh.fwd_preds.iter().all(|p| out_rcache.get(p) == Some(&expected));
+                    let no_conflict = lh.body.iter().all(|x| !active_rc_locked.contains_key(x));
+                    if preds_match && no_conflict {
+                        for &x in &lh.body {
+                            active_rc_locked.insert(x, expected);
+                        }
+                        active_rc_headers.push((bpc, expected));
+                        rc_locked = true;
+                        Some(expected)
                     } else {
                         None
                     }
-                })
+                } else {
+                    self.rcache_forward_preds.get(&bpc).and_then(|preds| {
+                        let first = *out_rcache.get(&preds[0])?;
+                        if preds[1..].iter().all(|p| out_rcache.get(p) == Some(&first)) {
+                            Some(first)
+                        } else {
+                            None
+                        }
+                    })
+                }
             } else {
                 None
             };
+            let mut wc_locked = false;
             self.wcache = if use_fn_wcache {
-                self.rcache_forward_preds.get(&bpc).and_then(|preds| {
-                    let first = *out_wcache.get(&preds[0])?;
-                    if preds[1..].iter().all(|p| out_wcache.get(p) == Some(&first)) {
-                        Some(first)
+                if let Some(&lk) = active_wc_locked.get(&bpc) {
+                    wc_locked = true;
+                    Some(lk)
+                } else if let Some(&expected) = verified_wc_loops.get(&bpc) {
+                    let lh = &self.rcache_loop_headers[&bpc];
+                    let preds_match = !lh.fwd_preds.is_empty()
+                        && lh.fwd_preds.iter().all(|p| out_wcache.get(p) == Some(&expected));
+                    let no_conflict = lh.body.iter().all(|x| !active_wc_locked.contains_key(x));
+                    if preds_match && no_conflict {
+                        for &x in &lh.body {
+                            active_wc_locked.insert(x, expected);
+                        }
+                        active_wc_headers.push((bpc, expected));
+                        wc_locked = true;
+                        Some(expected)
                     } else {
                         None
                     }
-                })
+                } else {
+                    self.rcache_forward_preds.get(&bpc).and_then(|preds| {
+                        let first = *out_wcache.get(&preds[0])?;
+                        if preds[1..].iter().all(|p| out_wcache.get(p) == Some(&first)) {
+                            Some(first)
+                        } else {
+                            None
+                        }
+                    })
+                }
             } else {
                 None
             };
@@ -3515,14 +4028,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 self.dirty_in.get(&bpc).copied().unwrap_or(true)
             };
-            self.rcache_seed_pcs = if use_fn_rcache {
+            self.rcache_seed_pcs = if rc_locked {
+                HashSet::new()
+            } else if use_fn_rcache {
                 fn_rcache_seeds.clone()
             } else if self.plan.needs_mem_reads {
                 scan_block_rcache_seeds(&block.insns)
             } else {
                 HashSet::new()
             };
-            self.wcache_seed_pcs = if use_fn_wcache {
+            self.wcache_seed_pcs = if wc_locked {
+                HashSet::new()
+            } else if use_fn_wcache {
                 fn_wcache_seeds.clone()
             } else if self.plan.wcache_fp_reg.is_some() {
                 scan_block_wcache_seeds(&block.insns)
@@ -3960,6 +4477,26 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
         self.next_block_pc = None;
+        for (hpc, expected) in &active_rc_headers {
+            for &bp in &self.rcache_loop_headers[hpc].back_preds {
+                debug_assert_eq!(
+                    out_rcache.get(&bp),
+                    Some(expected),
+                    "AS1b rcache back-edge mismatch: header=0x{hpc:08x} back_pred=0x{bp:08x} expected={expected:?} got={:?}",
+                    out_rcache.get(&bp)
+                );
+            }
+        }
+        for (hpc, expected) in &active_wc_headers {
+            for &bp in &self.rcache_loop_headers[hpc].back_preds {
+                debug_assert_eq!(
+                    out_wcache.get(&bp),
+                    Some(expected),
+                    "AS1b wcache back-edge mismatch: header=0x{hpc:08x} back_pred=0x{bp:08x} expected={expected:?} got={:?}",
+                    out_wcache.get(&bp)
+                );
+            }
+        }
 
         // Shared blim_tail stubs
         if used_blim_tail {

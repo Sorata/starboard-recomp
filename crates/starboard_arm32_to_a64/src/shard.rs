@@ -2580,5 +2580,229 @@ mod tests {
         let csel_cnt = words.iter().filter(|&&w| (w & 0xFFE0_0C00) == 0x1A80_0000).count();
         assert!(csel_cnt >= 7, "AR4: expected >=7 csel_w for predicated ops, got {csel_cnt}");
     }
+
+    #[test]
+    fn test_batch_as_cross_block_loop_cache_cold_za_reg_idx_vcvt() {
+        use crate::program_info::insn_gpr_vfp_rw;
+
+        // AS4a: Exact GPR RW masks for QADD/QSUB/QDADD/QDSUB, SMULWy, SMLAWy, SMMUL/SMMLA/SMMLS, USAD8/USADA8.
+        assert_eq!(insn_gpr_vfp_rw(0xE102_0051), ((1 << 2) | (1 << 1), 1 << 0, 0, 0, false)); // qadd r0, r1, r2
+        assert_eq!(insn_gpr_vfp_rw(0xE122_0051), ((1 << 2) | (1 << 1), 1 << 0, 0, 0, false)); // qsub r0, r1, r2
+        assert_eq!(insn_gpr_vfp_rw(0xE142_0051), ((1 << 2) | (1 << 1), 1 << 0, 0, 0, false)); // qdadd r0, r1, r2
+        assert_eq!(insn_gpr_vfp_rw(0xE162_0051), ((1 << 2) | (1 << 1), 1 << 0, 0, 0, false)); // qdsub r0, r1, r2
+        assert_eq!(insn_gpr_vfp_rw(0xE120_02A1), ((1 << 1) | (1 << 2), 1 << 0, 0, 0, false)); // smulwb r0, r1, r2
+        assert_eq!(insn_gpr_vfp_rw(0xE120_3281), ((1 << 1) | (1 << 2) | (1 << 3), 1 << 0, 0, 0, false)); // smlawb r0, r1, r2, r3
+        assert_eq!(insn_gpr_vfp_rw(0xE750_F211), ((1 << 1) | (1 << 2), 1 << 0, 0, 0, false)); // smmul r0, r1, r2
+        assert_eq!(insn_gpr_vfp_rw(0xE750_3211), ((1 << 1) | (1 << 2) | (1 << 3), 1 << 0, 0, 0, false)); // smmla r0, r1, r2, r3
+        assert_eq!(insn_gpr_vfp_rw(0xE750_32D1), ((1 << 1) | (1 << 2) | (1 << 3), 1 << 0, 0, 0, false)); // smmls r0, r1, r2, r3
+        assert_eq!(insn_gpr_vfp_rw(0xE780_F211), ((1 << 1) | (1 << 2), 1 << 0, 0, 0, false)); // usad8 r0, r1, r2
+        assert_eq!(insn_gpr_vfp_rw(0xE780_3211), ((1 << 1) | (1 << 2) | (1 << 3), 1 << 0, 0, 0, false)); // usada8 r0, r1, r2, r3
+
+        // AS1a + AS1b + AS3b: Realistic ROM function whose dispatch_entries & resume_entries include
+        // EVERY block PC (just like ir.rs/json_loader.rs!):
+        //   B0 (preheader): ldr r4, [r0, #0]; str r4, [r1, #0]; mov r2, #0; cmp r3, #0; beq B2
+        //   B1 (diamond arm): add r4, r4, #1
+        //   B2 (diamond join + loop header!):
+        //       ldr r5, [r0, r2, lsl #2]; add r4, r4, r5; str r4, [r1, r2, lsl #2];
+        //       add r2, r2, #1; cmp r2, r3; blt B2
+        //   B3 (exit): mov r0, r4; bx lr
+        let f_loop_pc = 0x0016_0000u32;
+        let b0 = f_loop_pc;
+        let b1 = f_loop_pc + 0x14;
+        let b2 = f_loop_pc + 0x18;
+        let b3 = f_loop_pc + 0x30;
+        let f_loop = IrFunction {
+            name: "fn_as1_loop_regidx".into(),
+            entry: f_loop_pc,
+            symbol: "fn_as1_loop_regidx".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: b0,
+                    end_pc: b1,
+                    insns: vec![
+                        IrInsn { pc: b0 + 0x00, raw: 0xE590_4000 }, // ldr r4, [r0, #0]
+                        IrInsn { pc: b0 + 0x04, raw: 0xE581_4000 }, // str r4, [r1, #0]
+                        IrInsn { pc: b0 + 0x08, raw: 0xE3A0_2000 }, // mov r2, #0
+                        IrInsn { pc: b0 + 0x0C, raw: 0xE353_0000 }, // cmp r3, #0
+                        IrInsn { pc: b0 + 0x10, raw: 0x0A00_0000 }, // beq b2
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: b0 + 0x10, target: Some(b2), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: b0 + 0x10, target: Some(b1), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: b1,
+                    end_pc: b2,
+                    insns: vec![
+                        IrInsn { pc: b1 + 0x00, raw: 0xE284_4001 }, // add r4, r4, #1
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: b1, target: Some(b2), has_cond: false }],
+                },
+                IrBlock {
+                    pc: b2,
+                    end_pc: b3,
+                    insns: vec![
+                        IrInsn { pc: b2 + 0x00, raw: 0xE790_5102 }, // ldr r5, [r0, r2, lsl #2]
+                        IrInsn { pc: b2 + 0x04, raw: 0xE084_4005 }, // add r4, r4, r5
+                        IrInsn { pc: b2 + 0x08, raw: 0xE781_4102 }, // str r4, [r1, r2, lsl #2]
+                        IrInsn { pc: b2 + 0x0C, raw: 0xE282_2001 }, // add r2, r2, #1
+                        IrInsn { pc: b2 + 0x10, raw: 0xE152_0003 }, // cmp r2, r3
+                        IrInsn { pc: b2 + 0x14, raw: 0xBAFF_FFF9 }, // blt b2
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: b2 + 0x14, target: Some(b2), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: b2 + 0x14, target: Some(b3), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: b3,
+                    end_pc: b3 + 0x08,
+                    insns: vec![
+                        IrInsn { pc: b3 + 0x00, raw: 0xE1A0_0004 }, // mov r0, r4
+                        IrInsn { pc: b3 + 0x04, raw: 0xEB00_03F1 }, // bl f_callee (0x161000)
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: b3 + 0x04, target: Some(0x0016_1000), has_cond: false },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: b3 + 0x04, target: Some(b3 + 0x08), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: b3 + 0x08,
+                    end_pc: b3 + 0x0C,
+                    insns: vec![
+                        IrInsn { pc: b3 + 0x08, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: b3 + 0x08, target: None, has_cond: false }],
+                },
+            ],
+            // Every block in dispatch_entries & resume_entries (exact real-ROM behavior!)
+            resume_entries: vec![b0, b1, b2, b3, b3 + 0x08],
+            dispatch_entries: vec![b0, b1, b2, b3, b3 + 0x08],
+            direct_calls: vec![(b3 + 0x04, 0x0016_1000)],
+        };
+
+        // AS2 + AS3a + AS4b: Framed function calling a callee with <=2 caller-saved ops + VADD.F32 + VCVT.F64.F32 + VCVT.F32.F64
+        let f_callee_pc = 0x0016_1000u32;
+        let f_callee = IrFunction {
+            name: "fn_as3_callee".into(),
+            entry: f_callee_pc,
+            symbol: "fn_as3_callee".into(),
+            blocks: vec![IrBlock {
+                pc: f_callee_pc,
+                end_pc: f_callee_pc + 0x08,
+                insns: vec![
+                    IrInsn { pc: f_callee_pc + 0x00, raw: 0xE101_0050 }, // qadd r0, r0, r1
+                    IrInsn { pc: f_callee_pc + 0x04, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: f_callee_pc + 0x04, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![f_callee_pc],
+            dispatch_entries: vec![f_callee_pc],
+            direct_calls: vec![],
+        };
+
+        let f_vfp_pc = 0x0016_2000u32;
+        let v0 = f_vfp_pc;
+        let v1 = f_vfp_pc + 0x18;
+        let f_vfp = IrFunction {
+            name: "fn_as234_vfp_call".into(),
+            entry: f_vfp_pc,
+            symbol: "fn_as234_vfp_call".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: v0,
+                    end_pc: v1,
+                    insns: vec![
+                        IrInsn { pc: v0 + 0x00, raw: 0xE590_2000 }, // ldr r2, [r0]
+                        IrInsn { pc: v0 + 0x04, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2
+                        IrInsn { pc: v0 + 0x08, raw: 0xEEB7_2AC0 }, // vcvt.f64.f32 d2, s0
+                        IrInsn { pc: v0 + 0x0C, raw: 0xEEB7_1BC2 }, // vcvt.f32.f64 s2, d2
+                        IrInsn { pc: v0 + 0x10, raw: 0xE080_0002 }, // add r0, r0, r2
+                        IrInsn { pc: v0 + 0x14, raw: 0xEBFF_FBF9 }, // bl f_callee (v0+0x14+8 - 0x101C = 0x161000)
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: v0 + 0x14, target: Some(f_callee_pc), has_cond: false },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: v0 + 0x14, target: Some(v1), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: v1,
+                    end_pc: v1 + 0x08,
+                    insns: vec![
+                        IrInsn { pc: v1 + 0x00, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2
+                        IrInsn { pc: v1 + 0x04, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: v1 + 0x04, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![v0, v1],
+            dispatch_entries: vec![v0, v1],
+            direct_calls: vec![(v0 + 0x14, f_callee_pc)],
+        };
+
+        let funcs = vec![f_loop, f_callee, f_vfp];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // AS1a + AS1b + AS3b check on f_loop:
+        let (elf_loop, _) = compile_shard_to_elf(0, &funcs, &[0], &ctx, true, None).unwrap();
+        let words_loop: Vec<u32> = elf_loop.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // add x9, x16, wM, uxtw #2 => 0x8B20_4A09 (mask 0xFFE0_FFFF)
+        assert!(
+            words_loop.iter().any(|&w| (w & 0xFFE0_FFFF) == 0x8B20_4A09),
+            "AS1+AS3b: missing `add x9, x16, wM, uxtw #2` for loop-carried reg-indexed LDR rcache hit"
+        );
+        // add x9, x17, wM, uxtw #2 => 0x8B20_4A29 (mask 0xFFE0_FFFF)
+        assert!(
+            words_loop.iter().any(|&w| (w & 0xFFE0_FFFF) == 0x8B20_4A29),
+            "AS1+AS3b: missing `add x9, x17, wM, uxtw #2` for loop-carried reg-indexed STR wcache hit"
+        );
+        // cmp x9, #4092 => 0xF13F_F13F
+        let cmp_x9_4092 = words_loop.iter().filter(|&&w| w == 0xF13F_F13F).count();
+        assert!(cmp_x9_4092 >= 2, "AS3b: expected >=2 `cmp x9, #4092`, got {cmp_x9_4092}");
+
+        // AS2 + AS3a + AS4b check on f_vfp:
+        let (elf_vfp, _) = compile_shard_to_elf(0, &funcs, &[2], &ctx, true, None).unwrap();
+        let words_vfp: Vec<u32> = elf_vfp.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // Default za_outline=false stays inline in .hot (no Za* helper, b.ne ok_lbl after tst w10, #0x7f000000)
+        assert!(
+            !elf_vfp.windows(16).any(|w| w == b"sm3dl_hlp_s00_za"),
+            "default za_outline=false must not call ShardHelper::Za*"
+        );
+        // tst w10, #0x7f000000 = 0x7208_195F followed by b.ne (cond=1 -> (w & 0xFF00_001F) == 0x5400_0001)
+        assert!(
+            words_vfp.windows(2).any(|w| w[0] == 0x7208_195F && (w[1] & 0xFF00_001F) == 0x5400_0001),
+            "expected inline .hot `tst w10, #0x7f000000; b.ne ok_lbl`"
+        );
+        // AS3a: <=2-op caller-saved flush/reload inlined directly at direct call site (no sm3dl_cs* mini-helpers)
+        assert!(
+            !elf_vfp.windows(18).any(|w| w == b"sm3dl_csf_00162000")
+                && !elf_vfp.windows(18).any(|w| w == b"sm3dl_csr_00162000")
+                && !elf_vfp.windows(19).any(|w| w == b"sm3dl_csvf_00162000")
+                && !elf_vfp.windows(19).any(|w| w == b"sm3dl_csvr_00162000"),
+            "AS3a: <=2-op direct call should inline caller-saved flush/reload without mini-helpers"
+        );
+        // AS4b: ccmp w11, #0, #4, eq (0x7A40_0964) for VCVT.F64.F32 and ccmp x9, #0, #4, hs (0xFA40_2924) for VCVT.F32.F64
+        assert!(words_vfp.contains(&0x7A40_0964), "AS4b: missing `ccmp w11, #0, #4, eq` in VCVT.F64.F32");
+        assert!(words_vfp.contains(&0xFA40_2924), "AS4b: missing `ccmp x9, #0, #4, hs` in VCVT.F32.F64");
+    }
 }
 

@@ -276,6 +276,105 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         true
     }
 
+    /// AS3b: Register-indexed `LDR`/`LDRB rd, [rn, rm{, shift #amt}]` rcache hit when
+    /// `self.rcache == Some((rn, 0))` (4-5 straight-line hot insns, exact 64-bit bounds check).
+    pub fn try_emit_cached_reg_read(
+        &mut self,
+        size: u32,
+        pc: u32,
+        rn: u8,
+        rm: u8,
+        op2_sh: ShiftKind,
+        op2_amt: u32,
+        dst_w: u32,
+    ) -> bool {
+        if self.in_cond_depth != 0 || self.rcache != Some((rn, 0)) {
+            return false;
+        }
+        debug_assert!(self.plan.needs_mem_reads);
+        debug_assert!(size == 1 || size == 4);
+        let (sh, rc_sh) = if size == 1 {
+            (ShardHelper::Rd8, ShardHelper::RcRd8)
+        } else {
+            (ShardHelper::Rd32, ShardHelper::RcRd32)
+        };
+        let _ = self.scratch.helpers.get_or_alloc(self.obj, sh);
+        let rc_lbl = self.scratch.helpers.get_or_alloc(self.obj, rc_sh);
+        let had_w8 = self.w8_has_fpscr_bad;
+        let done_lbl = self.new_label();
+        let miss_lbl = self.new_label();
+        let finish_lbl = self.new_label();
+
+        self.emit_materialize_nzcv();
+        self.hw_nzcv_valid = false;
+        self.hw_nz_valid = false;
+        let mut rm_w = self.reg_or_load(10, rm, pc);
+        if rm_w == 9 {
+            self.hot().mov_w(10, 9);
+            rm_w = 10;
+        }
+        let direct_scale = op2_sh == ShiftKind::Lsl && (op2_amt == 0 || (size == 4 && op2_amt == 2));
+        if direct_scale {
+            // `x16` holds zero-extended page offset (`0..4095` or poisoned `0x2000`).
+            // `x9 = u64(w16) + (u64(rm_w) << op2_amt)` cannot wrap 64-bit, so `x9 <= 4096 - size`
+            // guarantees valid cache, zero 32-bit shift overflow, and same-page bounds!
+            self.hot().add_x_uxtw(9, 16, rm_w, op2_amt);
+            self.hot().cmp_x_imm(9, 4096 - size);
+            self.emit_cold_b(CC_HI, miss_lbl);
+            if size == 4 && op2_amt == 2 {
+                self.hot().ldr_w_uxtw_lsl2(dst_w, 15, rm_w);
+            } else if size == 4 {
+                self.hot().ldr_w_uxtw(dst_w, 15, rm_w);
+            } else {
+                self.hot().ldrb_uxtw(dst_w, 15, rm_w);
+            }
+        } else {
+            match op2_sh {
+                ShiftKind::Lsl => self.hot().lsl_w_imm(10, rm_w, op2_amt),
+                ShiftKind::Lsr => self.hot().lsr_w_imm(10, rm_w, op2_amt),
+                ShiftKind::Asr => self.hot().asr_w_imm(10, rm_w, op2_amt),
+                ShiftKind::Ror => unreachable!(),
+            }
+            self.hot().add_x_uxtw(9, 16, 10, 0);
+            self.hot().cmp_x_imm(9, 4096 - size);
+            self.emit_cold_b(CC_HI, miss_lbl);
+            if size == 4 {
+                self.hot().ldr_w_uxtw(dst_w, 15, 10);
+            } else {
+                self.hot().ldrb_uxtw(dst_w, 15, 10);
+            }
+        }
+        self.hot().bind(done_lbl);
+        self.clear_recent();
+
+        let fault_epi = self.fault_epilogue_label();
+        self.scratch.cold.bind(miss_lbl);
+        if let Some(bw) = self.plan.reg_map[rn as usize] {
+            self.scratch.cold.mov_w(1, bw as u32);
+        } else {
+            self.scratch.cold.ldr_w(1, 21, OFF_STATE_R + (rn as u32) * 4);
+        }
+        if let Some(mw) = self.plan.reg_map[rm as usize] {
+            self.scratch.cold.add_w_sh(1, 1, mw as u32, op2_sh, op2_amt);
+        } else {
+            self.scratch.cold.ldr_w(9, 21, OFF_STATE_R + (rm as u32) * 4);
+            self.scratch.cold.add_w_sh(1, 1, 9, op2_sh, op2_amt);
+        }
+        self.scratch.cold.bl_lbl(rc_lbl);
+        self.scratch.cold.cbz_lbl(0, 12, finish_lbl);
+        self.append_shard_mem_call(sh, pc, true);
+        self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+        self.scratch.cold.bind(finish_lbl);
+        if dst_w != 0 {
+            self.scratch.cold.mov_w(dst_w, 0);
+        }
+        if had_w8 {
+            self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+        }
+        self.scratch.cold.b_lbl(done_lbl);
+        true
+    }
+
     #[inline]
     pub fn can_hit_wcache(&self, size: u32, rn: u8, off: i32) -> bool {
         if self.in_cond_depth != 0 || self.plan.wcache_fp_reg.is_none() {
@@ -393,6 +492,130 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.scratch.cold.add_w_imm(1, 1, off as u32);
         } else if off < 0 {
             self.scratch.cold.sub_w_imm(1, 1, (-off) as u32);
+        }
+        self.append_shard_mem_call(cold_sh, pc, true);
+        self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+        if had_w8 {
+            self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+        }
+        self.scratch.cold.b_lbl(done_lbl);
+        true
+    }
+
+    /// AS3b: Register-indexed `STR`/`STRB rd, [rn, rm{, shift #amt}]` wcache hit when
+    /// `self.wcache == Some((rn, 0))` (exact 64-bit bounds check against `w17`).
+    pub fn try_emit_cached_reg_write(
+        &mut self,
+        size: u32,
+        pc: u32,
+        rn: u8,
+        rm: u8,
+        rd: u8,
+        op2_sh: ShiftKind,
+        op2_amt: u32,
+    ) -> bool {
+        if self.in_cond_depth != 0
+            || self.plan.wcache_fp_reg.is_none()
+            || self.wcache != Some((rn, 0))
+        {
+            return false;
+        }
+        debug_assert!(self.plan.needs_mem_writes);
+        debug_assert!(size == 1 || size == 4);
+        let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
+        let ptr_c_opt = self.plan.wcache_ptr_reg;
+
+        self.emit_materialize_nzcv();
+        self.hw_nzcv_valid = false;
+        self.hw_nz_valid = false;
+        let had_w8 = self.w8_has_fpscr_bad;
+        let miss_lbl = self.new_label();
+        let done_lbl = self.new_label();
+        let fault_epi = self.fault_epilogue_label();
+
+        // Keep `src_w` in a promoted reg or `w2` so `w9`/`w10`/`x12` cannot clobber it!
+        let mut src_w = self.reg_or_load(2, rd, pc);
+        if matches!(src_w, 9 | 10 | 12) {
+            self.hot().mov_w(2, src_w);
+            src_w = 2;
+        }
+        let mut rm_w = self.reg_or_load(10, rm, pc);
+        if rm_w == 9 {
+            self.hot().mov_w(10, 9);
+            rm_w = 10;
+        }
+
+        let direct_scale = op2_sh == ShiftKind::Lsl && (op2_amt == 0 || (size == 4 && op2_amt == 2));
+        if direct_scale {
+            self.hot().add_x_uxtw(9, 17, rm_w, op2_amt);
+            self.hot().cmp_x_imm(9, 4096 - size);
+            self.emit_cold_b(CC_HI, miss_lbl);
+            if let Some(ptr_c) = ptr_c_opt {
+                let ptr_c = ptr_c as u32;
+                if size == 4 && op2_amt == 2 {
+                    self.hot().str_w_uxtw_lsl2(src_w, ptr_c, rm_w);
+                } else if size == 4 {
+                    self.hot().str_w_uxtw(src_w, ptr_c, rm_w);
+                } else {
+                    self.hot().strb_uxtw(src_w, ptr_c, rm_w);
+                }
+            } else {
+                self.hot().ldr_x(12, fp_c, 8);
+                if size == 4 {
+                    self.hot().str_w_uxtw(src_w, 12, 9);
+                } else {
+                    self.hot().strb_uxtw(src_w, 12, 9);
+                }
+            }
+        } else {
+            match op2_sh {
+                ShiftKind::Lsl => self.hot().lsl_w_imm(10, rm_w, op2_amt),
+                ShiftKind::Lsr => self.hot().lsr_w_imm(10, rm_w, op2_amt),
+                ShiftKind::Asr => self.hot().asr_w_imm(10, rm_w, op2_amt),
+                ShiftKind::Ror => unreachable!(),
+            }
+            self.hot().add_x_uxtw(9, 17, 10, 0);
+            self.hot().cmp_x_imm(9, 4096 - size);
+            self.emit_cold_b(CC_HI, miss_lbl);
+            if let Some(ptr_c) = ptr_c_opt {
+                let ptr_c = ptr_c as u32;
+                if size == 4 {
+                    self.hot().str_w_uxtw(src_w, ptr_c, 10);
+                } else {
+                    self.hot().strb_uxtw(src_w, ptr_c, 10);
+                }
+            } else {
+                self.hot().ldr_x(12, fp_c, 8);
+                if size == 4 {
+                    self.hot().str_w_uxtw(src_w, 12, 9);
+                } else {
+                    self.hot().strb_uxtw(src_w, 12, 9);
+                }
+            }
+        }
+        if !self.x3_gen_valid {
+            self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+            self.x3_gen_valid = true;
+        }
+        self.emit_write_gen_update(fp_c, 1, done_lbl, true);
+        self.clear_recent();
+
+        let cold_sh = if size == 1 { ShardHelper::TryWr8 } else { ShardHelper::TryWr32 };
+        let _ = self.scratch.helpers.get_or_alloc(self.obj, cold_sh);
+        self.scratch.cold.bind(miss_lbl);
+        if src_w != 2 {
+            self.scratch.cold.mov_w(2, src_w);
+        }
+        if let Some(h) = self.plan.reg_map[rn as usize] {
+            self.scratch.cold.mov_w(1, h as u32);
+        } else {
+            self.scratch.cold.ldr_w(1, 21, OFF_STATE_R + (rn as u32) * 4);
+        }
+        if let Some(mw) = self.plan.reg_map[rm as usize] {
+            self.scratch.cold.add_w_sh(1, 1, mw as u32, op2_sh, op2_amt);
+        } else {
+            self.scratch.cold.ldr_w(9, 21, OFF_STATE_R + (rm as u32) * 4);
+            self.scratch.cold.add_w_sh(1, 1, 9, op2_sh, op2_amt);
         }
         self.append_shard_mem_call(cold_sh, pc, true);
         self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
@@ -719,6 +942,35 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else if self.can_hit_wcache(size, rn, off) {
                 let src_w = self.reg_or_load(2, rd, pc);
                 if self.try_emit_cached_write(size, pc, rn, off, src_w, None) {
+                    return;
+                }
+            }
+        }
+
+        // AS3b: Register-indexed `LDR/LDRB/STR/STRB rd, [rn, +rm{, shift #amt}]` rcache/wcache hit.
+        if reg_offset
+            && pre_index
+            && !writeback
+            && add_offset
+            && rn != 15
+            && rd != 15
+            && self.in_cond_depth == 0
+        {
+            let rm = (raw & 0xF) as u8;
+            let shift_type = (raw >> 5) & 0x3;
+            let amount = (raw >> 7) & 0x1F;
+            let can_fuse = (raw & (1 << 4)) == 0
+                && (shift_type == 0 || ((shift_type == 1 || shift_type == 2) && amount != 0));
+            if rm != 15 && can_fuse {
+                let size = if byte_xfer { 1 } else { 4 };
+                let op2_sh = shift_from_u32(shift_type);
+                if load {
+                    let dst_w = self.dst_reg(0, rd);
+                    if self.try_emit_cached_reg_read(size, pc, rn, rm, op2_sh, amount, dst_w) {
+                        self.commit_dst(dst_w, rd);
+                        return;
+                    }
+                } else if self.try_emit_cached_reg_write(size, pc, rn, rm, rd, op2_sh, amount) {
                     return;
                 }
             }

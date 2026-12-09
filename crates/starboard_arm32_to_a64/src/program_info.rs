@@ -227,6 +227,28 @@ pub const fn insn_gpr_vfp_rw(raw: u32) -> (u16, u16, u32, u32, bool) {
                 let pair = gbit(rdhi) | gbit(rdlo);
                 return (gbit(rm) | gbit(rs) | pair, pair, 0, 0, false);
             }
+            if matches!(raw & 0x0FF0_00F0, 0x0100_0050 | 0x0120_0050 | 0x0140_0050 | 0x0160_0050) {
+                // QADD/QSUB/QDADD/QDSUB: rd = sat(rm ± rn)
+                let rn = (raw >> 16) & 0xF;
+                let rd = (raw >> 12) & 0xF;
+                let rm = raw & 0xF;
+                return (gbit(rn) | gbit(rm), gbit(rd), 0, 0, false);
+            }
+            if (raw & 0x0FF0_00B0) == 0x0120_00A0 {
+                // SMULWy: rd = (rm * rs_y) >> 16
+                let rd = (raw >> 16) & 0xF;
+                let rs = (raw >> 8) & 0xF;
+                let rm = raw & 0xF;
+                return (gbit(rm) | gbit(rs), gbit(rd), 0, 0, false);
+            }
+            if (raw & 0x0FF0_00B0) == 0x0120_0080 {
+                // SMLAWy: rd = ((rm * rs_y) >> 16) + ra
+                let rd = (raw >> 16) & 0xF;
+                let ra = (raw >> 12) & 0xF;
+                let rs = (raw >> 8) & 0xF;
+                let rm = raw & 0xF;
+                return (gbit(rm) | gbit(rs) | gbit(ra), gbit(rd), 0, 0, false);
+            }
             if (raw & 0x0190_0000) == 0x0100_0000 {
                 return (0x7FFF, 0x7FFF, 0, 0, false);
             }
@@ -370,6 +392,24 @@ pub const fn insn_gpr_vfp_rw(raw: u32) -> (u16, u16, u32, u32, bool) {
             }
             if matches!(raw & 0x0FF0_0070, 0x0680_0010 | 0x0680_0050) {
                 return (gbit((raw >> 16) & 0xF) | gbit(raw & 0xF), gbit((raw >> 12) & 0xF), 0, 0, false);
+            }
+            if (raw & 0x0FF0_0030) == 0x0750_0010 && matches!((raw >> 6) & 3, 0 | 3) {
+                // SMMUL / SMMLA / SMMLS
+                let rd = (raw >> 16) & 0xF;
+                let ra = (raw >> 12) & 0xF;
+                let rm = (raw >> 8) & 0xF;
+                let rn = raw & 0xF;
+                let gr = gbit(rn) | gbit(rm) | if ra == 15 { 0 } else { gbit(ra) };
+                return (gr, gbit(rd), 0, 0, false);
+            }
+            if (raw & 0x0FF0_00F0) == 0x0780_0010 {
+                // USAD8 / USADA8
+                let rd = (raw >> 16) & 0xF;
+                let ra = (raw >> 12) & 0xF;
+                let rm = (raw >> 8) & 0xF;
+                let rn = raw & 0xF;
+                let gr = gbit(rn) | gbit(rm) | if ra == 15 { 0 } else { gbit(ra) };
+                return (gr, gbit(rd), 0, 0, false);
             }
             return (0x7FFF, 0x7FFF, 0, 0, false);
         }

@@ -81,6 +81,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if restore_x3 {
             self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
         }
+        if self.plan.needs_mem_reads {
+            self.hot().movz_w(16, 0x2000, 0);
+        }
+        if self.plan.wcache_fp_reg.is_some() {
+            self.hot().movz_w(17, 0x2000, 0);
+        }
     }
 
     pub fn emit_direct_branch(&mut self, target: u32) {
