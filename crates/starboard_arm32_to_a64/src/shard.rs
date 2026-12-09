@@ -3017,5 +3017,275 @@ mod tests {
         assert!(elf2.windows(18).any(|w| w == b"sm3dl_hlp_s00_rd64"), "AT4: missing Rd64 cold fallback");
         assert!(elf2.windows(18).any(|w| w == b"sm3dl_hlp_s00_wr64"), "AT4: missing Wr64 cold fallback");
     }
+
+    #[test]
+    fn test_batch_au_w8_caseb_media_dmin_za_pred() {
+        // External helper callee (not inlined) to clobber w8 before AU1a loop.
+        let callee_pc = 0x0018_0000u32;
+        let f_callee = IrFunction {
+            name: "fn_au_callee".into(),
+            entry: callee_pc,
+            symbol: "fn_au_callee".into(),
+            blocks: vec![IrBlock {
+                pc: callee_pc,
+                end_pc: callee_pc + 0x24,
+                insns: vec![
+                    IrInsn { pc: callee_pc + 0x00, raw: 0xE280_0001 }, // add r0, r0, #1
+                    IrInsn { pc: callee_pc + 0x04, raw: 0xE280_0001 },
+                    IrInsn { pc: callee_pc + 0x08, raw: 0xE280_0001 },
+                    IrInsn { pc: callee_pc + 0x0C, raw: 0xE280_0001 },
+                    IrInsn { pc: callee_pc + 0x10, raw: 0xE280_0001 },
+                    IrInsn { pc: callee_pc + 0x14, raw: 0xE280_0001 },
+                    IrInsn { pc: callee_pc + 0x18, raw: 0xE280_0001 },
+                    IrInsn { pc: callee_pc + 0x1C, raw: 0xE280_0001 },
+                    IrInsn { pc: callee_pc + 0x20, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: callee_pc + 0x20, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![callee_pc],
+            dispatch_entries: vec![callee_pc],
+            direct_calls: vec![],
+        };
+
+        // 1. AU1a + AU3 + AU4: High-GPR-pressure (w8 spill) function with BL before VFP loop,
+        //    plus predicated ADDEQ + predicated VADDNE.F32 + VMUL.F32 inside the loop.
+        let f1_pc = 0x0018_1000u32;
+        let a0 = f1_pc;
+        let a1 = f1_pc + 0x18;
+        let a2 = f1_pc + 0x54;
+        let bl_callee = (((callee_pc.wrapping_sub(a0 + 0x10 + 8)) >> 2) & 0x00FF_FFFF) | 0xEB00_0000;
+        let f_au1a_au4 = IrFunction {
+            name: "fn_au1a_au4_w8".into(),
+            entry: f1_pc,
+            symbol: "fn_au1a_au4_w8".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: a0,
+                    end_pc: a1,
+                    insns: vec![
+                        IrInsn { pc: a0 + 0x00, raw: 0xE92D_43F0 }, // push {r4-r9, lr}
+                        IrInsn { pc: a0 + 0x04, raw: 0xE1A0_4000 }, // mov r4, r0
+                        IrInsn { pc: a0 + 0x08, raw: 0xE1A0_5001 }, // mov r5, r1
+                        IrInsn { pc: a0 + 0x0C, raw: 0xE1A0_6002 }, // mov r6, r2
+                        IrInsn { pc: a0 + 0x10, raw: bl_callee },   // bl fn_au_callee (clobbers w8!)
+                        IrInsn { pc: a0 + 0x14, raw: 0xE1A0_7000 }, // mov r7, r0
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: a0 + 0x10, target: Some(callee_pc), has_cond: false },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: a0 + 0x14, target: Some(a1), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: a1,
+                    end_pc: a2,
+                    insns: vec![
+                        IrInsn { pc: a1 + 0x00, raw: 0xED94_0A00 }, // vldr s0, [r4, #0]
+                        IrInsn { pc: a1 + 0x04, raw: 0xED94_1A01 }, // vldr s2, [r4, #4]
+                        IrInsn { pc: a1 + 0x08, raw: 0xE316_0001 }, // tst r6, #1
+                        IrInsn { pc: a1 + 0x0C, raw: 0x0287_7001 }, // addeq r7, r7, #1 (AU4 preserves w8!)
+                        IrInsn { pc: a1 + 0x10, raw: 0x1E30_0A01 }, // vaddne.f32 s0, s0, s2 (AU4 reuses w8!)
+                        IrInsn { pc: a1 + 0x14, raw: 0xEE20_0A01 }, // vmul.f32 s0, s0, s2 (AU3 branch-free ZA!)
+                        IrInsn { pc: a1 + 0x18, raw: 0xED85_0A00 }, // vstr s0, [r5, #0]
+                        IrInsn { pc: a1 + 0x1C, raw: 0xE087_7008 }, // add r7, r7, r8
+                        IrInsn { pc: a1 + 0x20, raw: 0xE088_8009 }, // add r8, r8, r9
+                        IrInsn { pc: a1 + 0x24, raw: 0xE089_9003 }, // add r9, r9, r3
+                        IrInsn { pc: a1 + 0x28, raw: 0xE083_3007 }, // add r3, r3, r7
+                        IrInsn { pc: a1 + 0x2C, raw: 0xE284_4008 }, // add r4, r4, #8
+                        IrInsn { pc: a1 + 0x30, raw: 0xE285_5004 }, // add r5, r5, #4
+                        IrInsn { pc: a1 + 0x34, raw: 0xE256_6001 }, // subs r6, r6, #1
+                        IrInsn { pc: a1 + 0x38, raw: 0x1AFF_FFF0 }, // bne a1
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: a1 + 0x38, target: Some(a1), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: a1 + 0x38, target: Some(a2), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: a2,
+                    end_pc: a2 + 0x08,
+                    insns: vec![
+                        IrInsn { pc: a2 + 0x00, raw: 0xE1A0_0007 }, // mov r0, r7
+                        IrInsn { pc: a2 + 0x04, raw: 0xE8BD_83F0 }, // pop {r4-r9, pc}
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: a2 + 0x04, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![a0, a1, a2],
+            dispatch_entries: vec![a0, a1, a2],
+            direct_calls: vec![(a0 + 0x10, callee_pc)],
+        };
+
+        // 2. AU1b: Loop with VMOV Dm, Rt, Rt2 + REV + PKHBT + SMUAD + VMRS Rt, FPSCR -> Case-B rcache+wcache!
+        let f2_pc = 0x0018_2000u32;
+        let m0 = f2_pc;
+        let m1 = f2_pc + 0x08;
+        let m2 = f2_pc + 0x38;
+        let f_au1b = IrFunction {
+            name: "fn_au1b_media_vmov".into(),
+            entry: f2_pc,
+            symbol: "fn_au1b_media_vmov".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: m0,
+                    end_pc: m1,
+                    insns: vec![
+                        IrInsn { pc: m0 + 0x00, raw: 0xE3A0_3000 }, // mov r3, #0
+                        IrInsn { pc: m0 + 0x04, raw: 0xE352_0000 }, // cmp r2, #0
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: m0 + 0x04, target: Some(m1), has_cond: false }],
+                },
+                IrBlock {
+                    pc: m1,
+                    end_pc: m2,
+                    insns: vec![
+                        IrInsn { pc: m1 + 0x00, raw: 0xE590_4000 }, // ldr r4, [r0, #0]
+                        IrInsn { pc: m1 + 0x04, raw: 0xE590_5004 }, // ldr r5, [r0, #4]
+                        IrInsn { pc: m1 + 0x08, raw: 0xEC45_4B10 }, // vmov d0, r4, r5
+                        IrInsn { pc: m1 + 0x0C, raw: 0xEC55_4B10 }, // vmov r4, r5, d0
+                        IrInsn { pc: m1 + 0x10, raw: 0xE6BF_4F34 }, // rev r4, r4
+                        IrInsn { pc: m1 + 0x14, raw: 0xE684_4815 }, // pkhbt r4, r4, r5, lsl #16
+                        IrInsn { pc: m1 + 0x18, raw: 0xE704_F514 }, // smuad r4, r4, r5
+                        IrInsn { pc: m1 + 0x1C, raw: 0xEEF1_5A10 }, // vmrs r5, fpscr
+                        IrInsn { pc: m1 + 0x20, raw: 0xE581_4000 }, // str r4, [r1, #0]
+                        IrInsn { pc: m1 + 0x24, raw: 0xE581_5004 }, // str r5, [r1, #4]
+                        IrInsn { pc: m1 + 0x28, raw: 0xE280_0008 }, // add r0, r0, #8
+                        IrInsn { pc: m1 + 0x2C, raw: 0xE281_1008 }, // add r1, r1, #8
+                        IrInsn { pc: m1 + 0x30, raw: 0xE252_2001 }, // subs r2, r2, #1
+                        IrInsn { pc: m1 + 0x34, raw: 0x1AFF_FFF1 }, // bne m1
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: m1 + 0x34, target: Some(m1), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: m1 + 0x34, target: Some(m2), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: m2,
+                    end_pc: m2 + 0x08,
+                    insns: vec![
+                        IrInsn { pc: m2 + 0x00, raw: 0xE1A0_0003 }, // mov r0, r3
+                        IrInsn { pc: m2 + 0x04, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: m2 + 0x04, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![m0, m1, m2],
+            dispatch_entries: vec![m0, m1, m2],
+            direct_calls: vec![],
+        };
+
+        // 3. AU2: Coalesced d_min > 0 reads & writes in a loop (no `add x12, x15/x7, #16`!).
+        let f3_pc = 0x0018_3000u32;
+        let d0 = f3_pc;
+        let d1 = f3_pc + 0x04;
+        let d2 = f3_pc + 0x3C;
+        let f_au2 = IrFunction {
+            name: "fn_au2_dmin_pos".into(),
+            entry: f3_pc,
+            symbol: "fn_au2_dmin_pos".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: d0,
+                    end_pc: d1,
+                    insns: vec![IrInsn { pc: d0, raw: 0xE352_0000 }], // cmp r2, #0
+                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: d0, target: Some(d1), has_cond: false }],
+                },
+                IrBlock {
+                    pc: d1,
+                    end_pc: d2,
+                    insns: vec![
+                        IrInsn { pc: d1 + 0x00, raw: 0xED90_0A00 }, // vldr s0, [r0, #0]
+                        IrInsn { pc: d1 + 0x04, raw: 0xED90_1A01 }, // vldr s2, [r0, #4]
+                        IrInsn { pc: d1 + 0x08, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2
+                        IrInsn { pc: d1 + 0x0C, raw: 0xED81_0A00 }, // vstr s0, [r1, #0]
+                        IrInsn { pc: d1 + 0x10, raw: 0xED81_1A01 }, // vstr s2, [r1, #4]
+                        IrInsn { pc: d1 + 0x14, raw: 0xED90_2A04 }, // vldr s4, [r0, #16] (d_min=+16!)
+                        IrInsn { pc: d1 + 0x18, raw: 0xED90_3A05 }, // vldr s6, [r0, #20]
+                        IrInsn { pc: d1 + 0x1C, raw: 0xEE32_2A03 }, // vadd.f32 s4, s4, s6
+                        IrInsn { pc: d1 + 0x20, raw: 0xED81_2A04 }, // vstr s4, [r1, #16] (d_min=+16!)
+                        IrInsn { pc: d1 + 0x24, raw: 0xED81_3A05 }, // vstr s6, [r1, #20]
+                        IrInsn { pc: d1 + 0x28, raw: 0xE280_0020 }, // add r0, r0, #32
+                        IrInsn { pc: d1 + 0x2C, raw: 0xE281_1020 }, // add r1, r1, #32
+                        IrInsn { pc: d1 + 0x30, raw: 0xE252_2001 }, // subs r2, r2, #1
+                        IrInsn { pc: d1 + 0x34, raw: 0x1AFF_FFF0 }, // bne d1
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: d1 + 0x34, target: Some(d1), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: d1 + 0x34, target: Some(d2), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: d2,
+                    end_pc: d2 + 0x04,
+                    insns: vec![IrInsn { pc: d2, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: d2, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![d0, d1, d2],
+            dispatch_entries: vec![d0, d1, d2],
+            direct_calls: vec![],
+        };
+
+        let funcs = vec![f_callee, f_au1a_au4, f_au1b, f_au2];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags(&funcs, &ext_set, false);
+        let pinfo = compute_asm_program_info(&funcs, &ext_set, fn_entries.clone());
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // Verify AU1a + AU3 + AU4 on f_au1a_au4:
+        let plan1 = crate::planner::plan_function_resources(
+            &funcs[1], true, 2, Some(&pinfo), false, &fn_entries, &ext_access,
+        );
+        assert!(plan1.use_fpscr_cache && plan1.fpscr_bad_reg.is_none(), "AU1a/AU4 test requires w8 spill");
+        let (elf1, _) = compile_shard_to_elf(0, &funcs, &[1], &ctx, true, None).unwrap();
+        let w1: Vec<u32> = elf1.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // AU3: `tst w12, #0xFF80_0000` (immr=9, imms=8 -> 0x7209_219F) present, ZERO `tst w12, #0x7F80_0000` (0x7209_1D9F)
+        assert!(w1.contains(&0x7209_219F), "AU3: missing branch-free `tst w12, #0xFF80_0000` in loop ZA");
+        assert!(!w1.contains(&0x7209_1D9F), "AU3: unexpected legacy `tst w12, #0x7F80_0000` in loop ZA");
+        // AU1a + AU4: `ldr w8, [sp, #32]` (0xB940_23E8) should NOT be emitted inside the loop body
+        // (1 in fwd_lbl + cold slow paths only). Check `cbnz w8` count == 2 (VADDNE + VMUL) while
+        // `ldr w8, [sp, #32]` right before `cbnz w8` is 0!
+        let cbnz_w8 = w1.iter().filter(|&&w| (w & 0xFF00_001F) == 0x3500_0008).count();
+        assert_eq!(cbnz_w8, 2, "AU1a/AU4: expected 2 VFP FPSCR guards (VADDNE + VMUL), got {cbnz_w8}");
+        let adjacent_ldr_cbnz = w1.windows(2).filter(|p| p[0] == 0xB940_23E8 && (p[1] & 0xFF00_001F) == 0x3500_0008).count();
+        assert_eq!(adjacent_ldr_cbnz, 0, "AU1a/AU4: w8 was reloaded right before cbnz w8 inside loop/predicated VFP!");
+
+        // Verify AU1b on f_au1b:
+        let (elf2, _) = compile_shard_to_elf(0, &funcs, &[2], &ctx, true, None).unwrap();
+        let w2: Vec<u32> = elf2.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(w2.iter().any(|&w| (w & 0xFF80_03FF) == 0x7100_021F), "AU1b: missing rcache cmp w16 across media/VMOV loop");
+        assert!(w2.iter().any(|&w| (w & 0xFF80_03FF) == 0x7100_023F), "AU1b: missing wcache cmp w17 across media/VMOV loop");
+
+        // Verify AU2 on f_au2:
+        let (elf3, _) = compile_shard_to_elf(0, &funcs, &[3], &ctx, true, None).unwrap();
+        let w3: Vec<u32> = elf3.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // ZERO `add x12, x15, #16` (0x9100_41EC) and ZERO `add x12, x7, #16` (0x9100_40EC)!
+        assert!(!w3.contains(&0x9100_41EC), "AU2: unexpected `add x12, x15, #16` on direct d_min=+16 read run");
+        assert!(!w3.contains(&0x9100_40EC), "AU2: unexpected `add x12, x7, #16` on direct d_min=+16 write run");
+        // Direct `ldp s?, s?, [x15, #16]` (imm7=4 -> bits[21:15]=4, rn=15 -> (w & 0xFFFF_83E0) == 0x2D42_01E0)
+        assert!(
+            w3.iter().any(|&w| (w & 0xFFFF_83E0) == 0x2D42_01E0),
+            "AU2: missing direct `ldp s?, s?, [x15, #16]`"
+        );
+        // Direct `stp s?, s?, [x7, #16]` (imm7=4, rn=7 -> (w & 0xFFFF_83E0) == 0x2D02_00E0)
+        assert!(
+            w3.iter().any(|&w| (w & 0xFFFF_83E0) == 0x2D02_00E0),
+            "AU2: missing direct `stp s?, s?, [x7, #16]`"
+        );
+    }
 }
 

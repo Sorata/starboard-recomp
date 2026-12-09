@@ -1073,6 +1073,18 @@ fn decode_cache_events(insns: &[IrInsn], is_write: bool) -> Vec<CacheEvent> {
             }
             continue;
         }
+        if top == 3 && matches!(raw & 0x0FF0_0FD0, 0x0C40_0B10 | 0x0C50_0B10) {
+            // AU1b: Native VMOV Dm, Rt, Rt2 / VMOV Rt, Rt2, Dm (D0..D15) never clears caches.
+            let first_core = ((raw >> 12) & 0xF) as u8;
+            let second_core = ((raw >> 16) & 0xF) as u8;
+            let dbl_reg = (raw & 0xF) + (((raw >> 5) & 1) * 16);
+            if first_core != 15 && second_core != 15 && dbl_reg < 16 {
+                if (raw & (1 << 20)) != 0 {
+                    out.push(CacheEvent::Clobber((1u16 << first_core) | (1u16 << second_core)));
+                }
+                continue;
+            }
+        }
         if top == 2
             || (raw & 0x0F00_0000) == 0x0F00_0000
             || (raw & 0x0FFF_FFF0) == 0x012F_FF30
@@ -1120,19 +1132,31 @@ fn decode_cache_events(insns: &[IrInsn], is_write: bool) -> Vec<CacheEvent> {
                 }
             }
         } else if top == 1 {
-            let mut cmask = 0u16;
-            if (raw & 0x0010_0000) != 0 {
-                let rd = ((raw >> 12) & 0xF) as u8;
-                if rd < 15 { cmask |= 1u16 << rd; }
+            if (raw & 0x0200_0010) == 0x0200_0010 {
+                // AU1b: Media / dual-multiply ops never do LDR/STR base-register writeback.
+                if is_native_media_top1(raw) {
+                    let (_, gw, _, _, _) = crate::program_info::insn_gpr_vfp_rw(raw);
+                    if gw != 0 {
+                        out.push(CacheEvent::Clobber(gw));
+                    }
+                } else {
+                    out.push(CacheEvent::ClearAll);
+                }
+            } else {
+                let mut cmask = 0u16;
+                if (raw & 0x0010_0000) != 0 {
+                    let rd = ((raw >> 12) & 0xF) as u8;
+                    if rd < 15 { cmask |= 1u16 << rd; }
+                }
+                if (raw & 0x0020_0000) != 0 || (raw & 0x0100_0000) == 0 {
+                    let rn = ((raw >> 16) & 0xF) as u8;
+                    if rn < 15 { cmask |= 1u16 << rn; }
+                }
+                if cmask != 0 {
+                    out.push(CacheEvent::Clobber(cmask));
+                }
             }
-            if (raw & 0x0020_0000) != 0 || (raw & 0x0100_0000) == 0 {
-                let rn = ((raw >> 16) & 0xF) as u8;
-                if rn < 15 { cmask |= 1u16 << rn; }
-            }
-            if cmask != 0 {
-                out.push(CacheEvent::Clobber(cmask));
-            }
-        } else if top == 3 && (raw & 0x0FF0_0F7F) == 0x0E10_0A10 {
+        } else if top == 3 && ((raw & 0x0FF0_0F7F) == 0x0E10_0A10 || (raw & 0x0FFF_0FFF) == 0x0EF1_0A10) {
             let rd = ((raw >> 12) & 0xF) as u8;
             if rd < 15 {
                 out.push(CacheEvent::Clobber(1u16 << rd));
@@ -1234,11 +1258,22 @@ fn is_loop_cache_safe_top3(raw: u32, vfp_mode: u8) -> bool {
     if vfp_mode == 0 {
         return false;
     }
-    if raw == 0xEEF1_FA10 {
-        return true; // VMRS APSR_nzcv, FPSCR
+    if (raw & 0x0FFF_0FFF) == 0x0EF1_0A10 {
+        return true; // VMRS APSR_nzcv / Rt, FPSCR
     }
     if (raw & 0x0FE0_0F7F) == 0x0E00_0A10 && ((raw >> 12) & 0xF) < 15 {
         return true; // VMOV Sn <-> Rt (Rt != pc)
+    }
+    if matches!(raw & 0x0FF0_0FD0, 0x0C40_0B10 | 0x0C50_0B10) {
+        let first_core = (raw >> 12) & 0xF;
+        let second_core = (raw >> 16) & 0xF;
+        let dbl_reg = (raw & 0xF) + (((raw >> 5) & 1) * 16);
+        if first_core != 15 && second_core != 15 && dbl_reg < 16 {
+            return true; // AU1b: VMOV Dm, Rt, Rt2 / VMOV Rt, Rt2, Dm (D0..D15)
+        }
+    }
+    if (raw & 0x0FBF_0FD0) == 0x0EB0_0B40 && (raw & ((1 << 22) | (1 << 5))) == 0 {
+        return true; // AU1b: VMOV.F64 Dd, Dm (D0..D15)
     }
     if is_vfp_binary64_supported(raw) {
         let unary = raw & 0x0FBF_0FD0;
@@ -1300,6 +1335,44 @@ fn is_loop_cache_safe_top3(raw: u32, vfp_mode: u8) -> bool {
     false
 }
 
+/// AU1b: Exact match to `op26 == 1 && (raw & 0x0200_0010) == 0x0200_0010` media / dual-multiply
+/// instructions emitted natively in `emitter/alu.rs` without `emit_exec_helper`.
+fn is_native_media_top1(raw: u32) -> bool {
+    if matches!(raw & 0x0FF0_00D0, 0x0700_0010 | 0x0700_0050 | 0x0740_0010 | 0x0740_0050) {
+        return true; // SMUAD/SMUSD/SMLAD/SMLSD, SMLALD/SMLSLD
+    }
+    if (raw & 0x0F00_0010) != 0x0600_0010 {
+        return false;
+    }
+    if matches!(raw & 0x0FFF_0FF0, 0x06BF_0F30 | 0x06BF_0FB0 | 0x06FF_0FB0) {
+        return true; // REV / REV16 / REVSH
+    }
+    if matches!(raw & 0x0FF0_0070, 0x0680_0010 | 0x0680_0050) {
+        return true; // PKHBT / PKHTB
+    }
+    if matches!(
+        raw & 0x0FF0_00F0,
+        0x06A0_0070 | 0x06B0_0070 | 0x06E0_0070 | 0x06F0_0070 | 0x0680_0070 | 0x06C0_0070
+    ) {
+        return true; // SXT* / UXT* / SXTB16 / UXTB16
+    }
+    if matches!(raw & 0x0FE0_0030, 0x06A0_0010 | 0x06E0_0010)
+        || matches!(raw & 0x0FF0_0FF0, 0x06A0_0F30 | 0x06E0_0F30)
+    {
+        return true; // SSAT / USAT / SSAT16 / USAT16
+    }
+    if (raw & 0x0F80_0010) == 0x0600_0010 {
+        let op1 = (raw >> 20) & 7;
+        let op2 = (raw >> 5) & 7;
+        if (matches!(op1, 2 | 3 | 6 | 7) && matches!(op2, 0 | 1 | 2 | 3 | 4 | 7))
+            || (matches!(op1, 1 | 5) && matches!(op2, 0 | 1 | 2 | 3))
+        {
+            return true; // Q/H/S/U parallel SIMD add/sub
+        }
+    }
+    false
+}
+
 /// Shared conservative whitelist for natural-loop cache & `w8` preservation:
 /// returns `Some(gpr_writes)` iff `raw` never calls `begin_cond`, `emit_exec_helper`,
 /// `clear_mem_caches`, `BL`/`BLX`, `LDM`/`STM`, `VLDM`/`VSTM`, `LDREX`/`STREX`, or `VMSR`.
@@ -1323,13 +1396,8 @@ fn loop_safe_insn_gpr_writes(raw: u32, vfp_mode: u8) -> Option<u16> {
     {
         return None; // MSR #imm / MRS / MSR reg / hints / SMULWy / SMLAWy / LDREX* / STREX*
     }
-    if top == 1 && (raw & 0x0200_0010) == 0x0200_0010 {
-        // Media instructions: allow only natively-emitted REV/SXT/UXT handled without exec_helper
-        let is_rev_ext = matches!(raw & 0x0FFF_0FF0, 0x06BF_0F30 | 0x06BF_0FB0 | 0x06FF_0FB0)
-            || matches!(raw & 0x0FF0_00F0, 0x06A0_0070 | 0x06B0_0070 | 0x06E0_0070 | 0x06F0_0070);
-        if !is_rev_ext {
-            return None;
-        }
+    if top == 1 && (raw & 0x0200_0010) == 0x0200_0010 && !is_native_media_top1(raw) {
+        return None;
     }
     if top == 3 && !is_loop_cache_safe_top3(raw, vfp_mode) {
         return None;
@@ -1339,6 +1407,40 @@ fn loop_safe_insn_gpr_writes(raw: u32, vfp_mode: u8) -> Option<u16> {
         return None;
     }
     Some(gw)
+}
+
+/// AU4: True iff executing predicated `raw` inside `begin_cond` preserves `w8_has_fpscr_bad`
+/// (i.e. neither fast path nor cold fallback clobbers `w8` without reloading from `[sp, #fpscr_spill_off]`).
+pub(crate) fn cond_body_preserves_w8(raw: u32, vfp_mode: u8) -> bool {
+    let cond = (raw >> 28) & 0xF;
+    if cond >= 0xE {
+        return false;
+    }
+    if (raw & 0x0E00_0000) == 0x0A00_0000
+        || (raw & 0x0FFF_FFF0) == 0x012F_FF10
+        || (raw & 0x0FFF_FFF0) == 0x012F_FF30
+    {
+        return false; // B / BL / BX / BLX
+    }
+    let top = (raw >> 26) & 3;
+    if top == 0 && ((raw >> 12) & 0xF) == 15 {
+        let op = (raw >> 21) & 0xF;
+        if (raw & 0x0200_0000) == 0 && (raw & 0x90) == 0x90 {
+            return false;
+        }
+        if !matches!(op, 0x8..=0xB) {
+            return false; // DP writing pc
+        }
+    }
+    if top == 1
+        && (raw & 0x0200_0010) != 0x0200_0010
+        && (raw & (1 << 20)) != 0
+        && ((raw >> 12) & 0xF) == 15
+    {
+        return false; // LDR pc
+    }
+    let uncond = (raw & 0x0FFF_FFFF) | 0xE000_0000;
+    loop_safe_insn_gpr_writes(uncond, vfp_mode).is_some()
 }
 
 fn loop_body_preserves_cache_hits(
@@ -1394,9 +1496,9 @@ fn loop_body_preserves_cache_hits(
     hits
 }
 
-/// AT1c: Conservative verifier guaranteeing `w8_has_fpscr_bad` remains `true` across every
-/// back-edge of a natural loop body (no calls, no `begin_cond`, no `emit_exec_helper`, no `VMSR`,
-/// no `inlined_bl_targets`, no `LDM`/`STM`).
+/// AT1c + AU4: Conservative verifier guaranteeing `w8_has_fpscr_bad` remains `true` across every
+/// back-edge of a natural loop body (no calls, no `emit_exec_helper`, no `VMSR`,
+/// no `inlined_bl_targets`, no `LDM`/`STM`; predicated ops allowed iff `cond_body_preserves_w8`).
 fn loop_body_preserves_w8(
     blocks: &[IrBlock],
     pc_to_idx: &HashMap<u32, usize>,
@@ -1420,7 +1522,14 @@ fn loop_body_preserves_w8(
             return false;
         }
         for insn in &blk.insns {
-            if loop_safe_insn_gpr_writes(insn.raw, vfp_mode).is_none() {
+            let safe = if (insn.raw >> 28) == 0xE
+                || ((insn.raw & 0x0F00_0000) == 0x0A00_0000 && (insn.raw >> 28) != 0xF)
+            {
+                loop_safe_insn_gpr_writes(insn.raw, vfp_mode).is_some()
+            } else {
+                cond_body_preserves_w8(insn.raw, vfp_mode)
+            };
+            if !safe {
                 return false;
             }
         }
@@ -4111,6 +4220,44 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
         }
+        // AU1a: Pre-verify natural loops that preserve `w8_has_fpscr_bad` and contain at least
+        // one guarded VFP op; allocate a forward-entry label when the loop has forward predecessors
+        // so even loops preceded by a `BL` call or helper reload `w8` once before the loop.
+        let mut verified_w8_loops: HashSet<u32> = HashSet::new();
+        if can_prop_w8 {
+            let vfp_mode = self.ctx.cfg.vfp_mode;
+            for blk in blocks {
+                let hpc = blk.pc;
+                if w8_disallowed.contains(&hpc) {
+                    continue;
+                }
+                let Some(lh) = self.rcache_loop_headers.get(&hpc) else { continue };
+                if lh.fwd_preds.is_empty() && hpc != fn_entry {
+                    continue;
+                }
+                let body_has_guarded_vfp = lh.body.iter().any(|xpc| {
+                    self.block_order.get(xpc).map_or(false, |&xi| {
+                        blocks[xi].insns.iter().any(|ins| is_guarded_vfp_op(ins.raw, vfp_mode))
+                    })
+                });
+                if body_has_guarded_vfp
+                    && loop_body_preserves_w8(
+                        blocks,
+                        &self.block_order,
+                        &lh.body,
+                        &w8_disallowed,
+                        &self.plan.inlined_bl_targets,
+                        vfp_mode,
+                    )
+                {
+                    verified_w8_loops.insert(hpc);
+                    if !lh.fwd_preds.is_empty() && !self.loop_fwd_labels.contains_key(&hpc) {
+                        let lbl = self.new_label();
+                        self.loop_fwd_labels.insert(hpc, lbl);
+                    }
+                }
+            }
+        }
         let mut blk_out_w8: HashMap<u32, bool> = HashMap::new();
         let mut active_w8_locked: HashSet<u32> = HashSet::new();
         let mut active_w8_headers: Vec<u32> = Vec::new();
@@ -4200,31 +4347,26 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             // emit_reload_flags, emit_paired_gpr_ops (w8 excluded from csgpr_pool when
             // use_fpscr_cache), emit_cold_resume_switch, nor emit_pc_switch modifies w8.
             // Thus any block whose in-function predecessors all leave w8 valid also has valid
-            // w8 when entered via resume/dispatch (extended across safe natural loops in AT1c).
+            // w8 when entered via resume/dispatch (extended across safe natural loops in AT1c/AU1a).
+            let mut w8_needs_fwd_reload = false;
             self.w8_has_fpscr_bad = if can_prop_w8 && !w8_disallowed.contains(&bpc) {
                 if active_w8_locked.contains(&bpc) {
                     true
-                } else if let Some(lh) = self.rcache_loop_headers.get(&bpc) {
-                    let fwd_ok = !lh.fwd_preds.is_empty()
-                        && lh.fwd_preds.iter().all(|p| blk_out_w8.get(p) == Some(&true));
-                    if fwd_ok
-                        && loop_body_preserves_w8(
-                            blocks,
-                            &self.block_order,
-                            &lh.body,
-                            &w8_disallowed,
-                            &self.plan.inlined_bl_targets,
-                            self.ctx.cfg.vfp_mode,
-                        )
-                    {
-                        for &x in &lh.body {
-                            active_w8_locked.insert(x);
-                        }
-                        active_w8_headers.push(bpc);
-                        true
+                } else if verified_w8_loops.contains(&bpc) {
+                    let lh = &self.rcache_loop_headers[&bpc];
+                    let fwd_ok = if lh.fwd_preds.is_empty() {
+                        bpc == fn_entry
                     } else {
-                        false
+                        lh.fwd_preds.iter().all(|p| blk_out_w8.get(p) == Some(&true))
+                    };
+                    if !fwd_ok {
+                        w8_needs_fwd_reload = true;
                     }
+                    for &x in &lh.body {
+                        active_w8_locked.insert(x);
+                    }
+                    active_w8_headers.push(bpc);
+                    true
                 } else {
                     match w8_preds.get(&bpc) {
                         None => bpc == fn_entry,
@@ -4293,6 +4435,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 if wc_needs_fwd_poison {
                     self.scratch.body.movz_w(17, 0x2000, 0);
+                }
+                if w8_needs_fwd_reload {
+                    self.scratch.body.ldr_w(8, SP, self.fpscr_spill_off as u32);
                 }
             }
             if self.ctx.cfg.block_entry_hooks {

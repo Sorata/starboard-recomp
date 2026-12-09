@@ -344,7 +344,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return None;
         }
         self.clear_mem_caches();
-        self.w8_has_fpscr_bad = false;
+        if !crate::emitter::cond_body_preserves_w8(raw, self.ctx.cfg.vfp_mode) {
+            self.w8_has_fpscr_bad = false;
+        }
         if !self.hoist_x3_gen {
             self.x3_gen_valid = false;
         }

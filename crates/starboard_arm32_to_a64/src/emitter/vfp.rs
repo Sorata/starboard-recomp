@@ -156,7 +156,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let reg = if let Some(r) = self.plan.fpscr_bad_reg {
                 r as u32
             } else {
-                if !(self.in_cond_depth == 0 && self.w8_has_fpscr_bad) {
+                if !self.w8_has_fpscr_bad {
                     self.hot().ldr_w(8, SP, foff);
                     if self.in_cond_depth == 0 {
                         self.w8_has_fpscr_bad = true;
@@ -1420,8 +1420,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                     self.hot().ccmp_w_imm(11, 0, 4, CC_NE);
                                     self.emit_cold_b(CC_NE, slow_lbl);
                                     self.hot().orr_w(12, 10, 11);
-                                    self.hot().cbz_lbl(0, 12, ok_lbl);
-                                    self.hot().tst_w_imm(12, 0x7F80_0000);
+                                    // AU3: bit 31 is 0; w12==0 wraps to 0xFFFF_FFFF (ok),
+                                    // subnormals & 0x0080_0000 map to 0..=0x7F_FFFF (slow).
+                                    self.hot().sub_w_imm(12, 12, 1);
+                                    self.hot().tst_w_imm(12, 0xFF80_0000);
                                     self.emit_cold_b(CC_EQ, slow_lbl);
                                 }
                                 ZaKind::Add | ZaKind::Sub => {
@@ -1439,8 +1441,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                     self.hot().b_lbl(ok_lbl);
                                     self.hot().bind(cancel_lbl);
                                     self.hot().and_w_imm(12, 10, 0x7FFF_FFFF);
-                                    self.hot().cbz_lbl(0, 12, ok_lbl);
-                                    self.hot().tst_w_imm(12, 0x7F80_0000);
+                                    self.hot().sub_w_imm(12, 12, 1);
+                                    self.hot().tst_w_imm(12, 0xFF80_0000);
                                     self.emit_cold_b(CC_EQ, slow_lbl);
                                 }
                                 ZaKind::Div => {
@@ -1474,8 +1476,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                     self.hot().ccmp_w_imm(11, 0, 4, CC_NE);
                                     self.emit_cold_b(CC_NE, slow_lbl);
                                     self.hot().orr_w(12, 10, 11);
-                                    self.hot().cbz_lbl(0, 12, ok_lbl);
-                                    self.hot().tst_w_imm(12, 0x7F80_0000);
+                                    self.hot().sub_w_imm(12, 12, 1);
+                                    self.hot().tst_w_imm(12, 0xFF80_0000);
                                     self.emit_cold_b(CC_EQ, slow_lbl);
                                     self.hot().b_lbl(ok_lbl);
                                     self.hot().bind(cancel_lbl);
