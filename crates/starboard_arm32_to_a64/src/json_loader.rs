@@ -9,7 +9,7 @@ use std::path::Path;
 use crate::ir::{EdgeKind, IrBlock, IrEdge, IrFunction, IrInsn, sanitize_symbol};
 
 #[derive(Debug)]
-enum JVal {
+pub(crate) enum JVal {
     Null,
     Bool(bool),
     Int(i64),
@@ -20,54 +20,64 @@ enum JVal {
 }
 
 impl JVal {
-    fn as_obj(&self) -> Option<&[(String, JVal)]> {
+    pub(crate) fn as_obj(&self) -> Option<&[(String, JVal)]> {
         match self {
             JVal::Obj(v) => Some(v),
             _ => None,
         }
     }
 
-    fn get(&self, key: &str) -> Option<&JVal> {
+    pub(crate) fn get(&self, key: &str) -> Option<&JVal> {
         self.as_obj()?
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v)
     }
 
-    fn as_arr(&self) -> Option<&[JVal]> {
+    pub(crate) fn as_arr(&self) -> Option<&[JVal]> {
         match self {
             JVal::Arr(v) => Some(v),
             _ => None,
         }
     }
 
-    fn as_u32(&self) -> Option<u32> {
+    pub(crate) fn as_u32(&self) -> Option<u32> {
         match self {
             JVal::Int(n) => u32::try_from(*n).ok(),
             _ => None,
         }
     }
 
-    fn as_usize(&self) -> Option<usize> {
+    pub(crate) fn as_usize(&self) -> Option<usize> {
         match self {
             JVal::Int(n) => usize::try_from(*n).ok(),
             _ => None,
         }
     }
 
-    fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             JVal::Bool(b) => Some(*b),
             _ => None,
         }
     }
 
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             JVal::Str(s) => Some(s),
             _ => None,
         }
     }
+}
+
+pub(crate) fn parse_json(bytes: &[u8]) -> Result<JVal, String> {
+    let mut p = Parser::new(bytes);
+    let v = p.parse_val()?;
+    p.skip_ws();
+    if p.i != p.b.len() {
+        return Err(format!("trailing bytes at offset {}", p.i));
+    }
+    Ok(v)
 }
 
 struct Parser<'a> {

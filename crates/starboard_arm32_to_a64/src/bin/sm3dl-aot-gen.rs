@@ -24,6 +24,7 @@ use starboard_arm32_to_a64::abi::{
     sm3dl_default_excluded_literal_ranges, sm3dl_default_external_access,
 };
 use starboard_arm32_to_a64::cpp_emitter::{compile_program_to_cpp_dir, CppCompileOptions};
+use starboard_arm32_to_a64::game_config::load_game_config;
 use starboard_arm32_to_a64::ir::build_ir_from_program;
 use starboard_arm32_to_a64::json_loader::{load_program_and_selection, load_selection_only};
 use starboard_arm32_to_a64::shard::{
@@ -76,6 +77,7 @@ fn print_usage() {
          \x20 --no-wcache                 Disable write-page cache registers (also via SM3DL_AOT_NO_WCACHE=1)\n\
          \x20 --za-outline                Outline zero-aware VFP checks to `.cold` (default; inline in `.cold` for loops, `Za*` helper outside loops)\n\
          \x20 --no-za-outline             Opt-out: keep zero-aware VFP checks inline in `.hot` (also via SM3DL_AOT_NO_ZA_OUTLINE=1)\n\
+         \x20 --game-config PATH          Load game external_access & excluded_literal_ranges from starboard-game.json\n\
          \x20 --no-sm3dl-defaults         Disable built-in SM3DL external access & excluded literal ranges\n\
          \x20 --code-base ADDR            Guest code base address (default: 0x00100000)\n\
          \x20 --exclude-literal START:LEN Exclude host-written text range from literal folding\n\
@@ -108,6 +110,7 @@ fn run() -> Result<(), String> {
     let mut explicit_wcache: Option<bool> = None;
     let mut explicit_za_outline: Option<bool> = None;
     let mut use_sm3dl_defaults = true;
+    let mut game_config_path: Option<PathBuf> = None;
     let mut extra_excluded_literals: Vec<(u32, u32)> = Vec::new();
     let mut explicit_code_base: Option<u32> = None;
 
@@ -181,6 +184,7 @@ fn run() -> Result<(), String> {
             "--no-wcache" => explicit_wcache = Some(false),
             "--za-outline" => explicit_za_outline = Some(true),
             "--no-za-outline" => explicit_za_outline = Some(false),
+            "--game-config" => game_config_path = Some(PathBuf::from(next(&mut i, a)?)),
             "--no-sm3dl-defaults" | "--no-sm3dl-ext-access" => use_sm3dl_defaults = false,
             "--code-base" => explicit_code_base = Some(parse_u32_hex_or_dec(&next(&mut i, a)?)?),
             "--exclude-literal" => {
@@ -204,7 +208,11 @@ fn run() -> Result<(), String> {
     opts.emit.enable_wcache = explicit_wcache.unwrap_or_else(|| !env_flag("SM3DL_AOT_NO_WCACHE"));
     opts.emit.enable_za_outline = explicit_za_outline.unwrap_or_else(|| !env_flag("SM3DL_AOT_NO_ZA_OUTLINE"));
 
-    if use_sm3dl_defaults {
+    if let Some(ref cfg_path) = game_config_path {
+        let cfg = load_game_config(cfg_path)?;
+        opts.external_access = cfg.external_access;
+        opts.excluded_literal_ranges = cfg.excluded_literal_ranges;
+    } else if use_sm3dl_defaults {
         opts.external_access = sm3dl_default_external_access();
         opts.excluded_literal_ranges = sm3dl_default_excluded_literal_ranges();
     } else {

@@ -252,6 +252,7 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
     let mut dump_path: Option<PathBuf> = None;
     let mut nro_path: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
+    let mut game_config_path: Option<PathBuf> = None;
     let mut supported_path: Option<PathBuf> = None;
     let mut allow_any = false;
     let mut sample_profile = false;
@@ -272,6 +273,7 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
         match a {
             "--nro" => nro_path = Some(PathBuf::from(next(&mut i, a)?)),
             "--out" | "-o" => out_dir = Some(PathBuf::from(next(&mut i, a)?)),
+            "--game-config" => game_config_path = Some(PathBuf::from(next(&mut i, a)?)),
             "--supported" => supported_path = Some(PathBuf::from(next(&mut i, a)?)),
             "--allow-any" => allow_any = true,
             "--aot-sample-profile" => sample_profile = true,
@@ -300,13 +302,15 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
             .ok_or("usage: starboard-kit-tools setup-switch <DUMP> [--nro sm3dl.nro] [--out DIR]")?,
     };
     if nro_path.is_none() {
-        nro_path = switch_setup::find_default_nro(exe_dir.as_deref(), &cwd);
+        let cfg = switch_setup::resolve_game_config(game_config_path.as_deref())?;
+        nro_path = switch_setup::find_default_nro_named(exe_dir.as_deref(), &cwd, &cfg.nro_name);
     }
     let out_sd_root = out_dir.unwrap_or_else(|| cwd.join("sd"));
     let summary = switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
         dump_path,
         nro_path,
         out_sd_root,
+        game_config_path,
         supported_path,
         allow_any,
         jobs,

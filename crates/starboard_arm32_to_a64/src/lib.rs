@@ -8,6 +8,7 @@ pub mod abi;
 pub mod cpp_emitter;
 pub mod emit_ops;
 pub mod emitter;
+pub mod game_config;
 pub mod helpers;
 pub mod ir;
 pub mod json_loader;

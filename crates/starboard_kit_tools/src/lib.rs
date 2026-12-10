@@ -10,6 +10,7 @@ pub mod ninja;
 pub mod port_tools;
 pub mod release_manifest;
 pub mod switch_setup;
+pub mod ui;
 pub mod unwind;
 pub mod zip_store;
 

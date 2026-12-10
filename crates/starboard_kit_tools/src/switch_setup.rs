@@ -1,56 +1,53 @@
 //! Zero-dependency end-user Nintendo Switch SD card setup (`setup-switch` / `sm3dl-switch-setup`).
 //!
-//! Turns a user's own decrypted 3DS game dump + prebuilt dump-free `sm3dl.nro`
-//! into a complete, ready-to-copy `switch/sm3dl/` SD card tree in ~2 seconds
+//! Turns a user's own decrypted 3DS game dump + prebuilt dump-free `<slug>.nro`
+//! into a complete, ready-to-copy `<sd_dir>/` SD card tree in `< 1 s`
 //! with ZERO Docker, Podman, devkitPro, Python, CMake, or internet required:
 //!   1. Extracts & verifies `game/{code.bin, exheader.bin, romfs.bin, exefs/*}`.
-//!   2. Emits `game/sm3dl_native_process_manifest.json` (relative paths).
-//!   3. Discovers functions + compiles & links `game/sm3dl_title_aot.so` (`ET_DYN`)
+//!   2. Emits `game/<process_manifest_name>` (relative paths).
+//!   3. Discovers functions + compiles & links `game/<plugin_name>` (`ET_DYN`)
 //!      directly in memory via `starboard_ctr_discover` + `starboard_arm32_to_a64`.
 //!   4. Packs `resources.o2r` (embedded `default.shader.glsl`).
-//!   5. Copies `sm3dl.nro` + writes `version.txt`, `logs/build-info.txt`, and
+//!   5. Copies `<nro_name>` + writes `version.txt`, `logs/build-info.txt`, and
 //!      default `config/*` settings (preserving any existing user config files).
+//!
+//! All title-specific metadata (hashes, AOT external-access overrides, excluded
+//! literal ranges, SD paths, default config files) is loaded from
+//! `starboard-game.json` (`--game-config <path>`, or the embedded SM3DL manifest
+//! by default).
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use starboard_arm32_to_a64::abi::{
-    sm3dl_default_excluded_literal_ranges, sm3dl_default_external_access,
-};
+use starboard_arm32_to_a64::game_config::{load_game_config, StarboardGameConfig};
 use starboard_arm32_to_a64::ir::build_ir_from_program;
 use starboard_arm32_to_a64::shard::{compile_program_to_switch_plugin, CompileOptions};
 use starboard_ctr_discover::{discover_program, parse_exheader_segments};
 
 use crate::ctr_extract::{
-    extract_dump_with_versions, load_supported_versions, parse_supported_versions_str,
+    extract_dump_with_versions, load_supported_versions, SupportedVersion,
 };
 use crate::manifest::build_process_manifest;
+use crate::ui::Theme;
 use crate::zip_store::build_store_zip;
 
-const EMBEDDED_SUPPORTED_JSON: &str = include_str!("../../../../../../../kit/supported.json");
-const EMBEDDED_DEFAULT_SHADER_GLSL: &[u8] = include_bytes!(
-    "../../../../../../../runtime/three_ds_recomp/src/fast/shaders/opengl/default.shader.glsl"
-);
+#[cfg(has_embedded_game_config)]
+const EMBEDDED_GAME_CONFIG_JSON: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/embedded_game_config.json"));
 
-const DEFAULT_CONFIG_FILES: &[(&str, &str)] = &[
-    ("deko3d_swapchain_images", "4\n"),
-    ("fps60", "1\n"),
-    ("gpu_raw_copies", "1\n"),
-    ("gx_worker", "1\n"),
-    ("renderer", "deko3d\n"),
-    ("resolution_scale", "3\n"),
-    ("resolution_scale_docked", "4.5\n"),
-    ("shader_fast", "1\n"),
-    ("skip_right_eye", "1\n"),
-    ("video_capture", ""),
-];
+#[cfg(has_embedded_default_shader)]
+const EMBEDDED_DEFAULT_SHADER_GLSL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/default.shader.glsl"));
+#[cfg(not(has_embedded_default_shader))]
+const EMBEDDED_DEFAULT_SHADER_GLSL: &[u8] = b"";
 
 pub struct SwitchSetupOptions {
     pub dump_path: PathBuf,
     pub nro_path: Option<PathBuf>,
     pub out_sd_root: PathBuf,
+    pub game_config_path: Option<PathBuf>,
     pub supported_path: Option<PathBuf>,
     pub allow_any: bool,
     pub jobs: usize,
@@ -59,12 +56,51 @@ pub struct SwitchSetupOptions {
 }
 
 pub struct SwitchSetupSummary {
+    pub display_name: String,
+    pub sd_dir: String,
+    pub nro_name: String,
     pub sm3dl_dir: PathBuf,
     pub plugin_path: PathBuf,
     pub plugin_bytes: usize,
     pub nro_copied: bool,
     pub total_functions: usize,
     pub elapsed_secs: f64,
+}
+
+/// Auto-detect `starboard-game.json` next to the executable or in `cwd`.
+pub fn find_default_game_config(exe_dir: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(d) = exe_dir {
+        candidates.push(d.join("starboard-game.json"));
+    }
+    candidates.push(cwd.join("starboard-game.json"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Load a `starboard-game.json` from an explicit path, auto-discovered local
+/// file, or the compile-time embedded title manifest.
+pub fn resolve_game_config(path: Option<&Path>) -> Result<StarboardGameConfig, String> {
+    if let Some(p) = path {
+        return load_game_config(p);
+    }
+    #[cfg(has_embedded_game_config)]
+    {
+        starboard_arm32_to_a64::game_config::parse_game_config_str(
+            EMBEDDED_GAME_CONFIG_JSON,
+            "embedded starboard-game.json",
+        )
+    }
+    #[cfg(not(has_embedded_game_config))]
+    {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        if let Some(found) = find_default_game_config(exe_dir.as_deref(), &cwd) {
+            return load_game_config(&found);
+        }
+        Err("no embedded game config and no starboard-game.json found; pass --game-config <path>".into())
+    }
 }
 
 /// Validate a Switch NRO file (`NRO0` magic at +0x10 and valid header size) and
@@ -138,18 +174,25 @@ pub fn find_single_dump_in_dir(dir: &Path) -> Result<Option<PathBuf>, String> {
     }
 }
 
-/// Resolve `sm3dl.nro` from an explicit path or next to the executable / cwd.
-pub fn find_default_nro(exe_dir: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
+/// Resolve `<nro_name>` from an explicit path or next to the executable / cwd.
+pub fn find_default_nro_named(exe_dir: Option<&Path>, cwd: &Path, nro_name: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(d) = exe_dir {
-        candidates.push(d.join("sm3dl.nro"));
+        candidates.push(d.join(nro_name));
     }
-    candidates.push(cwd.join("sm3dl.nro"));
+    candidates.push(cwd.join(nro_name));
     candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Resolve `sm3dl.nro` from an explicit path or next to the executable / cwd.
+pub fn find_default_nro(exe_dir: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
+    find_default_nro_named(exe_dir, cwd, "sm3dl.nro")
 }
 
 pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary, String> {
     let t0 = Instant::now();
+    let theme = Theme::for_stdout();
+    let game_cfg = resolve_game_config(opts.game_config_path.as_deref())?;
 
     // Validate NRO upfront before touching output directory if provided.
     let nro_version = if let Some(ref nro) = opts.nro_path {
@@ -158,31 +201,48 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         None
     };
 
-    let sm3dl_dir = opts.out_sd_root.join("switch").join("sm3dl");
+    theme.print_banner(
+        &game_cfg.display_name,
+        "Zero-dependency Nintendo Switch SD card setup",
+    );
+
+    let mut sm3dl_dir = opts.out_sd_root.clone();
+    for seg in game_cfg.sd_dir.split('/') {
+        sm3dl_dir.push(seg);
+    }
     let game_dir = sm3dl_dir.join("game");
     let config_dir = sm3dl_dir.join("config");
     let logs_dir = sm3dl_dir.join("logs");
     let savedata_dir = sm3dl_dir.join("savedata");
     let shadercache_dir = sm3dl_dir.join("shadercache");
 
-    // 1. Extract & verify the user's decrypted 3DS dump into switch/sm3dl/game/.
-    println!("[1/4] Verifying and extracting game dump...");
+    // 1. Extract & verify the user's decrypted 3DS dump into <sd_dir>/game/.
+    theme.print_step(1, 4, "Verifying and extracting game dump...");
     let supported = if opts.allow_any {
         None
     } else if let Some(ref sp) = opts.supported_path {
         Some(load_supported_versions(sp)?)
+    } else if !game_cfg.supported_versions.is_empty() {
+        Some(
+            game_cfg
+                .supported_versions
+                .iter()
+                .map(|v| SupportedVersion {
+                    name: v.name.clone(),
+                    code_sha256: v.code_sha256.clone(),
+                    exheader_sha256: v.exheader_sha256.clone(),
+                })
+                .collect::<Vec<_>>(),
+        )
     } else {
-        Some(parse_supported_versions_str(
-            EMBEDDED_SUPPORTED_JSON,
-            "embedded supported.json",
-        )?)
+        None
     };
     fs::create_dir_all(&sm3dl_dir)
         .map_err(|e| format!("create {}: {e}", sm3dl_dir.display()))?;
     extract_dump_with_versions(&opts.dump_path, &game_dir, supported.as_deref())?;
 
-    // 2. Write game/sm3dl_native_process_manifest.json (relative paths).
-    println!("[2/4] Writing process manifest...");
+    // 2. Write game/<process_manifest_name> (relative paths).
+    theme.print_step(2, 4, "Writing process manifest...");
     let code_path = game_dir.join("code.bin");
     let exheader_path = game_dir.join("exheader.bin");
     let romfs_path = game_dir.join("romfs.bin");
@@ -199,13 +259,17 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         true,
     )?;
     fs::write(
-        game_dir.join("sm3dl_native_process_manifest.json"),
+        game_dir.join(&game_cfg.process_manifest_name),
         manifest_built.json.as_bytes(),
     )
-    .map_err(|e| format!("write sm3dl_native_process_manifest.json: {e}"))?;
+    .map_err(|e| format!("write {}: {e}", game_cfg.process_manifest_name))?;
 
     // 3. Discover functions and compile+link pure-Rust AArch64 ET_DYN Switch title plugin.
-    println!("[3/4] Compiling Switch AOT plugin (sm3dl_title_aot.so)...");
+    theme.print_step(
+        3,
+        4,
+        &format!("Compiling Switch AOT plugin ({})...", game_cfg.plugin_name),
+    );
     let code_bytes = fs::read(&code_path)
         .map_err(|e| format!("read {}: {e}", code_path.display()))?;
     let ex_bytes = fs::read(&exheader_path)
@@ -237,15 +301,15 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     compile_opts.code_base = segs.text.address;
     compile_opts.jobs = opts.jobs.max(1);
     compile_opts.emit.sample_profile = opts.sample_profile;
-    compile_opts.external_access = sm3dl_default_external_access();
-    compile_opts.excluded_literal_ranges = sm3dl_default_excluded_literal_ranges();
+    compile_opts.external_access = game_cfg.external_access.clone();
+    compile_opts.excluded_literal_ranges = game_cfg.excluded_literal_ranges.clone();
 
     let literal_bytes: &[u8] = if segs.text.size > 0 && segs.text.size <= code_bytes.len() {
         &code_bytes[..segs.text.size]
     } else {
         &[]
     };
-    let plugin_path = game_dir.join("sm3dl_title_aot.so");
+    let plugin_path = game_dir.join(&game_cfg.plugin_name);
     let plugin_out = compile_program_to_switch_plugin(
         &ir_funcs,
         &ext_entries,
@@ -254,8 +318,8 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         &compile_opts,
     )?;
 
-    // 4. Finalize SD card tree: resources.o2r, sm3dl.nro, config defaults, dirs.
-    println!("[4/4] Writing Switch SD card files...");
+    // 4. Finalize SD card tree: resources.o2r, <nro_name>, config defaults, dirs.
+    theme.print_step(4, 4, "Writing Switch SD card files...");
     for dir in [&config_dir, &logs_dir, &savedata_dir, &shadercache_dir] {
         fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     }
@@ -273,9 +337,9 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
 
     let mut nro_copied = false;
     if let Some(ref nro) = opts.nro_path {
-        let dest = sm3dl_dir.join("sm3dl.nro");
+        let dest = sm3dl_dir.join(&game_cfg.nro_name);
         if fs::canonicalize(nro).ok() != fs::canonicalize(&dest).ok() {
-            fs::copy(nro, &dest).map_err(|e| format!("copy sm3dl.nro: {e}"))?;
+            fs::copy(nro, &dest).map_err(|e| format!("copy {}: {e}", game_cfg.nro_name))?;
         }
         nro_copied = true;
     }
@@ -290,9 +354,13 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
 
     let build_info = format!(
         "version: {version_str}\n\
-         game code: zero-dependency Rust Switch plugin (sm3dl_title_aot.so)\n\
+         game: {} ({})\n\
+         game code: zero-dependency Rust Switch plugin ({})\n\
          functions: {}\n\
          plugin mode: 1 (pure-Rust ET_DYN, {} bytes, {} imports)\n",
+        game_cfg.display_name,
+        game_cfg.slug,
+        game_cfg.plugin_name,
         plugin_out.total_functions,
         plugin_out.elf_stats.total_bytes,
         plugin_out.elf_stats.import_count,
@@ -300,7 +368,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     fs::write(logs_dir.join("build-info.txt"), build_info.as_bytes())
         .map_err(|e| format!("write logs/build-info.txt: {e}"))?;
 
-    for &(name, contents) in DEFAULT_CONFIG_FILES {
+    for (name, contents) in &game_cfg.default_config {
         let cfg_path = config_dir.join(name);
         if !cfg_path.exists() {
             fs::write(&cfg_path, contents.as_bytes())
@@ -310,6 +378,9 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
 
     let elapsed = t0.elapsed().as_secs_f64();
     Ok(SwitchSetupSummary {
+        display_name: game_cfg.display_name,
+        sd_dir: game_cfg.sd_dir,
+        nro_name: game_cfg.nro_name,
         sm3dl_dir,
         plugin_path,
         plugin_bytes: plugin_out.elf_stats.total_bytes,
@@ -317,4 +388,29 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         total_functions: plugin_out.total_functions,
         elapsed_secs: elapsed,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(has_embedded_game_config)]
+    #[test]
+    fn embedded_sm3dl_game_config_matches_builtin_aot_tables() {
+        use starboard_arm32_to_a64::abi::{
+            sm3dl_default_excluded_literal_ranges, sm3dl_default_external_access,
+        };
+        let cfg = resolve_game_config(None).expect("resolve embedded starboard-game.json");
+        assert_eq!(cfg.slug, "sm3dl");
+        assert_eq!(cfg.sd_dir, "switch/sm3dl");
+        assert_eq!(cfg.nro_name, "sm3dl.nro");
+        assert_eq!(cfg.plugin_name, "sm3dl_title_aot.so");
+        assert_eq!(cfg.default_config.len(), 10);
+        assert_eq!(cfg.supported_versions.len(), 1);
+        assert_eq!(cfg.external_access.len(), sm3dl_default_external_access().len());
+        assert_eq!(
+            cfg.excluded_literal_ranges,
+            sm3dl_default_excluded_literal_ranges()
+        );
+    }
 }
