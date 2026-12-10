@@ -1233,9 +1233,11 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
     }
 
     // 2. sm3dl_afast_tail_indirect
-    // AZ2: Zero `x0` input; sets `w0 = 0` before tail-jumping to main entry.
+    // AZ2 + BE1c: Zero `x0` input; sets `w0 = 0` (main entry) or `1` (resume entry) before
+    // tail-jumping to callee so mid-function / resume tail-indirect jumps never bounce to outer_loop.
     {
         let hit = b.new_label();
+        let resume_hit = b.new_label();
         let dispatch = b.new_label();
         let miss = b.new_label();
         let branch_ret = b.new_label();
@@ -1258,16 +1260,20 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.mov_w(11, 12);
         b.bind(hit);
         b.cbz_lbl(0, 11, branch_ret);
-        b.tbnz_lbl(11, 0, branch_ret);
+        b.tbnz_lbl(11, 0, resume_hit);
         b.mov_w(0, WZR);
+        b.add_x_sxtw(16, 10, 11, 0);
+        b.br(16);
+        b.bind(resume_hit);
+        b.movz_w(0, 1, 0);
+        b.and_w_imm(11, 11, 0xFFFF_FFFE);
         b.add_x_sxtw(16, 10, 11, 0);
         b.br(16);
         b.bind(dispatch);
         b.ldr_w(12, 11, 4);
-        b.cmp_w(12, 3);
-        b.b_cond_lbl(CC_NE, branch_ret);
         b.ldr_x(16, 11, 8);
-        b.mov_w(0, WZR);
+        b.cmp_w(12, 3);
+        b.cset_w(0, CC_NE);
         b.br(16);
         b.bind(miss);
         b.cfi_remember_state();

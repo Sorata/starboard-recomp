@@ -404,6 +404,13 @@ pub fn rcache_delta_ok(size: u32, delta: i32) -> bool {
     ((delta as u32) & (size - 1)) == 0 || delta <= 255
 }
 
+/// BE1b: True for stack-pop return `LDR{cond} pc, [sp], #imm`
+/// (`cond != 0xF, L=1, B=0, I=0, P=0, U=1, W=0, rn=13, rd=15, imm>=4`).
+#[inline]
+pub fn is_ldr_pc_stack_pop(raw: u32) -> bool {
+    (raw >> 28) != 0xF && (raw & 0x0FFF_F000) == 0x049D_F000 && (raw & 0xFFF) >= 4
+}
+
 /// AH3: Conservative detector for ARM32 instructions that may execute a guest memory write
 /// (used to compute the `x3_need` backward fixed-point for hoisted `mRangeGeneration`).
 #[inline]
@@ -1598,14 +1605,15 @@ fn loop_body_preserves_cache_hits(
     rn: u8,
     off: i32,
     vfp_mode: u8,
-) -> usize {
+) -> (usize, bool) {
     let mut hits = 0usize;
+    let mut has_exact_or_reg = false;
     let rn_bit = 1u16 << rn;
     for &xpc in body {
-        let Some(&xi) = pc_to_idx.get(&xpc) else { return 0 };
+        let Some(&xi) = pc_to_idx.get(&xpc) else { return (0, false) };
         let blk = &blocks[xi];
         if has_block_copy_pair(&blk.insns) {
-            return 0;
+            return (0, false);
         }
         let has_succ_in_body = blk
             .successors
@@ -1613,35 +1621,38 @@ fn loop_body_preserves_cache_hits(
             .filter_map(|e| e.target)
             .any(|t| body.contains(&t));
         if has_succ_in_body && !rcache_terminal_preserves_cache(blk) {
-            return 0;
+            return (0, false);
         }
         for insn in &blk.insns {
             let Some(gw) = loop_safe_insn_gpr_writes(insn.raw, vfp_mode) else {
-                return 0;
+                return (0, false);
             };
             if (gw & rn_bit) != 0 {
-                return 0;
+                return (0, false);
             }
         }
         for &ev in &decoded[xi] {
             match ev {
-                CacheEvent::ClearAll => return 0,
-                CacheEvent::Clobber(mask) if (mask & rn_bit) != 0 => return 0,
-                CacheEvent::Shift { rn: srn, .. } if srn == rn => return 0,
-                CacheEvent::SeedOnly { rn: srn, post_shift, .. } if srn == rn && post_shift != 0 => return 0,
+                CacheEvent::ClearAll => return (0, false),
+                CacheEvent::Clobber(mask) if (mask & rn_bit) != 0 => return (0, false),
+                CacheEvent::Shift { rn: srn, .. } if srn == rn => return (0, false),
+                CacheEvent::SeedOnly { rn: srn, post_shift, .. } if srn == rn && post_shift != 0 => return (0, false),
                 CacheEvent::Access { rn: arn, off: aoff, sz, post_shift, clobbers, is_block_op, .. } => {
                     if (clobbers & rn_bit) != 0 || (arn == rn && post_shift != 0) {
-                        return 0;
+                        return (0, false);
                     }
                     if cache_event_hits(rn, off, arn, aoff, sz, is_block_op) {
                         hits += 1;
+                        if aoff == off || aoff == i32::MIN {
+                            has_exact_or_reg = true;
+                        }
                     }
                 }
                 _ => {}
             }
         }
     }
-    hits
+    (hits, has_exact_or_reg)
 }
 
 /// AT1c + AU4: Conservative verifier guaranteeing `w8_has_fpscr_bad` remains `true` across every
@@ -1698,7 +1709,7 @@ fn pick_case_b_loop_anchor(
     body: &HashSet<u32>,
     is_write: bool,
     vfp_mode: u8,
-) -> Option<(u8, i32)> {
+) -> Option<(u8, i32, usize)> {
     let mut header_min: [Option<i32>; 15] = [None; 15];
     let mut body_min: [Option<i32>; 15] = [None; 15];
     let update_min = |arr: &mut [Option<i32>; 15], evs: &[CacheEvent]| {
@@ -1730,7 +1741,7 @@ fn pick_case_b_loop_anchor(
         }
     }
 
-    let mut best: Option<((u8, usize, i32, i32), (u8, i32))> = None;
+    let mut best: Option<((u8, usize, i32, i32), (u8, i32, usize))> = None;
     for rn in 0..15u8 {
         let (in_header, anchor_off) = if let Some(off) = header_min[rn as usize] {
             (1u8, off)
@@ -1739,7 +1750,7 @@ fn pick_case_b_loop_anchor(
         } else {
             continue;
         };
-        let hits = loop_body_preserves_cache_hits(
+        let (hits, _) = loop_body_preserves_cache_hits(
             blocks, pc_to_idx, decoded, body, rn, anchor_off, vfp_mode,
         );
         if hits == 0 {
@@ -1747,7 +1758,7 @@ fn pick_case_b_loop_anchor(
         }
         let key = (in_header, hits, -anchor_off.abs(), -(rn as i32));
         if best.map_or(true, |(bk, _)| key > bk) {
-            best = Some((key, (rn, anchor_off)));
+            best = Some((key, (rn, anchor_off, hits)));
         }
     }
     best.map(|(_, cand)| cand)
@@ -2162,8 +2173,11 @@ fn scan_fn_cache_seeds(
             let no_conflict = lh.body.iter().all(|x| !locked_blocks.contains_key(x));
             let case_a = if no_conflict {
                 join_preds(&lh.fwd_preds, &out_slot).and_then(|(rn, off, pcs)| {
-                    if loop_body_preserves_cache_hits(blocks, &pc_to_idx, &decoded, &lh.body, rn, off, vfp_mode) > 0 {
-                        Some((rn, off, pcs))
+                    let (hits_a, has_exact) = loop_body_preserves_cache_hits(
+                        blocks, &pc_to_idx, &decoded, &lh.body, rn, off, vfp_mode,
+                    );
+                    if hits_a > 0 {
+                        Some((rn, off, pcs, hits_a, has_exact))
                     } else {
                         None
                     }
@@ -2171,7 +2185,26 @@ fn scan_fn_cache_seeds(
             } else {
                 None
             };
-            if let Some((rn, off, pcs)) = case_a {
+            // BE2a: If Case-A inherits a preheader offset never accessed at delta==0 inside the loop
+            // (e.g. `0x001F9A24` inherits `(r0, 64)` while the loop only reads `#68/#72/#76`), a page
+            // crossing between `off` and `min_loop_off` misses on EVERY iteration. Re-anchor via Case-B
+            // whenever Case-B achieves at least as many hits with an in-loop `delta==0` anchor.
+            let case_b_reanchor = if let Some((_, _, _, hits_a, false)) = case_a {
+                pick_case_b_loop_anchor(
+                    blocks, &pc_to_idx, &decoded, blk.pc, &lh.body, is_write, vfp_mode,
+                )
+                .filter(|&(_, _, hits_b)| hits_b >= hits_a)
+            } else {
+                None
+            };
+            if let Some((rn, off, _)) = case_b_reanchor {
+                verified_loops.insert(blk.pc, (rn, off, true));
+                for &x in &lh.body {
+                    locked_blocks.insert(x, (rn, off, Vec::new()));
+                }
+                locked = true;
+                Some((rn, off, Vec::new()))
+            } else if let Some((rn, off, pcs, _, _)) = case_a {
                 verified_loops.insert(blk.pc, (rn, off, false));
                 for &x in &lh.body {
                     locked_blocks.insert(x, (rn, off, pcs.clone()));
@@ -2182,7 +2215,7 @@ fn scan_fn_cache_seeds(
                 // AT1b Case B: No matching preheader seed -> lock best loop-invariant anchor
                 // and poison w16/w17 on forward entry so iteration 0 reseeds in `.cold` and
                 // iterations 1..N-1 hit the cache in `.hot` with zero extra loop insns.
-                if let Some((rn, off)) = pick_case_b_loop_anchor(
+                if let Some((rn, off, _)) = pick_case_b_loop_anchor(
                     blocks, &pc_to_idx, &decoded, blk.pc, &lh.body, is_write, vfp_mode,
                 ) {
                     verified_loops.insert(blk.pc, (rn, off, true));
@@ -2610,9 +2643,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         && ((lr & 0x0F00_0000) == 0x0B00_0000
                             || (lr & 0x0FFF_FFF0) == 0x012F_FF30
                             || ((lr & 0x0C00_0000) == 0
-                                && ((lr >> 21) & 0xF) == 0x4
+                                && matches!((lr >> 21) & 0xF, 0x4 | 0xD)
                                 && ((lr >> 12) & 0xF) == 15
-                                && blk.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall)))
+                                && (lr & (1 << 20)) == 0
+                                && blk.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall)
+                                && blk.successors.iter().any(|e| e.kind == EdgeKind::Resume && e.target.is_some())))
                     {
                         is_uncond_call = true;
                         uncond_call_blocks.insert(bpc);
@@ -2654,7 +2689,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if !writes {
                     if let Some(last) = blk.insns.last() {
                         let r = last.raw;
-                        let is_ldr_pc = (r & 0x0C00_0000) == 0x0400_0000 && ((r >> 12) & 0xF) == 15;
+                        let is_ldr_pc = (r >> 28) != 0xF
+                            && (r & 0x0C10_0000) == 0x0410_0000
+                            && ((r >> 12) & 0xF) == 15
+                            && !is_ldr_pc_stack_pop(r);
                         let is_add_pc_sw = (r & 0x0C00_0000) == 0
                             && ((r >> 21) & 0xF) == 0x4
                             && ((r >> 12) & 0xF) == 15
@@ -3106,7 +3144,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         let has_pc_switches = blocks.iter().any(|b| {
             b.insns.last().map_or(false, |ins| {
-                (ins.raw & 0x0C00_0000) == 0x0400_0000 && ((ins.raw >> 12) & 0xF) == 15
+                (ins.raw >> 28) != 0xF
+                    && (ins.raw & 0x0C10_0000) == 0x0410_0000
+                    && ((ins.raw >> 12) & 0xF) == 15
+                    && !is_ldr_pc_stack_pop(ins.raw)
             })
         });
         let small_function = range_mode != RangeMode::Large;

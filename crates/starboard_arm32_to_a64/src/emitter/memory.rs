@@ -276,11 +276,33 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
         self.scratch.cold.bl_lbl(rc_lbl);
-        if !is_wc_hit && delta == 0 && self.cur_in_loop {
+        if !is_wc_hit && self.cur_in_loop {
             let cpp_lbl = self.new_label();
             self.scratch.cold.cbnz_lbl(0, 12, cpp_lbl);
-            self.scratch.cold.and_w_imm(16, 1, 0xFFF);
-            self.scratch.cold.add_x_uxtw(15, 11, 1, 0);
+            if delta == 0 {
+                self.scratch.cold.and_w_imm(16, 1, 0xFFF);
+                self.scratch.cold.add_x_uxtw(15, 11, 1, 0);
+            } else {
+                // BE2b: Also reseed x15/w16 on delta != 0 loop misses when the anchor `(w1 - delta)`
+                // lies on the same 4 KiB page as `w1`, healing block_limit resumes immediately.
+                self.scratch.cold.and_w_imm(9, 1, 0xFFF);
+                if delta > 0 {
+                    let d = delta as u32;
+                    self.scratch.cold.subs_w_imm(9, 9, d);
+                    self.scratch.cold.b_cond_lbl(CC_LO, finish_lbl);
+                    self.scratch.cold.mov_w(16, 9);
+                    self.scratch.cold.sub_w_imm(9, 1, d);
+                    self.scratch.cold.add_x_uxtw(15, 11, 9, 0);
+                } else {
+                    let d = (-delta) as u32;
+                    self.scratch.cold.add_w_imm(9, 9, d);
+                    self.scratch.cold.cmp_w_imm(9, 4095);
+                    self.scratch.cold.b_cond_lbl(CC_HI, finish_lbl);
+                    self.scratch.cold.mov_w(16, 9);
+                    self.scratch.cold.add_w_imm(9, 1, d);
+                    self.scratch.cold.add_x_uxtw(15, 11, 9, 0);
+                }
+            }
             self.scratch.cold.b_lbl(finish_lbl);
             self.scratch.cold.bind(cpp_lbl);
         } else {
@@ -553,13 +575,32 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         self.append_shard_mem_call(cold_sh, pc, true);
         self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
-        if delta == 0 && size < 8 && self.cur_in_loop {
+        if size < 8 && self.cur_in_loop {
             let skip_reseed = self.new_label();
             self.scratch.cold.cbz_lbl(1, 11, skip_reseed);
-            self.scratch.cold.mov_x(fp_c, 0);
-            self.scratch.cold.mov_w(17, 10);
-            if let Some(ptr_c) = ptr_c_opt {
-                self.scratch.cold.add_x_uxtw(ptr_c as u32, 11, 10, 0);
+            if delta == 0 {
+                self.scratch.cold.mov_x(fp_c, 0);
+                self.scratch.cold.mov_w(17, 10);
+                if let Some(ptr_c) = ptr_c_opt {
+                    self.scratch.cold.add_x_uxtw(ptr_c as u32, 11, 10, 0);
+                }
+            } else {
+                // BE2b: Same-page loop wcache reseed for delta != 0 misses.
+                if delta > 0 {
+                    let d = delta as u32;
+                    self.scratch.cold.subs_w_imm(9, 10, d);
+                    self.scratch.cold.b_cond_lbl(CC_LO, skip_reseed);
+                } else {
+                    let d = (-delta) as u32;
+                    self.scratch.cold.add_w_imm(9, 10, d);
+                    self.scratch.cold.cmp_w_imm(9, 4095);
+                    self.scratch.cold.b_cond_lbl(CC_HI, skip_reseed);
+                }
+                self.scratch.cold.mov_x(fp_c, 0);
+                self.scratch.cold.mov_w(17, 9);
+                if let Some(ptr_c) = ptr_c_opt {
+                    self.scratch.cold.add_x_uxtw(ptr_c as u32, 11, 9, 0);
+                }
             }
             self.scratch.cold.bind(skip_reseed);
         }
@@ -1332,10 +1373,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if writeback {
                     self.emit_store_guest_reg(14, rn);
                 }
-                self.hot().mov_w(10, 0);
-                let mut targets: Vec<u32> = self.block_pcs.iter().copied().collect();
-                targets.sort_unstable();
-                self.emit_pc_switch(10, &targets, true);
+                if crate::emitter::is_ldr_pc_stack_pop(raw) {
+                    // BE1b: `LDR{cond} pc, [sp], #imm` is a stack-pop return (Kind = 0),
+                    // not an intra-function PC switch.
+                    self.hot().mov_w(9, 0);
+                    self.emit_return_flow_reg(0, 9);
+                } else {
+                    self.hot().mov_w(10, 0);
+                    let mut targets: Vec<u32> = self.block_pcs.iter().copied().collect();
+                    targets.sort_unstable();
+                    self.emit_pc_switch(10, &targets, true);
+                }
             }
         } else {
             // BD1: Reuse w0/w14 directly on seeding writes (fp_c != x0), or w14 on non-seeding writes

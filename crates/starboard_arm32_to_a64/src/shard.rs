@@ -5324,4 +5324,204 @@ mod tests {
             "BD3: unexpected hot state reload of r9/r10 after LDMIA!"
         );
     }
+
+    #[test]
+    fn test_batch_be_indirect_calls_stack_pop_loop_reanchor_and_split_copy() {
+        // BE1a + BE1b: `MOV lr, pc; MOV pc, r1` (IndirectCall + Resume) + `LDR pc, [sp], #4` stack-pop return.
+        let f1_pc = 0x0014_4000u32;
+        let f_be1 = IrFunction {
+            name: "be1_movpc_icall_ldr_pop".into(),
+            symbol: "ExecuteFunction_00144000".into(),
+            entry: f1_pc,
+            blocks: vec![
+                IrBlock {
+                    pc: f1_pc,
+                    end_pc: f1_pc + 12,
+                    insns: vec![
+                        IrInsn { pc: f1_pc, raw: 0xE52D_E004 },     // str lr, [sp, #-4]!
+                        IrInsn { pc: f1_pc + 4, raw: 0xE1A0_E00F }, // mov lr, pc
+                        IrInsn { pc: f1_pc + 8, raw: 0xE1A0_F001 }, // mov pc, r1 (IndirectCall)
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::IndirectCall, site: f1_pc + 8, target: None, has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: f1_pc + 8, target: Some(f1_pc + 12), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: f1_pc + 12,
+                    end_pc: f1_pc + 16,
+                    insns: vec![
+                        IrInsn { pc: f1_pc + 12, raw: 0xE49D_F004 }, // ldr pc, [sp], #4 (stack-pop return)
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: f1_pc + 12, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f1_pc, f1_pc + 12],
+            dispatch_entries: vec![f1_pc, f1_pc + 12],
+            direct_calls: vec![],
+        };
+
+        // BE2a + BE2b: Preheader reads [r0, #64], loop body only reads [r0, #68] and [r0, #72].
+        // Must re-anchor loop header to (r0, 68) via Case-B (`movz w16, #0x2000` forward poison,
+        // `ldr w?, [x15]` for #68 and `ldr w?, [x15, #4]` for #72) + `.cold` delta!=0 reseed!
+        let f2_pc = 0x0014_4100u32;
+        let lp2 = f2_pc + 8;
+        let f_be2 = IrFunction {
+            name: "be2_loop_reanchor".into(),
+            symbol: "ExecuteFunction_00144100".into(),
+            entry: f2_pc,
+            blocks: vec![
+                IrBlock {
+                    pc: f2_pc,
+                    end_pc: lp2,
+                    insns: vec![
+                        IrInsn { pc: f2_pc, raw: 0xE590_2040 },     // ldr r2, [r0, #64]
+                        IrInsn { pc: f2_pc + 4, raw: 0xE3A0_3010 }, // mov r3, #16
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: f2_pc + 4, target: Some(lp2), has_cond: false }],
+                },
+                IrBlock {
+                    pc: lp2,
+                    insns: vec![
+                        IrInsn { pc: lp2 + 0, raw: 0xE590_4044 },  // ldr r4, [r0, #68]
+                        IrInsn { pc: lp2 + 4, raw: 0xE16F_2F12 },  // clz r2, r2 (breaks mem-run coalescing)
+                        IrInsn { pc: lp2 + 8, raw: 0xE590_5048 },  // ldr r5, [r0, #72]
+                        IrInsn { pc: lp2 + 12, raw: 0xE082_2004 }, // add r2, r2, r4
+                        IrInsn { pc: lp2 + 16, raw: 0xE253_3001 }, // subs r3, r3, #1
+                        IrInsn { pc: lp2 + 20, raw: 0x1AFF_FFF9 }, // bne lp2
+                    ],
+                    end_pc: lp2 + 24,
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: lp2 + 20, target: Some(lp2), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: lp2 + 20, target: Some(lp2 + 24), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: lp2 + 24,
+                    end_pc: lp2 + 28,
+                    insns: vec![IrInsn { pc: lp2 + 24, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: lp2 + 24, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f2_pc, lp2, lp2 + 24],
+            dispatch_entries: vec![f2_pc, lp2, lp2 + 24],
+            direct_calls: vec![],
+        };
+
+        // BE3: Split multi-LDMIA + PLD + SUBS + multi-STMIA self-loop (exact SM3DL memcpy pattern).
+        let f3_pc = 0x0014_4200u32;
+        let lp3 = f3_pc + 8;
+        let f_be3 = IrFunction {
+            name: "be3_split_memcpy_loop".into(),
+            symbol: "ExecuteFunction_00144200".into(),
+            entry: f3_pc,
+            blocks: vec![
+                IrBlock {
+                    pc: f3_pc,
+                    end_pc: lp3,
+                    insns: vec![
+                        IrInsn { pc: f3_pc, raw: 0xE252_2020 },     // subs r2, r2, #32
+                        IrInsn { pc: f3_pc + 4, raw: 0x3A00_0006 }, // bcc lp3+28
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: f3_pc + 4, target: Some(lp3 + 28), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: f3_pc + 4, target: Some(lp3), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: lp3,
+                    end_pc: lp3 + 28,
+                    insns: vec![
+                        IrInsn { pc: lp3 + 0, raw: 0xE8B1_00F0 },  // ldmia r1!, {r4-r7}
+                        IrInsn { pc: lp3 + 4, raw: 0xE8B1_4700 },  // ldmia r1!, {r8-r10, lr}
+                        IrInsn { pc: lp3 + 8, raw: 0xF5D1_F040 },  // pld [r1, #64]
+                        IrInsn { pc: lp3 + 12, raw: 0xE252_2020 }, // subs r2, r2, #32
+                        IrInsn { pc: lp3 + 16, raw: 0xE8A0_00F0 }, // stmia r0!, {r4-r7}
+                        IrInsn { pc: lp3 + 20, raw: 0xE8A0_4700 }, // stmia r0!, {r8-r10, lr}
+                        IrInsn { pc: lp3 + 24, raw: 0x2AFF_FFF8 }, // bcs lp3
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: lp3 + 24, target: Some(lp3), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: lp3 + 24, target: Some(lp3 + 28), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: lp3 + 28,
+                    end_pc: lp3 + 32,
+                    insns: vec![IrInsn { pc: lp3 + 28, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: lp3 + 28, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![f3_pc, lp3, lp3 + 28],
+            dispatch_entries: vec![f3_pc, lp3, lp3 + 28],
+            direct_calls: vec![],
+        };
+
+        let funcs = vec![f_be1, f_be2, f_be3];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // BE1a + BE1b check: `f_be1` must call `sm3dl_afast_indirect` AND emit Kind=0 return (`lsl x0, x9, #32` = 0xD360_7D20)
+        // for `ldr pc, [sp], #4`, with NO `movz x0, #1` Kind=1 branch return for stack pop!
+        let (elf1, _) = compile_shard_to_elf(1, &funcs, &[0], &ctx, true, None).unwrap();
+        let w1: Vec<u32> = elf1.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(
+            elf1.windows(b"sm3dl_afast_indirect".len()).any(|w| w == b"sm3dl_afast_indirect"),
+            "BE1a: MOV pc, r1 with IndirectCall must emit call to sm3dl_afast_indirect"
+        );
+        assert!(w1.contains(&0xD360_7D20), "BE1b: LDR pc, [sp], #4 must emit Kind=0 `lsl x0, x9, #32` return");
+        assert!(!w1.contains(&0xD280_0020), "BE1b: LDR pc, [sp], #4 must NOT emit Kind=1 branch return");
+
+        // BE2a + BE2b check: `f_be2` must forward-poison `w16 = 0x2000` (0x5284_0010), use `[x15]` (delta=0)
+        // and `[x15, #4]` (delta=4) inside the loop, and emit `.cold` delta!=0 `subs w9, w9, #4` (0x7100_1129)!
+        let (elf2, _) = compile_shard_to_elf(1, &funcs, &[1], &ctx, true, None).unwrap();
+        let w2: Vec<u32> = elf2.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(w2.contains(&0x5284_0010), "BE2a: loop header must re-anchor via Case-B `movz w16, #0x2000`");
+        assert!(
+            w2.iter().any(|&w| (w & 0xFFFF_FFE0) == 0xB940_01E0),
+            "BE2a: loop #68 load must hit `[x15]` (delta=0)"
+        );
+        assert!(
+            w2.iter().any(|&w| (w & 0xFFFF_FFE0) == 0xB940_05E0),
+            "BE2a: loop #72 load must hit `[x15, #4]` (delta=4)"
+        );
+        assert!(w2.contains(&0x7100_1129), "BE2b: missing `.cold` delta!=0 reseed `subs w9, w9, #4`");
+
+        // BE3 check: `f_be3` must stream 32 B (`cmp w16, #0xfe0` = 0x713F_821F, `cmp w17, #0xfe0` = 0x713F_823F,
+        // `ldp q0, q1, [x15]` = 0xAD40_05E0, and `stp q0, q1, [x<ptr_c>]`) with ZERO overlap guard!
+        let (elf3, _) = compile_shard_to_elf(1, &funcs, &[2], &ctx, true, None).unwrap();
+        let w3: Vec<u32> = elf3.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(w3.contains(&0x713F_821F), "BE3: missing streaming `cmp w16, #0xfe0`");
+        assert!(w3.contains(&0x713F_823F), "BE3: missing streaming `cmp w17, #0xfe0`");
+        assert!(w3.contains(&0xAD40_05E0), "BE3: missing `ldp q0, q1, [x15]`");
+        assert!(
+            w3.iter().any(|&w| (w & 0xFFFF_FC1F) == 0xAD00_0400),
+            "BE3: missing `stp q0, q1, [x<ptr_c>]`"
+        );
+
+        // BE1c check: shard 0 `sm3dl_afast_tail_indirect` handles resume entries (`and w11, w11, #0xFFFFFFFE` = 0x121F_796B).
+        let (elf0, _) = compile_shard_to_elf(0, &funcs, &[], &ctx, true, None).unwrap();
+        let w0: Vec<u32> = elf0.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(
+            w0.iter().filter(|&&w| w == 0x121F_796B).count() >= 2,
+            "BE1c: both sm3dl_afast_indirect and sm3dl_afast_tail_indirect must clear bit 0 for resume entries"
+        );
+    }
 }

@@ -929,67 +929,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     .unwrap()
                     .target
                     .unwrap();
-                let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs);
-                let vfp_f = self.flush_promoted_vfp_items(self.written_promoted_vfp);
-                Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_f, false);
-                Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_f, false);
-                self.clear_recent();
-                if cond == 0xE && !self.ctx.cfg.block_entry_hooks && !self.flags_dirty_in_block {
-                    self.nzcv_in_hw_only = false;
-                    self.hw_nzcv_valid = false;
-                    self.hw_nz_valid = false;
-                    self.clear_mem_caches();
-                } else {
-                    self.emit_flush_flags(false);
-                }
-                if self.fast_indirect {
-                    let sym = self.intern_sym("sm3dl_afast_indirect");
-                    self.hot().mov_w(3, 14);
-                    self.hot().bl_sym(sym);
-                } else {
-                    let sym_name = if self.ctx.cfg.lean_stats {
-                        MANGLED_INDIRECT
-                    } else {
-                        "sm3dl_asm_call_indirect"
-                    };
-                    let sym = self.intern_sym(sym_name);
-                    self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
-                    self.hot().mov_w(0, 14);
-                    self.emit_load_frame_ptr(1, false);
-                    self.hot().mov_x(2, 20);
-                    self.hot().mov_x(3, 21);
-                    self.hot().bl_sym(sym);
-                    self.hot().and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
-                    if self.fast_abi {
-                        self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
-                    }
-                }
-                self.emit_check_call_return(return_pc, None);
-                if !self.fast_abi {
-                    self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
-                }
-                let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
-                let vfp_r = self.flush_promoted_vfp_items(0xFFFF_FFFF);
-                Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_r, true);
-                Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_r, true);
-                self.clear_recent();
-                if cond == 0xE
-                    && !self.ctx.cfg.block_entry_hooks
-                    && (self.block_live_in.get(&return_pc).copied().unwrap_or(0xF) == 0
-                        || self.clean_passthrough.contains(&return_pc))
-                {
-                    self.hw_nzcv_valid = false;
-                    self.hw_nz_valid = false;
-                    self.nzcv_in_hw_only = false;
-                    self.clear_mem_caches();
-                } else {
-                    self.emit_reload_flags(false);
-                }
-                self.emit_refresh_fpscr_cache(false);
-                if self.hoist_x3_gen && self.x3_need.contains(&return_pc) {
-                    self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
-                }
-                self.emit_goto_or_branch(return_pc);
+                self.emit_indirect_call_w14(cond, return_pc);
             } else {
                 self.emit_return_flow_reg(1, 14);
             }
@@ -1000,12 +940,45 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return;
         }
 
-        // MOV pc, op2
+        // MOV pc, op2 (BE1a: handle IndirectCall+Resume and non-LR indirect tail branches)
         if (raw & 0x0C00_0000) == 0 && ((raw >> 21) & 0xF) == 0xD && ((raw >> 12) & 0xF) == 15 {
             let is_link_return = (raw & 0x0200_0FFF) == 0x0000_000E;
+            let indirect_call = !is_link_return
+                && (raw & (1 << 20)) == 0
+                && block.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall)
+                && block.successors.iter().any(|e| e.kind == EdgeKind::Resume && e.target.is_some());
             let skip = self.begin_cond(raw, false);
-            self.emit_operand2(raw, pc, 9, None);
-            self.emit_return_flow_reg(if is_link_return { 0 } else { 1 }, 9);
+            if indirect_call {
+                let return_pc = block
+                    .successors
+                    .iter()
+                    .find(|e| e.kind == EdgeKind::Resume)
+                    .unwrap()
+                    .target
+                    .unwrap();
+                self.emit_operand2(raw, pc, 14, None);
+                self.emit_indirect_call_w14(cond, return_pc);
+            } else if is_link_return {
+                self.emit_operand2(raw, pc, 9, None);
+                self.emit_return_flow_reg(0, 9);
+            } else {
+                self.emit_operand2(raw, pc, 9, None);
+                let nf = self.uses_flags
+                    && !self.ctx.cfg.block_entry_hooks
+                    && !self.flags_dirty_in_block;
+                let tlbl = self.tail_ind_label(nf);
+                if nf {
+                    if self.in_cond_depth == 0 {
+                        self.nzcv_in_hw_only = false;
+                        self.hw_nzcv_valid = false;
+                        self.hw_nz_valid = false;
+                    }
+                    self.hot().b_lbl(tlbl);
+                } else {
+                    self.emit_materialize_nzcv();
+                    self.hot().b_lbl(tlbl);
+                }
+            }
             self.end_cond(skip);
             if cond != 0xE {
                 self.emit_goto_or_branch(pc.wrapping_add(4));
@@ -1063,6 +1036,74 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.emit_non_control(raw, pc);
         let ft = block.successors.iter().find(|e| e.kind == EdgeKind::Fallthrough).unwrap().target.unwrap();
         self.emit_goto_or_branch(ft);
+    }
+
+    /// BE1a: Shared indirect-call emission for `ADD pc, rn, op2` and `MOV pc, op2` with
+    /// `EdgeKind::IndirectCall` + `EdgeKind::Resume`. Caller places target PC in `w14` and
+    /// guest `r14` (`lr`) was already written by the guest's preceding instruction.
+    fn emit_indirect_call_w14(&mut self, cond: u32, return_pc: u32) {
+        let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs);
+        let vfp_f = self.flush_promoted_vfp_items(self.written_promoted_vfp);
+        Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_f, false);
+        Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_f, false);
+        self.clear_recent();
+        if cond == 0xE && !self.ctx.cfg.block_entry_hooks && !self.flags_dirty_in_block {
+            self.nzcv_in_hw_only = false;
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+            self.clear_mem_caches();
+        } else {
+            self.emit_flush_flags(false);
+        }
+        self.x3_gen_valid = false;
+        if self.fast_indirect {
+            let sym = self.intern_sym("sm3dl_afast_indirect");
+            self.hot().mov_w(3, 14);
+            self.hot().bl_sym(sym);
+        } else {
+            let sym_name = if self.ctx.cfg.lean_stats {
+                MANGLED_INDIRECT
+            } else {
+                "sm3dl_asm_call_indirect"
+            };
+            let sym = self.intern_sym(sym_name);
+            self.hot().str_w(4, 20, OFF_CTX_BLOCKS_REM);
+            self.hot().mov_w(0, 14);
+            self.emit_load_frame_ptr(1, false);
+            self.hot().mov_x(2, 20);
+            self.hot().mov_x(3, 21);
+            self.hot().bl_sym(sym);
+            self.hot().and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
+            if self.fast_abi {
+                self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+            }
+        }
+        self.emit_check_call_return(return_pc, None);
+        if !self.fast_abi {
+            self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+        }
+        let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
+        let vfp_r = self.flush_promoted_vfp_items(0xFFFF_FFFF);
+        Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_r, true);
+        Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_r, true);
+        self.clear_recent();
+        if cond == 0xE
+            && !self.ctx.cfg.block_entry_hooks
+            && (self.block_live_in.get(&return_pc).copied().unwrap_or(0xF) == 0
+                || self.clean_passthrough.contains(&return_pc))
+        {
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+            self.nzcv_in_hw_only = false;
+            self.clear_mem_caches();
+        } else {
+            self.emit_reload_flags(false);
+        }
+        self.emit_refresh_fpscr_cache(false);
+        if self.hoist_x3_gen && self.x3_need.contains(&return_pc) {
+            self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+        }
+        self.emit_goto_or_branch(return_pc);
     }
 
     fn emit_inlined_leaf_bl(&mut self, leaf: &crate::program_info::InlineLeafInfo, return_pc: u32) {

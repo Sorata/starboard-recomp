@@ -5,6 +5,7 @@ use starboard_a64_elf::builder::LabelId;
 
 use crate::abi::*;
 use crate::emit_ops::*;
+use crate::emitter::alu::is_prefetch;
 use crate::emitter::FnEmitter;
 use crate::helpers::ShardHelper;
 use crate::ir::IrInsn;
@@ -289,9 +290,252 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
     }
 }
 
-/// BC1: Match a coalescable `LDMIA+STMIA` or `VLDMIA+VSTMIA` block-copy run starting at `start`.
+struct SplitCopyGroup {
+    consumed: usize,
+    rn: u8,
+    rd: u8,
+    all_mask: u32,
+    ldms: Vec<(u32, u32, u32, bool)>, // (raw, pc, mask, wb)
+    stms: Vec<(u32, u32, u32, bool)>, // (raw, pc, mask, wb)
+    side_op: Option<(u32, u32)>,      // optional pure unconditional ADD/SUB/ADDS/SUBS #imm
+    bytes: u32,
+    src_adv: u32,
+    dst_adv: u32,
+}
+
+struct SplitBlockCopyMatch {
+    consumed: usize,
+    rn: u8,
+    rd: u8,
+    groups: Vec<SplitCopyGroup>,
+    span: u32,
+    src_advance: u32,
+    dst_advance: u32,
+}
+
+#[inline]
+fn decode_split_side_addsub_imm(raw: u32) -> Option<(bool, bool, u8, u8, u32)> {
+    if (raw >> 28) != 0xE || ((raw >> 25) & 7) != 1 {
+        return None;
+    }
+    let op = (raw >> 21) & 0xF;
+    if op != 0x2 && op != 0x4 {
+        return None;
+    }
+    let is_add = op == 0x4;
+    let sets_flags = (raw & (1 << 20)) != 0;
+    let s_rn = ((raw >> 16) & 0xF) as u8;
+    let s_rd = ((raw >> 12) & 0xF) as u8;
+    if s_rn >= 15 || s_rd >= 15 {
+        return None;
+    }
+    let imm = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2);
+    if !is_a64_addsub_imm(imm) {
+        return None;
+    }
+    Some((is_add, sets_flags, s_rd, s_rn, imm))
+}
+
+/// BE3: Match a split multi-`LDMIA` (+ optional `PLD` / pure `ADD/SUB/ADDS/SUBS #imm`)
+/// + matching multi-`STMIA` copy group (e.g. `memcpy` aligned 32 B loop and unrolled copies).
+fn match_one_split_group(insns: &[IrInsn], start: usize, limit: usize) -> Option<SplitCopyGroup> {
+    if start + 3 >= limit {
+        return None;
+    }
+    let raw0 = insns[start].raw;
+    if (raw0 & 0xFFD0_0000) != 0xE890_0000 || (raw0 & (1 << 21)) == 0 {
+        return None;
+    }
+    let rn = ((raw0 >> 16) & 0xF) as u8;
+    let mask0 = raw0 & 0xFFFF;
+    if rn >= 15 || mask0 == 0 || (mask0 & ((1 << 15) | (1 << rn))) != 0 {
+        return None;
+    }
+    let mut all_mask = mask0;
+    let mut ldms = vec![(raw0, insns[start].pc, mask0, true)];
+    let mut bytes = mask0.count_ones() * 4;
+    let mut src_adv = bytes;
+    let mut idx = start + 1;
+    let mut last_ld_wb = true;
+
+    while idx < limit && ldms.len() < 4 && last_ld_wb {
+        let mut peek = idx;
+        while peek < limit && is_prefetch(insns[peek].raw) {
+            peek += 1;
+        }
+        if peek >= limit {
+            break;
+        }
+        let r = insns[peek].raw;
+        if (r & 0xFFD0_0000) != 0xE890_0000 {
+            break;
+        }
+        let r_rn = ((r >> 16) & 0xF) as u8;
+        let m = r & 0xFFFF;
+        let wb = (r & (1 << 21)) != 0;
+        if r_rn != rn || m == 0 || (m & ((1 << 15) | (1 << rn))) != 0 || (all_mask & m) != 0 {
+            break;
+        }
+        let m_bytes = m.count_ones() * 4;
+        if bytes + m_bytes > 256 {
+            break;
+        }
+        all_mask |= m;
+        bytes += m_bytes;
+        if wb {
+            src_adv += m_bytes;
+        }
+        ldms.push((r, insns[peek].pc, m, wb));
+        last_ld_wb = wb;
+        idx = peek + 1;
+    }
+    if ldms.len() < 2 {
+        return None;
+    }
+
+    // Optional gap: prefetch NOPs + at most one pure ADD/SUB/ADDS/SUBS #imm not touching rn or all_mask.
+    let mut side_op: Option<(u32, u32)> = None;
+    let mut side_regs: Option<(u8, u8)> = None;
+    while idx < limit {
+        let r = insns[idx].raw;
+        if is_prefetch(r) {
+            idx += 1;
+            continue;
+        }
+        if side_op.is_none() {
+            if let Some((_, _, s_rd, s_rn, _)) = decode_split_side_addsub_imm(r) {
+                if s_rd != rn
+                    && s_rn != rn
+                    && (all_mask & ((1u32 << s_rd) | (1u32 << s_rn))) == 0
+                {
+                    side_op = Some((r, insns[idx].pc));
+                    side_regs = Some((s_rd, s_rn));
+                    idx += 1;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+
+    // Match the exact corresponding sequence of `STMIA`s.
+    let mut stms = Vec::with_capacity(ldms.len());
+    let mut rd_opt: Option<u8> = None;
+    let mut dst_adv = 0u32;
+    for (k, &(_, _, exp_mask, _)) in ldms.iter().enumerate() {
+        while idx < limit && is_prefetch(insns[idx].raw) {
+            idx += 1;
+        }
+        if idx >= limit {
+            return None;
+        }
+        let r = insns[idx].raw;
+        if (r & 0xFFD0_0000) != 0xE880_0000 || (r & 0xFFFF) != exp_mask {
+            return None;
+        }
+        let cur_rd = ((r >> 16) & 0xF) as u8;
+        let wb = (r & (1 << 21)) != 0;
+        if k + 1 < ldms.len() && !wb {
+            return None;
+        }
+        if let Some(prev_rd) = rd_opt {
+            if cur_rd != prev_rd {
+                return None;
+            }
+        } else {
+            if cur_rd >= 15 || cur_rd == rn || (all_mask & (1 << cur_rd)) != 0 {
+                return None;
+            }
+            if let Some((s_rd, s_rn)) = side_regs {
+                if cur_rd == s_rd || cur_rd == s_rn {
+                    return None;
+                }
+            }
+            rd_opt = Some(cur_rd);
+        }
+        if wb {
+            dst_adv += exp_mask.count_ones() * 4;
+        }
+        stms.push((r, insns[idx].pc, exp_mask, wb));
+        idx += 1;
+    }
+
+    Some(SplitCopyGroup {
+        consumed: idx - start,
+        rn,
+        rd: rd_opt?,
+        all_mask,
+        ldms,
+        stms,
+        side_op,
+        bytes,
+        src_adv,
+        dst_adv,
+    })
+}
+
+fn match_split_block_copy(insns: &[IrInsn], start: usize, limit: usize) -> Option<SplitBlockCopyMatch> {
+    let g0 = match_one_split_group(insns, start, limit)?;
+    let rn = g0.rn;
+    let rd = g0.rd;
+    let all_mask = g0.all_mask;
+    let can_chain = g0.side_op.is_none() && g0.src_adv == g0.bytes && g0.dst_adv == g0.bytes;
+    let mut span = g0.bytes;
+    let mut src_advance = g0.src_adv;
+    let mut dst_advance = g0.dst_adv;
+    let mut idx = start + g0.consumed;
+    let mut groups = vec![g0];
+
+    if can_chain {
+        while idx < limit && groups.len() < 8 {
+            let Some(gk) = match_one_split_group(insns, idx, limit) else { break };
+            if gk.rn != rn
+                || gk.rd != rd
+                || gk.side_op.is_some()
+                || gk.all_mask != all_mask
+                || span + gk.bytes > 256
+            {
+                break;
+            }
+            let cont = gk.src_adv == gk.bytes && gk.dst_adv == gk.bytes;
+            span += gk.bytes;
+            src_advance += gk.src_adv;
+            dst_advance += gk.dst_adv;
+            idx += gk.consumed;
+            groups.push(gk);
+            if !cont {
+                break;
+            }
+        }
+    }
+
+    Some(SplitBlockCopyMatch {
+        consumed: idx - start,
+        rn,
+        rd,
+        groups,
+        span,
+        src_advance,
+        dst_advance,
+    })
+}
+
+/// BC1 + BE3: Match a coalescable `LDMIA+STMIA`, split multi-`LDMIA+STMIA`, or `VLDMIA+VSTMIA`
+/// block-copy run starting at `start`.
 /// Returns `Some((consumed, rn, rd, span, src_advance, dst_advance))` on match.
 pub(crate) fn match_block_copy_meta(
+    insns: &[IrInsn],
+    start: usize,
+    limit: usize,
+) -> Option<(usize, u8, u8, u32, u32, u32)> {
+    if let Some(res) = match_single_pair_block_copy_meta(insns, start, limit) {
+        return Some(res);
+    }
+    match_split_block_copy(insns, start, limit)
+        .map(|m| (m.consumed, m.rn, m.rd, m.span, m.src_advance, m.dst_advance))
+}
+
+fn match_single_pair_block_copy_meta(
     insns: &[IrInsn],
     start: usize,
     limit: usize,
@@ -419,15 +663,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             is_vfp = false;
             reg_mask = raw0 & 0xFFFF;
             if (raw1 & 0xFFFF) != reg_mask || reg_mask == 0 || (reg_mask & (1 << 15)) != 0 {
-                return 0;
+                return self.try_emit_coalesced_split_block_copy(insns, start, limit);
             }
             rn = ((raw0 >> 16) & 0xF) as u8;
             rd = ((raw1 >> 16) & 0xF) as u8;
             if rn == rd || rn == 15 || rd == 15 {
-                return 0;
+                return self.try_emit_coalesced_split_block_copy(insns, start, limit);
             }
             if (reg_mask & (1 << rn)) != 0 || (reg_mask & (1 << rd)) != 0 {
-                return 0;
+                return self.try_emit_coalesced_split_block_copy(insns, start, limit);
             }
             let mut cnt = 0usize;
             for r in 0..15u8 {
@@ -437,7 +681,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
             if cnt < 2 {
-                return 0;
+                return self.try_emit_coalesced_split_block_copy(insns, start, limit);
             }
             words = cnt;
             first_lane = regs[0] as usize;
@@ -468,7 +712,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 return 0;
             }
         } else {
-            return 0;
+            return self.try_emit_coalesced_split_block_copy(insns, start, limit);
         }
 
         let chunk_bytes = (words * 4) as u32;
@@ -894,6 +1138,328 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
         self.scratch.cold.b_lbl(fault_epi);
         n_pairs * 2
+    }
+
+    /// BE3: Coalesced (and streaming-self-loop) emitter for split multi-`LDMIA` + optional
+    /// `PLD` / pure `ADD/SUB/ADDS/SUBS #imm` + matching multi-`STMIA` copies (e.g. SM3DL
+    /// `memcpy` aligned 32 B loop `0x00292458` and unrolled copies `0x002542bc`/`0x00254358`/`0x00254778`).
+    fn try_emit_coalesced_split_block_copy(
+        &mut self,
+        insns: &[IrInsn],
+        start: usize,
+        limit: usize,
+    ) -> usize {
+        if self.in_cond_depth != 0 {
+            return 0;
+        }
+        let Some(m) = match_split_block_copy(insns, start, limit) else {
+            return 0;
+        };
+        let rn = m.rn;
+        let rd = m.rd;
+        let span = m.span;
+        let total_words = span / 4;
+        let src_advance = m.src_advance;
+        let dst_advance = m.dst_advance;
+        let side_op = m.groups[0].side_op;
+        let last_group = m.groups.last().unwrap();
+        let last_bytes = last_group.bytes;
+        let tail_src_off = span - last_bytes;
+        let mut last_regs: Vec<u8> = Vec::with_capacity((last_bytes / 4) as usize);
+        for &(_, _, mask, _) in &last_group.ldms {
+            for r in 0..15u8 {
+                if (mask & (1 << r)) != 0 {
+                    last_regs.push(r);
+                }
+            }
+        }
+        debug_assert!(self.plan.needs_mem_reads && self.plan.needs_mem_writes);
+        let reg_map = self.plan.reg_map;
+        let stream_copy = self.stream_copy_blocks.get(&self.cur_block_pc) == Some(&start)
+            && self.plan.wcache_fp_reg.is_some()
+            && self.plan.wcache_ptr_reg.is_some();
+
+        self.clear_mem_caches();
+        let had_w8 = self.w8_has_fpscr_bad;
+        let slow_lbl = self.new_label();
+        let done_lbl = self.new_label();
+        let fail_lbl = self.new_label();
+        let stm_fail_lbl = if side_op.is_some() { self.new_label() } else { fail_lbl };
+        let pc0 = insns[start].pc;
+
+        let src_w = self.reg_or_load(13, rn, pc0);
+        let dst_w = self.reg_or_load(14, rd, pc0);
+
+        // Single split group <= 32 B loads all bytes into q0/q1 (and populates guest regs) BEFORE
+        // writing any byte to dst_ptr, so overlapping src/dst is 100% exact without an overlap check.
+        let in_place_safe = m.groups.len() == 1 && matches!(span, 16 | 24 | 32);
+        if !in_place_safe {
+            self.emit_materialize_nzcv();
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+            self.hot().sub_w(9, dst_w, src_w);
+            self.hot().add_w_imm(9, 9, span - 1);
+            self.hot().cmp_w_imm(9, 2 * span - 2);
+            self.emit_cold_b(CC_LS, slow_lbl);
+        }
+
+        let (fp_reg, src_ptr, dst_ptr) = if stream_copy {
+            self.emit_materialize_nzcv();
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+            let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
+            let ptr_c = self.plan.wcache_ptr_reg.unwrap() as u32;
+            let reseed_src_lbl = self.new_label();
+            let src_ok_lbl = self.new_label();
+            let reseed_dst_lbl = self.new_label();
+            let dst_ok_lbl = self.new_label();
+
+            self.hot().cmp_w_imm(16, 4096 - span);
+            self.emit_cold_b(CC_HI, reseed_src_lbl);
+            self.hot().bind(src_ok_lbl);
+
+            self.hot().cmp_w_imm(17, 4096 - span);
+            self.emit_cold_b(CC_HI, reseed_dst_lbl);
+            self.hot().bind(dst_ok_lbl);
+
+            if !self.x3_gen_valid {
+                self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+                self.x3_gen_valid = true;
+            }
+
+            self.scratch.cold.bind(reseed_src_lbl);
+            if let Some(rt) = self.plan.rtab_reg {
+                self.scratch.cold.lsr_w_imm(10, src_w, 12);
+                self.scratch.cold.and_w_imm(16, src_w, 0xFFF);
+                self.scratch.cold.ldr_x_reg_lsl3(11, rt as u32, 10);
+            } else {
+                self.scratch.cold.ldur_x(9, 22, OFF_MEM_REL_FLAT_READ);
+                self.scratch.cold.lsr_w_imm(10, src_w, 12);
+                self.scratch.cold.and_w_imm(16, src_w, 0xFFF);
+                self.scratch.cold.ldr_x_reg_lsl3(11, 9, 10);
+            }
+            self.scratch.cold.cmp_w_imm(16, 4096 - span);
+            self.scratch.cold.ccmp_x_imm(11, 0, 4, CC_LS);
+            self.emit_cold_b_to_cold(CC_EQ, slow_lbl);
+            self.scratch.cold.add_x_uxtw(15, 11, src_w, 0);
+            self.scratch.cold.b_lbl(src_ok_lbl);
+
+            self.scratch.cold.bind(reseed_dst_lbl);
+            self.scratch.cold.lsr_w_imm(11, dst_w, 20);
+            self.scratch.cold.ldr_x_reg_lsl3(fp_c, 22, 11);
+            self.scratch.cold.and_w_imm(17, dst_w, 0xFFF);
+            self.scratch.cold.cmp_w_imm(17, 4096 - span);
+            self.scratch.cold.ccmp_x_imm(fp_c, 0, 4, CC_LS);
+            self.emit_cold_b_to_cold(CC_EQ, slow_lbl);
+            self.scratch.cold.ubfx_x(11, dst_w, 12, 8);
+            self.scratch.cold.add_x_lsl(fp_c, fp_c, 11, 5);
+            self.scratch.cold.ldr_x(12, fp_c, 8);
+            Self::append_cold_cbz_to(&mut self.scratch.cold, self.obj, self.small_function, 1, 12, slow_lbl);
+            self.scratch.cold.add_x_uxtw(ptr_c, 12, 17, 0);
+            self.scratch.cold.b_lbl(dst_ok_lbl);
+
+            (fp_c, 15u32, ptr_c)
+        } else {
+            self.emit_fast_read_check(src_w, span, slow_lbl, 12);
+            self.hot().add_x_uxtw(9, 11, src_w, 0);
+            let (fp_r, ptr_r) = self.emit_write_page_resolve(dst_w, span, slow_lbl, 0);
+            self.hot().add_x_uxtw(12, ptr_r, 10, 0);
+            (fp_r, 9u32, 12u32)
+        };
+
+        let emit_populate_last_regs = |this: &mut Self, base_ptr: u32, base_off: u32| {
+            let n_last = last_regs.len();
+            let mut wi = 0usize;
+            while wi + 1 < n_last {
+                let r0 = last_regs[wi];
+                let r1 = last_regs[wi + 1];
+                let src_o = (base_off + (wi as u32) * 4) as i32;
+                let d0 = reg_map[r0 as usize].map_or(10u32, |h| h as u32);
+                let d1 = reg_map[r1 as usize].map_or(11u32, |h| h as u32);
+                this.hot().ldp_w(d0, d1, base_ptr, src_o);
+                if reg_map[r0 as usize].is_none()
+                    && reg_map[r1 as usize].is_none()
+                    && r1 == r0 + 1
+                {
+                    this.hot().stp_w(10, 11, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
+                } else {
+                    if reg_map[r0 as usize].is_none() {
+                        this.hot().str_w(10, 21, OFF_STATE_R + (r0 as u32) * 4);
+                    }
+                    if reg_map[r1 as usize].is_none() {
+                        this.hot().str_w(11, 21, OFF_STATE_R + (r1 as u32) * 4);
+                    }
+                }
+                wi += 2;
+            }
+            if wi < n_last {
+                let r0 = last_regs[wi];
+                let src_o = base_off + (wi as u32) * 4;
+                let d0 = reg_map[r0 as usize].map_or(10u32, |h| h as u32);
+                this.hot().ldr_w(d0, base_ptr, src_o);
+                if reg_map[r0 as usize].is_none() {
+                    this.hot().str_w(10, 21, OFF_STATE_R + (r0 as u32) * 4);
+                }
+            }
+        };
+
+        if in_place_safe {
+            match span {
+                32 => {
+                    self.hot().ldp_q(0, 1, src_ptr, 0);
+                    emit_populate_last_regs(self, src_ptr, 0);
+                    self.hot().stp_q(0, 1, dst_ptr, 0);
+                }
+                24 => {
+                    self.hot().ldr_q(0, src_ptr, 0);
+                    self.hot().ldr_d(1, src_ptr, 16);
+                    emit_populate_last_regs(self, src_ptr, 0);
+                    self.hot().str_q(0, dst_ptr, 0);
+                    self.hot().str_d(1, dst_ptr, 16);
+                }
+                16 => {
+                    self.hot().ldr_q(0, src_ptr, 0);
+                    emit_populate_last_regs(self, src_ptr, 0);
+                    self.hot().str_q(0, dst_ptr, 0);
+                }
+                _ => unreachable!(),
+            }
+        } else {
+            let mut off = 0u32;
+            while off + 32 <= span {
+                self.hot().ldp_q(0, 1, src_ptr, off as i32);
+                self.hot().stp_q(0, 1, dst_ptr, off as i32);
+                off += 32;
+            }
+            while off + 16 <= span {
+                self.hot().ldr_q(0, src_ptr, off);
+                self.hot().str_q(0, dst_ptr, off);
+                off += 16;
+            }
+            while off + 8 <= span {
+                self.hot().ldr_x(10, src_ptr, off);
+                self.hot().str_x(10, dst_ptr, off);
+                off += 8;
+            }
+            if off + 4 <= span {
+                self.hot().ldr_w(10, src_ptr, off);
+                self.hot().str_w(10, dst_ptr, off);
+            }
+            emit_populate_last_regs(self, src_ptr, tail_src_off);
+        }
+
+        if src_advance != 0 {
+            if let Some(h) = reg_map[rn as usize] {
+                self.hot().add_w_imm(h as u32, h as u32, src_advance);
+            } else {
+                self.hot().add_w_imm(10, src_w, src_advance);
+                self.hot().str_w(10, 21, OFF_STATE_R + (rn as u32) * 4);
+            }
+            if stream_copy {
+                self.hot().add_x_imm(15, 15, src_advance);
+                self.hot().add_w_imm(16, 16, src_advance);
+            }
+        }
+        if dst_advance != 0 {
+            if let Some(h) = reg_map[rd as usize] {
+                self.hot().add_w_imm(h as u32, h as u32, dst_advance);
+            } else {
+                self.hot().add_w_imm(10, dst_w, dst_advance);
+                self.hot().str_w(10, 21, OFF_STATE_R + (rd as u32) * 4);
+            }
+            if stream_copy {
+                self.hot().add_x_imm(dst_ptr, dst_ptr, dst_advance);
+                self.hot().add_w_imm(17, 17, dst_advance);
+            }
+        }
+
+        self.emit_write_gen_update(fp_reg, total_words, done_lbl, true);
+        self.clear_recent();
+
+        if let Some((s_raw, s_pc)) = side_op {
+            self.emit_non_control(s_raw, s_pc);
+            if self.uses_flags && (s_raw & (1 << 20)) != 0 {
+                self.flags_dirty_in_block = true;
+            }
+        }
+
+        // Cold slow path (exact architectural order on page crossing / overlap / fault)
+        let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs);
+        let vfp_f = self.flush_promoted_vfp_items(self.written_promoted_vfp);
+        let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
+        let vfp_r = self.flush_promoted_vfp_items(0xFFFF_FFFF);
+        let fault_epi = if side_op.map_or(false, |(r, _)| self.uses_flags && (r & (1 << 20)) != 0) {
+            self.epi_reached = true;
+            self.epi_lbl
+        } else {
+            self.fault_epilogue_label()
+        };
+
+        self.scratch.cold.bind(slow_lbl);
+        Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_f, false);
+        Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_f, false);
+        let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Ldm);
+        let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Stm);
+        for grp in &m.groups {
+            for &(_, ld_pc, mask, lwb) in &grp.ldms {
+                self.scratch.cold.ldr_w(1, 21, OFF_STATE_R + (rn as u32) * 4);
+                if lwb {
+                    self.scratch.cold.mov_w(14, 1);
+                }
+                self.scratch.cold.load_u32(2, mask);
+                self.append_shard_mem_call(ShardHelper::Ldm, ld_pc, false);
+                self.emit_cold_cbnz_to_cold(0, 12, fail_lbl);
+                if lwb {
+                    self.scratch.cold.add_w_imm(14, 14, mask.count_ones() * 4);
+                    self.scratch.cold.str_w(14, 21, OFF_STATE_R + (rn as u32) * 4);
+                }
+            }
+            for &(_, st_pc, mask, swb) in &grp.stms {
+                self.scratch.cold.ldr_w(1, 21, OFF_STATE_R + (rd as u32) * 4);
+                if swb {
+                    self.scratch.cold.mov_w(14, 1);
+                }
+                self.scratch.cold.load_u32(2, mask);
+                self.append_shard_mem_call(ShardHelper::Stm, st_pc, false);
+                self.emit_cold_cbnz_to_cold(0, 12, stm_fail_lbl);
+                if swb {
+                    self.scratch.cold.add_w_imm(14, 14, mask.count_ones() * 4);
+                    self.scratch.cold.str_w(14, 21, OFF_STATE_R + (rd as u32) * 4);
+                }
+            }
+        }
+        if stream_copy {
+            self.scratch.cold.movz_w(16, 0x2000, 0);
+            self.scratch.cold.movz_w(17, 0x2000, 0);
+        }
+        Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
+        Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
+        if had_w8 {
+            self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+        }
+        self.scratch.cold.b_lbl(done_lbl);
+
+        if let Some((s_raw, _)) = side_op {
+            let (is_add, sets_flags, s_rd, s_rn, imm) = decode_split_side_addsub_imm(s_raw).unwrap();
+            self.scratch.cold.bind(stm_fail_lbl);
+            self.scratch.cold.ldr_w(9, 21, OFF_STATE_R + (s_rn as u32) * 4);
+            match (is_add, sets_flags) {
+                (true, true) => self.scratch.cold.adds_w_imm(9, 9, imm),
+                (true, false) => self.scratch.cold.add_w_imm(9, 9, imm),
+                (false, true) => self.scratch.cold.subs_w_imm(9, 9, imm),
+                (false, false) => self.scratch.cold.sub_w_imm(9, 9, imm),
+            }
+            self.scratch.cold.str_w(9, 21, OFF_STATE_R + (s_rd as u32) * 4);
+            if sets_flags && self.uses_flags {
+                self.scratch.cold.mrs_nzcv(24);
+                self.touched_w24 = true;
+            }
+        }
+        self.scratch.cold.bind(fail_lbl);
+        Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
+        Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
+        self.scratch.cold.b_lbl(fault_epi);
+        m.consumed
     }
 
     pub fn try_emit_coalesced_copy_run(
