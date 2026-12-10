@@ -1287,18 +1287,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let src_rn = self.reg_or_load_ro_w12(9, rn, pc);
                 match eff_op {
                     0x2 => {
-                        let (shifted_rc, shifted_wc) = if uncond_ow && rd == rn && eff_imm <= 512 {
+                        let (shifted_rc, shifted_wc) = if uncond_ow && rd == rn && eff_imm <= 4095 {
                             let rc = match self.rcache {
                                 Some((rc_rn, rc_off)) if rc_rn == rn => {
                                     let noff = rc_off + eff_imm as i32;
-                                    if (-512..=512).contains(&noff) { Some((rn, noff)) } else { None }
+                                    if (-4095..=4095).contains(&noff) { Some((rn, noff)) } else { None }
                                 }
                                 _ => None,
                             };
                             let wc = match self.wcache {
                                 Some((wc_rn, wc_off)) if wc_rn == rn => {
                                     let noff = wc_off + eff_imm as i32;
-                                    if (-512..=512).contains(&noff) { Some((rn, noff)) } else { None }
+                                    if (-4095..=4095).contains(&noff) { Some((rn, noff)) } else { None }
                                 }
                                 _ => None,
                             };
@@ -1326,18 +1326,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                     }
                     0x4 => {
-                        let (shifted_rc, shifted_wc) = if uncond_ow && rd == rn && eff_imm <= 512 {
+                        let (shifted_rc, shifted_wc) = if uncond_ow && rd == rn && eff_imm <= 4095 {
                             let rc = match self.rcache {
                                 Some((rc_rn, rc_off)) if rc_rn == rn => {
                                     let noff = rc_off - eff_imm as i32;
-                                    if (-512..=512).contains(&noff) { Some((rn, noff)) } else { None }
+                                    if (-4095..=4095).contains(&noff) { Some((rn, noff)) } else { None }
                                 }
                                 _ => None,
                             };
                             let wc = match self.wcache {
                                 Some((wc_rn, wc_off)) if wc_rn == rn => {
                                     let noff = wc_off - eff_imm as i32;
-                                    if (-512..=512).contains(&noff) { Some((rn, noff)) } else { None }
+                                    if (-4095..=4095).contains(&noff) { Some((rn, noff)) } else { None }
                                 }
                                 _ => None,
                             };

@@ -706,6 +706,8 @@ pub struct InterproceduralFlags {
     pub return_live_gprs: HashMap<u32, u16>,
     /// BN2: VFP single-precision lanes (`s0..s31`) live upon normal return (`kind == 0`).
     pub return_live_vfp: HashMap<u32, u32>,
+    /// BO2: True when caller requested conservative all-returns-live parity mode.
+    pub all_returns_live: bool,
 }
 
 /// Exact port of `compute_interprocedural_flags` in `whole_aot_optimization_ir.py`.
@@ -1020,6 +1022,7 @@ pub fn compute_interprocedural_flags_with_ext(
                         EdgeKind::IndirectBranch if !all_returns_live && is_bx_reg => {
                             uses_ind_tail = true;
                         }
+                        EdgeKind::Svc if !all_returns_live => {}
                         _ => {
                             fixed_mask = FLAG_NZCV;
                         }
@@ -1066,6 +1069,11 @@ pub fn compute_interprocedural_flags_with_ext(
                         }
                         EdgeKind::IndirectBranch if !all_returns_live && is_bx_reg => {
                             reg_uses_ind_tail = true;
+                            has_other_ext_exit[bi] = true;
+                        }
+                        EdgeKind::Svc if !all_returns_live => {
+                            // BO2: 3DS/CTR kernel SVCs read GPRs only (`r0..r14`), never VFP `s0..s31`.
+                            reg_fixed_mask |= 0x7FFF;
                             has_other_ext_exit[bi] = true;
                         }
                         _ => {
@@ -1971,6 +1979,7 @@ pub fn compute_interprocedural_flags_with_ext(
         },
         return_live_gprs: ret_gpr_map,
         return_live_vfp: ret_vfp_map,
+        all_returns_live,
     }
 }
 
@@ -2104,6 +2113,7 @@ pub fn analyze_function_liveness(
                     EdgeKind::IndirectBranch if use_entry_reads && is_bx_reg => {
                         ef |= ip_info.indirect_tail_flags | ip_ret_flags;
                     }
+                    EdgeKind::Svc if use_entry_reads && !ip_info.all_returns_live => {}
                     _ => ef = FLAG_NZCV,
                 },
             }

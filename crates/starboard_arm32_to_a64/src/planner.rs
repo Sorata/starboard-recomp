@@ -261,6 +261,8 @@ pub fn plan_function_resources(
 
     let mut counts = [0u32; 16];
     let mut loop_counts = [0u32; 16];
+    let mut ldm_base_counts = [0u32; 16];
+    let mut ldm_base_loop_counts = [0u32; 16];
     let mut vfp_counts = [0u32; 32];
     let mut vldm_vfp_counts = [0u32; 32];
     let mut vfp_aliased = [false; 32];
@@ -675,6 +677,7 @@ pub fn plan_function_resources(
                 _ => {
                     // top == 2
                     if (raw & 0x0200_0000) == 0 {
+                        let rn_w = ((raw >> 16) & 0xF) as usize;
                         if (raw & (1 << 20)) != 0 {
                             needs_mem_reads = true;
                             read_weight += w;
@@ -686,10 +689,20 @@ pub fn plan_function_resources(
                                     && (blk.insns[ii - 1].raw & 0xFFD0_0000) == 0xE890_0000;
                                 loop_write_count += if is_gcopy { 2 } else { 1 };
                             }
-                            let rn_w = ((raw >> 16) & 0xF) as usize;
                             if rn_w < 15 {
                                 if blk_wr_base[rn_w] >= 1 { same_base_wr_hits += 1; }
                                 blk_wr_base[rn_w] = blk_wr_base[rn_w].saturating_add(1);
+                            }
+                        }
+                        // BO3: Track non-SP LDM/STM base register uses separately and apply only
+                        // in leaf functions (`total_call_sites == 0`) so helper base pointers
+                        // (e.g. `#11 0x0010A470` `LDMIA r1`) promote into free caller-saved GPRs
+                        // without adding call flush/reload spills in non-leaf functions.
+                        if rn_w < 15 && rn_w != 13 {
+                            let rn_add = if (raw & (1 << 21)) != 0 { w + w } else { w };
+                            ldm_base_counts[rn_w] += rn_add;
+                            if in_loop {
+                                ldm_base_loop_counts[rn_w] += rn_add;
                             }
                         }
                     } else if (raw & 0x0F00_0000) == 0x0B00_0000 && (raw >> 28) != 0xF {
@@ -789,6 +802,15 @@ pub fn plan_function_resources(
                         reg_call_temp[r] = true;
                     }
                 }
+            }
+        }
+    }
+
+    if total_call_sites == 0 {
+        for r in 0..15 {
+            if ldm_base_counts[r] != 0 {
+                counts[r] += ldm_base_counts[r];
+                loop_counts[r] += ldm_base_loop_counts[r];
             }
         }
     }

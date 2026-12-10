@@ -365,6 +365,7 @@ pub trait A64EmitExt: EmitA64 {
     #[inline] fn add_w_ext(&mut self, rd: u32, rn: u32, rm: u32, ext: ExtendKind, amt: u32) { self.word(enc_add_sub_extended(0, 0, 0, rd, rn, rm, ext, amt).unwrap()); }
     #[inline] fn add_x(&mut self, rd: u32, rn: u32, rm: u32) { self.word(enc_add_sub_shifted(1, 0, 0, rd, rn, rm, ShiftKind::Lsl, 0).unwrap()); }
     #[inline] fn add_x_lsl(&mut self, rd: u32, rn: u32, rm: u32, sh: u32) { self.word(enc_add_sub_shifted(1, 0, 0, rd, rn, rm, ShiftKind::Lsl, sh).unwrap()); }
+    #[inline] fn add_x_lsr(&mut self, rd: u32, rn: u32, rm: u32, sh: u32) { self.word(enc_add_sub_shifted(1, 0, 0, rd, rn, rm, ShiftKind::Lsr, sh).unwrap()); }
     #[inline] fn add_x_asr(&mut self, rd: u32, rn: u32, rm: u32, sh: u32) { self.word(enc_add_sub_shifted(1, 0, 0, rd, rn, rm, ShiftKind::Asr, sh).unwrap()); }
     #[inline] fn add_x_uxtw(&mut self, rd: u32, rn: u32, rm: u32, sh: u32) { self.word(enc_add_sub_extended(1, 0, 0, rd, rn, rm, ExtendKind::Uxtw, sh).unwrap()); }
     #[inline] fn add_x_sxtw(&mut self, rd: u32, rn: u32, rm: u32, sh: u32) { self.word(enc_add_sub_extended(1, 0, 0, rd, rn, rm, ExtendKind::Sxtw, sh).unwrap()); }
@@ -389,8 +390,10 @@ pub trait A64EmitExt: EmitA64 {
 
     // Logical shifted & immediate
     #[inline] fn and_w(&mut self, rd: u32, rn: u32, rm: u32) { self.word(enc_logical_shifted(0, 0, 0, rd, rn, rm, ShiftKind::Lsl, 0).unwrap()); }
+    #[inline] fn and_x(&mut self, rd: u32, rn: u32, rm: u32) { self.word(enc_logical_shifted(1, 0, 0, rd, rn, rm, ShiftKind::Lsl, 0).unwrap()); }
     #[inline] fn ands_w(&mut self, rd: u32, rn: u32, rm: u32) { self.word(enc_logical_shifted(0, 3, 0, rd, rn, rm, ShiftKind::Lsl, 0).unwrap()); }
     #[inline] fn bic_w(&mut self, rd: u32, rn: u32, rm: u32) { self.word(enc_logical_shifted(0, 0, 1, rd, rn, rm, ShiftKind::Lsl, 0).unwrap()); }
+    #[inline] fn bic_x(&mut self, rd: u32, rn: u32, rm: u32) { self.word(enc_logical_shifted(1, 0, 1, rd, rn, rm, ShiftKind::Lsl, 0).unwrap()); }
     #[inline] fn bic_w_lsr(&mut self, rd: u32, rn: u32, rm: u32, sh: u32) { self.word(enc_logical_shifted(0, 0, 1, rd, rn, rm, ShiftKind::Lsr, sh).unwrap()); }
     #[inline] fn bics_w(&mut self, rd: u32, rn: u32, rm: u32) { self.word(enc_logical_shifted(0, 3, 1, rd, rn, rm, ShiftKind::Lsl, 0).unwrap()); }
     #[inline] fn orr_w(&mut self, rd: u32, rn: u32, rm: u32) { self.word(enc_logical_shifted(0, 1, 0, rd, rn, rm, ShiftKind::Lsl, 0).unwrap()); }
@@ -400,6 +403,7 @@ pub trait A64EmitExt: EmitA64 {
     #[inline] fn orn_w(&mut self, rd: u32, rn: u32, rm: u32) { self.word(enc_logical_shifted(0, 1, 1, rd, rn, rm, ShiftKind::Lsl, 0).unwrap()); }
     #[inline] fn mvn_w(&mut self, rd: u32, rm: u32) { self.orn_w(rd, WZR, rm); }
     #[inline] fn eor_w(&mut self, rd: u32, rn: u32, rm: u32) { self.word(enc_logical_shifted(0, 2, 0, rd, rn, rm, ShiftKind::Lsl, 0).unwrap()); }
+    #[inline] fn eor_x(&mut self, rd: u32, rn: u32, rm: u32) { self.word(enc_logical_shifted(1, 2, 0, rd, rn, rm, ShiftKind::Lsl, 0).unwrap()); }
     #[inline] fn eor_w_lsl(&mut self, rd: u32, rn: u32, rm: u32, sh: u32) { self.word(enc_logical_shifted(0, 2, 0, rd, rn, rm, ShiftKind::Lsl, sh).unwrap()); }
     #[inline] fn tst_w(&mut self, rn: u32, rm: u32) { self.ands_w(WZR, rn, rm); }
     #[inline] fn and_w_sh(&mut self, rd: u32, rn: u32, rm: u32, sh: ShiftKind, amt: u32) { self.word(enc_logical_shifted(0, 0, 0, rd, rn, rm, sh, amt).unwrap()); }
@@ -465,7 +469,9 @@ pub trait A64EmitExt: EmitA64 {
     #[inline] fn umull_x(&mut self, rd: u32, rn: u32, rm: u32) { self.word(enc_dp_3src(1, 5, 0, rd, rn, rm, XZR)); }
     #[inline] fn umaddl_x(&mut self, rd: u32, rn: u32, rm: u32, ra: u32) { self.word(enc_dp_3src(1, 5, 0, rd, rn, rm, ra)); }
     #[inline] fn clz_w(&mut self, rd: u32, rn: u32) { self.word(enc_dp_1src(0, 0x04, rd, rn)); }
+    #[inline] fn clz_x(&mut self, rd: u32, rn: u32) { self.word(enc_dp_1src(1, 0x04, rd, rn)); }
     #[inline] fn rbit_w(&mut self, rd: u32, rn: u32) { self.word(enc_dp_1src(0, 0x00, rd, rn)); }
+    #[inline] fn rbit_x(&mut self, rd: u32, rn: u32) { self.word(enc_dp_1src(1, 0x00, rd, rn)); }
     #[inline] fn rev16_w(&mut self, rd: u32, rn: u32) { self.word(enc_dp_1src(0, 0x01, rd, rn)); }
     #[inline] fn rev_w(&mut self, rd: u32, rn: u32) { self.word(enc_dp_1src(0, 0x02, rd, rn)); }
 
@@ -541,6 +547,7 @@ pub trait A64EmitExt: EmitA64 {
     #[inline] fn ldrsb_w_post(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(0, false, 3, 1, rt, rn, off as i64).unwrap()); }
 
     // Register-offset loads/stores
+    #[inline] fn ldr_x_reg(&mut self, rt: u32, rn: u32, rm: u32) { self.word(enc_ldst_reg(3, false, 1, rt, rn, rm, 0b011, false)); }
     #[inline] fn ldr_x_reg_lsl3(&mut self, rt: u32, rn: u32, rm: u32) { self.word(enc_ldst_reg(3, false, 1, rt, rn, rm, 0b011, true)); }
     #[inline] fn ldr_w_uxtw(&mut self, rt: u32, rn: u32, rm: u32) { self.word(enc_ldst_reg(2, false, 1, rt, rn, rm, 0b010, false)); }
     #[inline] fn ldr_w_uxtw_lsl2(&mut self, rt: u32, rn: u32, rm: u32) { self.word(enc_ldst_reg(2, false, 1, rt, rn, rm, 0b010, true)); }

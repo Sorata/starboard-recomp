@@ -624,7 +624,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let seed_rcache = !reuse_rcache
                         && !reuse_wcache_read
                         && vldm_rc_eligible
-                        && (-512..=512).contains(&post_cache_off)
+                        && (-4095..=4095).contains(&post_cache_off)
                         && self.rcache_seed_pcs.contains(&pc);
                     let (base_ptr, off_bias): (u32, i32) = if reuse_rcache || reuse_wcache_read {
                         self.emit_materialize_nzcv();
@@ -758,13 +758,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     seed_wcache = !reuse_wcache
                         && vstm_wc_eligible
-                        && (-512..=512).contains(&post_cache_off)
+                        && (-4095..=4095).contains(&post_cache_off)
                         && self.wcache_seed_pcs.contains(&pc);
                     let seed_rcache_from_vstm = !reuse_wcache
                         && !seed_wcache
                         && self.in_cond_depth == 0
                         && self.plan.needs_mem_reads
-                        && (-512..=512).contains(&post_cache_off)
+                        && (-4095..=4095).contains(&post_cache_off)
                         && self.rcache_seed_pcs.contains(&pc);
                     let (fp_reg, base_ptr, off_bias): (u32, u32, i32) = if reuse_wcache {
                         self.emit_materialize_nzcv();

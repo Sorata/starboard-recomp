@@ -1622,17 +1622,17 @@ mod tests {
         // Function 1 (3-reg wcache: only r0,r1 used -> x5=fp, x7=ptr, w17=off -> emits `stur [x7,#-4]`)
         let b3_insns = [
             0xE580_1000u32, // str r1, [r0, #0]        (seed wcache)
-            0xE001_0191u32, // mul r1, r1, r1          (prevent init_stores coalescing)
+            0xE16F_1F11u32, // clz r1, r1              (prevent init_stores coalescing)
             0xE580_1004u32, // str r1, [r0, #4]        (wcache +4 hit)
-            0xE001_0191u32, // mul r1, r1, r1
+            0xE16F_1F11u32, // clz r1, r1
             0xE500_1004u32, // str r1, [r0, #-4]       (wcache -4 neg hit -> stur [x_ptr, #-4])
-            0xE001_0191u32, // mul r1, r1, r1
+            0xE16F_1F11u32, // clz r1, r1
             0xE1C0_10B8u32, // strh r1, [r0, #8]       (wcache STRH hit)
-            0xE001_0191u32, // mul r1, r1, r1
+            0xE16F_1F11u32, // clz r1, r1
             0xED80_0A06u32, // vstr s0, [r0, #24]      (wcache VSTR.32 hit)
             0xE280_000Cu32, // add r0, r0, #12         (wcache shift: off=-12)
             0xE480_1004u32, // str r1, [r0], #4        (wcache post-inc hit + shift)
-            0xE001_0191u32, // mul r1, r1, r1
+            0xE16F_1F11u32, // clz r1, r1
             0xE4C0_1001u32, // strb r1, [r0], #1       (wcache post-inc STRB hit)
             0xE12F_FF1Eu32, // bx lr
         ];
@@ -1640,9 +1640,9 @@ mod tests {
         let base2 = 0x0010_0100u32;
         let b2_insns = [
             0xE580_1000u32, // str r1, [r0, #0]
-            0xE001_0291u32, // mul r1, r1, r2
+            0xE16F_1F12u32, // clz r1, r2
             0xE1C0_21F0u32, // strd r2, r3, [r0, #16]
-            0xE001_0291u32, // mul r1, r1, r2
+            0xE16F_1F12u32, // clz r1, r2
             0xE500_1004u32, // str r1, [r0, #-4]
             0xE12F_FF1Eu32, // bx lr
         ];
@@ -6916,7 +6916,7 @@ mod tests {
                         IrInsn { pc: pc_bm34 + 0x0C, raw: 0xED2D_8B04 }, // vpush {d8, d9}
                         IrInsn { pc: pc_bm34 + 0x10, raw: 0xE24D_D010 }, // sub sp, sp, #16
                         IrInsn { pc: pc_bm34 + 0x14, raw: 0xE58D_4000 }, // str r4, [sp, #0] (seeds wcache on PUSH)
-                        IrInsn { pc: pc_bm34 + 0x18, raw: 0xE002_0594 }, // mul r2, r4, r5 (splits STR from LDR run)
+                        IrInsn { pc: pc_bm34 + 0x18, raw: 0xE16F_2F14 }, // clz r2, r4 (splits STR from LDR run)
                         IrInsn { pc: pc_bm34 + 0x1C, raw: 0xE59D_0010 }, // ldr r0, [sp, #16]
                         IrInsn { pc: pc_bm34 + 0x20, raw: 0xE59D_1014 }, // ldr r1, [sp, #20]
                         IrInsn { pc: pc_bm34 + 0x24, raw: 0xEB00_0000 | bl_off }, // bl fn_bm2
@@ -7338,6 +7338,560 @@ mod tests {
         assert!(
             w_wc.contains(&0x713F_C21F) && w_wc.contains(&0x713F_C23F),
             "BN3: word copy run must reuse BOTH live rcache (`cmp w16, #0xff0`) and live wcache (`cmp w17, #0xff0`)"
+        );
+    }
+
+    #[test]
+    fn test_batch_bo_swar_svc_ldmbase_qpush() {
+        let mk_edge = |kind: EdgeKind, target: Option<u32>, site: u32, has_cond: bool| IrEdge {
+            kind,
+            target,
+            site,
+            has_cond,
+        };
+        let to_words = |elf: &[u8]| -> Vec<u32> {
+            elf.chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+
+        // BO1a: 2-block `strcmp` loop (exact shape of SM3DL `#1 0x00292308`).
+        let pc_sc = 0x0010_9000u32;
+        let f_strcmp = IrFunction {
+            entry: pc_sc,
+            name: "fn_bo_strcmp".into(),
+            symbol: "fn_bo_strcmp".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_sc,
+                    end_pc: pc_sc + 0x10,
+                    insns: vec![
+                        IrInsn { pc: pc_sc + 0x00, raw: 0xE0D1_30D1 }, // ldrsb r3, [r1], #1
+                        IrInsn { pc: pc_sc + 0x04, raw: 0xE0D0_20D1 }, // ldrsb r2, [r0], #1
+                        IrInsn { pc: pc_sc + 0x08, raw: 0xE152_0003 }, // cmp r2, r3
+                        IrInsn { pc: pc_sc + 0x0C, raw: 0x1A00_0006 }, // bne ret0 (+0x2C)
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_sc + 0x2C), pc_sc + 0x0C, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_sc + 0x10), pc_sc + 0x0C, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_sc + 0x10,
+                    end_pc: pc_sc + 0x18,
+                    insns: vec![
+                        IrInsn { pc: pc_sc + 0x10, raw: 0xE352_0000 }, // cmp r2, #0
+                        IrInsn { pc: pc_sc + 0x14, raw: 0x0A00_0006 }, // beq ret1 (+0x34)
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_sc + 0x34), pc_sc + 0x14, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_sc + 0x18), pc_sc + 0x14, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_sc + 0x18,
+                    end_pc: pc_sc + 0x28,
+                    insns: vec![
+                        IrInsn { pc: pc_sc + 0x18, raw: 0xE0D0_20D1 }, // ldrsb r2, [r0], #1
+                        IrInsn { pc: pc_sc + 0x1C, raw: 0xE0D1_30D1 }, // ldrsb r3, [r1], #1
+                        IrInsn { pc: pc_sc + 0x20, raw: 0xE152_0003 }, // cmp r2, r3
+                        IrInsn { pc: pc_sc + 0x24, raw: 0x0AFF_FFF9 }, // beq B_chk (+0x10)
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_sc + 0x10), pc_sc + 0x24, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_sc + 0x2C), pc_sc + 0x24, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_sc + 0x2C,
+                    end_pc: pc_sc + 0x34,
+                    insns: vec![
+                        IrInsn { pc: pc_sc + 0x2C, raw: 0xE3A0_0000 }, // mov r0, #0
+                        IrInsn { pc: pc_sc + 0x30, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_sc + 0x30, false)],
+                },
+                IrBlock {
+                    pc: pc_sc + 0x34,
+                    end_pc: pc_sc + 0x3C,
+                    insns: vec![
+                        IrInsn { pc: pc_sc + 0x34, raw: 0xE3A0_0001 }, // mov r0, #1
+                        IrInsn { pc: pc_sc + 0x38, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_sc + 0x38, false)],
+                },
+            ],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_sc, pc_sc + 0x10, pc_sc + 0x18, pc_sc + 0x2C, pc_sc + 0x34],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // BO1b: 1-block `strlen` loop.
+        let pc_sl = 0x0010_9100u32;
+        let f_strlen = IrFunction {
+            entry: pc_sl,
+            name: "fn_bo_strlen".into(),
+            symbol: "fn_bo_strlen".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_sl,
+                    end_pc: pc_sl + 0x04,
+                    insns: vec![IrInsn { pc: pc_sl + 0x00, raw: 0xE1A0_1000 }], // mov r1, r0
+                    successors: vec![mk_edge(EdgeKind::Fallthrough, Some(pc_sl + 0x04), pc_sl, false)],
+                },
+                IrBlock {
+                    pc: pc_sl + 0x04,
+                    end_pc: pc_sl + 0x10,
+                    insns: vec![
+                        IrInsn { pc: pc_sl + 0x04, raw: 0xE4D0_2001 }, // ldrb r2, [r0], #1
+                        IrInsn { pc: pc_sl + 0x08, raw: 0xE352_0000 }, // cmp r2, #0
+                        IrInsn { pc: pc_sl + 0x0C, raw: 0x1AFF_FFFC }, // bne B_loop (+0x04)
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_sl + 0x04), pc_sl + 0x0C, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_sl + 0x10), pc_sl + 0x0C, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_sl + 0x10,
+                    end_pc: pc_sl + 0x18,
+                    insns: vec![
+                        IrInsn { pc: pc_sl + 0x10, raw: 0xE040_0001 }, // sub r0, r0, r1
+                        IrInsn { pc: pc_sl + 0x14, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_sl + 0x14, false)],
+                },
+            ],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_sl, pc_sl + 0x04, pc_sl + 0x10],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // BO2: `SVC` callee + caller that ignores returned flags & VFP lanes.
+        let pc_svc = 0x0010_9200u32;
+        let f_svc = IrFunction {
+            entry: pc_svc,
+            name: "fn_bo_svc".into(),
+            symbol: "fn_bo_svc".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_svc,
+                    end_pc: pc_svc + 0x08,
+                    insns: vec![
+                        IrInsn { pc: pc_svc + 0x00, raw: 0xE3A0_0001 }, // mov r0, #1
+                        IrInsn { pc: pc_svc + 0x04, raw: 0xEF00_0000 }, // svc #0
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Svc, None, pc_svc + 0x04, false),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_svc + 0x08), pc_svc + 0x04, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_svc + 0x08,
+                    end_pc: pc_svc + 0x0C,
+                    insns: vec![IrInsn { pc: pc_svc + 0x08, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_svc + 0x08, false)],
+                },
+            ],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_svc, pc_svc + 0x08],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        let pc_svccall = 0x0010_9300u32;
+        let bl_svc = ((pc_svc.wrapping_sub(pc_svccall + 8)) >> 2) & 0x00FF_FFFF;
+        let f_svc_caller = IrFunction {
+            entry: pc_svccall,
+            name: "fn_bo_svc_caller".into(),
+            symbol: "fn_bo_svc_caller".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_svccall,
+                    end_pc: pc_svccall + 0x04,
+                    insns: vec![IrInsn { pc: pc_svccall, raw: 0xEB00_0000 | bl_svc }], // bl fn_bo_svc
+                    successors: vec![
+                        mk_edge(EdgeKind::DirectCall, Some(pc_svc), pc_svccall, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_svccall + 0x04), pc_svccall, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_svccall + 0x04,
+                    end_pc: pc_svccall + 0x0C,
+                    insns: vec![
+                        IrInsn { pc: pc_svccall + 0x04, raw: 0xE3A0_0000 }, // mov r0, #0
+                        IrInsn { pc: pc_svccall + 0x08, raw: 0xEAFF_FFFC }, // b pc_svccall
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Branch, Some(pc_svccall), pc_svccall + 0x08, false)],
+                },
+            ],
+            resume_entries: vec![pc_svccall + 0x04],
+            dispatch_entries: vec![pc_svccall, pc_svccall + 0x04],
+            direct_calls: vec![(pc_svccall, pc_svc)],
+            can_be_indirect_target: false,
+        };
+
+        // BO3: Non-SP `LDM` base promotion (`#11 0x0010A470` pattern).
+        let pc_ldm = 0x0010_9400u32;
+        let f_ldm_base = IrFunction {
+            entry: pc_ldm,
+            name: "fn_bo_ldm_base".into(),
+            symbol: "fn_bo_ldm_base".into(),
+            blocks: vec![IrBlock {
+                pc: pc_ldm,
+                end_pc: pc_ldm + 0x14,
+                insns: vec![
+                    IrInsn { pc: pc_ldm + 0x00, raw: 0xE891_000C }, // ldmia r1, {r2, r3}
+                    IrInsn { pc: pc_ldm + 0x04, raw: 0xE152_0003 }, // cmp r2, r3
+                    IrInsn { pc: pc_ldm + 0x08, raw: 0x3282_3001 }, // addlo r3, r2, #1
+                    IrInsn { pc: pc_ldm + 0x0C, raw: 0x3581_3000 }, // strlo r3, [r1]
+                    IrInsn { pc: pc_ldm + 0x10, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![mk_edge(EdgeKind::Return, None, pc_ldm + 0x10, false)],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_ldm],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // BO4: Unaligned odd-base 4-reg `PUSH {r9-r12, lr}; BL f_svc; POP {r9-r12, pc}`.
+        let pc_qp = 0x0010_9500u32;
+        let bl_qp = ((pc_svc.wrapping_sub(pc_qp + 0x04 + 8)) >> 2) & 0x00FF_FFFF;
+        let f_qpush = IrFunction {
+            entry: pc_qp,
+            name: "fn_bo_qpush".into(),
+            symbol: "fn_bo_qpush".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_qp,
+                    end_pc: pc_qp + 0x08,
+                    insns: vec![
+                        IrInsn { pc: pc_qp + 0x00, raw: 0xE92D_5E00 }, // push {r9-r12, lr}
+                        IrInsn { pc: pc_qp + 0x04, raw: 0xEB00_0000 | bl_qp }, // bl fn_bo_svc
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::DirectCall, Some(pc_svc), pc_qp + 0x04, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_qp + 0x08), pc_qp + 0x04, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_qp + 0x08,
+                    end_pc: pc_qp + 0x0C,
+                    insns: vec![IrInsn { pc: pc_qp + 0x08, raw: 0xE8BD_9E00 }], // pop {r9-r12, pc}
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_qp + 0x08, false)],
+                },
+            ],
+            resume_entries: vec![pc_qp + 0x08],
+            dispatch_entries: vec![pc_qp, pc_qp + 0x08],
+            direct_calls: vec![(pc_qp + 0x04, pc_svc)],
+            can_be_indirect_target: false,
+        };
+
+        let funcs = vec![f_strcmp, f_strlen, f_svc, f_svc_caller, f_ldm_base, f_qpush];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+
+        // BO2: Check `EdgeKind::Svc` under both `all_returns_live = false` and `all_returns_live = true`!
+        let cf_normal = compute_interprocedural_flags_with_ext(&funcs[2..4], &ext_set, &ext_access, false);
+        assert_eq!(cf_normal.returns_live[&pc_svc], 0, "BO2: SVC callee flags must be dead when caller ignores them");
+        assert_eq!(cf_normal.return_live_vfp[&pc_svc], 0, "BO2: SVC callee VFP lanes must be dead when caller ignores them");
+        assert_eq!(
+            cf_normal.return_live_gprs[&pc_svc], 0x3FFE,
+            "BO2: SVC callee keeps r1..r13 live for next loop SVC while killing caller-overwritten r0/lr"
+        );
+
+        let cf_all = compute_interprocedural_flags_with_ext(&funcs[2..4], &ext_set, &ext_access, true);
+        assert_eq!(cf_all.returns_live[&pc_svc], 0xF, "BO2: all_returns_live=true must keep SVC flags live");
+        assert_eq!(cf_all.return_live_vfp[&pc_svc], 0xFFFF_FFFF, "BO2: all_returns_live=true must keep SVC VFP live");
+
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // BO1a: `strcmp` 8-byte SWAR fast path!
+        let (elf_sc, _) = compile_shard_to_elf(1, &funcs, &[0], &ctx, true, None).unwrap();
+        let w_sc = to_words(&elf_sc);
+        assert!(w_sc.contains(&0xB200_C3ED), "BO1a: missing SWAR 0x0101.. constant in strcmp");
+        assert!(w_sc.contains(&0xDAC0_016B), "BO1a: missing `rbit x11, x11` in strcmp SWAR");
+        assert!(w_sc.contains(&0xDAC0_116B), "BO1a: missing `clz x11, x11` in strcmp SWAR");
+        assert!(w_sc.contains(&0x4B01_0484), "BO1a: missing exact 2-block `sub w4, w4, w1, lsl #1`");
+        assert!(
+            w_sc.iter().any(|&w| (w & 0xFFFF_FC00) == 0x38DF_F000),
+            "BO1a: missing fault-exact `ldursb r_v1, [x15, #-1]` refresh"
+        );
+
+        // BO1b: `strlen` 8-byte SWAR fast path!
+        let (elf_sl, _) = compile_shard_to_elf(2, &funcs, &[1], &ctx, true, None).unwrap();
+        let w_sl = to_words(&elf_sl);
+        assert!(w_sl.contains(&0xB200_C3ED), "BO1b: missing SWAR 0x0101.. constant in strlen");
+        assert!(w_sl.contains(&0xDAC0_016B), "BO1b: missing `rbit x11, x11` in strlen SWAR");
+        assert!(w_sl.contains(&0x4B01_0084), "BO1b: missing exact 1-block `sub w4, w4, w1`");
+        assert!(
+            w_sl.iter().any(|&w| (w & 0xFFFF_FC00) == 0x385F_F000),
+            "BO1b: missing fault-exact `ldurb r_val, [x15, #-1]` refresh"
+        );
+
+        // BO3: Non-SP `LDM` base `r1` promoted in leaf (loaded ONCE from `[x21, #4]` in prologue, 0 reloads in body).
+        let (elf_ldm, _) = compile_shard_to_elf(3, &funcs, &[4], &ctx, true, None).unwrap();
+        let w_ldm = to_words(&elf_ldm);
+        let ret_pos = w_ldm.iter().position(|&w| w == 0xD65F_03C0).expect("BO3: expected ret");
+        let r1_loads = w_ldm[..ret_pos]
+            .iter()
+            .filter(|&&w| (w & 0xFFFF_FFE0) == 0xB940_06A0) // ldr w?, [x21, #4]
+            .count();
+        assert_eq!(r1_loads, 1, "BO3: r1 should be loaded once in prologue via promotion, got {r1_loads}");
+
+        // BO4 dropped (unaligned `ldur q0`/`stur q0` on `state.r[]` regressed `pica_g` +2.83% via
+        // store-to-load forwarding stalls); verify odd-base 4-reg PUSH/POP compiles cleanly with ldp/stp w.
+        let (elf_qp, _) = compile_shard_to_elf(4, &funcs, &[5], &ctx, true, None).unwrap();
+        let w_qp = to_words(&elf_qp);
+        assert!(!w_qp.contains(&0x3CC2_42A0), "odd-base 4-reg PUSH must not emit unaligned ldur q0 on state.r");
+        assert!(!w_qp.contains(&0x3C82_42A0), "odd-base 4-reg POP must not emit unaligned stur q0 on state.r");
+    }
+
+    #[test]
+    fn test_batch_bp_inline_indirect_large_cache_coalesce_wcreseed() {
+        let mk_edge = |kind: EdgeKind, target: Option<u32>, site: u32, has_cond: bool| IrEdge {
+            kind,
+            target,
+            site,
+            has_cond,
+        };
+        let to_words = |elf: &[u8]| -> Vec<u32> {
+            let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+            let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+            let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+            let mut out = Vec::new();
+            for s in 0..shnum {
+                let off = shoff + s * shentsize;
+                let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+                let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+                let sh_offset = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                let sh_size = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                if sh_type == 1 && (sh_flags & 4) != 0 {
+                    for c in elf[sh_offset..sh_offset + sh_size].chunks_exact(4) {
+                        out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                }
+            }
+            out
+        };
+
+        // BP1a: `BLX r3` + BP1b: tail-indirect `BX r2`.
+        let pc_ind = 0x0010_A000u32;
+        let f_ind = IrFunction {
+            entry: pc_ind,
+            name: "fn_bp_ind".into(),
+            symbol: "fn_bp_ind".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_ind,
+                    end_pc: pc_ind + 0x04,
+                    insns: vec![IrInsn { pc: pc_ind, raw: 0xE12F_FF33 }], // blx r3
+                    successors: vec![
+                        mk_edge(EdgeKind::IndirectCall, None, pc_ind, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_ind + 0x04), pc_ind, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_ind + 0x04,
+                    end_pc: pc_ind + 0x08,
+                    insns: vec![IrInsn { pc: pc_ind + 0x04, raw: 0xE12F_FF12 }], // bx r2 (tail-indirect)
+                    successors: vec![mk_edge(EdgeKind::IndirectBranch, None, pc_ind + 0x04, false)],
+                },
+            ],
+            resume_entries: vec![pc_ind + 0x04],
+            dispatch_entries: vec![pc_ind, pc_ind + 0x04],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // BP2: Large stack frame (`PUSH + VPUSH + SUB sp, #0x800; STR r4, [sp, #0x7f0]; LDR r0, [sp, #0x7fc]`).
+        let pc_lg = 0x0010_A100u32;
+        let f_large = IrFunction {
+            entry: pc_lg,
+            name: "fn_bp_large_sp".into(),
+            symbol: "fn_bp_large_sp".into(),
+            blocks: vec![IrBlock {
+                pc: pc_lg,
+                end_pc: pc_lg + 0x20,
+                insns: vec![
+                    IrInsn { pc: pc_lg + 0x00, raw: 0xE92D_4030 }, // push {r4, r5, lr}
+                    IrInsn { pc: pc_lg + 0x04, raw: 0xED2D_8B02 }, // vpush {d8}
+                    IrInsn { pc: pc_lg + 0x08, raw: 0xE24D_DC08 }, // sub sp, sp, #0x800
+                    IrInsn { pc: pc_lg + 0x0C, raw: 0xE58D_47F0 }, // str r4, [sp, #0x7f0] (delta = -16!)
+                    IrInsn { pc: pc_lg + 0x10, raw: 0xE59D_07FC }, // ldr r0, [sp, #0x7fc] (delta = -4!)
+                    IrInsn { pc: pc_lg + 0x14, raw: 0xE28D_DC08 }, // add sp, sp, #0x800
+                    IrInsn { pc: pc_lg + 0x18, raw: 0xECBD_8B02 }, // vpop {d8}
+                    IrInsn { pc: pc_lg + 0x1C, raw: 0xE8BD_8030 }, // pop {r4, r5, pc}
+                ],
+                successors: vec![mk_edge(EdgeKind::Return, None, pc_lg + 0x1C, false)],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_lg],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // BP3: Coalesced init-store run spanning BFI + UBFX + UXTB + MUL + VMOV + folded VLDR.32 [pc]!
+        let pc_co = 0x0010_A200u32;
+        let lit_base = pc_co;
+        let mut lit_bytes = vec![0u8; 0x60];
+        lit_bytes[0x40..0x44].copy_from_slice(&0x3F80_0000u32.to_le_bytes()); // 1.0f at pc_co + 0x40
+        let lit_img = LiteralImage::new(lit_base, &lit_bytes);
+        let f_coal = IrFunction {
+            entry: pc_co,
+            name: "fn_bp_coal".into(),
+            symbol: "fn_bp_coal".into(),
+            blocks: vec![IrBlock {
+                pc: pc_co,
+                end_pc: pc_co + 0x24,
+                insns: vec![
+                    IrInsn { pc: pc_co + 0x00, raw: 0xE580_1000 }, // str r1, [r0, #0]
+                    IrInsn { pc: pc_co + 0x04, raw: 0xE7CF_1412 }, // bfi r1, r2, #8, #8
+                    IrInsn { pc: pc_co + 0x08, raw: 0xE7E7_3451 }, // ubfx r3, r1, #8, #8
+                    IrInsn { pc: pc_co + 0x0C, raw: 0xE003_0293 }, // mul r3, r3, r2
+                    IrInsn { pc: pc_co + 0x10, raw: 0xE580_3004 }, // str r3, [r0, #4]
+                    IrInsn { pc: pc_co + 0x14, raw: 0xED9F_0A09 }, // vldr s0, [pc, #0x24] -> pc_co+0x14+8+0x24 = pc_co+0x40 (1.0f)
+                    IrInsn { pc: pc_co + 0x18, raw: 0xEE00_1A90 }, // vmov s1, r1
+                    IrInsn { pc: pc_co + 0x1C, raw: 0xED80_0A02 }, // vstr s0, [r0, #8]
+                    IrInsn { pc: pc_co + 0x20, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![mk_edge(EdgeKind::Return, None, pc_co + 0x20, false)],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_co],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // BP4: Loop with `rcache` on `r1` and `wcache` on `r0` (read-modify-write through `wcache`,
+        // mirroring `#2 0x001F9A24`) -> cold `RcRd32` read-miss reseeds `wcache` via `mFastPageGroups`!
+        let pc_lp = 0x0010_A300u32;
+        let f_wcloop = IrFunction {
+            entry: pc_lp,
+            name: "fn_bp_wcloop".into(),
+            symbol: "fn_bp_wcloop".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_lp,
+                    end_pc: pc_lp + 0x08,
+                    insns: vec![
+                        IrInsn { pc: pc_lp + 0x00, raw: 0xE591_2000 }, // ldr r2, [r1, #0] (seed rcache on r1)
+                        IrInsn { pc: pc_lp + 0x04, raw: 0xE580_2000 }, // str r2, [r0, #0] (seed wcache on r0)
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Fallthrough, Some(pc_lp + 0x08), pc_lp + 0x04, false)],
+                },
+                IrBlock {
+                    pc: pc_lp + 0x08,
+                    end_pc: pc_lp + 0x24,
+                    insns: vec![
+                        IrInsn { pc: pc_lp + 0x08, raw: 0xE591_2000 }, // ldr r2, [r1, #0] (keeps rcache on r1)
+                        IrInsn { pc: pc_lp + 0x0C, raw: 0xE591_2004 }, // ldr r2, [r1, #4] (2nd r1 read wins loop rcache)
+                        IrInsn { pc: pc_lp + 0x10, raw: 0xE590_2000 }, // ldr r2, [r0, #0] (reads through wcache!)
+                        IrInsn { pc: pc_lp + 0x14, raw: 0xE16F_2F12 }, // clz r2, r2 (keep separate from store)
+                        IrInsn { pc: pc_lp + 0x18, raw: 0xE580_2000 }, // str r2, [r0, #0]
+                        IrInsn { pc: pc_lp + 0x1C, raw: 0xE253_3001 }, // subs r3, r3, #1
+                        IrInsn { pc: pc_lp + 0x20, raw: 0x1AFF_FFF8 }, // bne loop
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_lp + 0x08), pc_lp + 0x20, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_lp + 0x24), pc_lp + 0x20, true),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_lp + 0x24,
+                    end_pc: pc_lp + 0x28,
+                    insns: vec![IrInsn {
+                        pc: pc_lp + 0x24,
+                        raw: 0xEB00_0000 | ((pc_co.wrapping_sub(pc_lp + 0x24 + 8) >> 2) & 0x00FF_FFFF), // bl fn_bp_coal (leaves w5/w7 free for 3-reg wcache!)
+                    }],
+                    successors: vec![
+                        mk_edge(EdgeKind::DirectCall, Some(pc_co), pc_lp + 0x24, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_lp + 0x28), pc_lp + 0x24, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_lp + 0x28,
+                    end_pc: pc_lp + 0x2C,
+                    insns: vec![IrInsn { pc: pc_lp + 0x28, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_lp + 0x28, false)],
+                },
+            ],
+            resume_entries: vec![pc_lp + 0x28],
+            dispatch_entries: vec![pc_lp, pc_lp + 0x28],
+            direct_calls: vec![(pc_lp + 0x24, pc_co)],
+            can_be_indirect_target: false,
+        };
+
+        let funcs = vec![f_ind, f_large, f_coal, f_wcloop];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: Some(&lit_img),
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // BP1a + BP1b: Inlined per-site `blr x16` (0xD63F_0200) and `br x16` (0xD61F_0200)!
+        let (elf_ind, _) = compile_shard_to_elf(1, &funcs, &[0], &ctx, true, None).unwrap();
+        let w_ind = to_words(&elf_ind);
+        assert!(w_ind.contains(&0xD63F_0200), "BP1a: BLX Rm must inline per-site `blr x16` fast dispatch");
+        assert!(w_ind.contains(&0xD61F_0200), "BP1b: tail-indirect BX must inline per-site `br x16` fast dispatch");
+
+        // BP2: Large 0x800 stack frame keeps `wcache` live across `SUB sp, #0x800` -> `sub w9, w17, #0x10`!
+        let (elf_lg, _) = compile_shard_to_elf(2, &funcs, &[1], &ctx, true, None).unwrap();
+        let w_lg = to_words(&elf_lg);
+        assert!(
+            w_lg.iter().any(|&w| (w & 0xFFC0_03FF) == 0x5100_0229), // sub w9, w17, #imm
+            "BP2: large-offset 0x800 stack frame must hit live wcache via `sub w9, w17, #imm`"
+        );
+
+        // BP3: Single coalesced init-store run spanning BFI + UBFX + MUL + folded VLDR [pc] + VMOV -> 1 `mRangeGen` add!
+        let (elf_co, folded) = compile_shard_to_elf(3, &funcs, &[2], &ctx, true, None).unwrap();
+        let w_co = to_words(&elf_co);
+        assert!(folded.contains(&(pc_co + 0x40)), "BP3: folded VLDR.32 [pc] literal must be recorded");
+        // Expect `adds x3, x3, #3` (`0xB100_0C63`) for 3 coalesced stores (STR + STR + VSTR) in ONE run!
+        assert!(
+            w_co.contains(&0xB100_0C63),
+            "BP3: 3 stores separated by BFI/UBFX/MUL/VLDR[pc]/VMOV must coalesce into ONE `adds x3, x3, #3`"
+        );
+
+        // BP4: Loop `is_wc_hit` read-miss reseeds `wcache` (`ldr x9, [x22, x11, lsl #3]` in cold read miss)!
+        let (elf_lp, _) = compile_shard_to_elf(4, &funcs, &[3], &ctx, true, None).unwrap();
+        let w_lp = to_words(&elf_lp);
+        // `ldr x9, [x22, x11, lsl #3]` = 0xF86B_7AC9
+        let fpg_loads = w_lp.iter().filter(|&&w| w == 0xF86B_7AC9).count();
+        assert!(
+            fpg_loads >= 1,
+            "BP4: loop read-through-wcache cold miss must lookup mFastPageGroups (`ldr x9, [x22, x11, lsl #3]`) to reseed wcache (got {fpg_loads})"
         );
     }
 }

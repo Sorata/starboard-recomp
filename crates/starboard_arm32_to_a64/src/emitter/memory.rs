@@ -316,6 +316,46 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             self.scratch.cold.b_lbl(finish_lbl);
             self.scratch.cold.bind(cpp_lbl);
+        } else if is_wc_hit && self.cur_in_loop {
+            // BP4: Reseed `wcache` (`fp_c`, `w17`, optional `ptr_c`) on loop read-miss through
+            // `wcache` (e.g. `#2 0x001F9A24` after `block_limit` resume poisons `w17=0x2000`)
+            // so the immediately following read/store hits `wcache` instead of missing twice.
+            let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
+            let cpp_lbl = self.new_label();
+            self.scratch.cold.cbnz_lbl(0, 12, cpp_lbl);
+            self.scratch.cold.lsr_w_imm(11, 1, 20);
+            self.scratch.cold.ldr_x_reg_lsl3(9, 22, 11);
+            self.scratch.cold.cbz_lbl(1, 9, finish_lbl);
+            self.scratch.cold.ubfx_x(11, 1, 12, 8);
+            self.scratch.cold.add_x_lsl(9, 9, 11, 5);
+            self.scratch.cold.ldr_x(11, 9, 8);
+            self.scratch.cold.cbz_lbl(1, 11, finish_lbl);
+            if delta == 0 {
+                self.scratch.cold.mov_x(fp_c, 9);
+                self.scratch.cold.and_w_imm(17, 1, 0xFFF);
+                if let Some(ptr_c) = self.plan.wcache_ptr_reg {
+                    self.scratch.cold.add_x_uxtw(ptr_c as u32, 11, 17, 0);
+                }
+            } else {
+                self.scratch.cold.and_w_imm(10, 1, 0xFFF);
+                if delta > 0 {
+                    let d = delta as u32;
+                    self.scratch.cold.subs_w_imm(10, 10, d);
+                    self.scratch.cold.b_cond_lbl(CC_LO, finish_lbl);
+                } else {
+                    let d = (-delta) as u32;
+                    self.scratch.cold.add_w_imm(10, 10, d);
+                    self.scratch.cold.cmp_w_imm(10, 4095);
+                    self.scratch.cold.b_cond_lbl(CC_HI, finish_lbl);
+                }
+                self.scratch.cold.mov_x(fp_c, 9);
+                self.scratch.cold.mov_w(17, 10);
+                if let Some(ptr_c) = self.plan.wcache_ptr_reg {
+                    self.scratch.cold.add_x_uxtw(ptr_c as u32, 11, 10, 0);
+                }
+            }
+            self.scratch.cold.b_lbl(finish_lbl);
+            self.scratch.cold.bind(cpp_lbl);
         } else {
             self.scratch.cold.cbz_lbl(0, 12, finish_lbl);
         }
@@ -1405,7 +1445,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && self.in_cond_depth == 0
         {
             let imm = raw & 0xFFF;
-            if imm <= 512 {
+            if imm <= 4095 {
                 let signed_imm = if add_offset { imm as i32 } else { -(imm as i32) };
                 let access_off = if pre_index { signed_imm } else { 0 };
                 let size = if byte_xfer { 1 } else { 4 };
@@ -1523,7 +1563,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     && rn != 15
                     && rd != 15
                     && rd != rn
-                    && imm <= 512
+                    && imm <= 4095
                     && self.in_cond_depth == 0
                     && self.rcache_seed_pcs.contains(&pc)
                 {
@@ -1533,7 +1573,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     && rn != 15
                     && rd != 15
                     && rd != rn
-                    && imm <= 512
+                    && imm <= 4095
                     && self.in_cond_depth == 0
                     && self.plan.wcache_fp_reg.is_some()
                     && self.wcache_seed_pcs.contains(&pc)
@@ -1556,7 +1596,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     && rn != 15
                     && rd != 15
                     && rd != rn
-                    && imm <= 512
+                    && imm <= 4095
                     && self.in_cond_depth == 0
                     && self.rcache_seed_pcs.contains(&pc)
                 {
@@ -1567,7 +1607,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     && writeback
                     && rn != 15
                     && rd != 15
-                    && imm <= 512
+                    && imm <= 4095
                     && self.in_cond_depth == 0
                     && self.plan.wcache_fp_reg.is_some()
                     && self.wcache_seed_pcs.contains(&pc)
@@ -2392,7 +2432,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     && ldm_rc_eligible
                     && !has_pc
                     && pre_add_sp == 0
-                    && (-512..=512).contains(&post_rcache_off)
+                    && (-4095..=4095).contains(&post_rcache_off)
                     && self.rcache_seed_pcs.contains(&pc);
                 let (base_ptr, off_bias): (u32, i32) = if cache_hit_path {
                     self.emit_materialize_nzcv();
@@ -2747,8 +2787,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 };
                 let seed_wcache = !reuse_wcache
                     && stm_wc_eligible
-                    && post_sub_sp <= 512
-                    && (-512..=512).contains(&post_wcache_off)
+                    && post_sub_sp <= 4095
+                    && (-4095..=4095).contains(&post_wcache_off)
                     && self.wcache_seed_pcs.contains(&pc);
                 let seed_rcache_from_stm = !reuse_wcache
                     && !seed_wcache
@@ -2757,8 +2797,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     && rn != 15
                     && (reg_mask & (1 << 15)) == 0
                     && (!writeback || (reg_mask & (1 << rn)) == 0)
-                    && post_sub_sp <= 512
-                    && (-512..=512).contains(&post_wcache_off)
+                    && post_sub_sp <= 4095
+                    && (-4095..=4095).contains(&post_wcache_off)
                     && self.rcache_seed_pcs.contains(&pc);
                 let (fp_reg, base_ptr, off_bias): (u32, u32, i32) = if reuse_wcache {
                     self.emit_materialize_nzcv();

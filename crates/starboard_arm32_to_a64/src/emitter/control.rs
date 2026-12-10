@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use starboard_a64_elf::builder::LabelId;
+use starboard_a64_elf::encode::ShiftKind;
 
 use crate::abi::*;
 use crate::emit_ops::*;
@@ -1037,8 +1038,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.emit_flush_flags(false);
             }
             if self.fast_indirect {
-                let sym = self.intern_sym("sm3dl_afast_indirect");
-                self.hot().bl_sym(sym);
+                self.emit_inline_fast_indirect_call();
             } else {
                 let sym_name = if self.ctx.cfg.lean_stats {
                     MANGLED_INDIRECT
@@ -1219,6 +1219,45 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.emit_goto_or_branch(ft);
     }
 
+    /// BP1: Inline the 2-way `gSm3dlAotFastEntryCache` probe with a dedicated per-site `blr x16`
+    /// so every virtual/function-pointer callsite gets its own hardware BTB slot instead of
+    /// thrashing the single shared `br x16` inside `sm3dl_afast_indirect`.
+    /// Input: `w3` = guest target PC (`x3[63:32] == 0`). Output: `x0` = fast-ABI return, `w4` = blocks_rem.
+    fn emit_inline_fast_indirect_call(&mut self) {
+        let sym_fcache = self.intern_sym("gSm3dlAotFastEntryCache");
+        let sym_ind = self.intern_sym("sm3dl_afast_indirect");
+        let miss_lbl = self.new_label();
+        let done_lbl = self.new_label();
+        if self.ctx.cfg.sample_profile {
+            let sym_hc = self.intern_sym("gSm3dlAotHelperCounts");
+            self.hot().adrp_sym(9, sym_hc);
+            self.hot().add_lo12_sym(9, 9, sym_hc);
+            self.hot().ldr_x(10, 9, 7 * 8);
+            self.hot().add_x_imm(10, 10, 1);
+            self.hot().str_x(10, 9, 7 * 8);
+        }
+        self.hot().eor_w_sh(9, 3, 3, ShiftKind::Lsr, 11);
+        self.hot().ubfx_w(9, 9, 2, 11);
+        self.hot().adrp_sym(10, sym_fcache);
+        self.hot().add_lo12_sym(10, 10, sym_fcache);
+        self.hot().add_x_lsl(13, 10, 9, 4);
+        self.hot().ldp_x(11, 12, 13, 0);
+        self.hot().cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
+        self.hot().csel_x(11, 11, 12, CC_EQ);
+        self.hot().cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
+        self.emit_cold_b(CC_NE, miss_lbl);
+        self.emit_cold_cbz(0, 11, miss_lbl);
+        self.hot().and_w_imm(0, 11, 1);
+        self.hot().and_w_imm(11, 11, 0xFFFF_FFFE);
+        self.hot().add_x_sxtw(16, 10, 11, 0);
+        self.hot().blr(16);
+        self.hot().bind(done_lbl);
+
+        self.scratch.cold.bind(miss_lbl);
+        self.scratch.cold.bl_sym(sym_ind);
+        self.scratch.cold.b_lbl(done_lbl);
+    }
+
     /// BE1a: Shared indirect-call emission for `ADD pc, rn, op2` and `MOV pc, op2` with
     /// `EdgeKind::IndirectCall` + `EdgeKind::Resume`. Caller places target PC in `w14` and
     /// guest `r14` (`lr`) was already written by the guest's preceding instruction.
@@ -1246,9 +1285,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         self.x3_gen_valid = false;
         if self.fast_indirect {
-            let sym = self.intern_sym("sm3dl_afast_indirect");
             self.hot().mov_w(3, 14);
-            self.hot().bl_sym(sym);
+            self.emit_inline_fast_indirect_call();
         } else {
             let sym_name = if self.ctx.cfg.lean_stats {
                 MANGLED_INDIRECT

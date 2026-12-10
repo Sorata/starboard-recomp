@@ -653,7 +653,7 @@ fn decode_cache_events(
                         sz,
                         post_shift: 0,
                         clobbers: 1u16 << rd,
-                        allow_seed: rd != rn && (-512..=512).contains(&off),
+                        allow_seed: rd != rn && (-4095..=4095).contains(&off),
                         is_block_op: false,
                     });
                     continue;
@@ -663,7 +663,7 @@ fn decode_cache_events(
                 let rn = ((raw >> 16) & 0xF) as u8;
                 let rd = ((raw >> 12) & 0xF) as u8;
                 let imm = (raw & 0xFFF) as i32;
-                if rn != 15 && rd != 15 && rd != rn && imm <= 512 {
+                if rn != 15 && rd != 15 && rd != rn && imm <= 4095 {
                     let signed_imm = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
                     let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
                     out.push(CacheEvent::Access {
@@ -682,7 +682,7 @@ fn decode_cache_events(
                 let rn = ((raw >> 16) & 0xF) as u8;
                 let rd = ((raw >> 12) & 0xF) as u8;
                 let imm = (raw & 0xFFF) as i32;
-                if rn != 15 && rd != 15 && rd != rn && imm <= 512 {
+                if rn != 15 && rd != 15 && rd != rn && imm <= 4095 {
                     let signed_imm = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
                     let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
                     out.push(CacheEvent::Access {
@@ -692,7 +692,7 @@ fn decode_cache_events(
                         sz,
                         post_shift: signed_imm,
                         clobbers: 1u16 << rd,
-                        allow_seed: (-512..=512).contains(&-signed_imm),
+                        allow_seed: (-4095..=4095).contains(&-signed_imm),
                         is_block_op: false,
                     });
                     continue;
@@ -764,7 +764,7 @@ fn decode_cache_events(
                         sz,
                         post_shift: 0,
                         clobbers: 0,
-                        allow_seed: (-512..=512).contains(&off),
+                        allow_seed: (-4095..=4095).contains(&off),
                         is_block_op: false,
                     });
                     continue;
@@ -789,7 +789,7 @@ fn decode_cache_events(
                         sz: byte_count as u32,
                         post_shift,
                         clobbers: 0,
-                        allow_seed: (-512..=512).contains(&post_off),
+                        allow_seed: (-4095..=4095).contains(&post_off),
                         is_block_op: true,
                     });
                     continue;
@@ -829,7 +829,7 @@ fn decode_cache_events(
                         sz: byte_count as u32,
                         post_shift,
                         clobbers: (mask & 0x7FFF) as u16,
-                        allow_seed: !has_pc && (-512..=512).contains(&post_off),
+                        allow_seed: !has_pc && (-4095..=4095).contains(&post_off),
                         is_block_op: true,
                     });
                     if has_pc {
@@ -877,7 +877,7 @@ fn decode_cache_events(
                         sz,
                         post_shift: 0,
                         clobbers: 0,
-                        allow_seed: (-512..=512).contains(&off),
+                        allow_seed: (-4095..=4095).contains(&off),
                         is_block_op: false,
                     });
                     continue;
@@ -887,7 +887,7 @@ fn decode_cache_events(
                 let rn = ((raw >> 16) & 0xF) as u8;
                 let rd = ((raw >> 12) & 0xF) as u8;
                 let imm = (raw & 0xFFF) as i32;
-                if rn != 15 && rd != 15 && rd != rn && imm <= 512 {
+                if rn != 15 && rd != 15 && rd != rn && imm <= 4095 {
                     let signed_imm = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
                     let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
                     out.push(CacheEvent::Access {
@@ -906,7 +906,7 @@ fn decode_cache_events(
                 let rn = ((raw >> 16) & 0xF) as u8;
                 let rd = ((raw >> 12) & 0xF) as u8;
                 let imm = (raw & 0xFFF) as i32;
-                if rn != 15 && rd != 15 && imm <= 512 {
+                if rn != 15 && rd != 15 && imm <= 4095 {
                     let signed_imm = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
                     let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
                     out.push(CacheEvent::Access {
@@ -916,7 +916,7 @@ fn decode_cache_events(
                         sz,
                         post_shift: signed_imm,
                         clobbers: 0,
-                        allow_seed: (-512..=512).contains(&-signed_imm),
+                        allow_seed: (-4095..=4095).contains(&-signed_imm),
                         is_block_op: false,
                     });
                     continue;
@@ -986,7 +986,7 @@ fn decode_cache_events(
                         sz,
                         post_shift: 0,
                         clobbers: 0,
-                        allow_seed: (-512..=512).contains(&off),
+                        allow_seed: (-4095..=4095).contains(&off),
                         is_block_op: false,
                     });
                     continue;
@@ -1024,7 +1024,7 @@ fn decode_cache_events(
                         sz: byte_count as u32,
                         post_shift,
                         clobbers: 0,
-                        allow_seed: (-512..=512).contains(&post_off),
+                        allow_seed: (-4095..=4095).contains(&post_off),
                         is_block_op: true,
                     });
                     continue;
@@ -1056,7 +1056,7 @@ fn decode_cache_events(
                         sz: byte_count as u32,
                         post_shift,
                         clobbers: 0,
-                        allow_seed: (-512..=512).contains(&post_off),
+                        allow_seed: (-4095..=4095).contains(&post_off),
                         is_block_op: true,
                     });
                     continue;
@@ -1190,7 +1190,7 @@ fn decode_cache_events(
                 let rd = ((raw >> 12) & 0xF) as u8;
                 if matches!(op, 0x2 | 0x4) && rd == rn && rn != 15 {
                     let imm_val = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2);
-                    if imm_val <= 512 {
+                    if imm_val <= 4095 {
                         let delta = if op == 0x4 { imm_val as i32 } else { -(imm_val as i32) };
                         out.push(CacheEvent::Shift { rn, delta });
                         continue;
@@ -1275,7 +1275,7 @@ fn count_future_cache_hits(
                         hits += 1;
                         if post_shift != 0 {
                             cur_off -= post_shift;
-                            if !(-512..=512).contains(&cur_off) {
+                            if !(-4095..=4095).contains(&cur_off) {
                                 return false;
                             }
                         }
@@ -1289,7 +1289,7 @@ fn count_future_cache_hits(
                 CacheEvent::Shift { rn: srn, delta } => {
                     if srn == rn {
                         cur_off -= delta;
-                        if !(-512..=512).contains(&cur_off) {
+                        if !(-4095..=4095).contains(&cur_off) {
                             return false;
                         }
                     }
@@ -1297,7 +1297,7 @@ fn count_future_cache_hits(
                 CacheEvent::SeedOnly { rn: srn, post_shift, .. } => {
                     if srn == rn && post_shift != 0 {
                         cur_off -= post_shift;
-                        if !(-512..=512).contains(&cur_off) {
+                        if !(-4095..=4095).contains(&cur_off) {
                             return false;
                         }
                     }
@@ -1730,7 +1730,7 @@ fn pick_case_b_loop_anchor(
                     && !is_block_op
                     && off != i32::MIN
                     && post_shift == 0
-                    && (-512..=512).contains(&off)
+                    && (-4095..=4095).contains(&off)
                     && (clobbers & (1u16 << rn)) == 0
                     && (!is_write || sz < 8)
                 {
@@ -1805,7 +1805,7 @@ fn run_single_slot_cache_scan(
                 if hit {
                     let (cur_rn, cur_off, cur_pcs) = slot.take().unwrap();
                     let new_off = cur_off - post_shift;
-                    if (clobbers & (1u16 << cur_rn)) == 0 && (-512..=512).contains(&new_off) {
+                    if (clobbers & (1u16 << cur_rn)) == 0 && (-4095..=4095).contains(&new_off) {
                         *slot = Some((cur_rn, new_off, cur_pcs));
                     }
                     continue;
@@ -1818,7 +1818,7 @@ fn run_single_slot_cache_scan(
                 }
                 if allow_seed && !locked {
                     let post_off = off - post_shift;
-                    if (-512..=512).contains(&post_off) {
+                    if (-4095..=4095).contains(&post_off) {
                         let cand_rem = count_future_cache_hits(events, i + 1, tail, rn, post_off);
                         let should_evict = match *slot {
                             None => cand_rem >= 1 || can_export,
@@ -1838,7 +1838,7 @@ fn run_single_slot_cache_scan(
                 if let Some((cur_rn, cur_off, _)) = *slot {
                     if cur_rn == rn {
                         let new_off = cur_off - delta;
-                        if (-512..=512).contains(&new_off) {
+                        if (-4095..=4095).contains(&new_off) {
                             if let Some((_, ref mut off_ref, _)) = *slot {
                                 *off_ref = new_off;
                             }
@@ -1852,7 +1852,7 @@ fn run_single_slot_cache_scan(
                 if let Some((cur_rn, cur_off, _)) = *slot {
                     if cur_rn == rn && post_shift != 0 {
                         let new_off = cur_off - post_shift;
-                        if (-512..=512).contains(&new_off) {
+                        if (-4095..=4095).contains(&new_off) {
                             if let Some((_, ref mut off_ref, _)) = *slot {
                                 *off_ref = new_off;
                             }
@@ -1861,7 +1861,7 @@ fn run_single_slot_cache_scan(
                         }
                     }
                 }
-                if !locked && (-512..=512).contains(&post_off) {
+                if !locked && (-4095..=4095).contains(&post_off) {
                     let cand_rem = count_future_cache_hits(events, i + 1, tail, rn, post_off);
                     let should_seed = match *slot {
                         None => cand_rem >= 1 || can_export,
@@ -3061,6 +3061,42 @@ fn is_branchless_pred_op(r: u32) -> bool {
 // FnEmitter: per-function direct binary AArch64 emitter
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SwarReadLoop {
+    /// BO1: 2-block `strcmp` (`B1: CMP rV, #0; BEQ exit / BNE B2` <->
+    /// `B2: LDR(S)B v1, [p1], #1; LDR(S)B v2, [p2], #1; CMP v1, v2; BEQ B1`).
+    Strcmp {
+        p0_slot: usize,
+        r_v1: u8,
+        r_v2: u8,
+        signed: bool,
+    },
+    /// BO1: 1-block `strlen` (`B: LDR(S)B v, [p], #1; CMP v, #0; BNE B`).
+    Strlen {
+        slot: usize,
+        r_v: u8,
+        signed: bool,
+    },
+}
+
+#[inline]
+fn match_stream_byte_postinc1(raw: u32) -> Option<(u8, u8, bool)> {
+    let signed = if (raw & 0xFFF0_0FFF) == 0xE4D0_0001 {
+        false
+    } else if (raw & 0xFFF0_0FFF) == 0xE0D0_00D1 {
+        true
+    } else {
+        return None;
+    };
+    let rn = ((raw >> 16) & 0xF) as u8;
+    let rd = ((raw >> 12) & 0xF) as u8;
+    if rn < 15 && rd < 15 && rd != rn {
+        Some((rn, rd, signed))
+    } else {
+        None
+    }
+}
+
 pub struct FnEmitter<'a, 'b> {
     pub func: &'a IrFunction,
     pub ctx: &'a ShardContext<'a>,
@@ -3105,6 +3141,7 @@ pub struct FnEmitter<'a, 'b> {
     pub rcache_loop_headers: HashMap<u32, LoopCarryHeader>,
     pub stream_copy_blocks: HashMap<u32, usize>,
     pub(crate) pipelined_copy_blocks: HashMap<u32, crate::emitter::coalesce::PipelinedCopyLoop>,
+    pub(crate) swar_read_loops: HashMap<u32, SwarReadLoop>,
     pub stream_copy_entry_poison: bool,
     pub block_order: HashMap<u32, usize>,
     pub direct_hw_blim_blocks: HashSet<u32>,
@@ -3982,6 +4019,120 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
+        // BO1: Game-agnostic 8-byte SWAR fast path for read-only leaf `strcmp` (2-block) and
+        // `strlen` (1-block) streaming byte loops (e.g. `#1 0x00292308` at 2.56% of guest CPU).
+        let mut swar_read_loops: HashMap<u32, SwarReadLoop> = HashMap::new();
+        if !cfg.block_entry_hooks
+            && !has_pc_switches
+            && small_function
+            && plan.stream_read_bases[0].is_some()
+        {
+            for blk in blocks {
+                let bpc = blk.pc;
+                if (entry_not_reentered && bpc == fn_entry)
+                    || liveness.block_live_in.get(&bpc).copied().unwrap_or(0xF) != 0
+                {
+                    continue;
+                }
+                let insns = &blk.insns;
+                if insns.len() == 4 && plan.stream_read_bases[1].is_some() {
+                    if let (Some((r_p1, r_v1, s1)), Some((r_p2, r_v2, s2))) = (
+                        match_stream_byte_postinc1(insns[0].raw),
+                        match_stream_byte_postinc1(insns[1].raw),
+                    ) {
+                        if s1 == s2
+                            && r_p1 != r_p2
+                            && r_v1 != r_v2
+                            && r_v1 != r_p1
+                            && r_v1 != r_p2
+                            && r_v2 != r_p1
+                            && r_v2 != r_p2
+                        {
+                            let p0_slot = if plan.stream_read_bases[0] == Some(r_p1) {
+                                Some(0usize)
+                            } else if plan.stream_read_bases[1] == Some(r_p1) {
+                                Some(1usize)
+                            } else {
+                                None
+                            };
+                            let p1_ok = plan.stream_read_bases[0] == Some(r_p2)
+                                || plan.stream_read_bases[1] == Some(r_p2);
+                            let raw2 = insns[2].raw;
+                            let raw3 = insns[3].raw;
+                            let cmp_ok = (raw2 & 0xFFF0_FFF0) == 0xE150_0000 && {
+                                let rn2 = ((raw2 >> 16) & 0xF) as u8;
+                                let rm2 = (raw2 & 0xF) as u8;
+                                (rn2 == r_v1 && rm2 == r_v2) || (rn2 == r_v2 && rm2 == r_v1)
+                            };
+                            if let (Some(p0_slot), true, true) = (p0_slot, p1_ok, cmp_ok) {
+                                if (raw3 & 0xFF00_0000) == 0x0A00_0000 {
+                                    let b1_pc = branch_target(insns[3].pc, raw3);
+                                    if b1_pc != bpc {
+                                        if let Some(&b1_idx) = block_order.get(&b1_pc) {
+                                            let b1 = &blocks[b1_idx];
+                                            if b1.insns.len() == 2 {
+                                                let j0 = b1.insns[0].raw;
+                                                let j1 = b1.insns[1].raw;
+                                                let z_cmp_ok = (j0 & 0xFFF0_FFFF) == 0xE350_0000 && {
+                                                    let rn0 = ((j0 >> 16) & 0xF) as u8;
+                                                    rn0 == r_v1 || rn0 == r_v2
+                                                };
+                                                let beq_ft_ok = (j1 & 0xFF00_0000) == 0x0A00_0000
+                                                    && b1.insns[1].pc.wrapping_add(4) == bpc
+                                                    && b1.successors.iter().any(|e| {
+                                                        e.kind == EdgeKind::Fallthrough
+                                                            && e.target == Some(bpc)
+                                                    });
+                                                let bne_br_ok = (j1 & 0xFF00_0000) == 0x1A00_0000
+                                                    && branch_target(b1.insns[1].pc, j1) == bpc;
+                                                if z_cmp_ok && (beq_ft_ok || bne_br_ok) {
+                                                    swar_read_loops.insert(
+                                                        bpc,
+                                                        SwarReadLoop::Strcmp {
+                                                            p0_slot,
+                                                            r_v1,
+                                                            r_v2,
+                                                            signed: s1,
+                                                        },
+                                                    );
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if insns.len() == 3 {
+                    if let Some((r_p, r_v, signed)) = match_stream_byte_postinc1(insns[0].raw) {
+                        let slot = if plan.stream_read_bases[0] == Some(r_p) {
+                            Some(0usize)
+                        } else if plan.stream_read_bases[1] == Some(r_p) {
+                            Some(1usize)
+                        } else {
+                            None
+                        };
+                        let raw1 = insns[1].raw;
+                        let raw2 = insns[2].raw;
+                        if let Some(slot) = slot {
+                            if (raw1 & 0xFFF0_FFFF) == 0xE350_0000
+                                && ((raw1 >> 16) & 0xF) as u8 == r_v
+                                && (raw2 & 0xFF00_0000) == 0x1A00_0000
+                                && branch_target(insns[2].pc, raw2) == bpc
+                            {
+                                swar_read_loops.insert(
+                                    bpc,
+                                    SwarReadLoop::Strlen { slot, r_v, signed },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Pre-allocate block labels
         let mut blk_labels = HashMap::with_capacity(blocks.len());
         let mut blk_body_labels = HashMap::with_capacity(blocks.len());
@@ -4048,6 +4199,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             rcache_loop_headers,
             stream_copy_blocks,
             pipelined_copy_blocks,
+            swar_read_loops,
             stream_copy_entry_poison,
             block_order,
             direct_hw_blim_blocks: HashSet::new(),
@@ -4276,6 +4428,141 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.scratch.cold.b_lbl(done);
             self.stream_seeded[slot] = true;
         }
+    }
+
+    /// BO1: Emit exact `blocks_rem`-preserving and fault-exact 8-byte SWAR fast path at the entry
+    /// of a `strcmp` (2-block) or `strlen` (1-block) streaming byte loop before its scalar fallback.
+    fn emit_swar_read_fast_path(&mut self, swar: SwarReadLoop) {
+        self.clear_recent();
+        self.hw_nzcv_valid = false;
+        self.hw_nz_valid = false;
+        self.nzcv_in_hw_only = false;
+        let swar_loop = self.new_label();
+        let swar_found = self.new_label();
+        let swar_commit = self.new_label();
+        let byte_loop = self.new_label();
+        match swar {
+            SwarReadLoop::Strcmp { p0_slot, r_v1, r_v2, signed } => {
+                let r_s0 = self.plan.stream_read_bases[0].unwrap();
+                let r_s1 = self.plan.stream_read_bases[1].unwrap();
+                let h_s0 = self.plan.reg_map[r_s0 as usize].unwrap() as u32;
+                let h_s1 = self.plan.reg_map[r_s1 as usize].unwrap() as u32;
+                let ptr_p0 = if p0_slot == 0 { 15u32 } else { 5u32 };
+
+                self.hot().neg_w(9, 16);
+                self.hot().neg_w(10, 17);
+                self.hot().lsr_w_imm(11, 4, 1);
+                self.hot().cmp_w(9, 10);
+                self.hot().csel_w(9, 9, 10, CC_LT);
+                self.hot().cmp_w(9, 11);
+                self.hot().csel_w(9, 9, 11, CC_LT);
+                self.hot().cmp_w_imm(9, 8);
+                self.hot().b_cond_lbl(CC_LT, byte_loop);
+
+                self.hot().and_w_imm(0, 9, !7u32);
+                self.hot().ldr_x(9, 15, 0);
+                self.hot().ldr_x(10, 5, 0);
+                self.hot().eor_x(11, 9, 10);
+                // Fast byte-0 mismatch reject: skips SWAR constants + rbit/clz when 1st chars differ.
+                self.hot().tst_w_imm(11, 0xFF);
+                self.hot().b_cond_lbl(CC_NE, byte_loop);
+                self.hot().orr_x_imm(13, XZR, 0x0101_0101_0101_0101u64);
+                self.hot().orr_x_imm(14, XZR, 0x8080_8080_8080_8080u64);
+                self.hot().mov_x(1, XZR);
+
+                self.hot().bind(swar_loop);
+                self.hot().sub_x(12, 9, 13);
+                self.hot().bic_x(12, 12, 9);
+                self.hot().and_x(12, 12, 14);
+                self.hot().orr_x(11, 11, 12);
+                self.hot().cbnz_lbl(1, 11, swar_found);
+                self.hot().add_x_imm(1, 1, 8);
+                self.hot().cmp_x(1, 0);
+                self.hot().b_cond_lbl(CC_HS, swar_commit);
+                self.hot().ldr_x_reg(9, 15, 1);
+                self.hot().ldr_x_reg(10, 5, 1);
+                self.hot().eor_x(11, 9, 10);
+                self.hot().b_lbl(swar_loop);
+
+                self.hot().bind(swar_found);
+                self.hot().rbit_x(11, 11);
+                self.hot().clz_x(11, 11);
+                self.hot().add_x_lsr(1, 1, 11, 3);
+                self.hot().cbz_lbl(1, 1, byte_loop);
+
+                self.hot().bind(swar_commit);
+                self.hot().add_x(15, 15, 1);
+                self.hot().add_x(5, 5, 1);
+                self.hot().add_w(16, 16, 1);
+                self.hot().add_w(17, 17, 1);
+                self.hot().add_w(h_s0, h_s0, 1);
+                self.hot().add_w(h_s1, h_s1, 1);
+                self.hot().sub_w_sh(4, 4, 1, ShiftKind::Lsl, 1);
+                let dst_v1 = self.dst_reg(9, r_v1);
+                if signed {
+                    self.hot().ldursb_w(dst_v1, ptr_p0, -1);
+                } else {
+                    self.hot().ldur_b(dst_v1, ptr_p0, -1);
+                }
+                self.commit_dst(dst_v1, r_v1);
+                if let Some(h_v2) = self.plan.reg_map[r_v2 as usize] {
+                    self.hot().mov_w(h_v2 as u32, dst_v1);
+                } else {
+                    self.hot().str_w(dst_v1, 21, OFF_STATE_R + (r_v2 as u32) * 4);
+                }
+            }
+            SwarReadLoop::Strlen { slot, r_v, signed } => {
+                let (ptr_reg, off_reg) = if slot == 0 { (15u32, 16u32) } else { (5u32, 17u32) };
+                let r_p = self.plan.stream_read_bases[slot].unwrap();
+                let h_p = self.plan.reg_map[r_p as usize].unwrap() as u32;
+
+                self.hot().neg_w(9, off_reg);
+                self.hot().movz_w(11, 4096, 0);
+                self.hot().cmp_w_imm(4, 4096);
+                self.hot().csel_w(11, 4, 11, CC_LO);
+                self.hot().cmp_w(9, 11);
+                self.hot().csel_w(9, 9, 11, CC_LT);
+                self.hot().cmp_w_imm(9, 8);
+                self.hot().b_cond_lbl(CC_LT, byte_loop);
+
+                self.hot().and_w_imm(0, 9, !7u32);
+                self.hot().orr_x_imm(13, XZR, 0x0101_0101_0101_0101u64);
+                self.hot().orr_x_imm(14, XZR, 0x8080_8080_8080_8080u64);
+                self.hot().mov_x(1, XZR);
+
+                self.hot().bind(swar_loop);
+                self.hot().ldr_x_reg(9, ptr_reg, 1);
+                self.hot().sub_x(11, 9, 13);
+                self.hot().bic_x(11, 11, 9);
+                self.hot().and_x(11, 11, 14);
+                self.hot().cbnz_lbl(1, 11, swar_found);
+                self.hot().add_x_imm(1, 1, 8);
+                self.hot().cmp_x(1, 0);
+                self.hot().b_cond_lbl(CC_LO, swar_loop);
+                self.hot().b_lbl(swar_commit);
+
+                self.hot().bind(swar_found);
+                self.hot().rbit_x(11, 11);
+                self.hot().clz_x(11, 11);
+                self.hot().add_x_lsr(1, 1, 11, 3);
+                self.hot().cbz_lbl(1, 1, byte_loop);
+
+                self.hot().bind(swar_commit);
+                self.hot().add_x(ptr_reg, ptr_reg, 1);
+                self.hot().add_w(off_reg, off_reg, 1);
+                self.hot().add_w(h_p, h_p, 1);
+                self.hot().sub_w(4, 4, 1);
+                let dst_v = self.dst_reg(9, r_v);
+                if signed {
+                    self.hot().ldursb_w(dst_v, ptr_reg, -1);
+                } else {
+                    self.hot().ldur_b(dst_v, ptr_reg, -1);
+                }
+                self.commit_dst(dst_v, r_v);
+            }
+        }
+        self.hot().bind(byte_loop);
+        self.clear_recent();
     }
 
     /// BJ2: Fuse trailing predicated op(s) `insns[bi..n_body]` (1..=4 non-flag-writing,
@@ -5073,18 +5360,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     }
 
     /// Shift both `rcache` and `wcache` across an unconditional `rn += signed_imm`
-    /// (`signed_imm` in `-512..=512`), invalidating any cache whose new offset leaves `-512..=512`.
+    /// (`signed_imm` in `-4095..=4095`), invalidating any cache whose new offset leaves `-4095..=4095`.
     pub fn shift_caches_on_rn_delta(&mut self, rn: u8, signed_imm: i32) {
         if let Some((rc_rn, rc_off)) = self.rcache {
             if rc_rn == rn {
                 let noff = rc_off - signed_imm;
-                self.rcache = if (-512..=512).contains(&noff) { Some((rn, noff)) } else { None };
+                self.rcache = if (-4095..=4095).contains(&noff) { Some((rn, noff)) } else { None };
             }
         }
         if let Some((wc_rn, wc_off)) = self.wcache {
             if wc_rn == rn {
                 let noff = wc_off - signed_imm;
-                self.wcache = if (-512..=512).contains(&noff) { Some((rn, noff)) } else { None };
+                self.wcache = if (-4095..=4095).contains(&noff) { Some((rn, noff)) } else { None };
             }
         }
     }
@@ -6794,6 +7081,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if let Some(pcl) = self.pipelined_copy_blocks.get(&bpc).cloned() {
                 self.emit_pipelined_copy_body(block, &pcl, blk_lbl, blim_lbl, live_out_flags);
                 bi = n_insns + 1;
+            } else if let Some(&swar) = self.swar_read_loops.get(&bpc) {
+                if !self.hw_ft_in_blocks.contains(&bpc) && self.in_cond_depth == 0 {
+                    self.emit_swar_read_fast_path(swar);
+                }
             }
             while bi < n_body {
                 while u5_stepped_to < bi {
@@ -7778,17 +8069,44 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             Self::emit_paired_vfp_ops(self.obj, &vfp_flush_all, false);
             if self.fast_indirect {
                 let tgt_sym = self.scratch.intern_sym(self.obj, "sm3dl_afast_tail_indirect");
+                let sym_fcache = self.scratch.intern_sym(self.obj, "gSm3dlAotFastEntryCache");
                 self.obj.mov_w(3, 9);
                 if let Some((sym_pc, prev_off)) = sample_sym_pc {
                     Self::emit_sample_restore_raw(self.obj, sym_pc, prev_off);
                 }
-                if zero_frame_leaf {
-                    self.obj.b_sym(tgt_sym);
-                } else {
+                if !zero_frame_leaf {
                     self.obj.cfi_remember_state();
                     Self::emit_restore_frame(self.obj, &save_pairs, fs);
                     self.obj.cfi_def_cfa_offset(0);
-                    self.obj.b_sym(tgt_sym);
+                }
+                // BP1: Per-site inlined 2-way `gSm3dlAotFastEntryCache` probe + `br x16` tail jump.
+                let ti_miss = self.obj.new_label();
+                if self.ctx.cfg.sample_profile {
+                    let sym_hc = self.scratch.intern_sym(self.obj, "gSm3dlAotHelperCounts");
+                    self.obj.adrp_sym(9, sym_hc);
+                    self.obj.add_lo12_sym(9, 9, sym_hc);
+                    self.obj.ldr_x(10, 9, 8 * 8);
+                    self.obj.add_x_imm(10, 10, 1);
+                    self.obj.str_x(10, 9, 8 * 8);
+                }
+                self.obj.eor_w_sh(9, 3, 3, ShiftKind::Lsr, 11);
+                self.obj.ubfx_w(9, 9, 2, 11);
+                self.obj.adrp_sym(10, sym_fcache);
+                self.obj.add_lo12_sym(10, 10, sym_fcache);
+                self.obj.add_x_lsl(13, 10, 9, 4);
+                self.obj.ldp_x(11, 12, 13, 0);
+                self.obj.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
+                self.obj.csel_x(11, 11, 12, CC_EQ);
+                self.obj.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
+                self.obj.b_cond_lbl(CC_NE, ti_miss);
+                self.obj.cbz_lbl(0, 11, ti_miss);
+                self.obj.and_w_imm(0, 11, 1);
+                self.obj.and_w_imm(11, 11, 0xFFFF_FFFE);
+                self.obj.add_x_sxtw(16, 10, 11, 0);
+                self.obj.br(16);
+                self.obj.bind(ti_miss);
+                self.obj.b_sym(tgt_sym);
+                if !zero_frame_leaf {
                     self.obj.cfi_restore_state();
                 }
             } else if self.fast_abi {

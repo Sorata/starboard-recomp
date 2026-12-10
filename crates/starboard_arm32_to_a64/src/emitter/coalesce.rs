@@ -24,6 +24,13 @@ enum InitItem {
     Movwt { is_movt: bool, rd: u8, imm16: u32 },
     DpImm { opcode: u32, rd: u8, rn: u8, imm: u32 },
     DpReg { opcode: u32, rd: u8, rn: u8, rm: u8, stype: u32, amount: u32 },
+    // BP3: Wider pure non-flag-writing ops inside coalesced store/init runs (`guest_in_pica`!).
+    Bfx { signed: bool, rd: u8, rm: u8, lsb: u32, width: u32 },
+    Bfi { rd: u8, rm: u8, lsb: u32, width: u32 },
+    Mul { rd: u8, rm: u8, rs: u8, ra: Option<u8> },
+    VmovS { to_arm: bool, rt: u8, sn: u8 },
+    VmovF32 { vd: u8, vm: u8 },
+    Vlit { vt: u8, val: u32, addr: u32 },
 }
 
 impl InitItem {
@@ -47,6 +54,7 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
     out: &mut E,
     it: InitItem,
     reg_map: &[Option<u8>; 15],
+    vfp_map: &[Option<u8>; 32],
     state_w9: &mut [Option<u8>; 2],
 ) {
     let get_src = |out: &mut E, scratch: u32, r: u8, state_w9: &[Option<u8>; 2]| -> u32 {
@@ -285,6 +293,109 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
                 }
             }
             commit(out, d, rd, state_w9);
+        }
+        InitItem::Bfx { signed, rd, rm, lsb, width } => {
+            let d = reg_map[rd as usize].map_or(9u32, |h| h as u32);
+            let rm_s = get_src(out, 10, rm, state_w9);
+            if signed {
+                out.sbfx_w(d, rm_s, lsb, width);
+            } else {
+                out.ubfx_w(d, rm_s, lsb, width);
+            }
+            commit(out, d, rd, state_w9);
+        }
+        InitItem::Bfi { rd, rm, lsb, width } => {
+            let d = reg_map[rd as usize].map_or(9u32, |h| h as u32);
+            let mut rm_s = if rm == 15 { WZR } else { get_src(out, 11, rm, state_w9) };
+            if reg_map[rd as usize].is_none() && state_w9[0] != Some(rd) {
+                if rm_s == 9 {
+                    out.mov_w(11, 9);
+                    rm_s = 11;
+                }
+                if state_w9[1] == Some(rd) {
+                    out.mov_w(9, WZR);
+                } else {
+                    out.ldr_w(9, 21, OFF_STATE_R + (rd as u32) * 4);
+                }
+            }
+            out.bfi_w(d, rm_s, lsb, width);
+            commit(out, d, rd, state_w9);
+        }
+        InitItem::Mul { rd, rm, rs, ra } => {
+            let d = reg_map[rd as usize].map_or(9u32, |h| h as u32);
+            if let Some(ra_r) = ra {
+                let (rm_s, rs_s, ra_s, clob_w9) = if state_w9[0] == Some(rm) {
+                    (9u32, get_src(out, 10, rs, state_w9), get_src(out, 11, ra_r, state_w9), false)
+                } else if state_w9[0] == Some(rs) {
+                    (get_src(out, 10, rm, state_w9), 9u32, get_src(out, 11, ra_r, state_w9), false)
+                } else {
+                    let was_ra_w9 = state_w9[0] == Some(ra_r);
+                    let ra_v = get_src(out, 9, ra_r, state_w9);
+                    (
+                        get_src(out, 10, rm, state_w9),
+                        get_src(out, 11, rs, state_w9),
+                        ra_v,
+                        ra_v == 9 && !was_ra_w9,
+                    )
+                };
+                if clob_w9 && d != 9 {
+                    state_w9[0] = None;
+                }
+                out.madd_w(d, rm_s, rs_s, ra_s);
+            } else {
+                let rm_s = get_src(out, 10, rm, state_w9);
+                let rs_s = get_src(out, 11, rs, state_w9);
+                out.mul_w(d, rm_s, rs_s);
+            }
+            commit(out, d, rd, state_w9);
+        }
+        InitItem::VmovS { to_arm, rt, sn } => {
+            if to_arm {
+                let d = reg_map[rt as usize].map_or(9u32, |h| h as u32);
+                if let Some(hs) = vfp_map[sn as usize] {
+                    out.fmov_w_s(d, hs as u32);
+                } else {
+                    out.ldr_w(d, 23, OFF_GUEST_VFP + (sn as u32) * 4);
+                }
+                commit(out, d, rt, state_w9);
+            } else {
+                let s = get_src(out, 10, rt, state_w9);
+                if let Some(hs) = vfp_map[sn as usize] {
+                    out.fmov_s_w(hs as u32, s);
+                } else {
+                    out.str_w(s, 23, OFF_GUEST_VFP + (sn as u32) * 4);
+                }
+            }
+        }
+        InitItem::VmovF32 { vd, vm } => {
+            match (vfp_map[vd as usize], vfp_map[vm as usize]) {
+                (Some(hd), Some(hm)) => {
+                    if hd != hm {
+                        out.fmov_s(hd as u32, hm as u32);
+                    }
+                }
+                (Some(hd), None) => out.ldr_s(hd as u32, 23, OFF_GUEST_VFP + (vm as u32) * 4),
+                (None, Some(hm)) => out.str_s(hm as u32, 23, OFF_GUEST_VFP + (vd as u32) * 4),
+                (None, None) => {
+                    out.ldr_w(10, 23, OFF_GUEST_VFP + (vm as u32) * 4);
+                    out.str_w(10, 23, OFF_GUEST_VFP + (vd as u32) * 4);
+                }
+            }
+        }
+        InitItem::Vlit { vt, val, .. } => {
+            if let Some(hv) = vfp_map[vt as usize] {
+                if val == 0 {
+                    out.fmov_s_w(hv as u32, WZR);
+                } else {
+                    out.load_u32(10, val);
+                    out.fmov_s_w(hv as u32, 10);
+                }
+            } else if val == 0 {
+                out.str_w(WZR, 23, OFF_GUEST_VFP + (vt as u32) * 4);
+            } else {
+                out.load_u32(10, val);
+                out.str_w(10, 23, OFF_GUEST_VFP + (vt as u32) * 4);
+            }
         }
         _ => unreachable!(),
     }
@@ -3119,7 +3230,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let post_rcache_off = if is_post_inc { -span_i } else { min_off };
             let seed_rcache = !reuse_rcache
                 && !rn_overwritten
-                && (-512..=512).contains(&post_rcache_off)
+                && (-4095..=4095).contains(&post_rcache_off)
                 && self.in_cond_depth == 0
                 && run.iter().any(|&(pc_k, _, _)| self.rcache_seed_pcs.contains(&pc_k));
             let mut rc_miss_info: Option<(LabelId, LabelId, bool, bool)> = None;
@@ -3347,7 +3458,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let _ = self.scratch.helpers.get_or_alloc(self.obj, wr_sh);
         let post_wcache_off = if is_post_inc { -span_i } else { min_off };
         let seed_wcache = !reuse_wcache
-            && (-512..=512).contains(&post_wcache_off)
+            && (-4095..=4095).contains(&post_wcache_off)
             && self.in_cond_depth == 0
             && self.plan.wcache_fp_reg.is_some()
             && run.iter().any(|&(pc_k, _, _)| self.wcache_seed_pcs.contains(&pc_k));
@@ -3916,6 +4027,88 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else {
                     None
                 }
+            } else if (rk & 0xFFA0_0070) == 0xE7A0_0050 {
+                // BP3: UBFX / SBFX (pure bitfield extract).
+                let signed = (rk & (1 << 22)) == 0;
+                let rd = ((rk >> 12) & 0xF) as u8;
+                let rm = (rk & 0xF) as u8;
+                let lsb = (rk >> 7) & 0x1F;
+                let width = ((rk >> 16) & 0x1F) + 1;
+                if rd != 15 && rd != rn && rm != 15 && (!is_post_inc || rm != rn) && lsb + width <= 32 {
+                    Some(InitItem::Bfx { signed, rd, rm, lsb, width })
+                } else {
+                    None
+                }
+            } else if (rk & 0xFFAF_0FF0) == 0xE6AF_0070 {
+                // BP3: UXTB / UXTH / SXTB / SXTH (rot == 0).
+                let signed = (rk & (1 << 22)) == 0;
+                let width = if (rk & (1 << 20)) != 0 { 16 } else { 8 };
+                let rd = ((rk >> 12) & 0xF) as u8;
+                let rm = (rk & 0xF) as u8;
+                if rd != 15 && rd != rn && rm != 15 && (!is_post_inc || rm != rn) {
+                    Some(InitItem::Bfx { signed, rd, rm, lsb: 0, width })
+                } else {
+                    None
+                }
+            } else if (rk & 0xFFE0_0070) == 0xE7C0_0010 {
+                // BP3: BFI / BFC (pure bitfield insert/clear — hot in PICA cmd-list packing!).
+                let rd = ((rk >> 12) & 0xF) as u8;
+                let rm = (rk & 0xF) as u8;
+                let lsb = (rk >> 7) & 0x1F;
+                let msb = (rk >> 16) & 0x1F;
+                if rd != 15 && rd != rn && msb >= lsb && (!is_post_inc || rm != rn) {
+                    Some(InitItem::Bfi { rd, rm, lsb, width: msb - lsb + 1 })
+                } else {
+                    None
+                }
+            } else if (rk & 0xFFD0_00F0) == 0xE000_0090 {
+                // BP3: MUL / MLA (non-S).
+                let is_mla = (rk & (1 << 21)) != 0;
+                let rd = ((rk >> 16) & 0xF) as u8;
+                let ra_r = ((rk >> 12) & 0xF) as u8;
+                let rs = ((rk >> 8) & 0xF) as u8;
+                let rm = (rk & 0xF) as u8;
+                if rd != 15
+                    && rd != rn
+                    && rm != 15
+                    && rs != 15
+                    && (!is_mla || ra_r != 15)
+                    && (!is_post_inc || (rm != rn && rs != rn && (!is_mla || ra_r != rn)))
+                    && (is_mla || ra_r == 0)
+                {
+                    Some(InitItem::Mul { rd, rm, rs, ra: if is_mla { Some(ra_r) } else { None } })
+                } else {
+                    None
+                }
+            } else if allow_vfp && (rk & 0xFFE0_0F7F) == 0xEE00_0A10 {
+                // BP3: VMOV Sn, Rt / VMOV Rt, Sn.
+                let to_arm = (rk & (1 << 20)) != 0;
+                let rt = ((rk >> 12) & 0xF) as u8;
+                let sn = ((((rk >> 16) & 0xF) << 1) | ((rk >> 7) & 1)) as u8;
+                if rt != 15 && (!to_arm || rt != rn) && (!is_post_inc || to_arm || rt != rn) {
+                    Some(InitItem::VmovS { to_arm, rt, sn })
+                } else {
+                    None
+                }
+            } else if allow_vfp && (rk & 0xFFBF_0FD0) == 0xEEB0_0A40 {
+                // BP3: VMOV.F32 Sd, Sm.
+                let vd = ((((rk >> 12) & 0xF) << 1) | ((rk >> 22) & 1)) as u8;
+                let vm = (((rk & 0xF) << 1) | ((rk >> 5) & 1)) as u8;
+                Some(InitItem::VmovF32 { vd, vm })
+            } else if allow_vfp && (rk & 0xFF3F_0F00) == 0xED1F_0A00 {
+                // BP3: Folded `VLDR.32 Sd, [pc, #±imm]` float literal inside VSTR/STR init runs!
+                if let Some(li) = lit_img {
+                    let vt = ((((rk >> 12) & 0xF) << 1) | ((rk >> 22) & 1)) as u8;
+                    let imm = (rk & 0xFF) << 2;
+                    let addr = if (rk & (1 << 23)) != 0 {
+                        pc_k.wrapping_add(8).wrapping_add(imm)
+                    } else {
+                        pc_k.wrapping_add(8).wrapping_sub(imm)
+                    };
+                    li.word(addr, 4).map(|v| InitItem::Vlit { vt, val: v as u32, addr })
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -3973,9 +4166,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.scratch.folded_literals.insert(addr);
                     self.invalidate_rcache_reg(rd);
                 }
+                InitItem::Vlit { addr, .. } => {
+                    self.scratch.folded_literals.insert(addr);
+                }
                 InitItem::Movwt { rd, .. }
                 | InitItem::DpImm { rd, .. }
-                | InitItem::DpReg { rd, .. } => self.invalidate_rcache_reg(rd),
+                | InitItem::DpReg { rd, .. }
+                | InitItem::Bfx { rd, .. }
+                | InitItem::Bfi { rd, .. }
+                | InitItem::Mul { rd, .. } => self.invalidate_rcache_reg(rd),
+                InitItem::VmovS { to_arm: true, rt, .. } => self.invalidate_rcache_reg(rt),
                 InitItem::Ldr { rt, .. } => self.invalidate_rcache_reg(rt),
                 InitItem::Ldr64 { rt, .. } => {
                     self.invalidate_rcache_reg(rt);
@@ -4018,7 +4218,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         });
         let seed_wcache = !reuse_wcache
             && !is_post_inc
-            && (-512..=512).contains(&min_off)
+            && (-4095..=4095).contains(&min_off)
             && self.plan.wcache_fp_reg.is_some()
             && items_want_wcache;
 
@@ -4113,7 +4313,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         while k < n_items {
             let it = items[k];
             if !it.is_mem() {
-                emit_pure_alu_item(&mut self.hot(), it, &reg_map, &mut hot_state);
+                emit_pure_alu_item(&mut self.hot(), it, &reg_map, &vfp_map, &mut hot_state);
                 k += 1;
                 continue;
             }
@@ -4447,7 +4647,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mut cold_state: [Option<u8>; 2] = [None, None];
         for &it in &items {
             if !it.is_mem() {
-                emit_pure_alu_item(&mut self.scratch.cold, it, &reg_map, &mut cold_state);
+                emit_pure_alu_item(&mut self.scratch.cold, it, &reg_map, &vfp_map, &mut cold_state);
                 continue;
             }
             let off_k = match it {
@@ -4667,12 +4867,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             14u32
         };
         let seed_wcache = self.plan.wcache_fp_reg.is_some()
-            && sub_sp_imm <= 512
+            && sub_sp_imm <= 4095
             && (self.wcache_seed_pcs.contains(&push_insn.pc)
                 || self.wcache_seed_pcs.contains(&vpush_insn.pc));
         let seed_rcache = !seed_wcache
             && self.plan.needs_mem_reads
-            && sub_sp_imm <= 512
+            && sub_sp_imm <= 4095
             && (self.rcache_seed_pcs.contains(&push_insn.pc)
                 || self.rcache_seed_pcs.contains(&vpush_insn.pc));
         let (fp_reg, base_ptr) = if seed_wcache {
