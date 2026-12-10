@@ -628,9 +628,33 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let tgt_dead = !self.ctx.cfg.block_entry_hooks
                     && self.block_live_in.get(&target).copied().unwrap_or(0xF) == 0;
                 let ft_hw = !self.ctx.cfg.block_entry_hooks
-                    && (self.hw_backedge_safe.contains(&ft_pc) || ft_dead)
-                    && self.single_pred_blocks.contains(&ft_pc)
+                    && !ft_dead
+                    && self.hw_backedge_safe.contains(&ft_pc)
+                    && self.single_infunc_pred_blocks.contains(&ft_pc)
+                    && !self.loop_fwd_labels.contains_key(&ft_pc)
                     && self.block_order.get(&ft_pc).copied().unwrap_or(0) > cur_ord;
+                let ft_hw_live = self.uses_flags
+                    && !self.ctx.cfg.block_entry_hooks
+                    && !ft_dead
+                    && !ft_hw
+                    && self.next_block_pc == Some(ft_pc)
+                    && self.single_infunc_pred_blocks.contains(&ft_pc)
+                    && !self.loop_fwd_labels.contains_key(&ft_pc)
+                    && !self.stream_copy_blocks.contains_key(&ft_pc)
+                    && !self.pipelined_copy_blocks.contains_key(&ft_pc)
+                    && (!self.entry_flags_dead
+                        || !self.func.effective_dispatch_entries().contains(&ft_pc))
+                    && self.block_order.get(&ft_pc).map_or(false, |&ord| {
+                        let fblk = &self.func.blocks[ord];
+                        fblk.insns.first().map_or(false, |i0| {
+                            let e0 = instruction_effects_raw(i0.raw);
+                            e0.flag_reads != 0
+                                || (e0.flag_writes == 0
+                                    && fblk.insns.get(1).map_or(false, |i1| {
+                                        instruction_effects_raw(i1.raw).flag_reads != 0
+                                    }))
+                        })
+                    });
 
                 if self.nzcv_in_hw_only
                     && target <= block.pc
@@ -665,6 +689,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.nzcv_in_hw_only = false;
                         self.hw_nzcv_valid = false;
                         self.hw_nz_valid = false;
+                        if self.next_block_pc != Some(ft_pc) {
+                            let hlbl = self.hw_entry_label(ft_pc);
+                            self.hot().b_lbl(hlbl);
+                            return;
+                        }
+                    } else if ft_hw_live {
+                        self.hw_ft_in_blocks.insert(ft_pc);
+                        self.hw_entry_targets.insert(ft_pc);
+                        self.pass_hw_nzcv_to_next_block = true;
+                        self.nzcv_in_hw_only = false;
+                        self.hw_nzcv_valid = false;
+                        self.hw_nz_valid = false;
+                        return;
                     } else if ft_dead {
                         self.nzcv_in_hw_only = false;
                         self.hw_nzcv_valid = false;
@@ -680,12 +717,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     return;
                 }
                 if self.nzcv_in_hw_only && !self.ctx.cfg.block_entry_hooks {
-                    let tgt_hw = (self.hw_backedge_safe.contains(&target) || tgt_dead)
-                        && self.single_pred_blocks.contains(&target)
+                    let tgt_hw = !tgt_dead
+                        && self.hw_backedge_safe.contains(&target)
+                        && self.single_infunc_pred_blocks.contains(&target)
+                        && !self.loop_fwd_labels.contains_key(&target)
                         && self.block_order.get(&target).copied().unwrap_or(0) > cur_ord;
                     let tgt_ok = tgt_hw || tgt_dead;
                     let ft_ok = ft_hw || ft_dead;
-                    let tgt_lbl = self.branch_target_label(target);
+                    let tgt_lbl = if tgt_hw {
+                        self.hw_entry_label(target)
+                    } else {
+                        self.branch_target_label(target)
+                    };
                     if tgt_ok && ft_ok {
                         if tgt_hw {
                             self.direct_hw_blim_blocks.insert(target);
@@ -700,7 +743,28 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.nzcv_in_hw_only = false;
                         self.hw_nzcv_valid = false;
                         self.hw_nz_valid = false;
-                        self.emit_goto_or_branch(ft_pc);
+                        if ft_hw && self.next_block_pc != Some(ft_pc) {
+                            let hlbl = self.hw_entry_label(ft_pc);
+                            self.hot().b_lbl(hlbl);
+                        } else {
+                            self.emit_goto_or_branch(ft_pc);
+                        }
+                        return;
+                    }
+                    if tgt_ok && ft_hw_live {
+                        // BI2b: Pass live HW NZCV directly across physical fallthrough (e.g. CMP; BHI; BEQ)!
+                        if tgt_hw {
+                            self.direct_hw_blim_blocks.insert(target);
+                            self.hw_entry_targets.insert(target);
+                        }
+                        self.hw_ft_in_blocks.insert(ft_pc);
+                        self.hw_entry_targets.insert(ft_pc);
+                        self.pass_hw_nzcv_to_next_block = true;
+                        self.scratch.body.b_cond_lbl(cond, tgt_lbl);
+                        self.clear_recent();
+                        self.nzcv_in_hw_only = false;
+                        self.hw_nzcv_valid = false;
+                        self.hw_nz_valid = false;
                         return;
                     }
                     if tgt_ok {
@@ -721,7 +785,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             self.direct_hw_blim_blocks.insert(ft_pc);
                             self.hw_entry_targets.insert(ft_pc);
                         }
-                        let ft_lbl = self.branch_target_label(ft_pc);
+                        let ft_lbl = if ft_hw {
+                            self.hw_entry_label(ft_pc)
+                        } else {
+                            self.branch_target_label(ft_pc)
+                        };
                         self.scratch.body.b_cond_lbl(invert_cond(cond), ft_lbl);
                         self.clear_recent();
                         self.emit_materialize_nzcv();
@@ -763,21 +831,62 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let cur_ord = self.block_order.get(&block.pc).copied().unwrap_or(usize::MAX);
                     let ft_dead = !self.ctx.cfg.block_entry_hooks
                         && self.block_live_in.get(&ft_pc).copied().unwrap_or(0xF) == 0;
-                    if !self.ctx.cfg.block_entry_hooks
-                        && (self.hw_backedge_safe.contains(&ft_pc) || ft_dead)
-                        && self.single_pred_blocks.contains(&ft_pc)
-                        && self.block_order.get(&ft_pc).copied().unwrap_or(0) > cur_ord
-                    {
+                    let ft_hw = !self.ctx.cfg.block_entry_hooks
+                        && !ft_dead
+                        && self.hw_backedge_safe.contains(&ft_pc)
+                        && self.single_infunc_pred_blocks.contains(&ft_pc)
+                        && !self.loop_fwd_labels.contains_key(&ft_pc)
+                        && self.block_order.get(&ft_pc).copied().unwrap_or(0) > cur_ord;
+                    let ft_hw_live = self.uses_flags
+                        && !self.ctx.cfg.block_entry_hooks
+                        && !ft_dead
+                        && !ft_hw
+                        && self.next_block_pc == Some(ft_pc)
+                        && self.single_infunc_pred_blocks.contains(&ft_pc)
+                        && !self.loop_fwd_labels.contains_key(&ft_pc)
+                        && !self.stream_copy_blocks.contains_key(&ft_pc)
+                        && !self.pipelined_copy_blocks.contains_key(&ft_pc)
+                        && (!self.entry_flags_dead
+                            || !self.func.effective_dispatch_entries().contains(&ft_pc))
+                        && self.block_order.get(&ft_pc).map_or(false, |&ord| {
+                            let fblk = &self.func.blocks[ord];
+                            fblk.insns.first().map_or(false, |i0| {
+                                let e0 = instruction_effects_raw(i0.raw);
+                                e0.flag_reads != 0
+                                    || (e0.flag_writes == 0
+                                        && fblk.insns.get(1).map_or(false, |i1| {
+                                            instruction_effects_raw(i1.raw).flag_reads != 0
+                                        }))
+                            })
+                        });
+                    if ft_hw {
                         self.direct_hw_blim_blocks.insert(ft_pc);
                         self.hw_entry_targets.insert(ft_pc);
                         self.nzcv_in_hw_only = false;
+                        self.hw_nzcv_valid = false;
+                        self.hw_nz_valid = false;
+                        if self.next_block_pc != Some(ft_pc) {
+                            let hlbl = self.hw_entry_label(ft_pc);
+                            self.hot().b_lbl(hlbl);
+                            return;
+                        }
+                    } else if ft_hw_live {
+                        self.hw_ft_in_blocks.insert(ft_pc);
+                        self.hw_entry_targets.insert(ft_pc);
+                        self.pass_hw_nzcv_to_next_block = true;
+                        self.nzcv_in_hw_only = false;
+                        self.hw_nzcv_valid = false;
+                        self.hw_nz_valid = false;
+                        return;
                     } else if ft_dead {
                         self.nzcv_in_hw_only = false;
+                        self.hw_nzcv_valid = false;
+                        self.hw_nz_valid = false;
                     } else {
                         self.emit_materialize_nzcv();
+                        self.hw_nzcv_valid = false;
+                        self.hw_nz_valid = false;
                     }
-                    self.hw_nzcv_valid = false;
-                    self.hw_nz_valid = false;
                 } else {
                     self.emit_materialize_nzcv();
                     if self.hw_nzcv_valid {

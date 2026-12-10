@@ -442,6 +442,10 @@ pub fn load_program_and_selection(
         let mut dispatch_entries: Vec<u32> = block_pcs.into_iter().collect();
         dispatch_entries.sort_unstable();
 
+        let can_be_indirect_target = record
+            .get("origin")
+            .and_then(|v| v.as_str())
+            .map_or(true, |o| o != "direct_target");
         let symbol = sanitize_symbol(entry, &name);
         functions.push(IrFunction {
             entry,
@@ -451,6 +455,7 @@ pub fn load_program_and_selection(
             resume_entries,
             dispatch_entries,
             direct_calls,
+            can_be_indirect_target,
         });
     }
 

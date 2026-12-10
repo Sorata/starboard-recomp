@@ -64,17 +64,19 @@ const fn operand2_preserves_carry(raw: u32) -> bool {
 }
 
 #[inline]
-const fn operand2_reads_carry(raw: u32, logical_flags: bool) -> bool {
+const fn operand2_reads_carry(raw: u32) -> bool {
     if (raw & (1 << 25)) != 0 {
         // AX2: rotate==0 preserves C without modifying it (handled via flag_writes=FLAG_NZ);
         // rotate!=0 unconditionally overwrites C without reading it.
         return false;
     }
-    let shift_type = (raw >> 5) & 3;
     if (raw & (1 << 4)) != 0 {
-        // Register shift: (rs & 0xFF)==0 preserves C while !=0 writes C -> keep conservative.
-        return logical_flags;
+        // BI1a: Register shift preserves C when (rs & 0xFF)==0 and writes C when !=0.
+        // Modeled exactly via `flag_writes = FLAG_NZC` (may-write) and `flag_kills = FLAG_NZ`
+        // (must-write), so C is preserved backward iff C is live after!
+        return false;
     }
+    let shift_type = (raw >> 5) & 3;
     let amount = (raw >> 7) & 0x1F;
     // RRX (shift_type==3, amount==0) genuinely reads C as bit 31 of the shifted value.
     // LSL #0 preserves C without modifying it (handled via flag_writes=FLAG_NZ).
@@ -86,12 +88,16 @@ pub struct InsnEffects {
     pub gpr_reads: u16,
     pub gpr_writes: u16,
     pub flag_reads: u8,
+    /// Flags that MAY be written (used for `required_by_pc = flag_writes & live_after`).
     pub flag_writes: u8,
+    /// Flags that are UNCONDITIONALLY overwritten (used for killing backward liveness).
+    pub flag_kills: u8,
     pub predicated: bool,
     pub barrier: bool,
 }
 
-/// Exact port of `_compute_instruction_effects_raw(raw)` in `whole_aot_optimization_ir.py`.
+/// Exact port of `_compute_instruction_effects_raw(raw)` in `whole_aot_optimization_ir.py`,
+/// extended with BI1a `flag_kills` vs `flag_writes` precision for register-shifted logical-S.
 pub const fn instruction_effects_raw(raw: u32) -> InsnEffects {
     let condition = ((raw >> 28) & 0xF) as usize;
     let predicated = condition != 0xE && condition != 0xF;
@@ -108,13 +114,13 @@ pub const fn instruction_effects_raw(raw: u32) -> InsnEffects {
         || (raw & 0xFF70_F000) == 0xF450_F000
         || (raw & 0xFF70_F010) == 0xF650_F000
     {
-        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, predicated, barrier: false };
+        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, flag_kills: flag_writes, predicated, barrier: false };
     }
 
     if (raw & 0x0FBF_0FFF) == 0x010F_0000 {
         gpr_writes |= reg_bit((raw >> 12) & 0xF);
         flag_reads |= FLAG_NZCV;
-        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, predicated, barrier: false };
+        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, flag_kills: flag_writes, predicated, barrier: false };
     }
 
     if (raw & 0x0FB0_FFF0) == 0x0120_F000 {
@@ -122,12 +128,12 @@ pub const fn instruction_effects_raw(raw: u32) -> InsnEffects {
         if ((raw >> 16) & 8) != 0 {
             flag_writes = FLAG_NZCV;
         }
-        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, predicated, barrier: false };
+        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, flag_kills: flag_writes, predicated, barrier: false };
     }
 
     if (raw & 0x0FF0_0000) == 0x0300_0000 || (raw & 0x0FF0_0000) == 0x0340_0000 {
         gpr_writes |= reg_bit((raw >> 12) & 0xF);
-        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, predicated, barrier: false };
+        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, flag_kills: flag_writes, predicated, barrier: false };
     }
 
     let cp15 = raw & 0x0FFF_0FFF;
@@ -137,14 +143,14 @@ pub const fn instruction_effects_raw(raw: u32) -> InsnEffects {
         } else {
             gpr_reads |= reg_bit((raw >> 12) & 0xF);
         }
-        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, predicated, barrier: false };
+        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, flag_kills: flag_writes, predicated, barrier: false };
     }
 
     if (raw & 0x0E00_0000) == 0x0A00_0000 && condition != 0xF {
         if (raw & (1 << 24)) != 0 {
             gpr_writes |= reg_bit(14);
         }
-        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, predicated, barrier: false };
+        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, flag_kills: flag_writes, predicated, barrier: false };
     }
 
     if (raw & 0x0FFF_FFF0) == 0x012F_FF10 || (raw & 0x0FFF_FFF0) == 0x012F_FF30 {
@@ -152,7 +158,7 @@ pub const fn instruction_effects_raw(raw: u32) -> InsnEffects {
         if (raw & 0x0FFF_FFF0) == 0x012F_FF30 {
             gpr_writes |= reg_bit(14);
         }
-        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, predicated, barrier: false };
+        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, flag_kills: flag_writes, predicated, barrier: false };
     }
 
     if (raw & 0x0E00_0000) == 0x0800_0000 {
@@ -167,7 +173,7 @@ pub const fn instruction_effects_raw(raw: u32) -> InsnEffects {
         if (raw & (1 << 21)) != 0 {
             gpr_writes |= reg_bit(base);
         }
-        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, predicated, barrier: false };
+        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, flag_kills: flag_writes, predicated, barrier: false };
     }
 
     let op8 = (raw >> 20) & 0xFF;
@@ -179,7 +185,7 @@ pub const fn instruction_effects_raw(raw: u32) -> InsnEffects {
         if matches!(op8, 0x19 | 0x1B | 0x1D | 0x1F) {
             gpr_reads |= reg_bit(raw & 0xF);
         }
-        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, predicated, barrier: false };
+        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, flag_kills: flag_writes, predicated, barrier: false };
     }
 
     if (raw & 0x0C00_0000) == 0x0400_0000 {
@@ -197,7 +203,7 @@ pub const fn instruction_effects_raw(raw: u32) -> InsnEffects {
         if (raw & (1 << 21)) != 0 || (raw & (1 << 24)) == 0 {
             gpr_writes |= reg_bit(base);
         }
-        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, predicated, barrier: false };
+        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, flag_kills: flag_writes, predicated, barrier: false };
     }
 
     if (raw & 0x0FC0_00F0) == 0x0000_0090 {
@@ -209,7 +215,7 @@ pub const fn instruction_effects_raw(raw: u32) -> InsnEffects {
         if (raw & (1 << 20)) != 0 {
             flag_writes = FLAG_NZ;
         }
-        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, predicated, barrier: false };
+        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, flag_kills: flag_writes, predicated, barrier: false };
     }
 
     if matches!(raw & 0x0FE0_00F0, 0x0080_0090 | 0x00A0_0090 | 0x00C0_0090 | 0x00E0_0090) {
@@ -221,7 +227,7 @@ pub const fn instruction_effects_raw(raw: u32) -> InsnEffects {
         if (raw & (1 << 20)) != 0 {
             flag_writes = FLAG_NZ;
         }
-        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, predicated, barrier: false };
+        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, flag_kills: flag_writes, predicated, barrier: false };
     }
 
     if (raw & 0x0FFF_0FFF) == 0x0EF1_0A10 {
@@ -231,12 +237,12 @@ pub const fn instruction_effects_raw(raw: u32) -> InsnEffects {
         } else {
             gpr_writes |= reg_bit(core);
         }
-        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, predicated, barrier: false };
+        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, flag_kills: flag_writes, predicated, barrier: false };
     }
 
     if (raw & 0x0FFF_0FFF) == 0x0EE1_0A10 {
         gpr_reads |= reg_bit((raw >> 12) & 0xF);
-        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, predicated, barrier: false };
+        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, flag_kills: flag_writes, predicated, barrier: false };
     }
 
     if (raw & 0x0C00_0000) == 0x0C00_0000 {
@@ -267,7 +273,7 @@ pub const fn instruction_effects_raw(raw: u32) -> InsnEffects {
         } else if (raw & 0x0FF0_0F7F) == 0x0E10_0A10 {
             gpr_writes |= reg_bit((raw >> 12) & 0xF);
         }
-        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, predicated, barrier: false };
+        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, flag_kills: flag_writes, predicated, barrier: false };
     }
 
     let non_flag_misc = matches!(raw & 0x0FF0_00D0, 0x0740_0010 | 0x0740_0050)
@@ -285,6 +291,7 @@ pub const fn instruction_effects_raw(raw: u32) -> InsnEffects {
             gpr_writes: ALL_GPRS,
             flag_reads,
             flag_writes: FLAG_NONE,
+            flag_kills: FLAG_NONE,
             predicated,
             barrier: false,
         };
@@ -304,21 +311,29 @@ pub const fn instruction_effects_raw(raw: u32) -> InsnEffects {
         if !test {
             gpr_writes |= reg_bit(rd);
         }
-        if (opcode >= 0x5 && opcode <= 0x7) || operand2_reads_carry(raw, logical && set_flags) {
+        if (opcode >= 0x5 && opcode <= 0x7) || operand2_reads_carry(raw) {
             flag_reads |= FLAG_C;
         }
+        let mut flag_kills = FLAG_NONE;
         if set_flags {
-            flag_writes = if logical {
+            if logical {
                 if operand2_preserves_carry(raw) {
-                    FLAG_NZ
+                    flag_writes = FLAG_NZ;
+                    flag_kills = FLAG_NZ;
+                } else if (raw & (1 << 25)) == 0 && (raw & (1 << 4)) != 0 {
+                    // BI1a: Register-shifted logical-S may write C, must write N/Z.
+                    flag_writes = FLAG_NZC;
+                    flag_kills = FLAG_NZ;
                 } else {
-                    FLAG_NZC
+                    flag_writes = FLAG_NZC;
+                    flag_kills = FLAG_NZC;
                 }
             } else {
-                FLAG_NZCV
-            };
+                flag_writes = FLAG_NZCV;
+                flag_kills = FLAG_NZCV;
+            }
         }
-        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, predicated, barrier: false };
+        return InsnEffects { gpr_reads, gpr_writes, flag_reads, flag_writes, flag_kills, predicated, barrier: false };
     }
 
     InsnEffects {
@@ -326,6 +341,7 @@ pub const fn instruction_effects_raw(raw: u32) -> InsnEffects {
         gpr_writes: ALL_GPRS,
         flag_reads: flag_reads | FLAG_NZCV,
         flag_writes: FLAG_NZCV,
+        flag_kills: FLAG_NZCV,
         predicated,
         barrier: true,
     }
@@ -448,7 +464,7 @@ const fn gpr_writes_exact(raw: u32, gpr_writes: u16) -> u16 {
 #[inline]
 const fn compute_ip_insn_info(raw: u32) -> u16 {
     let eff = instruction_effects_raw(raw);
-    let mut info = (eff.flag_reads as u16) | ((eff.flag_writes as u16) << 4);
+    let mut info = (eff.flag_reads as u16) | ((eff.flag_kills as u16) << 4);
     if eff.predicated {
         info |= 0x100;
     }
@@ -462,6 +478,171 @@ const fn compute_ip_insn_info(raw: u32) -> u16 {
         }
     }
     info
+}
+
+#[inline]
+fn block_last_is_ldr_pc_sp(blk: &IrBlock) -> bool {
+    blk.insns.last().map_or(false, |i| (i.raw & 0x0FFF_F000) == 0x049D_F000)
+}
+
+#[inline]
+fn block_last_is_bx_reg(blk: &IrBlock) -> bool {
+    blk.insns.last().map_or(false, |i| (i.raw & 0x0FFF_FFF0) == 0x012F_FF10)
+}
+
+#[inline]
+fn block_last_is_stack_pop_return(blk: &IrBlock) -> bool {
+    blk.insns.last().map_or(false, |i| {
+        (i.raw & 0x0FFF_8000) == 0x08BD_8000 || (i.raw & 0x0FFF_F000) == 0x049D_F000
+    })
+}
+
+/// BI1b: Returns true when a function with only standard frame SP writes only ever clobbers
+/// `lr` on paths where `lr` has already been saved to `sp` (supporting shrink-wrapped prologues
+/// like `cmp; bxeq lr; push {r4-r11, lr}`), and every exit block returning via `lr` or
+/// tail-branching externally either has `lr` untouched or restores `lr` from `sp`.
+fn function_lr_scratch_is_frame_balanced(
+    f: &IrFunction,
+    idx_of: &HashMap<u32, usize>,
+    entry_idx: i32,
+) -> bool {
+    let n = f.blocks.len();
+    if entry_idx < 0 || n == 0 {
+        return false;
+    }
+    let eidx = entry_idx as usize;
+
+    // Precompute per-block: (uncond_saves_lr_before_write, has_noncall_lr_write, succs)
+    let mut blk_saves_lr = vec![false; n];
+    let mut blk_writes_lr_before_save = vec![false; n];
+    let mut blk_succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        let mut saved = false;
+        let is_expl = is_explicit_lr_call_block(blk);
+        for insn in &blk.insns {
+            let w = insn.raw;
+            if (w & 0xFFFF_4000) == 0xE92D_4000 || w == 0xE52D_E004 {
+                saved = true;
+                continue;
+            }
+            let info = compute_ip_insn_info(w);
+            if (info & 0x400) != 0 && !is_expl && !saved {
+                blk_writes_lr_before_save[bi] = true;
+            }
+        }
+        blk_saves_lr[bi] = saved;
+        for e in &blk.successors {
+            if let Some(t) = e.target {
+                if let Some(&si) = idx_of.get(&t) {
+                    if !blk_succs[bi].contains(&si) {
+                        blk_succs[bi].push(si);
+                    }
+                }
+            }
+        }
+    }
+
+    // Forward must-analysis: `lr_saved_in[bi]` = true iff `lr` is saved on EVERY path from entry to `bi`.
+    // Also track `lr_dirty_in[bi]` = true iff `lr` MAY have been modified on SOME path from entry to `bi`.
+    let mut reachable = vec![false; n];
+    reachable[eidx] = true;
+    let mut lr_saved_in = vec![true; n];
+    lr_saved_in[eidx] = false;
+    let mut lr_dirty_in = vec![false; n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in 0..n {
+            if !reachable[bi] {
+                continue;
+            }
+            if blk_writes_lr_before_save[bi] && !lr_saved_in[bi] {
+                return false;
+            }
+            let saved_out = lr_saved_in[bi] || blk_saves_lr[bi];
+            let mut dirty_out = lr_dirty_in[bi];
+            let is_expl = is_explicit_lr_call_block(&f.blocks[bi]);
+            if !dirty_out {
+                for insn in &f.blocks[bi].insns {
+                    let info = compute_ip_insn_info(insn.raw);
+                    if (info & 0x400) != 0 && !is_expl {
+                        dirty_out = true;
+                        break;
+                    }
+                }
+            }
+            for &si in &blk_succs[bi] {
+                if !reachable[si] {
+                    reachable[si] = true;
+                    lr_saved_in[si] = saved_out;
+                    lr_dirty_in[si] = dirty_out;
+                    changed = true;
+                } else {
+                    let ns = lr_saved_in[si] && saved_out;
+                    let nd = lr_dirty_in[si] || dirty_out;
+                    if ns != lr_saved_in[si] || nd != lr_dirty_in[si] {
+                        lr_saved_in[si] = ns;
+                        lr_dirty_in[si] = nd;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        if !reachable[bi] {
+            continue;
+        }
+        let is_ldr_pc_sp = block_last_is_ldr_pc_sp(blk);
+        let has_resumes = blk.successors.iter().any(|e| e.kind == EdgeKind::Resume);
+        let mut needs_lr_clean = false;
+        for e in &blk.successors {
+            let eff_kind = if e.kind == EdgeKind::IndirectBranch && is_ldr_pc_sp {
+                EdgeKind::Return
+            } else {
+                e.kind
+            };
+            let is_internal = e.target.map_or(false, |t| idx_of.contains_key(&t));
+            if is_internal {
+                continue;
+            }
+            match eff_kind {
+                EdgeKind::Return => {
+                    if !block_last_is_stack_pop_return(blk) {
+                        needs_lr_clean = true;
+                    }
+                }
+                EdgeKind::Branch | EdgeKind::IndirectBranch if !has_resumes => {
+                    needs_lr_clean = true;
+                }
+                _ => {}
+            }
+        }
+        if needs_lr_clean {
+            let mut lr_clean = !lr_dirty_in[bi];
+            let is_expl = is_explicit_lr_call_block(blk);
+            for insn in &blk.insns {
+                let w = insn.raw;
+                if (w & 0xFFFF_4000) == 0xE8BD_4000
+                    || (w & 0xFFFF_F000) == 0xE49D_E000
+                    || (w & 0xFFFF_F000) == 0xE59D_E000
+                {
+                    lr_clean = true;
+                    continue;
+                }
+                let info = compute_ip_insn_info(w);
+                if (info & 0x400) != 0 && !is_expl {
+                    lr_clean = false;
+                }
+            }
+            if !lr_clean {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn is_explicit_lr_call_block(blk: &IrBlock) -> bool {
@@ -485,6 +666,10 @@ pub struct InterproceduralFlags {
     pub entry_live: HashMap<u32, u8>,
     pub returns_live: HashMap<u32, u8>,
     pub entry_reads: HashMap<u32, u8>,
+    /// BI1b: Flags live into an `IndirectCall` (`BLX rN`) with an internal resume block.
+    pub indirect_call_flags: u8,
+    /// BI1b: Flags live into an `IndirectBranch` (`BX rN`) tail transfer.
+    pub indirect_tail_flags: u8,
 }
 
 /// Exact port of `compute_interprocedural_flags` in `whole_aot_optimization_ir.py`.
@@ -534,12 +719,18 @@ pub fn compute_interprocedural_flags_with_ext(
         succ_idxs: Vec<Vec<usize>>,
         static_exits: Vec<u8>,
         dyn_ret_idxs: Vec<usize>,
-        dyn_callee_blocks: Vec<(usize, Vec<usize>)>,
+        /// Normal direct calls with internal resume (Pass 2 uses `entry_reads` when `!may_return_elsewhere[ci]`).
+        dyn_call_er_blocks: Vec<(usize, Vec<usize>)>,
+        /// Direct tail branches or calls without internal resume (Pass 2 uses `entry_live`).
+        dyn_call_el_blocks: Vec<(usize, Vec<usize>)>,
+        /// Indirect calls (`BLX rN`) with internal resume.
+        dyn_ind_call_idxs: Vec<usize>,
+        /// Indirect tail transfers (`BX rN`) or indirect calls without internal resume.
+        dyn_ind_tail_idxs: Vec<usize>,
         live_in: Vec<u8>,
     }
 
     let mut compiled: Vec<CompiledFn> = Vec::with_capacity(n_fns);
-    let mut shared_dependents: Vec<usize> = Vec::new();
 
     for (fi, f) in functions.iter().enumerate() {
         let blocks = &f.blocks;
@@ -548,15 +739,17 @@ pub fn compute_interprocedural_flags_with_ext(
             compiled.push(CompiledFn {
                 n: 0, entry_idx: -1, gens: Vec::new(), nkills: Vec::new(),
                 succ_idxs: Vec::new(), static_exits: Vec::new(),
-                dyn_ret_idxs: Vec::new(), dyn_callee_blocks: Vec::new(),
-                live_in: Vec::new(),
+                dyn_ret_idxs: Vec::new(), dyn_call_er_blocks: Vec::new(),
+                dyn_call_el_blocks: Vec::new(), dyn_ind_call_idxs: Vec::new(),
+                dyn_ind_tail_idxs: Vec::new(), live_in: Vec::new(),
             });
             continue;
         }
         let mut idx_of: HashMap<u32, usize> = HashMap::with_capacity(n);
         let mut gens = vec![0u8; n];
         let mut nkills = vec![0xFFu8; n];
-        let mut elsewhere = false;
+        let mut sp_bad = false;
+        let mut lr_bad = false;
         for (bi, blk) in blocks.iter().enumerate() {
             idx_of.insert(blk.pc, bi);
             let other = *first_owner.entry(blk.pc).or_insert(fi);
@@ -577,33 +770,39 @@ pub fn compute_interprocedural_flags_with_ext(
                 if (info & 0x100) != 0 {
                     gen |= fr;
                 } else {
-                    let fw = ((info >> 4) & 0xF) as u8;
-                    gen = (gen & !fw) | fr;
-                    kill |= fw;
+                    let fk = ((info >> 4) & 0xF) as u8;
+                    gen = (gen & !fk) | fr;
+                    kill |= fk;
                 }
             }
             gens[bi] = gen;
             nkills[bi] = !kill;
-            if !elsewhere
-                && ((bad_flags & 0x200) != 0
-                    || ((bad_flags & 0x400) != 0 && !is_explicit_lr_call_block(blk)))
-            {
-                elsewhere = true;
+            if (bad_flags & 0x200) != 0 {
+                sp_bad = true;
+            }
+            if (bad_flags & 0x400) != 0 && !is_explicit_lr_call_block(blk) {
+                lr_bad = true;
             }
         }
-        may_return_elsewhere[fi] = elsewhere;
         let entry_idx = idx_of.get(&f.entry).map_or(-1, |&x| x as i32);
+        may_return_elsewhere[fi] = sp_bad
+            || (lr_bad && !function_lr_scratch_is_frame_balanced(f, &idx_of, entry_idx));
 
         let mut succ_idxs: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut static_exits = vec![0u8; n];
         let mut dyn_ret_idxs: Vec<usize> = Vec::new();
-        let mut dyn_callee_blocks: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut dyn_call_er_blocks: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut dyn_call_el_blocks: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut dyn_ind_call_idxs: Vec<usize> = Vec::new();
+        let mut dyn_ind_tail_idxs: Vec<usize> = Vec::new();
 
         for (bi, blk) in blocks.iter().enumerate() {
             if blk.successors.is_empty() {
                 static_exits[bi] = FLAG_NZCV;
                 continue;
             }
+            let is_ldr_pc_sp = block_last_is_ldr_pc_sp(blk);
+            let is_bx_reg = block_last_is_bx_reg(blk);
             // Call-graph & tail-call classification
             let mut resumes: Vec<i32> = Vec::new();
             let mut is_call = false;
@@ -629,6 +828,7 @@ pub fn compute_interprocedural_flags_with_ext(
                     }
                 }
             }
+            let has_internal_resumes = !resumes.is_empty() && resumes.iter().all(|&r| r >= 0);
             let has_resumes = !resumes.is_empty();
             if resumes.is_empty() {
                 resumes.push(-1);
@@ -636,18 +836,27 @@ pub fn compute_interprocedural_flags_with_ext(
 
             let mut fixed_mask = 0u8;
             let mut uses_ret = false;
-            let mut callee_list: Vec<usize> = Vec::new();
+            let mut uses_ind_call = false;
+            let mut uses_ind_tail = false;
+            let mut callee_er_list: Vec<usize> = Vec::new();
+            let mut callee_el_list: Vec<usize> = Vec::new();
 
             for e in &blk.successors {
+                // BE1b/BI1b: `LDR{cond} pc, [sp], #imm` is a stack-pop return, not an indirect branch.
+                let eff_kind = if e.kind == EdgeKind::IndirectBranch && is_ldr_pc_sp {
+                    EdgeKind::Return
+                } else {
+                    e.kind
+                };
                 let target_idx = e.target.and_then(|t| idx_of.get(&t).copied());
                 // 1. Call-graph recording
-                if !matches!(e.kind, EdgeKind::Resume | EdgeKind::Return | EdgeKind::Svc) {
+                if !matches!(eff_kind, EdgeKind::Resume | EdgeKind::Return | EdgeKind::Svc) {
                     let transfer_call = matches!(
-                        e.kind,
+                        eff_kind,
                         EdgeKind::DirectCall | EdgeKind::Call | EdgeKind::IndirectCall
                     ) || (has_resumes
                         && matches!(
-                            e.kind,
+                            eff_kind,
                             EdgeKind::Branch | EdgeKind::IndirectBranch | EdgeKind::Unknown
                         ));
                     if transfer_call {
@@ -664,7 +873,7 @@ pub fn compute_interprocedural_flags_with_ext(
                             }
                         }
                     } else if target_idx.is_none() {
-                        if e.kind == EdgeKind::Branch {
+                        if eff_kind == EdgeKind::Branch {
                             if let Some(ci) = e.target.and_then(|t| entry_to_idx.get(&t).copied()) {
                                 callers_of[ci].push(fi);
                                 if !tail_targets[fi].contains(&ci) {
@@ -690,16 +899,20 @@ pub fn compute_interprocedural_flags_with_ext(
                 if fixed_mask == FLAG_NZCV {
                     continue;
                 }
-                match e.kind {
+                match eff_kind {
                     EdgeKind::DirectCall | EdgeKind::Branch | EdgeKind::Call => {
                         if let Some(ci) = e.target.and_then(|t| entry_to_idx.get(&t).copied()) {
-                            if !callee_list.contains(&ci) {
-                                callee_list.push(ci);
+                            if eff_kind != EdgeKind::Branch && has_internal_resumes {
+                                if !callee_er_list.contains(&ci) {
+                                    callee_er_list.push(ci);
+                                }
+                            } else if !callee_el_list.contains(&ci) {
+                                callee_el_list.push(ci);
                             }
                         } else if let Some(ext) = e.target.and_then(|t| external_access.get(&t)) {
                             if ext.in_flags {
                                 fixed_mask = FLAG_NZCV;
-                            } else if e.kind == EdgeKind::Branch {
+                            } else if eff_kind == EdgeKind::Branch {
                                 if !ext.out_flags {
                                     uses_ret = true;
                                 } else {
@@ -713,6 +926,16 @@ pub fn compute_interprocedural_flags_with_ext(
                     EdgeKind::Return => {
                         uses_ret = true;
                     }
+                    EdgeKind::IndirectCall if !all_returns_live => {
+                        if has_internal_resumes {
+                            uses_ind_call = true;
+                        } else {
+                            uses_ind_tail = true;
+                        }
+                    }
+                    EdgeKind::IndirectBranch if !all_returns_live && is_bx_reg => {
+                        uses_ind_tail = true;
+                    }
                     _ => {
                         fixed_mask = FLAG_NZCV;
                     }
@@ -723,15 +946,21 @@ pub fn compute_interprocedural_flags_with_ext(
                 if uses_ret {
                     dyn_ret_idxs.push(bi);
                 }
-                if !callee_list.is_empty() {
-                    dyn_callee_blocks.push((bi, callee_list));
+                if uses_ind_call {
+                    dyn_ind_call_idxs.push(bi);
+                }
+                if uses_ind_tail {
+                    dyn_ind_tail_idxs.push(bi);
+                }
+                if !callee_er_list.is_empty() {
+                    dyn_call_er_blocks.push((bi, callee_er_list));
+                }
+                if !callee_el_list.is_empty() {
+                    dyn_call_el_blocks.push((bi, callee_el_list));
                 }
             }
         }
 
-        if !dyn_ret_idxs.is_empty() || !tail_targets[fi].is_empty() || untracked_tail[fi] {
-            shared_dependents.push(fi);
-        }
         compiled.push(CompiledFn {
             n,
             entry_idx,
@@ -740,7 +969,10 @@ pub fn compute_interprocedural_flags_with_ext(
             succ_idxs,
             static_exits,
             dyn_ret_idxs,
-            dyn_callee_blocks,
+            dyn_call_er_blocks,
+            dyn_call_el_blocks,
+            dyn_ind_call_idxs,
+            dyn_ind_tail_idxs,
             live_in: if n > 1 { vec![0u8; n] } else { Vec::new() },
         });
     }
@@ -752,12 +984,120 @@ pub fn compute_interprocedural_flags_with_ext(
 
     let mut root_of = vec![0usize; n_fns];
     let mut members: Vec<Vec<usize>> = vec![Vec::new(); n_fns];
+    let mut group_can_be_indirect = vec![false; n_fns];
     for fi in 0..n_fns {
         let r = uf_find(&mut parent, fi);
         root_of[fi] = r;
         members[r].push(fi);
+        if functions[fi].can_be_indirect_target {
+            group_can_be_indirect[r] = true;
+        }
     }
 
+    // BI1b Pass 1: Compute exact `entry_reads` + `shared_entry_reads` FIRST (with own_returns = 0),
+    // eliminating context-insensitive pass-through taint at normal call sites in Pass 2.
+    let mut entry_reads = vec![0u8; n_fns];
+    let mut shared_entry_reads: u8 = if all_returns_live { FLAG_NZCV } else { 0 };
+    let ind_any_deps: Vec<usize> = (0..n_fns)
+        .filter(|&fi| !compiled[fi].dyn_ind_call_idxs.is_empty() || !compiled[fi].dyn_ind_tail_idxs.is_empty())
+        .collect();
+    let mut worklist: Vec<usize> = (0..n_fns).collect();
+    let mut queued = vec![true; n_fns];
+    let mut exits_buf: Vec<u8> = Vec::new();
+    while let Some(fi) = worklist.pop() {
+        queued[fi] = false;
+        let c = &mut compiled[fi];
+        let new_r = if c.n == 0 {
+            FLAG_NZCV
+        } else if c.n == 1 {
+            let mut ex0 = c.static_exits[0];
+            if shared_entry_reads != 0
+                && (!c.dyn_ind_call_idxs.is_empty() || !c.dyn_ind_tail_idxs.is_empty())
+            {
+                ex0 |= shared_entry_reads;
+            }
+            if !c.dyn_call_er_blocks.is_empty() {
+                for &ci in &c.dyn_call_er_blocks[0].1 {
+                    ex0 |= entry_reads[ci];
+                }
+            }
+            if !c.dyn_call_el_blocks.is_empty() {
+                for &ci in &c.dyn_call_el_blocks[0].1 {
+                    ex0 |= entry_reads[ci];
+                }
+            }
+            let l0 = (ex0 & c.nkills[0]) | c.gens[0];
+            if c.entry_idx == 0 { l0 } else { FLAG_NZCV }
+        } else {
+            exits_buf.clear();
+            exits_buf.extend_from_slice(&c.static_exits);
+            if shared_entry_reads != 0 {
+                for &bi in &c.dyn_ind_call_idxs {
+                    exits_buf[bi] |= shared_entry_reads;
+                }
+                for &bi in &c.dyn_ind_tail_idxs {
+                    exits_buf[bi] |= shared_entry_reads;
+                }
+            }
+            for (bi, cs) in &c.dyn_call_er_blocks {
+                let mut m = exits_buf[*bi];
+                for &ci in cs {
+                    m |= entry_reads[ci];
+                }
+                exits_buf[*bi] = m;
+            }
+            for (bi, cs) in &c.dyn_call_el_blocks {
+                let mut m = exits_buf[*bi];
+                for &ci in cs {
+                    m |= entry_reads[ci];
+                }
+                exits_buf[*bi] = m;
+            }
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for bi in (0..c.n).rev() {
+                    let mut out = exits_buf[bi];
+                    for &s in &c.succ_idxs[bi] {
+                        out |= c.live_in[s];
+                    }
+                    let lv = (out & c.nkills[bi]) | c.gens[bi];
+                    if lv != c.live_in[bi] {
+                        c.live_in[bi] = lv;
+                        changed = true;
+                    }
+                }
+            }
+            if c.entry_idx >= 0 { c.live_in[c.entry_idx as usize] } else { FLAG_NZCV }
+        };
+        if (new_r & !entry_reads[fi]) != 0 {
+            entry_reads[fi] |= new_r;
+            for &caller in &callers_of[fi] {
+                if !queued[caller] {
+                    queued[caller] = true;
+                    worklist.push(caller);
+                }
+            }
+            if functions[fi].can_be_indirect_target && (new_r & !shared_entry_reads) != 0 {
+                shared_entry_reads |= new_r;
+                for &dep in &ind_any_deps {
+                    if !queued[dep] {
+                        queued[dep] = true;
+                        worklist.push(dep);
+                    }
+                }
+            }
+        }
+    }
+
+    // BI1b Pass 2: Compute exact `returns_live` + `entry_live`, using `entry_reads` at normal
+    // direct calls (`!may_return_elsewhere[ci]`) and `shared_entry_reads | shared_mre_entry_live`
+    // at indirect calls with internal resumes.
+    for c in &mut compiled {
+        for x in &mut c.live_in {
+            *x = 0;
+        }
+    }
     let mut entry_live = vec![0u8; n_fns];
     let mut returns = vec![0u8; n_fns];
     for &t in external_call_targets {
@@ -772,13 +1112,35 @@ pub fn compute_interprocedural_flags_with_ext(
     }
 
     let mut shared: u8 = if all_returns_live { FLAG_NZCV } else { 0 };
-    let mut worklist: Vec<usize> = (0..n_fns).collect();
-    let mut queued = vec![true; n_fns];
-    let mut exits_buf: Vec<u8> = Vec::new();
+    let mut shared_entry_live: u8 = if all_returns_live { FLAG_NZCV } else { 0 };
+    let mut shared_mre_entry_live: u8 = if all_returns_live { FLAG_NZCV } else { 0 };
+    let shared_dependents: Vec<usize> = (0..n_fns)
+        .filter(|&fi| {
+            (all_returns_live || group_can_be_indirect[root_of[fi]])
+                && (!compiled[fi].dyn_ret_idxs.is_empty()
+                    || !tail_targets[fi].is_empty()
+                    || untracked_tail[fi])
+        })
+        .collect();
+    let ind_call_deps: Vec<usize> = (0..n_fns)
+        .filter(|&fi| !compiled[fi].dyn_ind_call_idxs.is_empty())
+        .collect();
+    let ind_tail_deps: Vec<usize> = (0..n_fns)
+        .filter(|&fi| !compiled[fi].dyn_ind_tail_idxs.is_empty())
+        .collect();
+    worklist.clear();
+    worklist.extend(0..n_fns);
+    queued.fill(true);
 
     while let Some(fi) = worklist.pop() {
         queued[fi] = false;
-        let own_returns = returns[root_of[fi]] | shared;
+        let r = root_of[fi];
+        let own_returns = if all_returns_live {
+            FLAG_NZCV
+        } else {
+            returns[r] | if group_can_be_indirect[r] { shared } else { 0 }
+        };
+        let ind_call_mask = shared_entry_reads | shared_mre_entry_live;
         let c = &mut compiled[fi];
         let (new_entry, li0) = if c.n == 0 {
             (FLAG_NZCV, FLAG_NZCV)
@@ -787,8 +1149,19 @@ pub fn compute_interprocedural_flags_with_ext(
             if !c.dyn_ret_idxs.is_empty() {
                 ex0 |= own_returns;
             }
-            if !c.dyn_callee_blocks.is_empty() {
-                for &ci in &c.dyn_callee_blocks[0].1 {
+            if ind_call_mask != 0 && !c.dyn_ind_call_idxs.is_empty() {
+                ex0 |= ind_call_mask;
+            }
+            if shared_entry_live != 0 && !c.dyn_ind_tail_idxs.is_empty() {
+                ex0 |= shared_entry_live;
+            }
+            if !c.dyn_call_er_blocks.is_empty() {
+                for &ci in &c.dyn_call_er_blocks[0].1 {
+                    ex0 |= if may_return_elsewhere[ci] { entry_live[ci] } else { entry_reads[ci] };
+                }
+            }
+            if !c.dyn_call_el_blocks.is_empty() {
+                for &ci in &c.dyn_call_el_blocks[0].1 {
                     ex0 |= entry_live[ci];
                 }
             }
@@ -802,7 +1175,24 @@ pub fn compute_interprocedural_flags_with_ext(
                     exits_buf[bi] |= own_returns;
                 }
             }
-            for (bi, cs) in &c.dyn_callee_blocks {
+            if ind_call_mask != 0 {
+                for &bi in &c.dyn_ind_call_idxs {
+                    exits_buf[bi] |= ind_call_mask;
+                }
+            }
+            if shared_entry_live != 0 {
+                for &bi in &c.dyn_ind_tail_idxs {
+                    exits_buf[bi] |= shared_entry_live;
+                }
+            }
+            for (bi, cs) in &c.dyn_call_er_blocks {
+                let mut m = exits_buf[*bi];
+                for &ci in cs {
+                    m |= if may_return_elsewhere[ci] { entry_live[ci] } else { entry_reads[ci] };
+                }
+                exits_buf[*bi] = m;
+            }
+            for (bi, cs) in &c.dyn_call_el_blocks {
                 let mut m = exits_buf[*bi];
                 for &ci in cs {
                     m |= entry_live[ci];
@@ -834,6 +1224,26 @@ pub fn compute_interprocedural_flags_with_ext(
                 if !queued[caller] {
                     queued[caller] = true;
                     worklist.push(caller);
+                }
+            }
+            if functions[fi].can_be_indirect_target {
+                if (new_entry & !shared_entry_live) != 0 {
+                    shared_entry_live |= new_entry;
+                    for &dep in &ind_tail_deps {
+                        if !queued[dep] {
+                            queued[dep] = true;
+                            worklist.push(dep);
+                        }
+                    }
+                }
+                if may_return_elsewhere[fi] && (new_entry & !shared_mre_entry_live) != 0 {
+                    shared_mre_entry_live |= new_entry;
+                    for &dep in &ind_call_deps {
+                        if !queued[dep] {
+                            queued[dep] = true;
+                            worklist.push(dep);
+                        }
+                    }
                 }
             }
         }
@@ -892,74 +1302,18 @@ pub fn compute_interprocedural_flags_with_ext(
         }
     }
 
-    // Second small fixed point with own_returns=0 for entry_reads
-    let mut entry_reads = vec![0u8; n_fns];
-    for c in &mut compiled {
-        for x in &mut c.live_in {
-            *x = 0;
-        }
-    }
-    worklist.clear();
-    worklist.extend(0..n_fns);
-    queued.fill(true);
-    while let Some(fi) = worklist.pop() {
-        queued[fi] = false;
-        let c = &mut compiled[fi];
-        let new_r = if c.n == 0 {
-            FLAG_NZCV
-        } else if c.n == 1 {
-            let mut ex0 = c.static_exits[0];
-            if !c.dyn_callee_blocks.is_empty() {
-                for &ci in &c.dyn_callee_blocks[0].1 {
-                    ex0 |= entry_reads[ci];
-                }
-            }
-            let l0 = (ex0 & c.nkills[0]) | c.gens[0];
-            if c.entry_idx == 0 { l0 } else { FLAG_NZCV }
-        } else {
-            exits_buf.clear();
-            exits_buf.extend_from_slice(&c.static_exits);
-            for (bi, cs) in &c.dyn_callee_blocks {
-                let mut m = exits_buf[*bi];
-                for &ci in cs {
-                    m |= entry_reads[ci];
-                }
-                exits_buf[*bi] = m;
-            }
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for bi in (0..c.n).rev() {
-                    let mut out = exits_buf[bi];
-                    for &s in &c.succ_idxs[bi] {
-                        out |= c.live_in[s];
-                    }
-                    let lv = (out & c.nkills[bi]) | c.gens[bi];
-                    if lv != c.live_in[bi] {
-                        c.live_in[bi] = lv;
-                        changed = true;
-                    }
-                }
-            }
-            if c.entry_idx >= 0 { c.live_in[c.entry_idx as usize] } else { FLAG_NZCV }
-        };
-        if (new_r & !entry_reads[fi]) != 0 {
-            entry_reads[fi] |= new_r;
-            for &caller in &callers_of[fi] {
-                if !queued[caller] {
-                    queued[caller] = true;
-                    worklist.push(caller);
-                }
-            }
-        }
-    }
-
     let mut el_map = HashMap::with_capacity(n_fns);
     let mut ret_map = HashMap::with_capacity(n_fns);
     let mut er_map = HashMap::with_capacity(n_fns + external_access.len());
     for (fi, f) in functions.iter().enumerate() {
+        let r = root_of[fi];
+        let fn_ret = if all_returns_live {
+            FLAG_NZCV
+        } else {
+            returns[r] | if group_can_be_indirect[r] { shared } else { 0 }
+        };
         el_map.insert(f.entry, entry_live[fi]);
-        ret_map.insert(f.entry, returns[root_of[fi]] | shared);
+        ret_map.insert(f.entry, fn_ret);
         er_map.insert(f.entry, entry_reads[fi]);
     }
     for (&t, ext) in external_access {
@@ -969,6 +1323,16 @@ pub fn compute_interprocedural_flags_with_ext(
         entry_live: el_map,
         returns_live: ret_map,
         entry_reads: er_map,
+        indirect_call_flags: if all_returns_live {
+            FLAG_NZCV
+        } else {
+            shared_entry_reads | shared_mre_entry_live
+        },
+        indirect_tail_flags: if all_returns_live {
+            FLAG_NZCV
+        } else {
+            shared_entry_live
+        },
     }
 }
 
@@ -1025,8 +1389,8 @@ pub fn analyze_function_liveness(
             if eff.predicated {
                 gen |= eff.flag_reads;
             } else {
-                gen = (gen & !eff.flag_writes) | eff.flag_reads;
-                kill |= eff.flag_writes;
+                gen = (gen & !eff.flag_kills) | eff.flag_reads;
+                kill |= eff.flag_kills;
             }
         }
         gens[bi] = gen;
@@ -1037,6 +1401,8 @@ pub fn analyze_function_liveness(
             exits[bi] = FLAG_NZCV;
             continue;
         }
+        let is_ldr_pc_sp = block_last_is_ldr_pc_sp(blk);
+        let is_bx_reg = block_last_is_bx_reg(blk);
         let has_internal_resume = use_entry_reads
             && ip.is_some()
             && blk.successors.iter().any(|e| {
@@ -1045,6 +1411,11 @@ pub fn analyze_function_liveness(
             });
         let mut ef = 0u8;
         for e in &blk.successors {
+            let eff_kind = if e.kind == EdgeKind::IndirectBranch && is_ldr_pc_sp {
+                EdgeKind::Return
+            } else {
+                e.kind
+            };
             if let Some(t) = e.target {
                 if let Some(&s_idx) = idx_of.get(&t) {
                     if !succ_idxs[bi].contains(&s_idx) {
@@ -1058,11 +1429,11 @@ pub fn analyze_function_liveness(
             }
             match ip {
                 None => ef = FLAG_NZCV,
-                Some(ip_info) => match e.kind {
+                Some(ip_info) => match eff_kind {
                     EdgeKind::DirectCall | EdgeKind::Branch | EdgeKind::Call => {
                         if let Some(t) = e.target {
                             if use_entry_reads {
-                                if e.kind == EdgeKind::Branch {
+                                if eff_kind == EdgeKind::Branch {
                                     if let Some(&cf) = ip_info.entry_reads.get(&t) {
                                         ef |= cf | ip_ret_flags;
                                     } else {
@@ -1089,6 +1460,12 @@ pub fn analyze_function_liveness(
                         }
                     }
                     EdgeKind::Return => ef |= ip_ret_flags,
+                    EdgeKind::IndirectCall if use_entry_reads && has_internal_resume => {
+                        ef |= ip_info.indirect_call_flags;
+                    }
+                    EdgeKind::IndirectBranch if use_entry_reads && is_bx_reg => {
+                        ef |= ip_info.indirect_tail_flags | ip_ret_flags;
+                    }
                     _ => ef = FLAG_NZCV,
                 },
             }
@@ -1130,7 +1507,7 @@ pub fn analyze_function_liveness(
             if eff.predicated {
                 live |= eff.flag_reads;
             } else {
-                live = (live & !eff.flag_writes) | eff.flag_reads;
+                live = (live & !eff.flag_kills) | eff.flag_reads;
             }
             promoted_gprs |= eff.gpr_reads | eff.gpr_writes;
             promoted_flags |= eff.flag_reads | eff.flag_writes;
@@ -1164,7 +1541,7 @@ pub fn find_self_killing_flag_blocks(
                 break;
             }
             if !eff.predicated
-                && (eff.flag_writes & FLAG_NZCV) == FLAG_NZCV
+                && (eff.flag_kills & FLAG_NZCV) == FLAG_NZCV
                 && required_by_pc.get(&insn.pc).copied().unwrap_or(FLAG_NZCV) != 0
             {
                 res.insert(blk.pc);

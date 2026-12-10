@@ -2616,6 +2616,9 @@ pub struct FnEmitter<'a, 'b> {
     pub main_entry_flags_dead: bool,
     pub entry_not_reentered: bool,
     pub single_pred_blocks: HashSet<u32>,
+    /// BI2: Blocks with exactly one in-function branch/fallthrough predecessor (may still be in
+    /// `dispatch_entries`, which enter via cold `blk_lbl` thunk so hot entries preserve HW NZCV).
+    pub single_infunc_pred_blocks: HashSet<u32>,
     pub rcache_forward_preds: HashMap<u32, Vec<u32>>,
     pub rcache_loop_headers: HashMap<u32, LoopCarryHeader>,
     pub stream_copy_blocks: HashMap<u32, usize>,
@@ -2623,6 +2626,10 @@ pub struct FnEmitter<'a, 'b> {
     pub stream_copy_entry_poison: bool,
     pub block_order: HashMap<u32, usize>,
     pub direct_hw_blim_blocks: HashSet<u32>,
+    /// BI2b: Single-infunc-pred physical fallthrough blocks entered directly with live HW NZCV.
+    pub hw_ft_in_blocks: HashSet<u32>,
+    pub hw_entry_labels: HashMap<u32, LabelId>,
+    pub pass_hw_nzcv_to_next_block: bool,
 
     // Frame layout
     pub needs_memory_reg: bool,
@@ -3123,6 +3130,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             .filter(|(&bpc, &cnt)| cnt == 1 && !disallowed_single.contains(&bpc))
             .map(|(&bpc, _)| bpc)
             .collect();
+        let resume_set: HashSet<u32> = func.resume_entries.iter().copied().collect();
+        let single_infunc_pred_blocks: HashSet<u32> = pred_counts
+            .iter()
+            .filter(|(&bpc, &cnt)| {
+                cnt == 1
+                    && bpc != fn_entry
+                    && !non_entry_disallowed.contains(&bpc)
+                    && !resume_set.contains(&bpc)
+            })
+            .map(|(&bpc, _)| bpc)
+            .collect();
         let block_order: HashMap<u32, usize> = blocks.iter().enumerate().map(|(i, b)| (b.pc, i)).collect();
         let mut rcache_forward_preds: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut rcache_loop_headers: HashMap<u32, LoopCarryHeader> = HashMap::new();
@@ -3473,6 +3491,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             main_entry_flags_dead,
             entry_not_reentered,
             single_pred_blocks,
+            single_infunc_pred_blocks,
             rcache_forward_preds,
             rcache_loop_headers,
             stream_copy_blocks,
@@ -3480,6 +3499,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             stream_copy_entry_poison,
             block_order,
             direct_hw_blim_blocks: HashSet::new(),
+            hw_ft_in_blocks: HashSet::new(),
+            hw_entry_labels: HashMap::new(),
+            pass_hw_nzcv_to_next_block: false,
             needs_memory_reg,
             saved_regs,
             saved_d_regs,
@@ -3686,6 +3708,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.scratch.body.ldr_x_reg_lsl3(11, 11, 10);
             }
             self.scratch.body.and_w_imm(off_reg, h, 0xFFF);
+            self.scratch.body.sub_w_imm(off_reg, off_reg, 4096);
             self.scratch.body.add_x_uxtw(ptr_reg, 11, h, 0);
             Self::append_cold_cbz_to(&mut self.scratch.body, self.obj, self.small_function, 1, 11, cold_poison);
             self.scratch.body.bind(done);
@@ -4063,6 +4086,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     pub fn blim_hw_label(&mut self, pc: u32) -> LabelId {
         let obj = &mut *self.obj;
         *self.blim_hw_labels.entry(pc).or_insert_with(|| obj.new_label())
+    }
+
+    pub fn hw_entry_label(&mut self, pc: u32) -> LabelId {
+        let obj = &mut *self.obj;
+        *self.hw_entry_labels.entry(pc).or_insert_with(|| obj.new_label())
     }
 
     pub fn hook_hw_label(&mut self, pc: u32) -> LabelId {
@@ -5977,27 +6005,59 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.emit_refresh_fpscr_cache(true);
                 self.scratch.cold.b_lbl(hook_done);
             } else {
-                let blim_entry = if self.small_function && self.direct_hw_blim_blocks.contains(&bpc) {
-                    self.blim_hw_label(bpc)
+                let is_hw_ft_in = self.small_function && self.hw_ft_in_blocks.contains(&bpc);
+                let is_direct_hw = self.small_function && self.direct_hw_blim_blocks.contains(&bpc);
+                if is_hw_ft_in {
+                    debug_assert!(self.pass_hw_nzcv_to_next_block);
+                    self.pass_hw_nzcv_to_next_block = false;
+                    let hw_lbl = self.hw_entry_label(bpc);
+                    let blim_hw = self.blim_hw_label(bpc);
+                    self.scratch.body.bind(hw_lbl);
+                    self.scratch.body.cbz_lbl(0, 4, blim_hw);
+                    self.scratch.body.sub_w_imm(4, 4, 1);
+                    self.scratch.body.bind(body_lbl);
+                    // Cold resume enters `blk_lbl` with valid `w24`, restores HW NZCV, and joins `.hot`.
+                    self.scratch.cold.bind(blk_lbl);
+                    self.scratch.cold.msr_nzcv(24);
+                    self.touched_w24 = true;
+                    self.scratch.cold.b_lbl(hw_lbl);
+                    self.hw_nzcv_valid = true;
+                    self.nzcv_in_hw_only = true;
+                    self.hw_nz_valid = false;
+                    self.hw_cond_test = None;
+                    self.flags_dirty_in_block = true;
+                } else if is_direct_hw {
+                    let hw_lbl = self.hw_entry_label(bpc);
+                    let blim_hw = self.blim_hw_label(bpc);
+                    self.scratch.body.bind(hw_lbl);
+                    self.scratch.body.cbz_lbl(0, 4, blim_hw);
+                    self.scratch.body.sub_w_imm(4, 4, 1);
+                    self.scratch.body.bind(body_lbl);
+                    // Cold resume enters `blk_lbl` with valid `w24` and uses plain `blim_lbl` (never `mrs`).
+                    self.scratch.cold.bind(blk_lbl);
+                    self.scratch.cold.cbz_lbl(0, 4, blim_lbl);
+                    self.scratch.cold.sub_w_imm(4, 4, 1);
+                    self.scratch.cold.b_lbl(body_lbl);
                 } else {
-                    blim_lbl
-                };
-                self.scratch.body.bind(blk_lbl);
-                if self.small_function {
-                    self.scratch.body.cbz_lbl(0, 4, blim_entry);
-                } else {
-                    let ok = self.new_label();
-                    self.scratch.body.cbnz_lbl(0, 4, ok);
-                    self.scratch.body.b_lbl(blim_lbl);
-                    self.scratch.body.bind(ok);
+                    self.scratch.body.bind(blk_lbl);
+                    if self.small_function {
+                        self.scratch.body.cbz_lbl(0, 4, blim_lbl);
+                    } else {
+                        let ok = self.new_label();
+                        self.scratch.body.cbnz_lbl(0, 4, ok);
+                        self.scratch.body.b_lbl(blim_lbl);
+                        self.scratch.body.bind(ok);
+                    }
+                    self.scratch.body.sub_w_imm(4, 4, 1);
+                    self.scratch.body.bind(body_lbl);
                 }
-                self.scratch.body.sub_w_imm(4, 4, 1);
-                self.scratch.body.bind(body_lbl);
             }
 
             // Cold block-limit stub
             let blim_nf = self.uses_flags
                 && !self.ctx.cfg.block_entry_hooks
+                && !self.hw_ft_in_blocks.contains(&bpc)
+                && !self.direct_hw_blim_blocks.contains(&bpc)
                 && !self.dirty_in.get(&bpc).copied().unwrap_or(true);
             if bpc == fn_entry && self.entry_not_reentered {
                 self.scratch.cold.bind(blim_lbl);

@@ -1175,8 +1175,6 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
     // AZ2: Zero `x0` input; sets `w0 = 0` (main entry) or `1` (resume entry) for callee,
     // and builds a temporary `Sm3dlWholeAotFrame{Guest = x23}` on cold stack for `ext`.
     {
-        let hit = b.new_label();
-        let resume_hit = b.new_label();
         let dispatch = b.new_label();
         let miss = b.new_label();
         let ext = b.new_label();
@@ -1186,8 +1184,9 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         if let Some(s) = sp {
             emit_sp_inc(b, s.counts, 7, 9, 10);
         }
-        // AX3: All callers write 32-bit `w3` (zero-extending `x3[63:32]==0`); PC==0 never has a
-        // compiled entry so empty cache slot `0ULL` hits `cbz w11, ext` without a leading `cbz w3`.
+        // AX3 + BI4a: All callers write 32-bit `w3` (zero-extending `x3[63:32]==0`); PC==0 never has a
+        // compiled entry so empty cache slot `0ULL` hits `cbz w11, ext`. Branch-free way selection
+        // (`csel`) and resume-bit extraction (`and`) eliminate 50/50 branch mispredicts on 2-way sets.
         b.eor_w_sh(9, 3, 3, ShiftKind::Lsr, 11);
         b.ubfx_w(9, 9, 2, 11);
         b.adrp_sym(10, sym_fcache);
@@ -1195,18 +1194,11 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.add_x_lsl(13, 10, 9, 4);
         b.ldp_x(11, 12, 13, 0);
         b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
-        b.b_cond_lbl(CC_EQ, hit);
-        b.cmp_x_sh(3, 12, ShiftKind::Lsr, 32);
+        b.csel_x(11, 11, 12, CC_EQ);
+        b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
         b.b_cond_lbl(CC_NE, miss);
-        b.mov_w(11, 12);
-        b.bind(hit);
         b.cbz_lbl(0, 11, ext);
-        b.tbnz_lbl(11, 0, resume_hit);
-        b.mov_w(0, WZR);
-        b.add_x_sxtw(16, 10, 11, 0);
-        b.br(16);
-        b.bind(resume_hit);
-        b.movz_w(0, 1, 0);
+        b.and_w_imm(0, 11, 1);
         b.and_w_imm(11, 11, 0xFFFF_FFFE);
         b.add_x_sxtw(16, 10, 11, 0);
         b.br(16);
@@ -1263,8 +1255,6 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
     // AZ2 + BE1c: Zero `x0` input; sets `w0 = 0` (main entry) or `1` (resume entry) before
     // tail-jumping to callee so mid-function / resume tail-indirect jumps never bounce to outer_loop.
     {
-        let hit = b.new_label();
-        let resume_hit = b.new_label();
         let dispatch = b.new_label();
         let miss = b.new_label();
         let branch_ret = b.new_label();
@@ -1281,18 +1271,11 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.add_x_lsl(13, 10, 9, 4);
         b.ldp_x(11, 12, 13, 0);
         b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
-        b.b_cond_lbl(CC_EQ, hit);
-        b.cmp_x_sh(3, 12, ShiftKind::Lsr, 32);
+        b.csel_x(11, 11, 12, CC_EQ);
+        b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
         b.b_cond_lbl(CC_NE, miss);
-        b.mov_w(11, 12);
-        b.bind(hit);
         b.cbz_lbl(0, 11, branch_ret);
-        b.tbnz_lbl(11, 0, resume_hit);
-        b.mov_w(0, WZR);
-        b.add_x_sxtw(16, 10, 11, 0);
-        b.br(16);
-        b.bind(resume_hit);
-        b.movz_w(0, 1, 0);
+        b.and_w_imm(0, 11, 1);
         b.and_w_imm(11, 11, 0xFFFF_FFFE);
         b.add_x_sxtw(16, 10, 11, 0);
         b.br(16);
@@ -1332,8 +1315,6 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
     {
         let run_call_entry = b.new_label();
         let do_blr = b.new_label();
-        let hit = b.new_label();
-        let resume_hit = b.new_label();
         let miss = b.new_label();
         let done = b.new_label();
         b.align(4);
@@ -1388,18 +1369,11 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.add_x_lsl(13, 10, 9, 4);
         b.ldp_x(11, 12, 13, 0);
         b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
-        b.b_cond_lbl(CC_EQ, hit);
-        b.cmp_x_sh(3, 12, ShiftKind::Lsr, 32);
+        b.csel_x(11, 11, 12, CC_EQ);
+        b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
         b.b_cond_lbl(CC_NE, miss);
-        b.mov_w(11, 12);
-        b.bind(hit);
         b.cbz_lbl(0, 11, done);
-        b.tbnz_lbl(11, 0, resume_hit);
-        b.mov_w(0, WZR);
-        b.add_x_sxtw(16, 10, 11, 0);
-        b.b_lbl(do_blr);
-        b.bind(resume_hit);
-        b.movz_w(0, 1, 0);
+        b.and_w_imm(0, 11, 1);
         b.and_w_imm(11, 11, 0xFFFF_FFFE);
         b.add_x_sxtw(16, 10, 11, 0);
         b.b_lbl(do_blr);

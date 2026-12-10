@@ -1562,133 +1562,94 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 self.hot().str_s(res_s, 23, dst_off);
                             }
                             self.scratch.cold.bind(za_lbl);
-                            if self.cur_in_loop {
-                                self.scratch.cold.tst_w_imm(9, 0x7FFF_FFFF);
-                                self.emit_cold_b_to_cold(CC_NE, slow_lbl);
-                                match za_kind {
-                                    ZaKind::Sqrt => {
-                                        self.scratch.cold.fmov_w_s(10, za_s0);
-                                        self.scratch.cold.tst_w_imm(10, 0x7FFF_FFFF);
-                                        self.emit_cold_b_to_cold(CC_NE, slow_lbl);
-                                    }
-                                    ZaKind::Mul => {
-                                        self.scratch.cold.fmov_w_s(10, za_s0);
-                                        self.scratch.cold.fmov_w_s(11, za_s1);
-                                        self.scratch.cold.ands_w_imm(10, 10, 0x7FFF_FFFF);
-                                        self.scratch.cold.and_w_imm(11, 11, 0x7FFF_FFFF);
-                                        self.scratch.cold.ccmp_w_imm(11, 0, 4, CC_NE);
-                                        self.emit_cold_b_to_cold(CC_NE, slow_lbl);
-                                        self.scratch.cold.orr_w(12, 10, 11);
-                                        self.scratch.cold.sub_w_imm(12, 12, 1);
-                                        self.scratch.cold.tst_w_imm(12, 0xFF80_0000);
-                                        self.emit_cold_b_to_cold(CC_EQ, slow_lbl);
-                                    }
-                                    ZaKind::Add | ZaKind::Sub => {
-                                        let cancel_lbl = self.new_label();
-                                        self.scratch.cold.fmov_w_s(10, za_s0);
-                                        self.scratch.cold.fmov_w_s(11, za_s1);
-                                        self.scratch.cold.eor_w(12, 10, 11);
-                                        if za_kind == ZaKind::Add {
-                                            self.scratch.cold.eor_w_imm(12, 12, 0x8000_0000);
-                                        }
-                                        self.scratch.cold.cbz_lbl(0, 12, cancel_lbl);
-                                        self.scratch.cold.orr_w(12, 10, 11);
-                                        self.scratch.cold.tst_w_imm(12, 0x7FFF_FFFF);
-                                        self.emit_cold_b_to_cold(CC_NE, slow_lbl);
-                                        self.scratch.cold.b_lbl(ok_lbl);
-                                        self.scratch.cold.bind(cancel_lbl);
-                                        self.scratch.cold.and_w_imm(12, 10, 0x7FFF_FFFF);
-                                        self.scratch.cold.sub_w_imm(12, 12, 1);
-                                        self.scratch.cold.tst_w_imm(12, 0xFF80_0000);
-                                        self.emit_cold_b_to_cold(CC_EQ, slow_lbl);
-                                    }
-                                    ZaKind::Div => {
-                                        let inf_lbl = self.new_label();
-                                        self.scratch.cold.fmov_w_s(10, za_s0);
-                                        self.scratch.cold.fmov_w_s(11, za_s1);
-                                        self.scratch.cold.and_w_imm(10, 10, 0x7FFF_FFFF);
-                                        self.scratch.cold.and_w_imm(11, 11, 0x7FFF_FFFF);
-                                        self.scratch.cold.cbnz_lbl(0, 10, inf_lbl);
-                                        self.scratch.cold.cmp_w_imm(11, 0x0080_0000);
-                                        self.emit_cold_b_to_cold(CC_LO, slow_lbl);
-                                        self.scratch.cold.b_lbl(ok_lbl);
-                                        self.scratch.cold.bind(inf_lbl);
-                                        self.scratch.cold.movz_w(12, 0x7F80, 16);
-                                        self.scratch.cold.cmp_w(11, 12);
-                                        self.emit_cold_b_to_cold(CC_NE, slow_lbl);
-                                        self.scratch.cold.tst_w_imm(10, 0x7F80_0000);
-                                        self.emit_cold_b_to_cold(CC_EQ, slow_lbl);
-                                    }
-                                    ZaKind::Vmla | ZaKind::Vmls => {
-                                        let cancel_lbl = self.new_label();
-                                        self.scratch.cold.fmov_w_s(10, za_s2);
-                                        self.scratch.cold.fmov_w_s(11, 3);
-                                        self.scratch.cold.orr_w(12, 10, 11);
-                                        self.scratch.cold.tst_w_imm(12, 0x7FFF_FFFF);
-                                        self.scratch.cold.b_cond_lbl(CC_NE, cancel_lbl);
-                                        self.scratch.cold.fmov_w_s(10, za_s0);
-                                        self.scratch.cold.fmov_w_s(11, za_s1);
-                                        self.scratch.cold.ands_w_imm(10, 10, 0x7FFF_FFFF);
-                                        self.scratch.cold.and_w_imm(11, 11, 0x7FFF_FFFF);
-                                        self.scratch.cold.ccmp_w_imm(11, 0, 4, CC_NE);
-                                        self.emit_cold_b_to_cold(CC_NE, slow_lbl);
-                                        self.scratch.cold.orr_w(12, 10, 11);
-                                        self.scratch.cold.sub_w_imm(12, 12, 1);
-                                        self.scratch.cold.tst_w_imm(12, 0xFF80_0000);
-                                        self.emit_cold_b_to_cold(CC_EQ, slow_lbl);
-                                        self.scratch.cold.b_lbl(ok_lbl);
-                                        self.scratch.cold.bind(cancel_lbl);
-                                        self.scratch.cold.eor_w(12, 10, 11);
-                                        if za_kind == ZaKind::Vmla {
-                                            self.scratch.cold.eor_w_imm(12, 12, 0x8000_0000);
-                                        }
-                                        self.emit_cold_cbnz_to_cold(0, 12, slow_lbl);
-                                        self.scratch.cold.tst_w_imm(10, 0x7F80_0000);
-                                        self.emit_cold_b_to_cold(CC_EQ, slow_lbl);
-                                    }
+                            // BI3: Always inline the zero-aware check directly in `.cold` (keeping `.hot`
+                            // identical at 5 straight-line insns while eliminating ~50M far `bl`/`ret`
+                            // calls to `sm3dl_hlp_sXX_za_*` on non-loop VFP ops like Vec3f math).
+                            self.scratch.cold.tst_w_imm(9, 0x7FFF_FFFF);
+                            self.emit_cold_b_to_cold(CC_NE, slow_lbl);
+                            match za_kind {
+                                ZaKind::Sqrt => {
+                                    self.scratch.cold.fmov_w_s(10, za_s0);
+                                    self.scratch.cold.tst_w_imm(10, 0x7FFF_FFFF);
+                                    self.emit_cold_b_to_cold(CC_NE, slow_lbl);
                                 }
-                                self.scratch.cold.b_lbl(ok_lbl);
-                            } else {
-                                match za_kind {
-                                    ZaKind::Sqrt => {
-                                        let sh_lbl = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::ZaSqrt);
-                                        self.scratch.cold.fmov_w_s(10, za_s0);
-                                        self.scratch.cold.bl_lbl(sh_lbl);
-                                    }
-                                    ZaKind::Mul | ZaKind::Add | ZaKind::Sub | ZaKind::Div => {
-                                        let helper = match za_kind {
-                                            ZaKind::Mul => ShardHelper::ZaMul,
-                                            ZaKind::Add => ShardHelper::ZaAdd,
-                                            ZaKind::Sub => ShardHelper::ZaSub,
-                                            ZaKind::Div => ShardHelper::ZaDiv,
-                                            _ => unreachable!(),
-                                        };
-                                        let sh_lbl = self.scratch.helpers.get_or_alloc(self.obj, helper);
-                                        self.scratch.cold.fmov_w_s(10, za_s0);
-                                        self.scratch.cold.fmov_w_s(11, za_s1);
-                                        self.scratch.cold.bl_lbl(sh_lbl);
-                                    }
-                                    ZaKind::Vmla | ZaKind::Vmls => {
-                                        let helper = if za_kind == ZaKind::Vmla {
-                                            ShardHelper::ZaVmla
-                                        } else {
-                                            ShardHelper::ZaVmls
-                                        };
-                                        let sh_lbl = self.scratch.helpers.get_or_alloc(self.obj, helper);
-                                        self.scratch.cold.fmov_w_s(10, za_s2);
-                                        self.scratch.cold.fmov_w_s(11, 3);
-                                        self.scratch.cold.fmov_w_s(12, za_s0);
-                                        self.scratch.cold.fmov_w_s(13, za_s1);
-                                        self.scratch.cold.bl_lbl(sh_lbl);
-                                    }
+                                ZaKind::Mul => {
+                                    self.scratch.cold.fmov_w_s(10, za_s0);
+                                    self.scratch.cold.fmov_w_s(11, za_s1);
+                                    self.scratch.cold.ands_w_imm(10, 10, 0x7FFF_FFFF);
+                                    self.scratch.cold.and_w_imm(11, 11, 0x7FFF_FFFF);
+                                    self.scratch.cold.ccmp_w_imm(11, 0, 4, CC_NE);
+                                    self.emit_cold_b_to_cold(CC_NE, slow_lbl);
+                                    self.scratch.cold.orr_w(12, 10, 11);
+                                    self.scratch.cold.sub_w_imm(12, 12, 1);
+                                    self.scratch.cold.tst_w_imm(12, 0xFF80_0000);
+                                    self.emit_cold_b_to_cold(CC_EQ, slow_lbl);
                                 }
-                                if self.small_function {
-                                    self.scratch.cold.cbz_lbl(0, 10, ok_lbl);
-                                } else {
-                                    self.scratch.cold.cbnz_lbl(0, 10, slow_lbl);
+                                ZaKind::Add | ZaKind::Sub => {
+                                    let cancel_lbl = self.new_label();
+                                    self.scratch.cold.fmov_w_s(10, za_s0);
+                                    self.scratch.cold.fmov_w_s(11, za_s1);
+                                    self.scratch.cold.eor_w(12, 10, 11);
+                                    if za_kind == ZaKind::Add {
+                                        self.scratch.cold.eor_w_imm(12, 12, 0x8000_0000);
+                                    }
+                                    self.scratch.cold.cbz_lbl(0, 12, cancel_lbl);
+                                    self.scratch.cold.orr_w(12, 10, 11);
+                                    self.scratch.cold.tst_w_imm(12, 0x7FFF_FFFF);
+                                    self.emit_cold_b_to_cold(CC_NE, slow_lbl);
                                     self.scratch.cold.b_lbl(ok_lbl);
+                                    self.scratch.cold.bind(cancel_lbl);
+                                    self.scratch.cold.and_w_imm(12, 10, 0x7FFF_FFFF);
+                                    self.scratch.cold.sub_w_imm(12, 12, 1);
+                                    self.scratch.cold.tst_w_imm(12, 0xFF80_0000);
+                                    self.emit_cold_b_to_cold(CC_EQ, slow_lbl);
+                                }
+                                ZaKind::Div => {
+                                    let inf_lbl = self.new_label();
+                                    self.scratch.cold.fmov_w_s(10, za_s0);
+                                    self.scratch.cold.fmov_w_s(11, za_s1);
+                                    self.scratch.cold.and_w_imm(10, 10, 0x7FFF_FFFF);
+                                    self.scratch.cold.and_w_imm(11, 11, 0x7FFF_FFFF);
+                                    self.scratch.cold.cbnz_lbl(0, 10, inf_lbl);
+                                    self.scratch.cold.cmp_w_imm(11, 0x0080_0000);
+                                    self.emit_cold_b_to_cold(CC_LO, slow_lbl);
+                                    self.scratch.cold.b_lbl(ok_lbl);
+                                    self.scratch.cold.bind(inf_lbl);
+                                    self.scratch.cold.movz_w(12, 0x7F80, 16);
+                                    self.scratch.cold.cmp_w(11, 12);
+                                    self.emit_cold_b_to_cold(CC_NE, slow_lbl);
+                                    self.scratch.cold.tst_w_imm(10, 0x7F80_0000);
+                                    self.emit_cold_b_to_cold(CC_EQ, slow_lbl);
+                                }
+                                ZaKind::Vmla | ZaKind::Vmls => {
+                                    let cancel_lbl = self.new_label();
+                                    self.scratch.cold.fmov_w_s(10, za_s2);
+                                    self.scratch.cold.fmov_w_s(11, 3);
+                                    self.scratch.cold.orr_w(12, 10, 11);
+                                    self.scratch.cold.tst_w_imm(12, 0x7FFF_FFFF);
+                                    self.scratch.cold.b_cond_lbl(CC_NE, cancel_lbl);
+                                    self.scratch.cold.fmov_w_s(10, za_s0);
+                                    self.scratch.cold.fmov_w_s(11, za_s1);
+                                    self.scratch.cold.ands_w_imm(10, 10, 0x7FFF_FFFF);
+                                    self.scratch.cold.and_w_imm(11, 11, 0x7FFF_FFFF);
+                                    self.scratch.cold.ccmp_w_imm(11, 0, 4, CC_NE);
+                                    self.emit_cold_b_to_cold(CC_NE, slow_lbl);
+                                    self.scratch.cold.orr_w(12, 10, 11);
+                                    self.scratch.cold.sub_w_imm(12, 12, 1);
+                                    self.scratch.cold.tst_w_imm(12, 0xFF80_0000);
+                                    self.emit_cold_b_to_cold(CC_EQ, slow_lbl);
+                                    self.scratch.cold.b_lbl(ok_lbl);
+                                    self.scratch.cold.bind(cancel_lbl);
+                                    self.scratch.cold.eor_w(12, 10, 11);
+                                    if za_kind == ZaKind::Vmla {
+                                        self.scratch.cold.eor_w_imm(12, 12, 0x8000_0000);
+                                    }
+                                    self.emit_cold_cbnz_to_cold(0, 12, slow_lbl);
+                                    self.scratch.cold.tst_w_imm(10, 0x7F80_0000);
+                                    self.emit_cold_b_to_cold(CC_EQ, slow_lbl);
                                 }
                             }
+                            self.scratch.cold.b_lbl(ok_lbl);
                         }
                         self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
                         return;

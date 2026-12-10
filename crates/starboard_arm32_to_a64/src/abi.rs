@@ -147,6 +147,11 @@ pub fn sm3dl_default_external_access() -> HashMap<u32, ExternalAccess> {
         in_gpr_mask: 0x4003, out_gpr_mask: 0x0000,
         in_flags: false, out_flags: false, touches_vfp: false,
     });
+    // RVCT __aeabi_f2ulz (CtrLibraryNative::AeabiF2ulz): reads r0+lr, writes r0:r1, no flags/VFP.
+    m.insert(0x003A_0D38, ExternalAccess {
+        in_gpr_mask: 0x4001, out_gpr_mask: 0x0003,
+        in_flags: false, out_flags: false, touches_vfp: false,
+    });
     m
 }
 

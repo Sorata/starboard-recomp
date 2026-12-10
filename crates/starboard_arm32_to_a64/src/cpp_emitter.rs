@@ -2829,6 +2829,7 @@ mod tests {
             resume_entries: vec![0x0010_0000],
             dispatch_entries: vec![0x0010_0000],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
         let funcs = vec![leaf];
         let syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();

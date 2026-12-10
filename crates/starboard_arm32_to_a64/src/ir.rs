@@ -84,6 +84,9 @@ pub struct IrFunction {
     pub dispatch_entries: Vec<u32>,
     /// Direct `(site, target)` call edges recorded by discovery.
     pub direct_calls: Vec<(u32, u32)>,
+    /// True if this function's entry address may be targeted via an indirect call/branch
+    /// or external entry point (`origin != "direct_target"` in CTR discovery).
+    pub can_be_indirect_target: bool,
 }
 
 impl IrFunction {
@@ -265,6 +268,7 @@ pub fn build_ir_from_program(
             resume_entries,
             dispatch_entries,
             direct_calls: f.direct_calls.clone(),
+            can_be_indirect_target: f.origin != "direct_target",
         });
     }
     out

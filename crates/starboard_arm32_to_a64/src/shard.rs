@@ -745,6 +745,7 @@ mod tests {
             resume_entries: vec![0x0010_0000],
             dispatch_entries: vec![0x0010_0000],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
         let framed = IrFunction {
             name: "fn_00100010".into(),
@@ -802,6 +803,7 @@ mod tests {
             resume_entries: vec![0x0010_0010],
             dispatch_entries: vec![0x0010_0010],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
         let funcs = vec![leaf, framed];
         let ext_access = HashMap::new();
@@ -952,6 +954,7 @@ mod tests {
             resume_entries: vec![base],
             dispatch_entries: vec![base],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
         let funcs = vec![func];
         let ext_access = HashMap::new();
@@ -1035,6 +1038,7 @@ mod tests {
             resume_entries: vec![base, base + 0x20],
             dispatch_entries: vec![base, base + 0x20],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
         let funcs = vec![func];
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -1094,6 +1098,7 @@ mod tests {
             resume_entries: vec![base],
             dispatch_entries: vec![base],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // 2. Framed VFP function with:
@@ -1147,6 +1152,7 @@ mod tests {
             resume_entries: vec![f2, f2 + 0x34],
             dispatch_entries: vec![f2, f2 + 0x34],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         let funcs = vec![leaf_fn, framed_fn];
@@ -1249,6 +1255,7 @@ mod tests {
             resume_entries: vec![base],
             dispatch_entries: vec![base],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         let funcs = vec![loop_fn];
@@ -1314,6 +1321,7 @@ mod tests {
             resume_entries: vec![base],
             dispatch_entries: vec![base],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
         let funcs = vec![func];
         let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
@@ -1413,6 +1421,7 @@ mod tests {
             resume_entries: vec![base],
             dispatch_entries: vec![base],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
         let funcs = vec![func];
         let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
@@ -1533,6 +1542,7 @@ mod tests {
             resume_entries: vec![base],
             dispatch_entries: vec![base],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         }];
         let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
         let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
@@ -1632,6 +1642,7 @@ mod tests {
             resume_entries: vec![base],
             dispatch_entries: vec![base],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
         let f2 = IrFunction {
             name: "fn_ak_2reg".into(),
@@ -1651,6 +1662,7 @@ mod tests {
             resume_entries: vec![base2],
             dispatch_entries: vec![base2],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
         let funcs = vec![f1, f2];
         let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
@@ -1791,6 +1803,7 @@ mod tests {
             resume_entries: vec![base1],
             dispatch_entries: vec![base1],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
         let b2_1_pc = base2 + (b2_0.len() as u32) * 4;
         let b2_2_pc = b2_1_pc + (b2_1.len() as u32) * 4;
@@ -1831,6 +1844,7 @@ mod tests {
             resume_entries: vec![base2],
             dispatch_entries: vec![base2],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
         let funcs = vec![f1, f2];
         let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
@@ -1951,6 +1965,7 @@ mod tests {
             resume_entries: vec![base1],
             dispatch_entries: vec![base1],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // Function 2 (AM3): 15-instruction flag-free leaf using MUL, MLA, MLS, CLZ, REV, PKHBT, SXTAB,
@@ -1985,6 +2000,7 @@ mod tests {
             resume_entries: vec![base2],
             dispatch_entries: vec![base2],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         let funcs = vec![f1, f2];
@@ -2147,6 +2163,7 @@ mod tests {
             resume_entries: vec![base],
             dispatch_entries: vec![base],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         let funcs = vec![f1];
@@ -2243,6 +2260,7 @@ mod tests {
             resume_entries: vec![base1],
             dispatch_entries: vec![base1],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // 2. AO2 + AO3 + AO4: VFP64 all 15 ops + fused VCMP.F64+VMRS + coalesced F32/F64+VMOV run.
@@ -2295,6 +2313,7 @@ mod tests {
             resume_entries: vec![base2],
             dispatch_entries: vec![base2],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         let funcs = vec![f_big, f_vfp64];
@@ -2401,6 +2420,7 @@ mod tests {
             resume_entries: vec![b1_base],
             dispatch_entries: vec![b1_base],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // AP2 + AP3: Pre-index writeback LDR/STR chains & interleaved VLDMIA!/VSTMIA! preserving opposite cache.
@@ -2430,6 +2450,7 @@ mod tests {
             resume_entries: vec![b2_base],
             dispatch_entries: vec![b2_base],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // AP4: Frameless thunk with ADR + VMOV.F64 + VMOV r,r,d + VMOV d,r,r + direct fast-ABI tail B target.
@@ -2453,6 +2474,7 @@ mod tests {
             resume_entries: vec![b3_base],
             dispatch_entries: vec![b3_base],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         let funcs = vec![f_diamond, f_preinc_vldm, f_thunk];
@@ -2527,6 +2549,7 @@ mod tests {
             resume_entries: vec![f_vfp64_pc],
             dispatch_entries: vec![f_vfp64_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // AQ4 callee 2: tiny inlineable leaf with VLDR.64 + VMOV.F64 + VSTR.64 + LDRD + STRD + PKHBT.
@@ -2552,6 +2575,7 @@ mod tests {
             resume_entries: vec![f_leaf_pc],
             dispatch_entries: vec![f_leaf_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // AQ1 + AQ2 + AQ3 + AQ4 caller:
@@ -2619,6 +2643,7 @@ mod tests {
             resume_entries: vec![f_main_pc],
             dispatch_entries: vec![f_main_pc],
             direct_calls: vec![(f_main_pc, f_leaf_pc), (f_main_pc + 0x04, f_vfp64_pc)],
+            can_be_indirect_target: true,
         };
 
         // AQ1 dedicated test function: 2-block framed leaf with 9 hot GPRs + VFP + LDR ->
@@ -2672,6 +2697,7 @@ mod tests {
             resume_entries: vec![f_csw_pc],
             dispatch_entries: vec![f_csw_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         let funcs = vec![f_vfp64, f_leaf, f_main, f_csw];
@@ -2726,13 +2752,14 @@ mod tests {
         let (elf, _) = compile_shard_to_elf(0, &funcs, &[2], &ctx, true, None).unwrap();
         let words: Vec<u32> = elf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
 
-        // BG1 + AQ1: Default (`enable_za_outline = true`) emits named `Za*` helper with ZERO `cbnz w10, +8; b` skip pairs!
+        // BI3 + AQ1: Default (`enable_za_outline = true`) keeps `.hot` 5-insn straight-line
+        // (`tst w10, #0x7f000000; b.eq za_lbl`) with inline `.cold` ZA (ZERO `Za*` far calls or `cbnz w10` skips!).
         assert!(
-            elf.windows(16).any(|w| w == b"sm3dl_hlp_s00_za"),
-            "BG1/AQ1: default enable_za_outline=true should emit named Za* helper symbol"
+            !elf.windows(16).any(|w| w == b"sm3dl_hlp_s00_za"),
+            "BI3: default enable_za_outline=true should inline `.cold` ZA without Za* helper call"
         );
         let has_cbnz_w10_skip = words.windows(2).any(|w| w[0] == 0x3500_004A && (w[1] & 0xFC00_0000) == 0x1400_0000);
-        assert!(!has_cbnz_w10_skip, "AQ1: found legacy cbnz w10, +8; b skip-over pair after Za* call!");
+        assert!(!has_cbnz_w10_skip, "AQ1: found legacy cbnz w10, +8; b skip-over pair!");
         // Opt-out `--no-za-outline` keeps VFP zero-aware checks inline (no Za* helper)!
         let mut cfg_no_za = cfg;
         cfg_no_za.enable_za_outline = false;
@@ -2801,6 +2828,7 @@ mod tests {
             resume_entries: vec![f_leaf_pc],
             dispatch_entries: vec![f_leaf_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // AR2: Framed function with <=2 caller-saved VFP ops inlines flush/reload directly in csw
@@ -2844,6 +2872,7 @@ mod tests {
             resume_entries: vec![f_csw_pc],
             dispatch_entries: vec![f_csw_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // AR3 + AR4:
@@ -2894,6 +2923,7 @@ mod tests {
             resume_entries: vec![f_main_pc],
             dispatch_entries: vec![f_main_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         let funcs = vec![f_leaf, f_csw, f_main];
@@ -3058,6 +3088,7 @@ mod tests {
             resume_entries: vec![b0, b1, b2, b3, b3 + 0x08],
             dispatch_entries: vec![b0, b1, b2, b3, b3 + 0x08],
             direct_calls: vec![(b3 + 0x04, 0x0016_1000)],
+            can_be_indirect_target: true,
         };
 
         // AS2 + AS3a + AS4b: Framed function calling a callee with <=2 caller-saved ops + VADD.F32 + VCVT.F64.F32 + VCVT.F32.F64
@@ -3078,6 +3109,7 @@ mod tests {
             resume_entries: vec![f_callee_pc],
             dispatch_entries: vec![f_callee_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         let f_vfp_pc = 0x0016_2000u32;
@@ -3117,6 +3149,7 @@ mod tests {
             resume_entries: vec![v0, v1],
             dispatch_entries: vec![v0, v1],
             direct_calls: vec![(v0 + 0x14, f_callee_pc)],
+            can_be_indirect_target: true,
         };
 
         let funcs = vec![f_loop, f_callee, f_vfp];
@@ -3156,10 +3189,11 @@ mod tests {
         // AS2 + AS3a + AS4b + BG1 check on f_vfp:
         let (elf_vfp, _) = compile_shard_to_elf(0, &funcs, &[2], &ctx, true, None).unwrap();
         let words_vfp: Vec<u32> = elf_vfp.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        // BG1: Default enable_za_outline=true outlines non-loop ZA checks to Za* (`tst w10, #0x7f000000; b.eq za_lbl`)!
+        // BI3: Default enable_za_outline=true outlines non-loop ZA checks inline into `.cold`
+        // (`tst w10, #0x7f000000; b.eq za_lbl`, ZERO `ShardHelper::Za*` call)!
         assert!(
-            elf_vfp.windows(16).any(|w| w == b"sm3dl_hlp_s00_za"),
-            "BG1: default enable_za_outline=true must call ShardHelper::Za* for non-loop VFP ops"
+            !elf_vfp.windows(16).any(|w| w == b"sm3dl_hlp_s00_za"),
+            "BI3: default enable_za_outline=true must inline `.cold` ZA (no ShardHelper::Za* call)"
         );
         assert!(
             words_vfp.windows(2).any(|w| w[0] == 0x7208_195F && (w[1] & 0xFF00_001F) == 0x5400_0000),
@@ -3261,6 +3295,7 @@ mod tests {
             resume_entries: vec![b0, b1, b2],
             dispatch_entries: vec![b0, b1, b2],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // 2. AT1c + AT1d + AT2: High-GPR-pressure VFP loop (10 live GPRs -> fpscr_bad_reg=None -> w8 spill!)
@@ -3324,6 +3359,7 @@ mod tests {
             resume_entries: vec![v0, v1, v2],
             dispatch_entries: vec![v0, v1, v2],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // 3. AT4: VLDR.64 / VSTR.64 copy run (4 doubles -> ldp q0, q1 + stp q0, q1 + Rd64/Wr64 cold).
@@ -3351,6 +3387,7 @@ mod tests {
             resume_entries: vec![f3_pc],
             dispatch_entries: vec![f3_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         let funcs = vec![f_caseb, f_w8, f_vfp64];
@@ -3441,6 +3478,7 @@ mod tests {
             resume_entries: vec![callee_pc],
             dispatch_entries: vec![callee_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // 1. AU1a + AU3 + AU4: High-GPR-pressure (w8 spill) function with BL before VFP loop,
@@ -3509,6 +3547,7 @@ mod tests {
             resume_entries: vec![a0, a1, a2],
             dispatch_entries: vec![a0, a1, a2],
             direct_calls: vec![(a0 + 0x10, callee_pc)],
+            can_be_indirect_target: true,
         };
 
         // 2. AU1b: Loop with VMOV Dm, Rt, Rt2 + REV + PKHBT + SMUAD + VMRS Rt, FPSCR -> Case-B rcache+wcache!
@@ -3567,6 +3606,7 @@ mod tests {
             resume_entries: vec![m0, m1, m2],
             dispatch_entries: vec![m0, m1, m2],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // 3. AU2: Coalesced d_min > 0 reads & writes in a loop (no `add x12, x15/x7, #16`!).
@@ -3619,6 +3659,7 @@ mod tests {
             resume_entries: vec![d0, d1, d2],
             dispatch_entries: vec![d0, d1, d2],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         let funcs = vec![f_callee, f_au1a_au4, f_au1b, f_au2];
@@ -3711,6 +3752,7 @@ mod tests {
             resume_entries: vec![callee_pc],
             dispatch_entries: vec![callee_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // AV1 + AV2 + AV3 + AV4:
@@ -3759,6 +3801,7 @@ mod tests {
             resume_entries: vec![f1_pc, f1_pc + 0x28],
             dispatch_entries: vec![f1_pc, f1_pc + 0x28],
             direct_calls: vec![(f1_pc + 0x24, callee_pc)],
+            can_be_indirect_target: true,
         };
 
         let funcs = vec![f_callee, f_av14];
@@ -3845,6 +3888,7 @@ mod tests {
             resume_entries: vec![f1_pc],
             dispatch_entries: vec![f1_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // 2. AW3 POSITIVE (loop with `mov r6, #3` + back-edge `and r6, r4, #7`) -> ZERO `tst w?, #0xe0`!
@@ -3890,6 +3934,7 @@ mod tests {
             resume_entries: vec![f2_pc, lp, lp + 0x14],
             dispatch_entries: vec![f2_pc, lp, lp + 0x14],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // 3. AW3 NEGATIVE (`clz r6, r1` -> can be 32!) -> MUST STILL emit `tst w?, #0xe0`!
@@ -3911,6 +3956,7 @@ mod tests {
             resume_entries: vec![f3_pc],
             dispatch_entries: vec![f3_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // 4. AW4: folded `vldr s0, [pc, #8]` of `1.0f` (`0x3F800000`) -> 1-insn `fmov s?, #1.0`!
@@ -3933,6 +3979,7 @@ mod tests {
             resume_entries: vec![f4_pc],
             dispatch_entries: vec![f4_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         let mut lit_bytes = vec![0u8; 0x14];
@@ -4014,10 +4061,11 @@ mod tests {
         let e_tst_rot = instruction_effects_raw(0xE314_0C01);
         assert_eq!(e_tst_rot.flag_reads & FLAG_C, 0);
         assert_eq!(e_tst_rot.flag_writes, FLAG_NZC);
-        // - `movs r4, r0, lsl r1` (reg shift): conservative reads C, writes NZC
+        // - `movs r4, r0, lsl r1` (reg shift): BI1a exact may-write NZC / must-kill NZ, no unconditional C read
         let e_rsh = instruction_effects_raw(0xE1B0_4110);
-        assert_ne!(e_rsh.flag_reads & FLAG_C, 0);
+        assert_eq!(e_rsh.flag_reads & FLAG_C, 0);
         assert_eq!(e_rsh.flag_writes, FLAG_NZC);
+        assert_eq!(e_rsh.flag_kills, FLAG_NZ);
 
         // AX1 + AX2 + AX4: Multi-block leaf starting with `tst r0, #1; beq b1` + SSAT/USAT + CMP
         let f_pc = 0x001B_0000u32;
@@ -4063,6 +4111,7 @@ mod tests {
             resume_entries: vec![f_pc, f_pc + 0x0C, f_pc + 0x18],
             dispatch_entries: vec![f_pc, f_pc + 0x0C, f_pc + 0x18],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
         let funcs = vec![f_ax];
         let mut fn_syms = HashMap::new();
@@ -4094,9 +4143,9 @@ mod tests {
         assert!(words.iter().any(|&w| (w & 0xFFF8_001F) == 0x3700_0000), "AX1: missing `tbnz w0, #0` resume check");
         // AX1: Leaf function never reads frame spill -> ZERO `str x0, [sp, #16]` (0xF900_0BE0) in prologue
         // (note: cold resume_lbl still has one, so count should be <= 2 including dispatch helpers!)
-        // AX3: `sm3dl_afast_indirect` has `cmp x3, x11, lsr #32` (0xEB4B_807F) and `cmp x3, x12, lsr #32` (0xEB4C_807F)!
+        // AX3 + BI4a: `sm3dl_afast_indirect` has `cmp x3, x11, lsr #32` (0xEB4B_807F) + branch-free `csel x11, x11, x12, eq` (0x9A8C_016B)!
         assert!(words.contains(&0xEB4B_807F), "AX3: missing `cmp x3, x11, lsr #32` in fast dispatch");
-        assert!(words.contains(&0xEB4C_807F), "AX3: missing `cmp x3, x12, lsr #32` in fast dispatch");
+        assert!(words.contains(&0x9A8C_016B), "BI4a: missing branch-free `csel x11, x11, x12, eq` in fast dispatch");
         // AX4: SSAT `sbfx` (`0x1300_3C00` mask) + `eor dst, w11, src, asr #31`, USAT `bic dst, w11, src, asr #31` (`(w & 0xFFE0_FFE0) == 0x0AA0_7D60`)!
         assert!(words.iter().any(|&w| (w & 0xFFE0_FFE0) == 0x4A80_7D60), "AX4: missing `eor dst, w11, src, asr #31` on SSAT");
         assert!(words.iter().any(|&w| (w & 0xFFE0_FFE0) == 0x0AA0_7D60), "AX4: missing `bic dst, w11, src, asr #31` on USAT");
@@ -4196,6 +4245,7 @@ mod tests {
                     mk_blk(f0_b1_pc, &f0_b1, vec![]),
                 ],
                 direct_calls: vec![(bl_pc, f1_entry)],
+                can_be_indirect_target: true,
                 dispatch_entries: vec![base],
                 resume_entries: vec![f0_b1_pc],
             },
@@ -4220,6 +4270,7 @@ mod tests {
                     mk_blk(f1_b2_pc, &f1_b2, vec![]),
                 ],
                 direct_calls: vec![],
+                can_be_indirect_target: true,
                 dispatch_entries: vec![f1_entry, f1_b1_pc, f1_b2_pc],
                 resume_entries: vec![],
             },
@@ -4229,6 +4280,7 @@ mod tests {
                 symbol: "fn_ay_frameless_vfp_rw".to_string(),
                 blocks: vec![mk_blk(f2_entry, &f2_b0, vec![])],
                 direct_calls: vec![],
+                can_be_indirect_target: true,
                 dispatch_entries: vec![f2_entry],
                 resume_entries: vec![],
             },
@@ -4238,6 +4290,7 @@ mod tests {
                 symbol: "fn_ay_leaf_borrow".to_string(),
                 blocks: vec![mk_blk(f3_entry, &f3_b0, vec![])],
                 direct_calls: vec![],
+                can_be_indirect_target: true,
                 dispatch_entries: vec![f3_entry],
                 resume_entries: vec![],
             },
@@ -4357,6 +4410,7 @@ mod tests {
             resume_entries: vec![mid_pc, mid_pc + 8],
             dispatch_entries: vec![mid_pc, mid_pc + 8],
             direct_calls: vec![(mid_pc + 4, ext_mul)],
+            can_be_indirect_target: true,
         };
 
         // Single-entry leaf returning entry LR (no resume entries)
@@ -4376,6 +4430,7 @@ mod tests {
             resume_entries: vec![leaf_lr_pc],
             dispatch_entries: vec![leaf_lr_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // Modifies LR -> MUST NOT be in returns_entry_lr
@@ -4395,6 +4450,7 @@ mod tests {
             resume_entries: vec![mod_lr_pc],
             dispatch_entries: vec![mod_lr_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // Returns via POP {r4, pc} after a memory store (could overwrite saved LR!) -> MUST NOT be in returns_entry_lr
@@ -4415,6 +4471,7 @@ mod tests {
             resume_entries: vec![pop_pc_pc],
             dispatch_entries: vec![pop_pc_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // Direct tail-call to leaf_lr -> IN returns_entry_lr
@@ -4431,6 +4488,7 @@ mod tests {
             resume_entries: vec![tail_ok_pc],
             dispatch_entries: vec![tail_ok_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // Direct tail-call to mod_lr -> NOT in returns_entry_lr
@@ -4447,6 +4505,7 @@ mod tests {
             resume_entries: vec![tail_bad_pc],
             dispatch_entries: vec![tail_bad_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // Caller calling single-entry tail_ok (AZ2: no mov w0, wzr; AZ3: 1-insn cbnz w0)
@@ -4491,6 +4550,7 @@ mod tests {
             resume_entries: vec![caller_ok_pc, caller_ok_pc + 12, caller_ok_pc + 16],
             dispatch_entries: vec![caller_ok_pc, caller_ok_pc + 12, caller_ok_pc + 16],
             direct_calls: vec![(caller_ok_pc + 8, tail_ok_pc), (caller_ok_pc + 12, mid_pc)],
+            can_be_indirect_target: true,
         };
 
         // Caller calling tail_bad (MUST emit full `cmp x0, x10`, NOT `cbnz w0`)
@@ -4521,6 +4581,7 @@ mod tests {
             resume_entries: vec![caller_bad_pc, caller_bad_pc + 8],
             dispatch_entries: vec![caller_bad_pc, caller_bad_pc + 8],
             direct_calls: vec![(caller_bad_pc + 4, tail_bad_pc)],
+            can_be_indirect_target: true,
         };
 
         // Unrelated function verifying `mid` calling `ext_mul` did NOT poison global `shared` return flags!
@@ -4540,6 +4601,7 @@ mod tests {
             resume_entries: vec![unrelated_pc],
             dispatch_entries: vec![unrelated_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         let funcs = vec![
@@ -4644,6 +4706,7 @@ mod tests {
             resume_entries: vec![0x0014_0000],
             dispatch_entries: vec![0x0014_0000],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // BA2 + BA3 function (non-frameless because of QADD/SMLAxy/SMLAWy/SMULWy + conditional branch):
@@ -4670,6 +4733,7 @@ mod tests {
             resume_entries: vec![0x0014_0100],
             dispatch_entries: vec![0x0014_0100],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         let funcs = vec![f_ba1, f_ba23];
@@ -4785,6 +4849,7 @@ mod tests {
             resume_entries: vec![vwalk_pc, vwalk_pc + 8, vwalk_pc + 12, vwalk_pc + 20],
             dispatch_entries: vec![vwalk_pc, vwalk_pc + 8, vwalk_pc + 12, vwalk_pc + 20],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // BB1b + BB3 positive: zero-other-write PUSH {r4, lr}; CMP+ADDNE+ADDEQ; POP {r4, pc} leaf!
@@ -4809,6 +4874,7 @@ mod tests {
             resume_entries: vec![leaf_pc],
             dispatch_entries: vec![leaf_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // BB3 negative: PUSH {r4, lr}; STR r0, [r1]; POP {r4, pc} (store could clobber saved LR!)
@@ -4830,6 +4896,7 @@ mod tests {
             resume_entries: vec![clob_pc],
             dispatch_entries: vec![clob_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // BB2 + BB4: pure DSP leaf with SMLAWB + QADD + SSAT (ZERO memory accesses!)
@@ -4853,6 +4920,7 @@ mod tests {
             resume_entries: vec![dsp_pc],
             dispatch_entries: vec![dsp_pc],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         let funcs = vec![f_vwalk, f_pushpop, f_clob, f_dsp];
@@ -4948,6 +5016,7 @@ mod tests {
             resume_entries: vec![f1_pc, f1_pc + 40],
             dispatch_entries: vec![f1_pc, f1_pc + 40],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // BC1b: Single-pair 16B non-entry self-loop (planner loop_write_count+=2 MUST reserve wcache!)
@@ -4994,6 +5063,7 @@ mod tests {
             resume_entries: vec![f2_pc, lp2, lp2 + 16],
             dispatch_entries: vec![f2_pc, lp2, lp2 + 16],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // BC2: High-GPR-pressure non-leaf (callees restrict promoted pool to 4 callee-saved regs!)
@@ -5049,6 +5119,7 @@ mod tests {
             resume_entries: vec![f3_pc, f3_b1_pc],
             dispatch_entries: vec![f3_pc, f3_b1_pc],
             direct_calls: vec![(f3_pc + 4, f1_pc)],
+            can_be_indirect_target: true,
         };
 
         let funcs = vec![f_entry_copy, f_1pair_copy, f_bc2];
@@ -5171,6 +5242,7 @@ mod tests {
             resume_entries: vec![f1_pc, f1_b1_pc],
             dispatch_entries: vec![f1_pc, f1_b1_pc],
             direct_calls: vec![(f1_pc + 4, f_cal_pc)],
+            can_be_indirect_target: true,
         };
 
         // BD2a + BD2b: Coalesced load run loads (r9, r10) directly into (w14, w0), feeding a
@@ -5219,6 +5291,7 @@ mod tests {
             resume_entries: vec![f2_pc, f2_b1_pc],
             dispatch_entries: vec![f2_pc, f2_b1_pc],
             direct_calls: vec![(f2_pc + 4, f_cal_pc)],
+            can_be_indirect_target: true,
         };
 
         // BD3: Non-PC LDMIA r0, {r9, r10} loads directly into (w14, w0), feeding SMLABB with
@@ -5265,6 +5338,7 @@ mod tests {
             resume_entries: vec![f3_pc, f3_b1_pc],
             dispatch_entries: vec![f3_pc, f3_b1_pc],
             direct_calls: vec![(f3_pc + 4, f_cal_pc)],
+            can_be_indirect_target: true,
         };
 
         let funcs = vec![f_bd1, f_bd2, f_bd3];
@@ -5376,6 +5450,7 @@ mod tests {
             resume_entries: vec![f1_pc, f1_pc + 12],
             dispatch_entries: vec![f1_pc, f1_pc + 12],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // BE2a + BE2b: Preheader reads [r0, #64], loop body only reads [r0, #68] and [r0, #72].
@@ -5423,6 +5498,7 @@ mod tests {
             resume_entries: vec![f2_pc, lp2, lp2 + 24],
             dispatch_entries: vec![f2_pc, lp2, lp2 + 24],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // BE3: Split multi-LDMIA + PLD + SUBS + multi-STMIA self-loop (exact SM3DL memcpy pattern).
@@ -5472,6 +5548,7 @@ mod tests {
             resume_entries: vec![f3_pc, lp3, lp3 + 28],
             dispatch_entries: vec![f3_pc, lp3, lp3 + 28],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         let funcs = vec![f_be1, f_be2, f_be3];
@@ -5554,6 +5631,7 @@ mod tests {
             dispatch_entries: vec![b1],
             resume_entries: vec![],
             direct_calls: vec![],
+            can_be_indirect_target: true,
             blocks: vec![
                 IrBlock {
                     pc: b1,
@@ -5602,6 +5680,7 @@ mod tests {
             dispatch_entries: vec![b2],
             resume_entries: vec![],
             direct_calls: vec![],
+            can_be_indirect_target: true,
             blocks: vec![
                 IrBlock {
                     pc: b2,
@@ -5634,6 +5713,7 @@ mod tests {
             dispatch_entries: vec![b3],
             resume_entries: vec![],
             direct_calls: vec![],
+            can_be_indirect_target: true,
             blocks: vec![
                 IrBlock {
                     pc: b3,
@@ -5711,14 +5791,15 @@ mod tests {
             program_info: Some(&pinfo),
         };
 
-        // BF2b check: `f_streq` uses post-inc `ldrb w*, [x15], #1` & `ldrb w*, [x5], #1` (mode=1, simm9=+1)!
+        // BF2b + BI4b check: `f_streq` uses post-inc `ldrb w*, [x15], #1` & `ldrb w*, [x5], #1` (mode=1, simm9=+1)
+        // with negative-countdown `adds w16, w16, #1` (0x3100_0610) & `adds w17, w17, #1` (0x3100_0631)!
         let (elf1, _) = compile_shard_to_elf(1, &funcs, &[0], &ctx, true, None).unwrap();
         let w1: Vec<u32> = elf1.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         // ldrb w*, [x15], #1 => 0x3840_15E0 (mask 0xFFFF_FFE0); ldrb w*, [x5], #1 => 0x3840_14A0
         assert!(w1.iter().any(|&w| (w & 0xFFFF_FFE0) == 0x3840_15E0), "BF2b: missing post-inc `ldrb w*, [x15], #1`");
         assert!(w1.iter().any(|&w| (w & 0xFFFF_FFE0) == 0x3840_14A0), "BF2b: missing post-inc `ldrb w*, [x5], #1`");
-        assert!(w1.contains(&0x713F_FE1F), "BF2b: missing `cmp w16, #0xfff`");
-        assert!(w1.contains(&0x713F_FE3F), "BF2b: missing `cmp w17, #0xfff`");
+        assert!(w1.contains(&0x3100_0610), "BI4b: missing fused `adds w16, w16, #1`");
+        assert!(w1.contains(&0x3100_0631), "BI4b: missing fused `adds w17, w17, #1`");
 
         // BG1 check: `f_vfp_loop` outlines loop VFP ZA inline into `.cold` (`tst w10, #0x7f000000; b.eq`) with NO Za* helper call!
         let (elf2, _) = compile_shard_to_elf(1, &funcs, &[1], &ctx, true, None).unwrap();
@@ -5794,6 +5875,7 @@ mod tests {
             resume_entries: vec![pc1],
             dispatch_entries: vec![pc1],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // BH1b: Consecutive predicated GE/LT ops testing packed w24 emit `eor w9, w24, w24, lsl #3` only ONCE!
@@ -5817,6 +5899,7 @@ mod tests {
             resume_entries: vec![pc2],
             dispatch_entries: vec![pc2],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         // BH2 + BH3: VFP DP slow helper preserves rcache/wcache (no redundant `mov w16, #0x2000` in vfp_slow stub)
@@ -5840,6 +5923,7 @@ mod tests {
             resume_entries: vec![pc3],
             dispatch_entries: vec![pc3],
             direct_calls: vec![],
+            can_be_indirect_target: true,
         };
 
         let funcs = vec![f_ephemeral, f_cond_dedup, f_vfp_regread];
@@ -5887,5 +5971,259 @@ mod tests {
             w3.contains(&0x5281_C20A),
             "BH2: expected VFP DP check `movz w10, #0x0e10` in emit_vfp_helper"
         );
+    }
+
+    #[test]
+    fn test_batch_bi_interproc_flags_hw_ft_and_branchfree_indirect() {
+        use crate::liveness::{analyze_function_liveness, FLAG_C, FLAG_NZCV};
+
+        // BI1a + BI1b:
+        // - `f_tramp` modifies LR (`ldr lr, [pc, #4]`) and tail-branches `bx r3` -> `may_return_elsewhere + untracked_tail`
+        //   sets `shared = FLAG_NZCV`.
+        // - `f_direct_leaf` has `can_be_indirect_target = false`, uses `movs r0, r0, lsl r1` (BI1a) and returns via
+        //   `ldr pc, [sp], #4` (BI1b stack-pop return), called ONLY by `f_caller` before `cmp r0, #0`.
+        //   Because `can_be_indirect_target = false` and `f_caller` kills all flags on resume,
+        //   `returns_live[f_direct_leaf]` MUST be 0 (and `entry_reads[f_direct_leaf]` MUST be 0)!
+        // - `f_lr_scratch` does `push {r4, lr}; mov lr, #1; pop {r4, lr}; bx r3` -> frame-balanced scratch LR
+        //   must NOT taint `returns_live[f_lr_scratch]` via `may_return_elsewhere`.
+        // - `f_switch` (`can_be_indirect_target = false`, with `dispatch_entries` covering all non-entry blocks!)
+        //   tests BI2b: `cmp r0, #8; bhi b_hi; beq b_eq; cmp r0, #4` must pass live HW NZCV directly across the
+        //   single-infunc-pred fallthrough (`b_eq_test`) with ZERO `mrs x24, NZCV` and ZERO `tst w24`!
+        let pc_tramp = 0x001E_0000u32;
+        let pc_leaf = 0x001E_0100u32;
+        let pc_caller = 0x001E_0200u32;
+        let pc_lr_scr = 0x001E_0300u32;
+        let pc_sw = 0x001E_0400u32;
+
+        let f_tramp = IrFunction {
+            name: "fn_bi_tramp".into(),
+            entry: pc_tramp,
+            symbol: "fn_bi_tramp".into(),
+            blocks: vec![IrBlock {
+                pc: pc_tramp,
+                end_pc: pc_tramp + 8,
+                insns: vec![
+                    IrInsn { pc: pc_tramp, raw: 0xE59F_E004 },     // ldr lr, [pc, #4]
+                    IrInsn { pc: pc_tramp + 4, raw: 0xE12F_FF13 }, // bx r3
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::IndirectBranch, site: pc_tramp + 4, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+        let f_direct_leaf = IrFunction {
+            name: "direct_target_001E0100".into(),
+            entry: pc_leaf,
+            symbol: "direct_target_001E0100".into(),
+            blocks: vec![IrBlock {
+                pc: pc_leaf,
+                end_pc: pc_leaf + 0x10,
+                insns: vec![
+                    IrInsn { pc: pc_leaf + 0x00, raw: 0xE52D_E004 }, // str lr, [sp, #-4]!
+                    IrInsn { pc: pc_leaf + 0x04, raw: 0xE1B0_0110 }, // movs r0, r0, lsl r1 (BI1a)
+                    IrInsn { pc: pc_leaf + 0x08, raw: 0x03A0_0001 }, // moveq r0, #1
+                    IrInsn { pc: pc_leaf + 0x0C, raw: 0xE49D_F004 }, // ldr pc, [sp], #4 (BI1b Return!)
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::IndirectBranch, site: pc_leaf + 0x0C, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+        let f_caller = IrFunction {
+            name: "fn_bi_caller".into(),
+            entry: pc_caller,
+            symbol: "fn_bi_caller".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_caller,
+                    end_pc: pc_caller + 8,
+                    insns: vec![
+                        IrInsn { pc: pc_caller, raw: 0xE92D_4010 },     // push {r4, lr}
+                        IrInsn { pc: pc_caller + 4, raw: 0xEBFF_FFBD }, // bl pc_leaf
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: pc_caller + 4, target: Some(pc_leaf), has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: pc_caller + 4, target: Some(pc_caller + 8), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_caller + 8,
+                    end_pc: pc_caller + 0x10,
+                    insns: vec![
+                        IrInsn { pc: pc_caller + 8, raw: 0xE350_0000 }, // cmp r0, #0 (kills NZCV!)
+                        IrInsn { pc: pc_caller + 0x0C, raw: 0xE8BD_8010 }, // pop {r4, pc}
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_caller + 0x0C, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![pc_caller + 8],
+            dispatch_entries: vec![pc_caller + 8],
+            direct_calls: vec![(pc_caller + 4, pc_leaf)],
+            can_be_indirect_target: true,
+        };
+        let f_lr_scratch = IrFunction {
+            name: "direct_target_001E0300".into(),
+            entry: pc_lr_scr,
+            symbol: "direct_target_001E0300".into(),
+            blocks: vec![IrBlock {
+                pc: pc_lr_scr,
+                end_pc: pc_lr_scr + 0x10,
+                insns: vec![
+                    IrInsn { pc: pc_lr_scr + 0x00, raw: 0xE92D_4010 }, // push {r4, lr}
+                    IrInsn { pc: pc_lr_scr + 0x04, raw: 0xE3A0_E001 }, // mov lr, #1 (scratch)
+                    IrInsn { pc: pc_lr_scr + 0x08, raw: 0xE8BD_4010 }, // pop {r4, lr}
+                    IrInsn { pc: pc_lr_scr + 0x0C, raw: 0xE12F_FF13 }, // bx r3
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::IndirectBranch, site: pc_lr_scr + 0x0C, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+        let f_switch = IrFunction {
+            name: "direct_target_001E0400".into(),
+            entry: pc_sw,
+            symbol: "direct_target_001E0400".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_sw + 0x00,
+                    end_pc: pc_sw + 0x08,
+                    insns: vec![
+                        IrInsn { pc: pc_sw + 0x00, raw: 0xE350_0008 }, // cmp r0, #8
+                        IrInsn { pc: pc_sw + 0x04, raw: 0x8A00_0004 }, // bhi pc_sw + 0x1C
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: pc_sw + 0x04, target: Some(pc_sw + 0x1C), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: pc_sw + 0x04, target: Some(pc_sw + 0x08), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_sw + 0x08,
+                    end_pc: pc_sw + 0x0C,
+                    insns: vec![
+                        IrInsn { pc: pc_sw + 0x08, raw: 0x0A00_0005 }, // beq pc_sw + 0x24
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: pc_sw + 0x08, target: Some(pc_sw + 0x24), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: pc_sw + 0x08, target: Some(pc_sw + 0x0C), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_sw + 0x0C,
+                    end_pc: pc_sw + 0x1C,
+                    insns: vec![
+                        IrInsn { pc: pc_sw + 0x0C, raw: 0xE350_0004 }, // cmp r0, #4
+                        IrInsn { pc: pc_sw + 0x10, raw: 0xE3A0_0001 }, // mov r0, #1
+                        IrInsn { pc: pc_sw + 0x14, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_sw + 0x14, target: None, has_cond: false }],
+                },
+                IrBlock {
+                    pc: pc_sw + 0x1C,
+                    end_pc: pc_sw + 0x24,
+                    insns: vec![
+                        IrInsn { pc: pc_sw + 0x1C, raw: 0xE3A0_0002 }, // mov r0, #2
+                        IrInsn { pc: pc_sw + 0x20, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_sw + 0x20, target: None, has_cond: false }],
+                },
+                IrBlock {
+                    pc: pc_sw + 0x24,
+                    end_pc: pc_sw + 0x2C,
+                    insns: vec![
+                        IrInsn { pc: pc_sw + 0x24, raw: 0xE3A0_0003 }, // mov r0, #3
+                        IrInsn { pc: pc_sw + 0x28, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_sw + 0x28, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_sw + 0x08, pc_sw + 0x0C, pc_sw + 0x1C, pc_sw + 0x24],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        let funcs = vec![f_tramp, f_direct_leaf, f_caller, f_lr_scratch, f_switch];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+
+        // BI1a + BI1b assertions:
+        assert_eq!(cf.returns_live[&pc_tramp], FLAG_NZCV);
+        assert_eq!(cf.returns_live[&pc_leaf], 0, "BI1b: direct-only leaf called before CMP must have returns_live=0");
+        assert_eq!(cf.entry_reads[&pc_leaf], 0, "BI1a: reg-shifted movs must not read C when C is dead");
+        assert_eq!(cf.returns_live[&pc_lr_scr], 0, "BI1b: frame-balanced push/pop lr scratch must not force returns_live=NZCV");
+        assert_eq!(cf.returns_live[&pc_sw], 0, "BI1b: direct-only switch must have returns_live=0");
+
+        // Verify BI1a STILL preserves C backward when C IS live after a reg-shifted logical-S!
+        let f_c_live = IrFunction {
+            name: "fn_bi1a_c_live".into(),
+            entry: 0x001E_0500,
+            symbol: "fn_bi1a_c_live".into(),
+            blocks: vec![IrBlock {
+                pc: 0x001E_0500,
+                end_pc: 0x001E_050C,
+                insns: vec![
+                    IrInsn { pc: 0x001E_0500, raw: 0xE1B0_0110 }, // movs r0, r0, lsl r1
+                    IrInsn { pc: 0x001E_0504, raw: 0x23A0_0001 }, // movcs r0, #1 (reads C!)
+                    IrInsn { pc: 0x001E_0508, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: 0x001E_0508, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+        let cf_c = compute_interprocedural_flags_with_ext(&[f_c_live.clone()], &ext_set, &ext_access, false);
+        let lv_c = analyze_function_liveness(&f_c_live, Some(&cf_c), true);
+        assert_eq!(lv_c.required_by_pc[&0x001E_0500], FLAG_C, "BI1a: C must be required when read after reg-shift");
+        assert_eq!(lv_c.block_live_in[&0x001E_0500], FLAG_C, "BI1a: C must flow live-in backward when C is live after");
+        let lv_leaf = analyze_function_liveness(&funcs[1], Some(&cf), true);
+        assert_eq!(lv_leaf.required_by_pc[&(pc_leaf + 4)] & FLAG_C, 0, "BI1a: C must NOT be required when dead");
+        assert_eq!(lv_leaf.block_live_in[&pc_leaf], 0, "BI1a: block_live_in must be 0 when C is dead");
+
+        // BI2b assertion: compile `f_switch` and verify `tst w24, #0x40000000` (0x7202_031F) is ELIMINATED!
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let cfg = EmitConfig::default();
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf_sw, _) = compile_shard_to_elf(3, &funcs, &[4], &ctx, true, None).unwrap();
+        let w_sw: Vec<u32> = elf_sw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(
+            !w_sw.contains(&0x7202_031F),
+            "BI2b: expected ZERO `tst w24, #0x40000000` across CMP; BHI; BEQ fallthrough!"
+        );
+        // Must have `msr nzcv, x24` (0xD51B_4218) in the cold resume thunk for `pc_sw + 0x08`!
+        assert!(
+            w_sw.contains(&0xD51B_4218),
+            "BI2b: expected cold resume `msr nzcv, x24` thunk for hw_ft_in block"
+        );
+
+        // BI4a assertion: indirect helpers use branch-free `csel x11, x11, x12, eq` (0x9A8C_016B)
+        // and `and w0, w11, #1` (0x1200_0160) in all 3 helpers!
+        let mut hb = starboard_a64_elf::A64ObjectBuilder::new();
+        crate::helpers::emit_fast_dispatch_helpers(&mut hb, false);
+        let elf_ind = hb.finish_elf64().unwrap();
+        let w_ind: Vec<u32> = elf_ind.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let csel_cnt = w_ind.iter().filter(|&&w| w == 0x9A8C_016B).count();
+        let and_bit0_cnt = w_ind.iter().filter(|&&w| w == 0x1200_0160).count();
+        assert_eq!(csel_cnt, 3, "BI4a: expected 3 branch-free `csel x11, x11, x12, eq` in indirect helpers, got {csel_cnt}");
+        assert_eq!(and_bit0_cnt, 3, "BI4a: expected 3 branch-free `and w0, w11, #1` in indirect helpers, got {and_bit0_cnt}");
     }
 }

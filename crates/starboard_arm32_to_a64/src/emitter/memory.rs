@@ -1096,6 +1096,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let do_entry_seed = !self.stream_seeded[slot]
             && self.cur_block_pc == self.func.entry
             && self.entry_not_reentered;
+        // BI4b: Store negative remaining page bytes `off_reg = (h & 0xFFF) - 4096` (in [-4096, 0]).
+        // Then `adds off_reg, off_reg, #imm; b.gt reseed` fuses the page-bounds check and offset
+        // advance into 2 instructions (and `0x2000` poison from Rd*/resume is +8192 > 0 -> always GT!).
         if do_entry_seed {
             self.stream_seeded[slot] = true;
             self.emit_fast_read_check(h, size, slow_lbl, off_reg);
@@ -1110,7 +1113,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 (2, false) => self.hot().ldrh_post(dst_w, ptr_reg, imm as i32),
                 _ => self.hot().ldr_w_post(dst_w, ptr_reg, imm as i32),
             }
-            self.hot().add_w_imm(off_reg, off_reg, imm);
+            self.hot().sub_w_imm(off_reg, off_reg, 4096 - imm);
             self.hot().bind(done_lbl);
             self.commit_dst(dst_w, rd);
             self.hot().add_w_imm(h, h, imm);
@@ -1119,16 +1122,28 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.emit_materialize_nzcv();
             self.hw_nzcv_valid = false;
             self.hw_nz_valid = false;
-            self.hot().cmp_w_imm(off_reg, 4096 - size);
-            self.emit_cold_b(CC_HI, reseed_lbl);
-            match (size, signed) {
-                (1, true) => self.hot().ldrsb_w_post(dst_w, ptr_reg, imm as i32),
-                (1, false) => self.hot().ldrb_post(dst_w, ptr_reg, imm as i32),
-                (2, true) => self.hot().ldrsh_w_post(dst_w, ptr_reg, imm as i32),
-                (2, false) => self.hot().ldrh_post(dst_w, ptr_reg, imm as i32),
-                _ => self.hot().ldr_w_post(dst_w, ptr_reg, imm as i32),
+            if imm >= size {
+                self.hot().adds_w_imm(off_reg, off_reg, imm);
+                self.emit_cold_b(CC_GT, reseed_lbl);
+                match (size, signed) {
+                    (1, true) => self.hot().ldrsb_w_post(dst_w, ptr_reg, imm as i32),
+                    (1, false) => self.hot().ldrb_post(dst_w, ptr_reg, imm as i32),
+                    (2, true) => self.hot().ldrsh_w_post(dst_w, ptr_reg, imm as i32),
+                    (2, false) => self.hot().ldrh_post(dst_w, ptr_reg, imm as i32),
+                    _ => self.hot().ldr_w_post(dst_w, ptr_reg, imm as i32),
+                }
+            } else {
+                self.hot().cmn_w_imm(off_reg, size);
+                self.emit_cold_b(CC_GT, reseed_lbl);
+                match (size, signed) {
+                    (1, true) => self.hot().ldrsb_w_post(dst_w, ptr_reg, imm as i32),
+                    (1, false) => self.hot().ldrb_post(dst_w, ptr_reg, imm as i32),
+                    (2, true) => self.hot().ldrsh_w_post(dst_w, ptr_reg, imm as i32),
+                    (2, false) => self.hot().ldrh_post(dst_w, ptr_reg, imm as i32),
+                    _ => self.hot().ldr_w_post(dst_w, ptr_reg, imm as i32),
+                }
+                self.hot().add_w_imm(off_reg, off_reg, imm);
             }
-            self.hot().add_w_imm(off_reg, off_reg, imm);
             self.hot().bind(done_lbl);
             self.commit_dst(dst_w, rd);
             self.hot().add_w_imm(h, h, imm);
@@ -1146,12 +1161,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if size == 1 {
                 self.scratch.cold.cbz_lbl(1, 11, slow_lbl);
                 self.scratch.cold.and_w_imm(off_reg, h, 0xFFF);
+                self.scratch.cold.sub_w_imm(off_reg, off_reg, 4096 - imm);
             } else {
                 self.scratch.cold.and_w_imm(12, h, 0xFFF);
                 self.scratch.cold.cmp_w_imm(12, 4096 - size);
                 self.scratch.cold.ccmp_x_imm(11, 0, 4, CC_LS);
                 self.scratch.cold.b_cond_lbl(CC_EQ, slow_lbl);
-                self.scratch.cold.mov_w(off_reg, 12);
+                self.scratch.cold.sub_w_imm(off_reg, 12, 4096 - imm);
             }
             self.scratch.cold.add_x_uxtw(ptr_reg, 11, h, 0);
             match (size, signed) {
@@ -1161,7 +1177,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 (2, false) => self.scratch.cold.ldrh_post(dst_w, ptr_reg, imm as i32),
                 _ => self.scratch.cold.ldr_w_post(dst_w, ptr_reg, imm as i32),
             }
-            self.scratch.cold.add_w_imm(off_reg, off_reg, imm);
             self.scratch.cold.b_lbl(done_lbl);
         }
 
