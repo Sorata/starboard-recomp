@@ -1437,6 +1437,23 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         };
 
         let tail_src_off = span - chunk_bytes;
+        // BN2: When this block copy is immediately followed by `BX lr` / `MOV pc, lr` and ALL
+        // transferred registers are dead in the function's return-live mask, skip writing the
+        // copied payload back into architectural guest state (`[x23]` / `[x21]` / promoted regs).
+        let followed_by_lr_ret = self.in_cond_depth == 0
+            && self.fast_abi
+            && !self.ctx.cfg.block_entry_hooks
+            && start + n_pairs * 2 + 1 == insns.len()
+            && matches!(insns[start + n_pairs * 2].raw, 0xE12F_FF1E | 0xE1A0_F00E);
+        let skip_all_state_wb = followed_by_lr_ret
+            && if is_vfp {
+                (first_lane..first_lane + words)
+                    .all(|l| (self.return_live_vfp & (1u32 << l)) == 0)
+            } else {
+                regs[..words]
+                    .iter()
+                    .all(|&r| r != 14 && (self.return_live_gprs & (1u16 << r)) == 0)
+            };
         if single_pair_buffered {
             // BM2: Load ALL `span` bytes from `src_ptr` first, then store ALL to `dst_ptr`
             // (and guest state), so arbitrary overlap / `dst == src` is 100% exact on the hot path.
@@ -1483,7 +1500,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
             // Update guest architectural registers / state from buffered regs (or `dst_ptr`,
             // which now holds the exact pre-store bytes of `src_ptr[0..span]`).
-            if can_stream_tail {
+            if skip_all_state_wb {
+                // Dead on return: skip all architectural state writeback!
+            } else if can_stream_tail {
                 let sbo = if is_vfp {
                     OFF_GUEST_VFP + (first_lane as u32) * 4
                 } else {
@@ -1578,7 +1597,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                 }
             }
-        } else if can_stream_tail {
+        } else if can_stream_tail && !skip_all_state_wb {
             // BC1: Use single-insn unaligned `stur q, [base, #sbo]` when storing one 16B tail chunk
             // at an unaligned offset `<= 255` (e.g. `r3..r6` at `[x21, #12]` or VFP at `[x23, #76+..]`),
             // avoiding `add x11, base, #sbo`!
@@ -1687,7 +1706,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().ldr_w(10, src_ptr, off);
                 self.hot().str_w(10, dst_ptr, off);
             }
-            if is_vfp {
+            if skip_all_state_wb {
+                // Dead on return: skip all architectural state writeback!
+            } else if is_vfp {
                 let mut wi = 0usize;
                 while wi + 1 < words {
                     let l0 = first_lane + wi;
@@ -1988,7 +2009,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             (fp_r, 9u32, 12u32)
         };
 
+        let followed_by_lr_ret = self.in_cond_depth == 0
+            && self.fast_abi
+            && !self.ctx.cfg.block_entry_hooks
+            && side_op.is_none()
+            && start + m.consumed + 1 == insns.len()
+            && matches!(insns[start + m.consumed].raw, 0xE12F_FF1E | 0xE1A0_F00E);
+        let skip_all_last_regs = followed_by_lr_ret
+            && last_regs
+                .iter()
+                .all(|&r| r != 14 && (self.return_live_gprs & (1u16 << r)) == 0);
+
         let emit_populate_last_regs = |this: &mut Self, base_ptr: u32, base_off: u32| {
+            if skip_all_last_regs {
+                return;
+            }
             let n_last = last_regs.len();
             let mut wi = 0usize;
             while wi + 1 < n_last {
@@ -2359,63 +2394,171 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         };
         let _ = self.scratch.helpers.get_or_alloc(self.obj, rd_sh);
         let _ = self.scratch.helpers.get_or_alloc(self.obj, wr_sh);
-        self.clear_mem_caches();
         let had_w8 = self.w8_has_fpscr_bad;
+
+        // BN3: Reuse live `rcache`/`wcache` on non-post-inc word copy runs (e.g. `#2 0x001F9A24`)
+        // instead of unconditionally clearing caches and re-walking both page tables.
+        let mut reuse_src_rc = false;
+        let mut reuse_src_wc = false;
+        let mut src_c_off = 0i32;
+        let mut reuse_dst_wc = false;
+        let mut dst_c_off = 0i32;
+        if self.in_cond_depth == 0 && !is_post {
+            if let Some((rc_rn, c_off)) = self.rcache {
+                if rc_rn == rn {
+                    let d_min = (s_off0 as i32) - c_off;
+                    let d_max = d_min + (span as i32);
+                    if (d_min >= 0 && d_max <= 4096 && d_min <= 512)
+                        || (d_min < 0 && (-d_min) <= 512 && span <= 4096)
+                    {
+                        reuse_src_rc = true;
+                        src_c_off = c_off;
+                    }
+                }
+            }
+            if !reuse_src_rc && self.plan.wcache_ptr_reg.is_some() {
+                if let Some((wc_rn, c_off)) = self.wcache {
+                    if wc_rn == rn {
+                        let d_min = (s_off0 as i32) - c_off;
+                        let d_max = d_min + (span as i32);
+                        if (d_min >= 0 && d_max <= 4096 && d_min <= 512)
+                            || (d_min < 0 && (-d_min) <= 512 && span <= 4096)
+                        {
+                            reuse_src_wc = true;
+                            src_c_off = c_off;
+                        }
+                    }
+                }
+            }
+            if self.plan.wcache_fp_reg.is_some() && self.plan.wcache_ptr_reg.is_some() {
+                if let Some((wc_rn, c_off)) = self.wcache {
+                    if wc_rn == rd {
+                        let d_min = (d_off0 as i32) - c_off;
+                        let d_max = d_min + (span as i32);
+                        if (d_min >= 0 && d_max <= 4096 && d_min <= 512)
+                            || (d_min < 0 && (-d_min) <= 512 && span <= 4096)
+                        {
+                            reuse_dst_wc = true;
+                            dst_c_off = c_off;
+                        }
+                    }
+                }
+            }
+        }
+        let had_rc = self.rcache.is_some();
+        let had_wc = self.wcache.is_some();
+        if is_post {
+            self.clear_mem_caches();
+        }
 
         let slow_lbl = self.new_label();
         let done_lbl = self.new_label();
         let pc0 = insns[start].pc;
 
-        let src_w = if s_off0 == 0 {
-            self.reg_or_load(13, rn, pc0)
+        let provably_disjoint = rn == rd && d_off0.abs_diff(s_off0) >= span;
+        let need_src_w = !provably_disjoint || (!reuse_src_rc && !reuse_src_wc) || is_post;
+        let need_dst_w = !provably_disjoint || !reuse_dst_wc || is_post;
+        let src_w = if need_src_w {
+            if s_off0 == 0 {
+                self.reg_or_load(13, rn, pc0)
+            } else {
+                let b = self.reg_or_load(9, rn, pc0);
+                self.hot().add_w_imm(13, b, s_off0);
+                13
+            }
         } else {
-            let b = self.reg_or_load(9, rn, pc0);
-            self.hot().add_w_imm(13, b, s_off0);
             13
         };
-        let dst_w = if d_off0 == 0 {
-            self.reg_or_load(14, rd, pc0)
+        let dst_w = if need_dst_w {
+            if d_off0 == 0 {
+                self.reg_or_load(14, rd, pc0)
+            } else {
+                let b = self.reg_or_load(10, rd, pc0);
+                self.hot().add_w_imm(14, b, d_off0);
+                14
+            }
         } else {
-            let b = self.reg_or_load(10, rd, pc0);
-            self.hot().add_w_imm(14, b, d_off0);
             14
         };
 
         self.emit_materialize_nzcv();
         self.hw_nzcv_valid = false;
         self.hw_nz_valid = false;
-        self.hot().sub_w(9, dst_w, src_w);
-        self.hot().add_w_imm(9, 9, span - 1);
-        self.hot().cmp_w_imm(9, 2 * span - 2);
-        self.emit_cold_b(CC_LS, slow_lbl);
-
-        self.emit_fast_read_check(src_w, span, slow_lbl, 12);
-        self.hot().add_x_uxtw(9, 11, src_w, 0);
-        let (fp_reg, ptr_reg) = self.emit_write_page_resolve(dst_w, span, slow_lbl, 0);
-        self.hot().add_x_uxtw(12, ptr_reg, 10, 0);
-
-        let mut off = 0u32;
-        while off + 32 <= span {
-            self.hot().ldp_q(0, 1, 9, off as i32);
-            self.hot().stp_q(0, 1, 12, off as i32);
-            off += 32;
-        }
-        while off + 16 <= span {
-            self.hot().ldr_q(0, 9, off);
-            self.hot().str_q(0, 12, off);
-            off += 16;
-        }
-        while off + 8 <= span {
-            self.hot().ldr_x(10, 9, off);
-            self.hot().str_x(10, 12, off);
-            off += 8;
-        }
-        if off + 4 <= span {
-            self.hot().ldr_w(10, 9, off);
-            self.hot().str_w(10, 12, off);
+        if !provably_disjoint {
+            self.hot().sub_w(9, dst_w, src_w);
+            self.hot().add_w_imm(9, 9, span - 1);
+            self.hot().cmp_w_imm(9, 2 * span - 2);
+            self.emit_cold_b(CC_LS, slow_lbl);
         }
 
-        // Commit only the last written word/doubleword for each distinct transferred reg (in order of first appearance).
+        let src_ptr = if reuse_src_rc || reuse_src_wc {
+            let off_r = if reuse_src_rc { 16u32 } else { 17u32 };
+            let base_p = if reuse_src_rc {
+                15u32
+            } else {
+                self.plan.wcache_ptr_reg.unwrap() as u32
+            };
+            let d_min = (s_off0 as i32) - src_c_off;
+            if d_min >= 0 {
+                let d_max = (d_min as u32) + span;
+                self.hot().cmp_w_imm(off_r, 4096 - d_max);
+                self.emit_cold_b(CC_HI, slow_lbl);
+                if d_min == 0 {
+                    base_p
+                } else {
+                    self.hot().add_x_imm(9, base_p, d_min as u32);
+                    9
+                }
+            } else {
+                let lo = (-d_min) as u32;
+                self.hot().sub_w_imm(10, off_r, lo);
+                self.hot().cmp_w_imm(10, 4096 - span);
+                self.emit_cold_b(CC_HI, slow_lbl);
+                self.hot().sub_x_imm(9, base_p, lo);
+                9
+            }
+        } else {
+            self.emit_fast_read_check(src_w, span, slow_lbl, 12);
+            self.hot().add_x_uxtw(9, 11, src_w, 0);
+            9
+        };
+
+        let (fp_reg, dst_ptr) = if reuse_dst_wc {
+            let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
+            let ptr_c = self.plan.wcache_ptr_reg.unwrap() as u32;
+            let d_min = (d_off0 as i32) - dst_c_off;
+            if d_min >= 0 {
+                let d_max = (d_min as u32) + span;
+                self.hot().cmp_w_imm(17, 4096 - d_max);
+                self.emit_cold_b(CC_HI, slow_lbl);
+                let dp = if d_min == 0 {
+                    ptr_c
+                } else {
+                    self.hot().add_x_imm(12, ptr_c, d_min as u32);
+                    12
+                };
+                (fp_c, dp)
+            } else {
+                let lo = (-d_min) as u32;
+                self.hot().sub_w_imm(10, 17, lo);
+                self.hot().cmp_w_imm(10, 4096 - span);
+                self.emit_cold_b(CC_HI, slow_lbl);
+                self.hot().sub_x_imm(12, ptr_c, lo);
+                (fp_c, 12)
+            }
+        } else {
+            let (fp_r, ptr_r) = self.emit_write_page_resolve(dst_w, span, slow_lbl, 0);
+            self.hot().add_x_uxtw(12, ptr_r, 10, 0);
+            (fp_r, 12)
+        };
+
+        // Commit only the last written word/doubleword for each distinct transferred reg (in order
+        // of first appearance), pruning registers dead on immediate `BX lr` / `MOV pc, lr` return (BN2).
+        let followed_by_lr_ret = self.in_cond_depth == 0
+            && self.fast_abi
+            && !self.ctx.cfg.block_entry_hooks
+            && start + count * 2 + 1 == insns.len()
+            && matches!(insns[start + count * 2].raw, 0xE12F_FF1E | 0xE1A0_F00E);
         let mut last_idx: Vec<(u8, usize)> = Vec::new();
         for (k, &(_, _, rtk, _, _)) in pairs.iter().enumerate() {
             if let Some(entry) = last_idx.iter_mut().find(|e| e.0 == rtk) {
@@ -2424,24 +2567,82 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 last_idx.push((rtk, k));
             }
         }
+        if !is_post && !is_vfp && !is_vfp64 {
+            for &(rtk, _) in &last_idx {
+                self.invalidate_rcache_reg(rtk);
+            }
+        }
+        if followed_by_lr_ret {
+            last_idx.retain(|&(rtk, _)| {
+                if is_vfp64 {
+                    (self.return_live_vfp & (3u32 << (rtk * 2))) != 0
+                } else if is_vfp {
+                    (self.return_live_vfp & (1u32 << rtk)) != 0
+                } else {
+                    rtk == 14 || (self.return_live_gprs & (1u16 << rtk)) != 0
+                }
+            });
+        }
+
         let reg_map = self.plan.reg_map;
         let vfp_map = self.plan.vfp_map;
-        for (rtk, last_k) in last_idx {
-            let src_o = (last_k as u32) * elem_sz;
-            if is_vfp64 {
-                self.hot().ldr_x(10, 9, src_o);
-                self.hot().stur_x(10, 23, (OFF_GUEST_VFP + (rtk as u32) * 8) as i32);
-            } else if is_vfp {
-                let d0 = vfp_map[rtk as usize].map_or(0u32, |s| s as u32);
-                self.hot().ldr_s(d0, 9, src_o);
-                if vfp_map[rtk as usize].is_none() {
-                    self.hot().str_s(0, 23, OFF_GUEST_VFP + (rtk as u32) * 4);
-                }
-            } else {
+        // BN3: When an odd-word GPR copy has only a single live reg at the trailing 4B word,
+        // load directly into its target reg (or `w10`) and store to `[x21]` without reloading!
+        let fuse_tail_w4 = !is_vfp
+            && !is_vfp64
+            && (span & 7) == 4
+            && last_idx.len() == 1
+            && last_idx[0].1 == count - 1;
+
+        let mut off = 0u32;
+        while off + 32 <= span {
+            self.hot().ldp_q(0, 1, src_ptr, off as i32);
+            self.hot().stp_q(0, 1, dst_ptr, off as i32);
+            off += 32;
+        }
+        while off + 16 <= span {
+            self.hot().ldr_q(0, src_ptr, off);
+            self.hot().str_q(0, dst_ptr, off);
+            off += 16;
+        }
+        while off + 8 <= span {
+            self.hot().ldr_x(10, src_ptr, off);
+            self.hot().str_x(10, dst_ptr, off);
+            off += 8;
+        }
+        if off + 4 <= span {
+            if fuse_tail_w4 {
+                let rtk = last_idx[0].0;
                 let d0 = reg_map[rtk as usize].map_or(10u32, |h| h as u32);
-                self.hot().ldr_w(d0, 9, src_o);
+                self.hot().ldr_w(d0, src_ptr, off);
+                self.hot().str_w(d0, dst_ptr, off);
                 if reg_map[rtk as usize].is_none() {
                     self.hot().str_w(10, 21, OFF_STATE_R + (rtk as u32) * 4);
+                }
+            } else {
+                self.hot().ldr_w(10, src_ptr, off);
+                self.hot().str_w(10, dst_ptr, off);
+            }
+        }
+
+        if !fuse_tail_w4 {
+            for (rtk, last_k) in last_idx {
+                let src_o = (last_k as u32) * elem_sz;
+                if is_vfp64 {
+                    self.hot().ldr_x(10, src_ptr, src_o);
+                    self.hot().stur_x(10, 23, (OFF_GUEST_VFP + (rtk as u32) * 8) as i32);
+                } else if is_vfp {
+                    let d0 = vfp_map[rtk as usize].map_or(0u32, |s| s as u32);
+                    self.hot().ldr_s(d0, src_ptr, src_o);
+                    if vfp_map[rtk as usize].is_none() {
+                        self.hot().str_s(0, 23, OFF_GUEST_VFP + (rtk as u32) * 4);
+                    }
+                } else {
+                    let d0 = reg_map[rtk as usize].map_or(10u32, |h| h as u32);
+                    self.hot().ldr_w(d0, src_ptr, src_o);
+                    if reg_map[rtk as usize].is_none() {
+                        self.hot().str_w(10, 21, OFF_STATE_R + (rtk as u32) * 4);
+                    }
                 }
             }
         }
@@ -2523,6 +2724,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.scratch.cold.str_w(9, 21, OFF_STATE_R + (rd as u32) * 4);
                 }
             }
+        }
+        if had_rc && self.plan.needs_mem_reads {
+            self.scratch.cold.movz_w(16, 0x2000, 0);
+        }
+        if had_wc && self.plan.wcache_fp_reg.is_some() {
+            self.scratch.cold.movz_w(17, 0x2000, 0);
         }
         if had_w8 {
             self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
@@ -4758,7 +4965,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         let ret_epi = if has_pc { Some(self.return_epilogue_label(0)) } else { None };
         if let Some(re) = ret_epi {
-            if re == self.epi_nf_lbl && self.in_cond_depth == 0 {
+            if self.is_nf_epilogue(re) && self.in_cond_depth == 0 {
                 self.nzcv_in_hw_only = false;
                 self.hw_nzcv_valid = false;
                 self.hw_nz_valid = false;

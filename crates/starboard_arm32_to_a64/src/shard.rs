@@ -371,6 +371,28 @@ pub fn compile_program_to_switch_plugin(
         &opts.external_access,
         false,
     );
+    if std::env::var_os("SM3DL_AOT_DUMP_IP_STATS").is_some() {
+        let n_vfp_pruned = callee_flags.return_live_vfp.values().filter(|&&m| m != 0xFFFF_FFFF).count();
+        let n_vfp_zero = callee_flags.return_live_vfp.values().filter(|&&m| m == 0).count();
+        let n_gpr_pruned = callee_flags.return_live_gprs.values().filter(|&&m| m != 0x7FFF).count();
+        eprintln!(
+            "[ip-stats] fns={} ind_call_flags=0x{:x} ind_tail_flags=0x{:x} vfp_pruned={} vfp_zero={} gpr_pruned={}",
+            functions.len(),
+            callee_flags.indirect_call_flags,
+            callee_flags.indirect_tail_flags,
+            n_vfp_pruned,
+            n_vfp_zero,
+            n_gpr_pruned,
+        );
+        for &pc in &[0x0027_CB64u32, 0x0027_C18C, 0x0029_2308, 0x0010_AED4, 0x0033_8D80, 0x0037_7FD0] {
+            if let (Some(g), Some(v)) = (
+                callee_flags.return_live_gprs.get(&pc),
+                callee_flags.return_live_vfp.get(&pc),
+            ) {
+                eprintln!("[ip-stats]   0x{pc:08x}: ret_gpr=0x{g:04x} ret_vfp=0x{v:08x}");
+            }
+        }
+    }
     let program_info = compute_asm_program_info_with_ext(
         functions,
         &external_set,
@@ -6487,10 +6509,15 @@ mod tests {
             !w_v3.iter().any(|&w| (w & 0xFFC0_03FF) == 0xF900_03F8),
             "BJ1a: 1-block VFP leaf must not save callee-saved x24"
         );
-        // Look at the first 25 instructions after `stp x29, x30` (the hot prologue before `cbz w4`):
-        // Zero `ldp s*, s*, [x23, #...]` ((w & 0xFFC0_03E0) == 0x2D40_02E0) in the hot prologue!
-        let stp_idx = w_v3.iter().position(|&w| (w & 0xFFC0_7FFF) == 0xA980_7BFD).unwrap();
-        let pro_slice = &w_v3[stp_idx..stp_idx + 20];
+        // Look at the hot prologue before the first `ret` (`0xD65F_03C0`): with BN1, `vec3_sub` is a
+        // zero-frame VFP leaf (no hot `stp x29, x30`), and def_before_use VFP regs s0..s8 must not
+        // be loaded from `[x23]` (`ldp s*, s*, [x23, #...]`, `(w & 0xFFC0_03E0) == 0x2D40_02E0`).
+        let text_words: Vec<u32> = elf_v3[0x40..]
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let ret_idx = text_words.iter().position(|&w| w == 0xD65F_03C0).unwrap_or(text_words.len());
+        let pro_slice = &text_words[..ret_idx.min(20)];
         assert!(
             !pro_slice.iter().any(|&w| (w & 0xFFC0_03E0) == 0x2D40_02E0),
             "BJ1b: def_before_use VFP regs s0..s8 must not be loaded from [x23] in hot prologue"
@@ -7027,6 +7054,290 @@ mod tests {
         assert!(
             w_bm5.iter().any(|&w| (w & 0xFFFF_FC00) == 0x1E26_0000),
             "BM5: `VMOV r0, s1` after `VMOV.F32 s1, s0` must forward via `fmov w*, s*` from recent_vfp"
+        );
+    }
+
+    #[test]
+    fn test_batch_bn_zeroframe_vfp_deadret_copycache_indflags() {
+        use crate::ir::{EdgeKind, IrBlock, IrEdge, IrFunction, IrInsn};
+        use crate::liveness::compute_interprocedural_flags_with_ext;
+        use crate::program_info::compute_asm_program_info_with_ext;
+
+        let mk_edge = |kind: EdgeKind, target: Option<u32>, site: u32, has_cond: bool| IrEdge {
+            kind,
+            target,
+            site,
+            has_cond,
+        };
+        let to_words = |elf: &[u8]| -> Vec<u32> {
+            elf[0x40..]
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+
+        // BN1 + BN2: `vec3_sub` VFP math leaf (`VLDR s0..s5`, `VSUB.F32 s6..s8`, `VSTR s6..s8`, `BX lr`)
+        let pc_v3 = 0x0010_8000;
+        let f_v3 = IrFunction {
+            entry: pc_v3,
+            name: "fn_bn_v3".into(),
+            symbol: "fn_bn_v3".into(),
+            blocks: vec![IrBlock {
+                pc: pc_v3,
+                end_pc: pc_v3 + 0x34,
+                insns: vec![
+                    IrInsn { pc: pc_v3 + 0x00, raw: 0xED91_0A00 }, // vldr s0, [r1, #0]
+                    IrInsn { pc: pc_v3 + 0x04, raw: 0xEDD1_0A01 }, // vldr s1, [r1, #4]
+                    IrInsn { pc: pc_v3 + 0x08, raw: 0xED91_1A02 }, // vldr s2, [r1, #8]
+                    IrInsn { pc: pc_v3 + 0x0C, raw: 0xEDD1_1A03 }, // vldr s3, [r1, #12]
+                    IrInsn { pc: pc_v3 + 0x10, raw: 0xED92_2A00 }, // vldr s4, [r2, #0]
+                    IrInsn { pc: pc_v3 + 0x14, raw: 0xEDD2_2A01 }, // vldr s5, [r2, #4]
+                    IrInsn { pc: pc_v3 + 0x18, raw: 0xEE30_3A42 }, // vsub.f32 s6, s0, s4
+                    IrInsn { pc: pc_v3 + 0x1C, raw: 0xEE70_3AE2 }, // vsub.f32 s7, s1, s5
+                    IrInsn { pc: pc_v3 + 0x20, raw: 0xEE31_4A41 }, // vsub.f32 s8, s2, s3
+                    IrInsn { pc: pc_v3 + 0x24, raw: 0xED80_3A00 }, // vstr s6, [r0, #0]
+                    IrInsn { pc: pc_v3 + 0x28, raw: 0xEDC0_3A01 }, // vstr s7, [r0, #4]
+                    IrInsn { pc: pc_v3 + 0x2C, raw: 0xED80_4A02 }, // vstr s8, [r0, #8]
+                    IrInsn { pc: pc_v3 + 0x30, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![mk_edge(EdgeKind::Return, None, pc_v3 + 0x30, false)],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_v3],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // BN2: `mtx34_copy` (`VLDMIA r1, {s0-s11}; VSTMIA r0, {s0-s11}; BX lr`)
+        let pc_mc = 0x0010_8100;
+        let f_mc = IrFunction {
+            entry: pc_mc,
+            name: "fn_bn_mc".into(),
+            symbol: "fn_bn_mc".into(),
+            blocks: vec![IrBlock {
+                pc: pc_mc,
+                end_pc: pc_mc + 0x0C,
+                insns: vec![
+                    IrInsn { pc: pc_mc + 0x00, raw: 0xEC91_0A0C }, // vldmia r1, {s0-s11}
+                    IrInsn { pc: pc_mc + 0x04, raw: 0xEC80_0A0C }, // vstmia r0, {s0-s11}
+                    IrInsn { pc: pc_mc + 0x08, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![mk_edge(EdgeKind::Return, None, pc_mc + 0x08, false)],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_mc],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // BN2 + BN4 caller: calls `fn_bn_v3`, `fn_bn_mc`, then does `CMP r0, #0; BLX r3` and exits
+        // overwriting `r0` (so `s0..s11` are dead on return from both `fn_bn_v3` & `fn_bn_mc` and
+        // flags are dead across `BLX r3`!).
+        let pc_call = 0x0010_8200;
+        let bl_v3 = ((pc_v3.wrapping_sub(pc_call + 0x04 + 8)) >> 2) & 0x00FF_FFFF;
+        let bl_mc = ((pc_mc.wrapping_sub(pc_call + 0x08 + 8)) >> 2) & 0x00FF_FFFF;
+        let f_call = IrFunction {
+            entry: pc_call,
+            name: "fn_bn_caller".into(),
+            symbol: "fn_bn_caller".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_call,
+                    end_pc: pc_call + 0x08,
+                    insns: vec![
+                        IrInsn { pc: pc_call + 0x00, raw: 0xE92D_4010 }, // push {r4, lr}
+                        IrInsn { pc: pc_call + 0x04, raw: 0xEB00_0000 | bl_v3 }, // bl fn_bn_v3
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::DirectCall, Some(pc_v3), pc_call + 0x04, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_call + 0x08), pc_call + 0x04, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_call + 0x08,
+                    end_pc: pc_call + 0x0C,
+                    insns: vec![
+                        IrInsn { pc: pc_call + 0x08, raw: 0xEB00_0000 | bl_mc }, // bl fn_bn_mc
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::DirectCall, Some(pc_mc), pc_call + 0x08, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_call + 0x0C), pc_call + 0x08, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_call + 0x0C,
+                    end_pc: pc_call + 0x14,
+                    insns: vec![
+                        IrInsn { pc: pc_call + 0x0C, raw: 0xE350_0000 }, // cmp r0, #0 (dirties flags)
+                        IrInsn { pc: pc_call + 0x10, raw: 0xE12F_FF33 }, // blx r3 (indirect call)
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::IndirectCall, None, pc_call + 0x10, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_call + 0x14), pc_call + 0x10, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_call + 0x14,
+                    end_pc: pc_call + 0x1C,
+                    insns: vec![
+                        IrInsn { pc: pc_call + 0x14, raw: 0xE3A0_0000 }, // mov r0, #0
+                        IrInsn { pc: pc_call + 0x18, raw: 0xEAFF_FFF8 }, // b pc_call (main loop: never returns!)
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Branch, Some(pc_call), pc_call + 0x18, false)],
+                },
+            ],
+            resume_entries: vec![pc_call + 0x08, pc_call + 0x0C, pc_call + 0x14],
+            dispatch_entries: vec![pc_call, pc_call + 0x08, pc_call + 0x0C, pc_call + 0x14],
+            direct_calls: vec![(pc_call + 0x04, pc_v3), (pc_call + 0x08, pc_mc)],
+            can_be_indirect_target: false,
+        };
+
+        // BN4 indirect target (does NOT read incoming flags!)
+        let pc_itgt = 0x0010_8300;
+        let f_itgt = IrFunction {
+            entry: pc_itgt,
+            name: "fn_bn_itgt".into(),
+            symbol: "fn_bn_itgt".into(),
+            blocks: vec![IrBlock {
+                pc: pc_itgt,
+                end_pc: pc_itgt + 0x08,
+                insns: vec![
+                    IrInsn { pc: pc_itgt + 0x00, raw: 0xE280_0001 }, // add r0, r0, #1
+                    IrInsn { pc: pc_itgt + 0x04, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![mk_edge(EdgeKind::Return, None, pc_itgt + 0x04, false)],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_itgt],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // BN3: Word copy run reusing live `rcache` on `r1` AND live `wcache` on `r0`!
+        // Non-leaf (calls external `0x0010_9000` after the copy) so caller-saved regs remain free
+        // for `wcache_fp_reg` & `wcache_ptr_reg`, matching real SM3DL functions like `#2 0x001F9A24`.
+        let pc_wc = 0x0010_8400;
+        let pc_ext_stub = 0x0010_9000u32;
+        let bl_wc = ((pc_ext_stub.wrapping_sub(pc_wc + 0x24 + 8)) >> 2) & 0x00FF_FFFF;
+        let f_wc = IrFunction {
+            entry: pc_wc,
+            name: "fn_bn_wc".into(),
+            symbol: "fn_bn_wc".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_wc,
+                    end_pc: pc_wc + 0x28,
+                    insns: vec![
+                        IrInsn { pc: pc_wc + 0x00, raw: 0xE591_2000 }, // ldr r2, [r1, #0] (seeds rcache)
+                        IrInsn { pc: pc_wc + 0x04, raw: 0xE282_2001 }, // add r2, r2, #1 (splits copy run)
+                        IrInsn { pc: pc_wc + 0x08, raw: 0xE580_2000 }, // str r2, [r0, #0] (seeds wcache)
+                        IrInsn { pc: pc_wc + 0x0C, raw: 0xE591_3004 }, // ldr r3, [r1, #4] (copy run pair 0)
+                        IrInsn { pc: pc_wc + 0x10, raw: 0xE580_3004 }, // str r3, [r0, #4]
+                        IrInsn { pc: pc_wc + 0x14, raw: 0xE591_3008 }, // ldr r3, [r1, #8] (copy run pair 1)
+                        IrInsn { pc: pc_wc + 0x18, raw: 0xE580_3008 }, // str r3, [r0, #8]
+                        IrInsn { pc: pc_wc + 0x1C, raw: 0xE591_300C }, // ldr r3, [r1, #12] (copy run pair 2 -> span=12)
+                        IrInsn { pc: pc_wc + 0x20, raw: 0xE580_300C }, // str r3, [r0, #12]
+                        IrInsn { pc: pc_wc + 0x24, raw: 0xEB00_0000 | bl_wc }, // bl external
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::DirectCall, Some(pc_ext_stub), pc_wc + 0x24, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_wc + 0x28), pc_wc + 0x24, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_wc + 0x28,
+                    end_pc: pc_wc + 0x2C,
+                    insns: vec![IrInsn { pc: pc_wc + 0x28, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_wc + 0x28, false)],
+                },
+            ],
+            resume_entries: vec![pc_wc + 0x28],
+            dispatch_entries: vec![pc_wc, pc_wc + 0x28],
+            direct_calls: vec![(pc_wc + 0x24, pc_ext_stub)],
+            can_be_indirect_target: false,
+        };
+
+        let funcs = vec![f_v3, f_mc, f_call, f_itgt, f_wc];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+
+        // BN2 liveness assertions:
+        assert_eq!(cf.return_live_vfp[&pc_v3], 0, "BN2: s0..s31 must be dead on return from vec3_sub");
+        assert_eq!(cf.return_live_vfp[&pc_mc], 0, "BN2: s0..s31 must be dead on return from mtx34_copy");
+        assert_eq!(
+            cf.return_live_gprs[&pc_wc], 0x7FFF,
+            "BN2 safety: uncalled standalone function must keep ALL GPRs live on return"
+        );
+        assert_eq!(
+            cf.return_live_vfp[&pc_wc], 0xFFFF_FFFF,
+            "BN2 safety: uncalled standalone function must keep ALL VFP lanes live on return"
+        );
+        assert_eq!(cf.indirect_call_flags, 0, "BN4: indirect_call_flags must be 0 when no indirect target reads flags");
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // BN1 + BN2 codegen check on `vec3_sub`:
+        let (elf_v3, _) = compile_shard_to_elf(1, &funcs, &[0], &ctx, true, None).unwrap();
+        let w_v3 = to_words(&elf_v3);
+        let ret_pos = w_v3.iter().position(|&w| w == 0xD65F_03C0).expect("BN1: expected hot ret");
+        // BN1: Zero hot `stp x29, x30, [sp, #-...]!` before first `ret`!
+        assert!(
+            !w_v3[..ret_pos].iter().any(|&w| (w & 0xFFC0_7FFF) == 0xA980_7BFD),
+            "BN1: VFP math leaf vec3_sub must be zero-frame (no hot `stp x29, x30` before ret)"
+        );
+        // BN2: Zero `[x23]` VFP epilogue stores (`stp s*, s*, [x23]` or `str s*, [x23]`) in hot body!
+        assert!(
+            !w_v3[..ret_pos]
+                .iter()
+                .any(|&w| (w & 0xFFC0_03E0) == 0x2D00_02E0 || (w & 0xFFC0_03E0) == 0xBD00_02E0),
+            "BN2: dead-return VFP leaf must emit ZERO `[x23]` VFP stores in hot path before ret"
+        );
+        // BN1: `vfp_slow_raw_lbl` in cold tail saves/restores `x29, x30` locally (`0xA9BF_7BFD` / `0xA8C1_7BFD`)!
+        assert!(
+            w_v3[ret_pos..].contains(&0xA9BF_7BFD) && w_v3[ret_pos..].contains(&0xA8C1_7BFD),
+            "BN1: zero-frame VFP leaf cold stub must locally push/pop x29,x30"
+        );
+
+        // BN2 codegen check on `mtx34_copy`: ZERO `add x11, x23, #0x4c` (`0x9101_32EB`) architectural writeback!
+        let (elf_mc, _) = compile_shard_to_elf(2, &funcs, &[1], &ctx, true, None).unwrap();
+        let w_mc = to_words(&elf_mc);
+        let mc_ret = w_mc.iter().position(|&w| w == 0xD65F_03C0).expect("BN2: expected mtx34_copy ret");
+        assert!(
+            !w_mc[..mc_ret].contains(&0x9101_32EB),
+            "BN2: mtx34_copy with dead s0..s11 on return must skip `[x23]` 48-byte writeback"
+        );
+
+        // BN4 codegen check on `f_call`: `CMP r0, #0; BLX r3` must emit ZERO `str w24, [x21, #OFF_STATE_CPSR]`
+        // (no `mrs x24, nzcv` `0xD53B_4218` in hot body before `sm3dl_afast_indirect`)!
+        let (elf_call, _) = compile_shard_to_elf(3, &funcs, &[2], &ctx, true, None).unwrap();
+        let w_call = to_words(&elf_call);
+        assert!(
+            !w_call.contains(&0xD53B_4218),
+            "BN4: BLX r3 with indirect_call_flags==0 and dead resume flags must skip `mrs x24, nzcv` flush"
+        );
+
+        // BN3 codegen check on `f_wc`: 3-word copy run (`offset +4..+16`, `d_max = 16`, `4096-16 = 0xFF0`)
+        // hits BOTH live `rcache` (`cmp w16, #0xff0` = `0x713F_C21F`) AND live `wcache` (`cmp w17, #0xff0` = `0x713F_C23F`)!
+        let (elf_wc, _) = compile_shard_to_elf(4, &funcs, &[4], &ctx, true, None).unwrap();
+        let w_wc = to_words(&elf_wc);
+        assert!(
+            w_wc.contains(&0x713F_C21F) && w_wc.contains(&0x713F_C23F),
+            "BN3: word copy run must reuse BOTH live rcache (`cmp w16, #0xff0`) and live wcache (`cmp w17, #0xff0`)"
         );
     }
 }

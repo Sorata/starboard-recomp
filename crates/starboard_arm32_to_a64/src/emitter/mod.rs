@@ -3076,6 +3076,9 @@ pub struct FnEmitter<'a, 'b> {
     pub has_pc_switches: bool,
     pub uses_flags: bool,
     pub return_flags_dead: bool,
+    /// BN2: Whole-program live GPR (`r0..r14`) and VFP (`s0..s31`) masks on normal return (`kind == 0`).
+    pub return_live_gprs: u16,
+    pub return_live_vfp: u32,
     pub hoist_x3_gen: bool,
     pub x3_need: HashSet<u32>,
 
@@ -3146,6 +3149,8 @@ pub struct FnEmitter<'a, 'b> {
     pub hook_hw_labels: HashMap<u32, LabelId>,
     pub epi_lbl: LabelId,
     pub epi_nf_lbl: LabelId,
+    pub epi_ret_lbl: LabelId,
+    pub epi_ret_nf_lbl: LabelId,
     pub epi_raw_lbl: LabelId,
     pub vfp_slow_lbl: LabelId,
     pub vfp_slow_raw_lbl: LabelId,
@@ -3170,6 +3175,8 @@ pub struct FnEmitter<'a, 'b> {
     pub touched_w24: bool,
     pub epi_reached: bool,
     pub epi_nf_reached: bool,
+    pub epi_ret_reached: bool,
+    pub epi_ret_nf_reached: bool,
     pub tail_flag_reached: BTreeSet<u32>,
     pub tail_ind_flag_reached: bool,
     pub cur_block_pc: u32,
@@ -3249,6 +3256,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && ctx
                 .callee_flags
                 .map_or(false, |cf| cf.returns_live.get(&func.entry).copied().unwrap_or(0xF) == 0);
+        let (return_live_gprs, return_live_vfp) = if fast_abi && !cfg.block_entry_hooks {
+            if let Some(cf) = ctx.callee_flags {
+                let g = cf.return_live_gprs.get(&func.entry).copied().unwrap_or(0x7FFF) | (1 << 13);
+                let v = cf.return_live_vfp.get(&func.entry).copied().unwrap_or(0xFFFF_FFFF);
+                (g, v)
+            } else {
+                (0x7FFF, 0xFFFF_FFFF)
+            }
+        } else {
+            (0x7FFF, 0xFFFF_FFFF)
+        };
 
         let mut plan = plan_function_resources(
             func,
@@ -3981,6 +3999,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         let epi_lbl = obj.new_label();
         let epi_nf_lbl = obj.new_label();
+        let epi_ret_lbl = obj.new_label();
+        let epi_ret_nf_lbl = obj.new_label();
         let epi_raw_lbl = obj.new_label();
         let vfp_slow_lbl = obj.new_label();
         let vfp_slow_raw_lbl = obj.new_label();
@@ -4004,6 +4024,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             has_pc_switches,
             uses_flags,
             return_flags_dead,
+            return_live_gprs,
+            return_live_vfp,
             hoist_x3_gen,
             x3_need,
             plan,
@@ -4061,6 +4083,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             hook_hw_labels,
             epi_lbl,
             epi_nf_lbl,
+            epi_ret_lbl,
+            epi_ret_nf_lbl,
             epi_raw_lbl,
             vfp_slow_lbl,
             vfp_slow_raw_lbl,
@@ -4083,6 +4107,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             touched_w24: false,
             epi_reached: false,
             epi_nf_reached: false,
+            epi_ret_reached: false,
+            epi_ret_nf_reached: false,
             tail_flag_reached: BTreeSet::new(),
             tail_ind_flag_reached: false,
             cur_block_pc: 0,
@@ -5815,11 +5841,28 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
     }
 
+    #[inline]
+    pub fn is_nf_epilogue(&self, lbl: LabelId) -> bool {
+        lbl == self.epi_nf_lbl || lbl == self.epi_ret_nf_lbl
+    }
+
     pub fn return_epilogue_label(&mut self, kind: u32) -> LabelId {
-        if self.uses_flags
+        let use_ret = kind == 0
+            && self.fast_abi
             && !self.ctx.cfg.block_entry_hooks
-            && (!self.flags_dirty_in_block || (kind == 0 && self.return_flags_dead))
-        {
+            && (self.return_live_gprs != 0x7FFF || self.return_live_vfp != 0xFFFF_FFFF);
+        let nf = self.uses_flags
+            && !self.ctx.cfg.block_entry_hooks
+            && (!self.flags_dirty_in_block || (kind == 0 && self.return_flags_dead));
+        if use_ret {
+            if nf {
+                self.epi_ret_nf_reached = true;
+                self.epi_ret_nf_lbl
+            } else {
+                self.epi_ret_reached = true;
+                self.epi_ret_lbl
+            }
+        } else if nf {
             self.epi_nf_reached = true;
             self.epi_nf_lbl
         } else {
@@ -5830,7 +5873,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
     pub fn emit_return_flow_imm(&mut self, kind: u32, pc_val: u32, detail: u32) {
         let epi = self.return_epilogue_label(kind);
-        if epi == self.epi_nf_lbl && self.in_cond_depth == 0 {
+        if self.is_nf_epilogue(epi) && self.in_cond_depth == 0 {
             self.nzcv_in_hw_only = false;
             self.hw_nzcv_valid = false;
             self.hw_nz_valid = false;
@@ -5852,7 +5895,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
     pub fn emit_return_flow_reg(&mut self, kind: u32, wpc_reg: u32) {
         let epi = self.return_epilogue_label(kind);
-        if epi == self.epi_nf_lbl && self.in_cond_depth == 0 {
+        if self.is_nf_epilogue(epi) && self.in_cond_depth == 0 {
             self.nzcv_in_hw_only = false;
             self.hw_nzcv_valid = false;
             self.hw_nz_valid = false;
@@ -7159,40 +7202,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
-        // Shared VFP slow helper stub
-        if self.uses_vfp_slow {
-            let vfp_h = match self.ctx.cfg.vfp_mode {
-                0 => ShardHelper::Vfp0,
-                1 => ShardHelper::Vfp1,
-                _ => ShardHelper::Vfp2,
-            };
-            let sh_lbl = self.scratch.helpers.get_or_alloc(self.obj, vfp_h);
-            self.scratch.cold.bind(self.vfp_slow_lbl);
-            if fn_hi16 != 0 {
-                self.scratch.cold.movk_w(1, fn_hi16, 16);
-            }
-            self.scratch.cold.bind(self.vfp_slow_raw_lbl);
-            self.scratch.cold.str_x(LR, SP, self.spill0_off);
-            let vfp_f = self.flush_promoted_vfp_items(self.written_promoted_vfp);
-            Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_f, false);
-            self.emit_csgpr_flush_call_to(true);
-            self.scratch.cold.bl_lbl(sh_lbl);
-            self.scratch.cold.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
-            // BH2: `emit_vfp_helper` preserves (x5..x8, x15..x17) for VFP Data Processing and
-            // poisons w16/w17 to 0x2000 for all non-DP VFP ops; no redundant poison needed here.
-            if self.plan.use_fpscr_cache && self.plan.fpscr_bad_reg.is_none() {
-                self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
-            }
-            self.emit_csgpr_reload_call_to(true);
-            let vfp_r = self.flush_promoted_vfp_items(0xFFFF_FFFF);
-            Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
-            self.scratch.cold.tst_w_imm(0, 0xFF);
-            self.epi_reached = true;
-            Self::append_cold_b_to(&mut self.scratch.cold, self.obj, self.small_function, CC_NE, self.epi_lbl);
-            self.scratch.cold.ldr_x(LR, SP, self.spill0_off);
-            self.scratch.cold.ret();
-        }
-
         // Caller-saved flush/reload mini-helpers in cold stream
         let csgpr_flush_items: Vec<(u8, u8)> = self
             .csgpr_items
@@ -7206,6 +7215,27 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             .copied()
             .filter(|&(l, _)| (self.written_promoted_vfp & (1 << l)) != 0)
             .collect();
+
+        // BN1: Allocate shared VFP slow shard helper & mark dependencies BEFORE `zero_frame_leaf`
+        // so `vfp_slow_raw_lbl` can be emitted directly to `self.obj` after `.cold` without
+        // forcing a stack frame in hot VFP math leaves (`#7 0x0027CB64` `Vec3::sub`, etc.).
+        let vfp_slow_sh_lbl = if self.uses_vfp_slow {
+            let vfp_h = match self.ctx.cfg.vfp_mode {
+                0 => ShardHelper::Vfp0,
+                1 => ShardHelper::Vfp1,
+                _ => ShardHelper::Vfp2,
+            };
+            self.epi_reached = true;
+            if Self::paired_ops_len(&csgpr_flush_items) > 1 {
+                self.used_csgpr_flush = true;
+            }
+            if Self::paired_ops_len(&self.csgpr_items) > 1 {
+                self.used_csgpr_reload = true;
+            }
+            Some(self.scratch.helpers.get_or_alloc(self.obj, vfp_h))
+        } else {
+            None
+        };
 
         let paired_ops_count = |items: &[(u8, u8)]| -> usize {
             let mut i = 0;
@@ -7251,6 +7281,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let uses_w24 = !self.uses_flags
             || !self.entry_flags_dead
             || self.epi_reached
+            || self.epi_ret_reached
             || !self.tail_flag_reached.is_empty()
             || self.tail_ind_flag_reached
             || self.touched_w24;
@@ -7273,17 +7304,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let final_saved_d = self.saved_d_regs.clone();
         let fs: u32 = (self.saved_regs_base_off + ((final_saved_regs.len() + final_saved_d.len()) as u32) * 8 + 15) & !15;
 
-        // BM6: Zero-frame leaf emission when no callee-saved regs are spilled, no hot calls or SP
-        // accesses exist in `body`, and no SP accesses exist in `cold` (`.cold` helper calls save/
-        // restore `x29, x30` locally around each `bl`). Eliminates frame push/pop on hot math leaves
-        // such as `#10 0x0027CB64` (`Vec3::sub`) and `0x0027C18C` (`Mtx34::copy`).
+        // BM6 + BN1: Zero-frame leaf emission when no callee-saved regs are spilled, no hot calls or SP
+        // accesses exist in `body`, and no SP accesses exist in `cold` (`.cold` helper calls and
+        // `vfp_slow_raw_lbl` save/restore `x29, x30` locally around each `bl`). Eliminates frame
+        // push/pop on hot math leaves such as `#7 0x0027CB64` (`Vec3::sub`) and `0x0027C18C` (`Mtx34::copy`).
         let zero_frame_leaf = self.fast_abi
             && final_saved_regs.is_empty()
             && final_saved_d.is_empty()
             && !self.ctx.cfg.sample_profile
             && !self.ctx.cfg.block_entry_hooks
             && self.fpscr_spill_off < 0
-            && !self.uses_vfp_slow
             && !self.tail_labels.keys().any(|tpc| {
                 !self.ctx.program_info.map_or(false, |p| p.asm_entries.contains(tpc))
             })
@@ -7294,16 +7324,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // AO1: Check exact upper-bound displacements BEFORE writing a single byte to `self.obj`.
         // `tiny_function` (`tbz`/`tbnz`, ±32 KB) only branches within `body`.
         // `small_function` (`b.cond`/`cbz`/`cbnz`/`adr`, ±1 MB) only branches within
-        // `body + epilogue (<=256 B) + cold + tail epilogues (<=256 B each)`.
+        // `body + epilogue (<=512 B) + cold + vfp_slow (<=256 B) + tail epilogues (<=256 B each)`.
         let body_bytes = self.scratch.body.byte_len_upper_bound();
         let cold_extra = if zero_frame_leaf {
             self.scratch.cold.count_bl_ops() * 8
         } else {
             0
         };
-        let cold_bytes = self.scratch.cold.byte_len_upper_bound() + cold_extra;
+        let vfp_slow_bytes = if self.uses_vfp_slow { 256 } else { 0 };
+        let cold_bytes = self.scratch.cold.byte_len_upper_bound() + cold_extra + vfp_slow_bytes;
         let tail_bytes = (self.tail_labels.len() + usize::from(self.tail_ind_lbl.is_some())) * 256;
-        let total_bytes = body_bytes + 256 + cold_bytes + tail_bytes;
+        let total_bytes = body_bytes + 512 + cold_bytes + tail_bytes;
         if self.small_function && total_bytes > 960_000 {
             return Some(RangeMode::Large);
         }
@@ -7449,39 +7480,32 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
+        let gpr_flush_all = self.flush_promoted_gpr_items(self.written_promoted_gprs);
+        let vfp_flush_all = self.flush_promoted_vfp_items(self.written_promoted_vfp);
+        let gpr_flush_ret = self.flush_promoted_gpr_items(self.written_promoted_gprs & self.return_live_gprs);
+        let vfp_flush_ret = self.flush_promoted_vfp_items(self.written_promoted_vfp & self.return_live_vfp);
+        let has_split_ret = (self.epi_ret_reached || self.epi_ret_nf_reached)
+            && (gpr_flush_ret.len() < gpr_flush_all.len() || vfp_flush_ret.len() < vfp_flush_all.len());
+
         // Flush hot body (popping redundant trailing `b epi` if it falls right into epilogue!)
         if let Some(&ColdOp::BLbl(last_lbl)) = self.scratch.body.ops.last() {
-            let fall_lbl = if self.uses_flags && !self.epi_reached {
-                self.epi_nf_lbl
+            let pop_ok = if has_split_ret {
+                let fall_lbl = if self.uses_flags && !self.epi_ret_reached {
+                    self.epi_ret_nf_lbl
+                } else {
+                    self.epi_ret_lbl
+                };
+                last_lbl == fall_lbl
+            } else if self.uses_flags && !(self.epi_reached || self.epi_ret_reached) {
+                last_lbl == self.epi_nf_lbl || last_lbl == self.epi_ret_nf_lbl
             } else {
-                self.epi_lbl
+                last_lbl == self.epi_lbl || last_lbl == self.epi_ret_lbl
             };
-            if last_lbl == fall_lbl {
+            if pop_ok {
                 self.scratch.body.ops.pop();
             }
         }
         self.scratch.body.flush_into(self.obj);
-
-        // Shared epilogue
-        if self.uses_flags {
-            if self.epi_reached {
-                self.obj.bind(self.epi_lbl);
-                Self::emit_flush_flags_raw(self.obj);
-                self.obj.bind(self.epi_nf_lbl);
-            } else {
-                self.obj.bind(self.epi_nf_lbl);
-            }
-        } else {
-            self.obj.bind(self.epi_lbl);
-            self.obj.bind(self.epi_nf_lbl);
-        }
-        if !self.fast_abi {
-            self.obj.str_w(4, 20, OFF_CTX_BLOCKS_REM);
-        }
-        let gpr_flush_all = self.flush_promoted_gpr_items(self.written_promoted_gprs);
-        let vfp_flush_all = self.flush_promoted_vfp_items(self.written_promoted_vfp);
-        Self::emit_paired_gpr_ops(self.obj, &gpr_flush_all, false);
-        Self::emit_paired_vfp_ops(self.obj, &vfp_flush_all, false);
 
         let sample_sym_pc = if self.ctx.cfg.sample_profile {
             Some((
@@ -7492,20 +7516,163 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             None
         };
 
-        self.obj.bind(self.epi_raw_lbl);
-        if let Some((sym_pc, prev_off)) = sample_sym_pc {
-            Self::emit_sample_restore_raw(self.obj, sym_pc, prev_off);
+        // Shared epilogue (BN2: when dead-return pruning trims at least one flush, place the
+        // pruned hot normal-return epilogue immediately after `body` and the full-flush epilogue
+        // for BlockLimit/Fault/SVC exits cold right after `ret`).
+        if has_split_ret {
+            if self.uses_flags && self.epi_ret_reached {
+                self.obj.bind(self.epi_ret_lbl);
+                Self::emit_flush_flags_raw(self.obj);
+                self.obj.bind(self.epi_ret_nf_lbl);
+            } else {
+                self.obj.bind(self.epi_ret_lbl);
+                self.obj.bind(self.epi_ret_nf_lbl);
+            }
+            if !self.fast_abi {
+                self.obj.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+            }
+            Self::emit_paired_gpr_ops(self.obj, &gpr_flush_ret, false);
+            Self::emit_paired_vfp_ops(self.obj, &vfp_flush_ret, false);
+
+            self.obj.bind(self.epi_raw_lbl);
+            if let Some((sym_pc, prev_off)) = sample_sym_pc {
+                Self::emit_sample_restore_raw(self.obj, sym_pc, prev_off);
+            }
+            if !zero_frame_leaf {
+                Self::emit_restore_frame(self.obj, &save_pairs, fs);
+            }
+            self.obj.ret();
+
+            // Cold full-flush epilogue for Fault / SVC / BlockLimit / non-return exits
+            if self.uses_flags && self.epi_reached {
+                self.obj.bind(self.epi_lbl);
+                Self::emit_flush_flags_raw(self.obj);
+                self.obj.bind(self.epi_nf_lbl);
+            } else {
+                self.obj.bind(self.epi_lbl);
+                self.obj.bind(self.epi_nf_lbl);
+            }
+            if !self.fast_abi {
+                self.obj.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+            }
+            Self::emit_paired_gpr_ops(self.obj, &gpr_flush_all, false);
+            Self::emit_paired_vfp_ops(self.obj, &vfp_flush_all, false);
+            self.obj.b_lbl(self.epi_raw_lbl);
+        } else {
+            let any_flag_epi = self.epi_reached || self.epi_ret_reached;
+            if self.uses_flags {
+                if any_flag_epi {
+                    self.obj.bind(self.epi_lbl);
+                    self.obj.bind(self.epi_ret_lbl);
+                    Self::emit_flush_flags_raw(self.obj);
+                    self.obj.bind(self.epi_nf_lbl);
+                    self.obj.bind(self.epi_ret_nf_lbl);
+                } else {
+                    self.obj.bind(self.epi_lbl);
+                    self.obj.bind(self.epi_ret_lbl);
+                    self.obj.bind(self.epi_nf_lbl);
+                    self.obj.bind(self.epi_ret_nf_lbl);
+                }
+            } else {
+                self.obj.bind(self.epi_lbl);
+                self.obj.bind(self.epi_ret_lbl);
+                self.obj.bind(self.epi_nf_lbl);
+                self.obj.bind(self.epi_ret_nf_lbl);
+            }
+            if !self.fast_abi {
+                self.obj.str_w(4, 20, OFF_CTX_BLOCKS_REM);
+            }
+            Self::emit_paired_gpr_ops(self.obj, &gpr_flush_all, false);
+            Self::emit_paired_vfp_ops(self.obj, &vfp_flush_all, false);
+
+            self.obj.bind(self.epi_raw_lbl);
+            if let Some((sym_pc, prev_off)) = sample_sym_pc {
+                Self::emit_sample_restore_raw(self.obj, sym_pc, prev_off);
+            }
+            if !zero_frame_leaf {
+                Self::emit_restore_frame(self.obj, &save_pairs, fs);
+            }
+            self.obj.ret();
         }
-        if !zero_frame_leaf {
-            Self::emit_restore_frame(self.obj, &save_pairs, fs);
-        }
-        self.obj.ret();
 
         // Flush cold stubs
         if zero_frame_leaf {
             self.scratch.cold.flush_into_zero_frame(self.obj);
         } else {
             self.scratch.cold.flush_into(self.obj);
+        }
+
+        // BN1: Shared VFP slow helper stub emitted directly into `self.obj` (supports zero-frame
+        // leaves with local `stp/ldp x29, x30` + fault pop into `epi_lbl`).
+        if let Some(sh_lbl) = vfp_slow_sh_lbl {
+            self.obj.bind(self.vfp_slow_lbl);
+            if fn_hi16 != 0 {
+                self.obj.movk_w(1, fn_hi16, 16);
+            }
+            self.obj.bind(self.vfp_slow_raw_lbl);
+            let vfp_r = self.flush_promoted_vfp_items(0xFFFF_FFFF);
+            if zero_frame_leaf {
+                self.obj.cfi_remember_state();
+                self.obj.stp_x_pre(FP, LR, SP, -16);
+                self.obj.cfi_def_cfa_offset(32);
+                self.obj.cfi_offset(29, -32);
+                self.obj.cfi_offset(30, -24);
+                Self::emit_paired_vfp_ops(self.obj, &vfp_flush_all, false);
+                if Self::paired_ops_len(&csgpr_flush_items) <= 1 {
+                    Self::emit_paired_gpr_ops(self.obj, &csgpr_flush_items, false);
+                } else {
+                    self.obj.bl_lbl(self.csgpr_flush_lbl);
+                }
+                self.obj.bl_lbl(sh_lbl);
+                self.obj.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                if Self::paired_ops_len(&self.csgpr_items) <= 1 {
+                    Self::emit_paired_gpr_ops(self.obj, &self.csgpr_items, true);
+                } else {
+                    self.obj.bl_lbl(self.csgpr_reload_lbl);
+                }
+                Self::emit_paired_vfp_ops(self.obj, &vfp_r, true);
+                self.obj.ldp_x_post(FP, LR, SP, 16);
+                self.obj.cfi_def_cfa_offset(16);
+                self.obj.tst_w_imm(0, 0xFF);
+                let vfp_fault_pop = self.obj.new_label();
+                self.obj.b_cond_lbl(CC_NE, vfp_fault_pop);
+                self.obj.ret();
+                self.obj.bind(vfp_fault_pop);
+                self.obj.ldp_x_post(FP, LR, SP, 16);
+                self.obj.cfi_def_cfa_offset(0);
+                self.obj.b_lbl(self.epi_lbl);
+                self.obj.cfi_restore_state();
+            } else {
+                self.obj.str_x(LR, SP, self.spill0_off);
+                Self::emit_paired_vfp_ops(self.obj, &vfp_flush_all, false);
+                if Self::paired_ops_len(&csgpr_flush_items) <= 1 {
+                    Self::emit_paired_gpr_ops(self.obj, &csgpr_flush_items, false);
+                } else {
+                    self.obj.bl_lbl(self.csgpr_flush_lbl);
+                }
+                self.obj.bl_lbl(sh_lbl);
+                self.obj.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
+                if self.plan.use_fpscr_cache && self.plan.fpscr_bad_reg.is_none() {
+                    self.obj.ldr_w(8, SP, self.fpscr_spill_off as u32);
+                }
+                if Self::paired_ops_len(&self.csgpr_items) <= 1 {
+                    Self::emit_paired_gpr_ops(self.obj, &self.csgpr_items, true);
+                } else {
+                    self.obj.bl_lbl(self.csgpr_reload_lbl);
+                }
+                Self::emit_paired_vfp_ops(self.obj, &vfp_r, true);
+                self.obj.tst_w_imm(0, 0xFF);
+                if self.small_function {
+                    self.obj.b_cond_lbl(CC_NE, self.epi_lbl);
+                } else {
+                    let ok = self.obj.new_label();
+                    self.obj.b_cond_lbl(CC_EQ, ok);
+                    self.obj.b_lbl(self.epi_lbl);
+                    self.obj.bind(ok);
+                }
+                self.obj.ldr_x(LR, SP, self.spill0_off);
+                self.obj.ret();
+            }
         }
 
         // Direct tail call epilogues

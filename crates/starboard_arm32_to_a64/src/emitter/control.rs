@@ -968,9 +968,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if rm == 14 {
                 self.emit_return_flow_reg(0, 9);
             } else {
+                // BN4: Skip pre-tail flag flush when interprocedural liveness proves no indirect
+                // tail target reads incoming flags and this function's return flags are dead.
+                let ind_tail_flags_dead = self.fast_abi
+                    && self.return_flags_dead
+                    && self.ctx.callee_flags.map_or(false, |cf| cf.indirect_tail_flags == 0);
                 let nf = self.uses_flags
                     && !self.ctx.cfg.block_entry_hooks
-                    && !self.flags_dirty_in_block;
+                    && (!self.flags_dirty_in_block || ind_tail_flags_dead);
                 let tlbl = self.tail_ind_label(nf);
                 if nf {
                     if self.in_cond_depth == 0 {
@@ -1015,7 +1020,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_f, false);
             Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_f, false);
             self.clear_recent();
-            if cond == 0xE && !self.ctx.cfg.block_entry_hooks && !self.flags_dirty_in_block {
+            // BN4: Skip pre-call flag flush on unconditional `BLX Rm` when neither any indirect
+            // callee nor this caller's resume block reads incoming NZCV flags.
+            let ind_call_flags_dead = self.fast_abi
+                && self.ctx.callee_flags.map_or(false, |cf| cf.indirect_call_flags == 0)
+                && self.block_live_in.get(&return_pc).copied().unwrap_or(0xF) == 0;
+            if cond == 0xE
+                && !self.ctx.cfg.block_entry_hooks
+                && (!self.flags_dirty_in_block || ind_call_flags_dead)
+            {
                 self.nzcv_in_hw_only = false;
                 self.hw_nzcv_valid = false;
                 self.hw_nz_valid = false;
@@ -1215,7 +1228,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_f, false);
         Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_f, false);
         self.clear_recent();
-        if cond == 0xE && !self.ctx.cfg.block_entry_hooks && !self.flags_dirty_in_block {
+        // BN4: Skip pre-call flag flush on unconditional indirect calls when neither any indirect
+        // callee nor this caller's resume block reads incoming NZCV flags.
+        let ind_call_flags_dead = self.fast_abi
+            && self.ctx.callee_flags.map_or(false, |cf| cf.indirect_call_flags == 0)
+            && self.block_live_in.get(&return_pc).copied().unwrap_or(0xF) == 0;
+        if cond == 0xE
+            && !self.ctx.cfg.block_entry_hooks
+            && (!self.flags_dirty_in_block || ind_call_flags_dead)
+        {
             self.nzcv_in_hw_only = false;
             self.hw_nzcv_valid = false;
             self.hw_nz_valid = false;

@@ -2314,7 +2314,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let has_pc = (reg_mask & (1 << 15)) != 0;
                 let ret_epi = if has_pc { Some(self.return_epilogue_label(0)) } else { None };
                 if let Some(re) = ret_epi {
-                    if re == self.epi_nf_lbl && self.in_cond_depth == 0 {
+                    if self.is_nf_epilogue(re) && self.in_cond_depth == 0 {
                         self.nzcv_in_hw_only = false;
                         self.hw_nzcv_valid = false;
                         self.hw_nz_valid = false;
