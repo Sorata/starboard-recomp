@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use starboard_kit_tools::{
-    ctr_extract, dev_checks, fingerprint, log_tools, manifest, ninja, release_manifest,
-    switch_setup, unwind,
+    ctr_extract, dev_checks, fingerprint, log_tools, manifest, ninja, port_tools,
+    release_manifest, switch_setup, unwind,
 };
 
 fn print_usage() {
@@ -42,7 +42,16 @@ fn print_usage() {
          \x20 hang-symbols <REPORT> <ELF> [--module M] ...       Symbolize hang.txt / Atmosphere crashes\n\
          \x20 runs-table <LOGDIR>                                Per-run table for perf-split folders\n\
          \x20 sweep-compare [--dir DIR] <NEW> [OLD ...]          Compare flicker sweeps against baselines\n\
-         \x20 perf-split <LOGDIR>                                Split appended perf.txt/hitches.txt into runN"
+         \x20 perf-split <LOGDIR>                                Split appended perf.txt/hitches.txt into runN\n\
+         \x20 save-craft <OUTDIR> [off=hex ...]                  Patch GameData.bin + update CRC32\n\
+         \x20 deko3d-shader-pack [--src D] [--glsl D] -o PACK    Compile/merge deko3d DKP1 shader packs\n\
+         \x20 pack-check <PACK> <SRCDIR>...                      Check PGS1 .src shader keys against DKP1 pack\n\
+         \x20 fast-shader-texts <SRC_DIR> <OUT_DIR>              Derive fast-math fragment GLSL texts\n\
+         \x20 perf-threads <FLAT.txt> [N] [MS]                   Summarize perf script flat samples per thread\n\
+         \x20 save-window-summary <LABEL>...                     Late pictures in save window (frames 2420..2700)\n\
+         \x20 pm-callers <TAG> <LEAF> [N]                        Non-libc callers of LEAF in perf-cg-TAG.data\n\
+         \x20 pm-inclusive <TAG> <ROLEKEY> <PAT>...              Inclusive share in perf-cg-TAG.data\n\
+         \x20 flick-steps <LIST> <SHOTS_DIR>                     Join flicker list with temporal_sample JSON"
     );
 }
 
@@ -682,6 +691,111 @@ fn run() -> Result<i32, String> {
                 return Err("usage: starboard-kit-tools perf-split <LOGDIR>".into());
             }
             print!("{}", log_tools::run_perf_split(Path::new(&rest[0]))?);
+            Ok(0)
+        }
+        "save-craft" => {
+            if rest.is_empty() {
+                return Err("usage: starboard-kit-tools save-craft <OUTDIR> [off=hex ...]".into());
+            }
+            print!("{}", port_tools::run_save_craft(Path::new(&rest[0]), &rest[1..], None, None)?);
+            Ok(0)
+        }
+        "deko3d-shader-pack" => {
+            let mut opts = port_tools::ShaderPackOptions::default();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--src" => {
+                        i += 1;
+                        opts.src_dirs.push(PathBuf::from(rest.get(i).ok_or("missing --src")?));
+                    }
+                    "--glsl" => {
+                        i += 1;
+                        opts.glsl_dirs.push(PathBuf::from(rest.get(i).ok_or("missing --glsl")?));
+                    }
+                    "--pack" => {
+                        i += 1;
+                        opts.in_packs.push(PathBuf::from(rest.get(i).ok_or("missing --pack")?));
+                    }
+                    "-o" | "--output" => {
+                        i += 1;
+                        opts.output = Some(PathBuf::from(rest.get(i).ok_or("missing --output")?));
+                    }
+                    "--uam" => {
+                        i += 1;
+                        opts.uam = rest.get(i).ok_or("missing --uam")?.clone();
+                    }
+                    "-j" | "--jobs" => {
+                        i += 1;
+                        opts.jobs = rest
+                            .get(i)
+                            .ok_or("missing --jobs")?
+                            .parse::<usize>()
+                            .map_err(|_| "invalid --jobs")?;
+                    }
+                    "--selftest" => opts.selftest = true,
+                    other => return Err(format!("unknown option for deko3d-shader-pack: {other}")),
+                }
+                i += 1;
+            }
+            let (code, msg) = port_tools::run_deko3d_shader_pack(&opts)?;
+            print!("{msg}");
+            Ok(code)
+        }
+        "pack-check" => {
+            if rest.len() < 2 {
+                return Err("usage: starboard-kit-tools pack-check <PACK> <SRCDIR>...".into());
+            }
+            let dirs: Vec<PathBuf> = rest[1..].iter().map(PathBuf::from).collect();
+            print!("{}", port_tools::run_pack_check(Path::new(&rest[0]), &dirs)?);
+            Ok(0)
+        }
+        "fast-shader-texts" => {
+            if rest.len() != 2 {
+                return Err("usage: starboard-kit-tools fast-shader-texts <SRC_DIR> <OUT_DIR>".into());
+            }
+            print!(
+                "{}",
+                port_tools::run_fast_shader_texts(Path::new(&rest[0]), Path::new(&rest[1]))?
+            );
+            Ok(0)
+        }
+        "perf-threads" => {
+            if rest.is_empty() || rest.len() > 3 {
+                return Err("usage: starboard-kit-tools perf-threads <FLAT.txt> [N] [MS]".into());
+            }
+            let n = rest.get(1).map(|s| s.parse::<usize>()).transpose().map_err(|_| "invalid N")?.unwrap_or(25);
+            let ms = rest.get(2).map(|s| s.parse::<f64>()).transpose().map_err(|_| "invalid MS")?.unwrap_or(0.5);
+            print!("{}", port_tools::format_perf_threads(Path::new(&rest[0]), n, ms)?);
+            Ok(0)
+        }
+        "save-window-summary" => {
+            if rest.is_empty() {
+                return Err("usage: starboard-kit-tools save-window-summary <LABEL>...".into());
+            }
+            print!("{}", port_tools::format_save_window_summary(rest, Path::new("work/ab"))?);
+            Ok(0)
+        }
+        "pm-callers" => {
+            if rest.len() < 2 || rest.len() > 3 {
+                return Err("usage: starboard-kit-tools pm-callers <TAG> <LEAF> [N]".into());
+            }
+            let n = rest.get(2).map(|s| s.parse::<usize>()).transpose().map_err(|_| "invalid N")?.unwrap_or(8);
+            print!("{}", port_tools::run_pm_callers(&rest[0], &rest[1], n)?);
+            Ok(0)
+        }
+        "pm-inclusive" => {
+            if rest.len() < 3 {
+                return Err("usage: starboard-kit-tools pm-inclusive <TAG> <ROLEKEY> <PAT>...".into());
+            }
+            print!("{}", port_tools::run_pm_inclusive(&rest[0], &rest[1], &rest[2..])?);
+            Ok(0)
+        }
+        "flick-steps" => {
+            if rest.len() != 2 {
+                return Err("usage: starboard-kit-tools flick-steps <LIST> <SHOTS_DIR>".into());
+            }
+            print!("{}", port_tools::format_flick_steps(Path::new(&rest[0]), Path::new(&rest[1]))?);
             Ok(0)
         }
         other => Err(format!("unknown subcommand: {other} (run with --help)")),

@@ -7,6 +7,7 @@ pub mod jpeg;
 pub mod log_tools;
 pub mod manifest;
 pub mod ninja;
+pub mod port_tools;
 pub mod release_manifest;
 pub mod switch_setup;
 pub mod unwind;

@@ -3,7 +3,7 @@
 //! Used to pack `resources.o2r` (containing `shaders/opengl/default.shader.glsl`)
 //! without invoking `cmake`, `zip`, or Python.
 
-fn crc32_ieee(data: &[u8]) -> u32 {
+pub fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in data {
         crc ^= b as u32;
