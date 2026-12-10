@@ -35,6 +35,147 @@ pub struct FunctionPlan {
     /// `host_write_ptr + (base_addr & 0xFFF)`.
     pub wcache_fp_reg: Option<u8>,
     pub wcache_ptr_reg: Option<u8>,
+    /// BF2b: Up to 2 read-only leaf streaming post-inc load base GPRs.
+    /// Slot 0 uses `(x15, w16)` (disabling normal `rcache` in that function);
+    /// Slot 1 reserves `(x5, w17)` (only when `!needs_mem_writes`, so `wcache` is unused).
+    pub stream_read_bases: [Option<u8>; 2],
+}
+
+/// BF2b: Match an unconditional positive post-index load (`LDR`/`LDRB`/`LDRH`/`LDRSB`/`LDRSH`)
+/// with `rd != rn`, `rn < 15`, `rd < 15`, and `1 <= imm <= 255`. Returns `Some((rn, rd, imm))`.
+#[inline]
+pub fn match_stream_postinc_load(raw: u32) -> Option<(u8, u8, u32)> {
+    if (raw >> 28) != 0xE {
+        return None;
+    }
+    let op26 = (raw >> 26) & 3;
+    if op26 == 1 {
+        // I=0 (bit25=0), P=0 (bit24=0), U=1 (bit23=1), W=0 (bit21=0), L=1 (bit20=1)
+        if (raw & 0x0FB0_0000) == 0x0490_0000 {
+            let rn = ((raw >> 16) & 0xF) as u8;
+            let rd = ((raw >> 12) & 0xF) as u8;
+            let imm = raw & 0xFFF;
+            if rn < 15 && rd < 15 && rd != rn && (1..=255).contains(&imm) {
+                return Some((rn, rd, imm));
+            }
+        }
+        return None;
+    }
+    if op26 == 0 {
+        // Extra load imm post-index U=1: P=0, U=1, I=1, W=0, L=1, bits[7,4]=1,1, op in 1..=3
+        if (raw & 0x0FF0_0090) == 0x00D0_0090 && matches!((raw >> 5) & 3, 1 | 2 | 3) {
+            let rn = ((raw >> 16) & 0xF) as u8;
+            let rd = ((raw >> 12) & 0xF) as u8;
+            let imm = ((raw >> 4) & 0xF0) | (raw & 0xF);
+            if rn < 15 && rd < 15 && rd != rn && (1..=255).contains(&imm) {
+                return Some((rn, rd, imm));
+            }
+        }
+    }
+    None
+}
+
+fn detect_ro_stream_read_bases(
+    func: &IrFunction,
+    loop_pcs: &HashSet<u32>,
+) -> [Option<u8>; 2] {
+    if loop_pcs.is_empty() {
+        return [None, None];
+    }
+    let mut other_writes = 0u16;
+    let mut loop_loads = [0u32; 15];
+    let mut total_loads = [0u32; 15];
+
+    for blk in &func.blocks {
+        // A pure terminal return block (all edges Return, zero memory reads) can freely
+        // write return registers like `r0` without affecting any earlier streaming loads.
+        let is_pure_return_blk = !blk.successors.is_empty()
+            && blk.successors.iter().all(|e| e.kind == EdgeKind::Return)
+            && !blk.insns.iter().any(|i| {
+                let r = i.raw;
+                let op26 = (r >> 26) & 3;
+                (op26 == 1 && (r & 0x0200_0010) != 0x0200_0010 && (r & (1 << 20)) != 0)
+                    || (op26 == 0 && (r & 0x0200_0000) == 0 && (r & 0x90) == 0x90 && (r & 0x60) != 0)
+                    || (op26 == 2 && (r & 0x0200_0000) == 0)
+                    || (op26 == 3 && matches!(r & 0x0F30_0E00, 0x0D00_0A00 | 0x0D10_0A00))
+                    || (op26 == 3 && (r & 0x0E00_0E00) == 0x0C00_0A00)
+            });
+        let in_loop = loop_pcs.contains(&blk.pc);
+        for insn in &blk.insns {
+            let raw = insn.raw;
+            if is_prefetch(raw) || (raw & 0x0FFF_FFFF) == 0x0320_F000 {
+                continue;
+            }
+            let cond = (raw >> 28) & 0xF;
+            let op26 = (raw >> 26) & 3;
+            // Disqualify functions with LDM/STM, VLDM/VSTM, PC switches, SWI, or exec helpers
+            // (so no slow helper can clobber x5/w17 unexpectedly).
+            if op26 == 2 && (raw & 0x0200_0000) == 0 {
+                return [None, None]; // LDM/STM
+            }
+            if op26 == 3 && (raw & 0x0E00_0E00) == 0x0C00_0A00 {
+                return [None, None]; // VLDM/VSTM/VMOV_drr
+            }
+            if cond == 0xF {
+                return [None, None];
+            }
+            if (raw & 0x0F00_0000) == 0x0F00_0000
+                || (raw & 0x0FFF_FFF0) == 0x012F_FF30
+                || (raw & 0x0F00_0000) == 0x0B00_0000
+            {
+                return [None, None]; // SVC / BLX / BL
+            }
+            if op26 == 0 && (raw & 0x0FB0_0000) == 0x0100_0000 && (raw & 0x90) == 0 {
+                // Allow BX reg (0x012FFF1x); reject MRS/MSR/misc
+                if (raw & 0x0FFF_FFF0) != 0x012F_FF10 {
+                    return [None, None];
+                }
+            }
+            if op26 == 0 && (raw & 0x0F80_0FF0) == 0x0180_0F90 {
+                return [None, None]; // LDREX/STREX
+            }
+            if op26 == 1
+                && (raw & 0x0200_0010) != 0x0200_0010
+                && (raw & (1 << 20)) != 0
+                && ((raw >> 12) & 0xF) == 15
+            {
+                return [None, None]; // LDR pc
+            }
+            if op26 == 0
+                && ((raw & (1 << 25)) != 0 || (raw & 0x90) != 0x90)
+                && (raw & 0x0190_0000) != 0x0100_0000
+                && !matches!((raw >> 21) & 0xF, 0x8..=0xB)
+                && ((raw >> 12) & 0xF) == 15
+            {
+                return [None, None]; // DP writing pc
+            }
+            let (_, gw, _, _, may_throw) = insn_gpr_vfp_rw(raw);
+            if may_throw {
+                return [None, None];
+            }
+            if is_pure_return_blk {
+                continue;
+            }
+            if let Some((rn, rd, _)) = match_stream_postinc_load(raw) {
+                if in_loop {
+                    loop_loads[rn as usize] += 1;
+                }
+                total_loads[rn as usize] += 1;
+                other_writes |= 1u16 << rd;
+            } else {
+                other_writes |= gw;
+            }
+        }
+    }
+
+    let mut cands: Vec<(u32, u32, u8)> = (0..15u8)
+        .filter(|&r| (other_writes & (1u16 << r)) == 0 && loop_loads[r as usize] >= 1)
+        .map(|r| (loop_loads[r as usize], total_loads[r as usize], r))
+        .collect();
+    cands.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    let s0 = cands.first().map(|c| c.2);
+    let s1 = cands.get(1).map(|c| c.2);
+    [s0, s1]
 }
 
 pub fn should_inline_bl(
@@ -121,6 +262,7 @@ pub fn plan_function_resources(
     let mut counts = [0u32; 16];
     let mut loop_counts = [0u32; 16];
     let mut vfp_counts = [0u32; 32];
+    let mut vldm_vfp_counts = [0u32; 32];
     let mut vfp_aliased = [false; 32];
     let mut fn_written_gprs = 0u16;
     let mut fn_written_vfp = 0u32;
@@ -363,6 +505,29 @@ pub fn plan_function_resources(
                                 blk_wr_base[rn_w] = blk_wr_base[rn_w].saturating_add(1);
                             }
                         }
+                        // BF3: Count single-precision VLDM/VSTM lanes (excluding VPUSH/VPOP
+                        // `sp!` and consecutive VLDM+VSTM block copies) so Vec2/Vec3/Vec4 ops
+                        // (e.g. Vec3Sub 0x0027CB64) promote s0..s7 into caller-saved A64 regs!
+                        if !matches!(raw & 0x0FF0_0FD0, 0x0C40_0B10 | 0x0C50_0B10)
+                            && (raw & (1 << 8)) == 0
+                            && !(rn_w == 13 && (raw & (1 << 21)) != 0)
+                        {
+                            let words = (raw & 0xFF) as usize;
+                            let first = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
+                            let is_vcopy_pair = ((raw & 0xFF90_0E00) == 0xEC90_0A00
+                                && ii + 1 < blk.insns.len()
+                                && (blk.insns[ii + 1].raw & 0xFF90_0E00) == 0xEC80_0A00
+                                && (blk.insns[ii + 1].raw & 0x0040_F0FF) == (raw & 0x0040_F0FF))
+                                || ((raw & 0xFF90_0E00) == 0xEC80_0A00
+                                    && ii > 0
+                                    && (blk.insns[ii - 1].raw & 0xFF90_0E00) == 0xEC90_0A00
+                                    && (blk.insns[ii - 1].raw & 0x0040_F0FF) == (raw & 0x0040_F0FF));
+                            if words > 0 && words <= 8 && first + words <= 32 && !is_vcopy_pair {
+                                for lane in first..first + words {
+                                    vldm_vfp_counts[lane] += vw;
+                                }
+                            }
+                        }
                         counts[rn_w] += w;
                         if in_loop { loop_counts[rn_w] += w; }
                         if (raw & (1 << 8)) != 0 {
@@ -397,6 +562,29 @@ pub fn plan_function_resources(
                             if rn_w < 15 {
                                 if blk_wr_base[rn_w] >= 1 { same_base_wr_hits += 1; }
                                 blk_wr_base[rn_w] = blk_wr_base[rn_w].saturating_add(1);
+                            }
+                        }
+                        // BF3: Count single-precision VLDM/VSTM lanes (excluding VPUSH/VPOP
+                        // `sp!` and consecutive VLDM+VSTM block copies) so Vec2/Vec3/Vec4 ops
+                        // (e.g. Vec3Sub 0x0027CB64) promote s0..s7 into caller-saved A64 regs!
+                        if !matches!(raw & 0x0FF0_0FD0, 0x0C40_0B10 | 0x0C50_0B10)
+                            && (raw & (1 << 8)) == 0
+                            && !(rn_w == 13 && (raw & (1 << 21)) != 0)
+                        {
+                            let words = (raw & 0xFF) as usize;
+                            let first = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
+                            let is_vcopy_pair = ((raw & 0xFF90_0E00) == 0xEC90_0A00
+                                && ii + 1 < blk.insns.len()
+                                && (blk.insns[ii + 1].raw & 0xFF90_0E00) == 0xEC80_0A00
+                                && (blk.insns[ii + 1].raw & 0x0040_F0FF) == (raw & 0x0040_F0FF))
+                                || ((raw & 0xFF90_0E00) == 0xEC80_0A00
+                                    && ii > 0
+                                    && (blk.insns[ii - 1].raw & 0xFF90_0E00) == 0xEC90_0A00
+                                    && (blk.insns[ii - 1].raw & 0x0040_F0FF) == (raw & 0x0040_F0FF));
+                            if words > 0 && words <= 8 && first + words <= 32 && !is_vcopy_pair {
+                                for lane in first..first + words {
+                                    vldm_vfp_counts[lane] += vw;
+                                }
                             }
                         }
                         counts[rn_w] += w;
@@ -633,6 +821,17 @@ pub fn plan_function_resources(
             || (loop_guarded_vfp_count >= 2 && loop_guarded_vfp_count > loop_call_sites)
             || (!has_loops && guarded_vfp_count >= 2 + total_call_sites));
 
+    let mut stream_read_bases = if !block_entry_hooks
+        && total_call_sites == 0
+        && inlined_bl_targets.is_empty()
+        && needs_mem_reads
+        && !needs_mem_writes
+    {
+        detect_ro_stream_read_bases(func, &loop_pcs)
+    } else {
+        [None, None]
+    };
+
     let mut csgpr_pool: Vec<u8> = Vec::with_capacity(7);
     if !block_entry_hooks {
         if !use_fpscr_cache { csgpr_pool.push(8); }
@@ -643,7 +842,10 @@ pub fn plan_function_resources(
         // covers the top GPRs and `wcache` directly eliminates repeated write-page lookups.
         let reserve_wcache = loop_write_count >= 2 || (total_call_sites > 0 && same_base_wr_hits >= 2);
         if !reserve_wcache {
-            csgpr_pool.extend_from_slice(&[7, 5, 17]);
+            csgpr_pool.push(7);
+            if stream_read_bases[1].is_none() {
+                csgpr_pool.extend_from_slice(&[5, 17]);
+            }
         }
         if !needs_mem_reads {
             csgpr_pool.extend_from_slice(&[15, 16]);
@@ -769,6 +971,14 @@ pub fn plan_function_resources(
     if needs_guest {
         let use_csvfp = !block_entry_hooks;
         if total_call_sites == 0 && use_csvfp {
+            // BF3: Only merge VLDM.32/VSTM.32 lane counts in leaf functions (`total_call_sites == 0`)
+            // for lanes that also have non-VLDM arithmetic/VMOV uses (`vfp_counts[s] > 0`), avoiding
+            // callee-saved d8..d15 spills and call-site flush/reload bloat in non-leaf functions.
+            for s in 0..32 {
+                if vfp_counts[s] > 0 && vldm_vfp_counts[s] > 0 {
+                    vfp_counts[s] += vldm_vfp_counts[s];
+                }
+            }
             let mut vfp_pool = Vec::with_capacity(VFP_CALLER_SAVED_POOL.len() + VFP_PROMO_POOL.len());
             vfp_pool.extend_from_slice(&VFP_CALLER_SAVED_POOL);
             vfp_pool.extend_from_slice(&VFP_PROMO_POOL);
@@ -855,6 +1065,15 @@ pub fn plan_function_resources(
         }
     }
 
+    // BF2b: Defensive check — only keep streaming read bases that were promoted in `reg_map`.
+    for slot in &mut stream_read_bases {
+        if let Some(rn) = *slot {
+            if reg_map[rn as usize].is_none() {
+                *slot = None;
+            }
+        }
+    }
+
     FunctionPlan {
         needs_guest,
         needs_mem_reads,
@@ -870,5 +1089,6 @@ pub fn plan_function_resources(
         fn_written_vfp,
         wcache_fp_reg,
         wcache_ptr_reg,
+        stream_read_bases,
     }
 }

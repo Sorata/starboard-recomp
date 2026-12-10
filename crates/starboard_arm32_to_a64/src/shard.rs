@@ -1898,11 +1898,11 @@ mod tests {
             "--no-wcache must suppress w17 bounds checks"
         );
 
-        // Verify default keeps non-loop VFP zero-aware checks inline while opt-in `--za-outline` outlines them.
-        let mut cfg_za = EmitConfig::default();
-        cfg_za.enable_za_outline = true;
-        let ctx_za = ShardContext {
-            cfg: cfg_za,
+        // BG1: Verify default outlines VFP zero-aware checks to `.cold` while `--no-za-outline` keeps them inline.
+        let mut cfg_no_za = EmitConfig::default();
+        cfg_no_za.enable_za_outline = false;
+        let ctx_no_za = ShardContext {
+            cfg: cfg_no_za,
             function_symbols: &fn_syms,
             function_entries: &fn_entries,
             external_entries: &ext_set,
@@ -1911,11 +1911,11 @@ mod tests {
             callee_flags: Some(&cf),
             program_info: Some(&pinfo),
         };
-        let (elf_za, _) = compile_shard_to_elf(0, &funcs, &[0, 1], &ctx_za, true, Some(&dt)).unwrap();
-        assert_eq!(&elf_za[0..4], b"\x7fELF");
+        let (elf_no_za, _) = compile_shard_to_elf(0, &funcs, &[0, 1], &ctx_no_za, true, Some(&dt)).unwrap();
+        assert_eq!(&elf_no_za[0..4], b"\x7fELF");
         assert!(
-            elf_za.len() != elf.len(),
-            "opt-in --za-outline should outline non-loop Za checks in fn2 differently from default inline"
+            elf_no_za.len() != elf.len(),
+            "opt-out --no-za-outline should keep non-loop Za checks inline differently from default outlined"
         );
     }
 
@@ -2726,16 +2726,18 @@ mod tests {
         let (elf, _) = compile_shard_to_elf(0, &funcs, &[2], &ctx, true, None).unwrap();
         let words: Vec<u32> = elf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
 
-        // AQ0: Default (`enable_za_outline = false`) keeps non-loop VFP zero-aware checks inline (no Za* helper)!
+        // BG1 + AQ1: Default (`enable_za_outline = true`) emits named `Za*` helper with ZERO `cbnz w10, +8; b` skip pairs!
         assert!(
-            !elf.windows(15).any(|w| w == b"sm3dl_hlp_s00_z"),
-            "AQ0: default za_outline=false must not emit Za* helper symbols"
+            elf.windows(16).any(|w| w == b"sm3dl_hlp_s00_za"),
+            "BG1/AQ1: default enable_za_outline=true should emit named Za* helper symbol"
         );
-        // AQ1 (with opt-in `--za-outline`): Verify ZERO `cbnz w10, +8; b ...` skip-over pairs after Za* call!
-        let mut cfg_za = cfg;
-        cfg_za.enable_za_outline = true;
-        let ctx_za = ShardContext {
-            cfg: cfg_za,
+        let has_cbnz_w10_skip = words.windows(2).any(|w| w[0] == 0x3500_004A && (w[1] & 0xFC00_0000) == 0x1400_0000);
+        assert!(!has_cbnz_w10_skip, "AQ1: found legacy cbnz w10, +8; b skip-over pair after Za* call!");
+        // Opt-out `--no-za-outline` keeps VFP zero-aware checks inline (no Za* helper)!
+        let mut cfg_no_za = cfg;
+        cfg_no_za.enable_za_outline = false;
+        let ctx_no_za = ShardContext {
+            cfg: cfg_no_za,
             function_symbols: &fn_syms,
             function_entries: &fn_entries,
             external_entries: &ext_set,
@@ -2744,14 +2746,11 @@ mod tests {
             callee_flags: Some(&cf),
             program_info: Some(&pinfo),
         };
-        let (elf_za, _) = compile_shard_to_elf(0, &funcs, &[2], &ctx_za, true, None).unwrap();
-        let words_za: Vec<u32> = elf_za.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let (elf_no_za, _) = compile_shard_to_elf(0, &funcs, &[2], &ctx_no_za, true, None).unwrap();
         assert!(
-            elf_za.windows(16).any(|w| w == b"sm3dl_hlp_s00_za"),
-            "AQ1: opt-in --za-outline should emit named Za* helper symbol"
+            !elf_no_za.windows(15).any(|w| w == b"sm3dl_hlp_s00_z"),
+            "opt-out --no-za-outline must not emit Za* helper symbols"
         );
-        let has_cbnz_w10_skip = words_za.windows(2).any(|w| w[0] == 0x3500_004A && (w[1] & 0xFC00_0000) == 0x1400_0000);
-        assert!(!has_cbnz_w10_skip, "AQ1: found legacy cbnz w10, +8; b skip-over pair after Za* call!");
         // AQ2: Expect >=2 rcache hits (cmp w16) and >=2 wcache hits (cmp w17) from writeback LDRH/LDRD & STRH/STRD.
         let cmp_w16 = words.iter().filter(|&&w| (w & 0xFF80_03FF) == 0x7100_021F).count();
         let cmp_w17 = words.iter().filter(|&&w| (w & 0xFF80_03FF) == 0x7100_023F).count();
@@ -3158,18 +3157,40 @@ mod tests {
         let cmp_x9_4092 = words_loop.iter().filter(|&&w| w == 0xF13F_F13F).count();
         assert!(cmp_x9_4092 >= 2, "AS3b: expected >=2 `cmp x9, #4092`, got {cmp_x9_4092}");
 
-        // AS2 + AS3a + AS4b check on f_vfp:
+        // AS2 + AS3a + AS4b + BG1 check on f_vfp:
         let (elf_vfp, _) = compile_shard_to_elf(0, &funcs, &[2], &ctx, true, None).unwrap();
         let words_vfp: Vec<u32> = elf_vfp.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        // Default za_outline=false stays inline in .hot (no Za* helper, b.ne ok_lbl after tst w10, #0x7f000000)
+        // BG1: Default enable_za_outline=true outlines non-loop ZA checks to Za* (`tst w10, #0x7f000000; b.eq za_lbl`)!
         assert!(
-            !elf_vfp.windows(16).any(|w| w == b"sm3dl_hlp_s00_za"),
-            "default za_outline=false must not call ShardHelper::Za*"
+            elf_vfp.windows(16).any(|w| w == b"sm3dl_hlp_s00_za"),
+            "BG1: default enable_za_outline=true must call ShardHelper::Za* for non-loop VFP ops"
         );
-        // tst w10, #0x7f000000 = 0x7208_195F followed by b.ne (cond=1 -> (w & 0xFF00_001F) == 0x5400_0001)
         assert!(
-            words_vfp.windows(2).any(|w| w[0] == 0x7208_195F && (w[1] & 0xFF00_001F) == 0x5400_0001),
-            "expected inline .hot `tst w10, #0x7f000000; b.ne ok_lbl`"
+            words_vfp.windows(2).any(|w| w[0] == 0x7208_195F && (w[1] & 0xFF00_001F) == 0x5400_0000),
+            "BG1: expected outlined `.hot` `tst w10, #0x7f000000; b.eq za_lbl`"
+        );
+        // Verify opt-out `--no-za-outline` restores inline `.hot` `tst w10, #0x7f000000; b.ne ok_lbl`
+        let mut cfg_no_za = cfg;
+        cfg_no_za.enable_za_outline = false;
+        let ctx_no_za = ShardContext {
+            cfg: cfg_no_za,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf_vfp_in, _) = compile_shard_to_elf(0, &funcs, &[2], &ctx_no_za, true, None).unwrap();
+        let words_vfp_in: Vec<u32> = elf_vfp_in.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(
+            !elf_vfp_in.windows(16).any(|w| w == b"sm3dl_hlp_s00_za"),
+            "--no-za-outline must not call ShardHelper::Za*"
+        );
+        assert!(
+            words_vfp_in.windows(2).any(|w| w[0] == 0x7208_195F && (w[1] & 0xFF00_001F) == 0x5400_0001),
+            "--no-za-outline: expected inline .hot `tst w10, #0x7f000000; b.ne ok_lbl`"
         );
         // AS3a: <=2-op caller-saved flush/reload inlined directly at direct call site (no sm3dl_cs* mini-helpers)
         assert!(
@@ -5523,5 +5544,210 @@ mod tests {
             w0.iter().filter(|&&w| w == 0x121F_796B).count() >= 2,
             "BE1c: both sm3dl_afast_indirect and sm3dl_afast_tail_indirect must clear bit 0 for resume entries"
         );
+    }
+
+    #[test]
+    fn test_batch_bf_bg_stream_read_cond_run_loop_cold_za_and_pipelined_memcpy() {
+        // 1. BF2b (dual-base read-only streaming post-inc byte loop, e.g. streq `0x00292308`):
+        //    ldrb r2, [r0], #1; ldrb r3, [r1], #1; cmp r2, r3; bne done; cmp r2, #0; bne loop
+        let b1 = 0x001E_0000u32;
+        let f_streq = IrFunction {
+            name: "fn_001e0000".into(),
+            symbol: "ExecuteFunction_001e0000".into(),
+            entry: b1,
+            dispatch_entries: vec![b1],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            blocks: vec![
+                IrBlock {
+                    pc: b1,
+                    end_pc: b1 + 0x10,
+                    insns: vec![
+                        IrInsn { pc: b1, raw: 0xE4D0_2001 },      // ldrb r2, [r0], #1
+                        IrInsn { pc: b1 + 4, raw: 0xE4D1_3001 },  // ldrb r3, [r1], #1
+                        IrInsn { pc: b1 + 8, raw: 0xE152_0003 },  // cmp r2, r3
+                        IrInsn { pc: b1 + 12, raw: 0x1A00_0001 }, // bne b1+0x18
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, target: Some(b1 + 0x18), site: b1 + 12, has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, target: Some(b1 + 0x10), site: b1 + 12, has_cond: true },
+                    ],
+                },
+                IrBlock {
+                    pc: b1 + 0x10,
+                    end_pc: b1 + 0x18,
+                    insns: vec![
+                        IrInsn { pc: b1 + 0x10, raw: 0xE352_0000 }, // cmp r2, #0
+                        IrInsn { pc: b1 + 0x14, raw: 0x1AFF_FFF9 }, // bne b1
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, target: Some(b1), site: b1 + 0x14, has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, target: Some(b1 + 0x18), site: b1 + 0x14, has_cond: true },
+                    ],
+                },
+                IrBlock {
+                    pc: b1 + 0x18,
+                    end_pc: b1 + 0x20,
+                    insns: vec![
+                        IrInsn { pc: b1 + 0x18, raw: 0xE042_0003 }, // sub r0, r2, r3
+                        IrInsn { pc: b1 + 0x1C, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, target: None, site: b1 + 0x1C, has_cond: false }],
+                },
+            ],
+        };
+
+        // 2. BG1 (loop VFP op -> outlined 5-insn `.hot` + inline `.cold` ZA with NO Za* helper!)
+        let b2 = 0x001E_1000u32;
+        let f_vfp_loop = IrFunction {
+            name: "fn_001e1000".into(),
+            symbol: "ExecuteFunction_001e1000".into(),
+            entry: b2,
+            dispatch_entries: vec![b2],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            blocks: vec![
+                IrBlock {
+                    pc: b2,
+                    end_pc: b2 + 0x0C,
+                    insns: vec![
+                        IrInsn { pc: b2, raw: 0xEE30_0A01 },      // vadd.f32 s0, s0, s2
+                        IrInsn { pc: b2 + 4, raw: 0xE250_0001 },  // subs r0, r0, #1
+                        IrInsn { pc: b2 + 8, raw: 0x1AFF_FFFC },  // bne b2
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, target: Some(b2), site: b2 + 8, has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, target: Some(b2 + 0x0C), site: b2 + 8, has_cond: true },
+                    ],
+                },
+                IrBlock {
+                    pc: b2 + 0x0C,
+                    end_pc: b2 + 0x10,
+                    insns: vec![IrInsn { pc: b2 + 0x0C, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![IrEdge { kind: EdgeKind::Return, target: None, site: b2 + 0x0C, has_cond: false }],
+                },
+            ],
+        };
+
+        // 3. BG2b + BG2a + BF4 (exact CTR SDK aligned 32 B pipelined memcpy + conditional block-copy tail):
+        let b3 = 0x001E_2000u32;
+        let f_memcpy = IrFunction {
+            name: "fn_001e2000".into(),
+            symbol: "ExecuteFunction_001e2000".into(),
+            entry: b3,
+            dispatch_entries: vec![b3],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            blocks: vec![
+                IrBlock {
+                    pc: b3,
+                    end_pc: b3 + 0x0C,
+                    insns: vec![
+                        IrInsn { pc: b3, raw: 0xE92D_47F0 },      // push {r4-r10, lr}
+                        IrInsn { pc: b3 + 4, raw: 0xE252_2020 },  // subs r2, r2, #32
+                        IrInsn { pc: b3 + 8, raw: 0x3A00_0009 },  // blo b3+0x34
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, target: Some(b3 + 0x34), site: b3 + 8, has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, target: Some(b3 + 0x0C), site: b3 + 8, has_cond: true },
+                    ],
+                },
+                IrBlock {
+                    pc: b3 + 0x0C,
+                    end_pc: b3 + 0x18,
+                    insns: vec![
+                        IrInsn { pc: b3 + 0x0C, raw: 0xE8B1_0078 }, // ldmia r1!, {r3-r6}
+                        IrInsn { pc: b3 + 0x10, raw: 0xF5D1_F040 }, // pld [r1, #64]
+                        IrInsn { pc: b3 + 0x14, raw: 0xE8B1_0780 }, // ldmia r1!, {r7-r10}
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, target: Some(b3 + 0x18), site: b3 + 0x14, has_cond: false }],
+                },
+                IrBlock {
+                    pc: b3 + 0x18,
+                    end_pc: b3 + 0x34,
+                    insns: vec![
+                        IrInsn { pc: b3 + 0x18, raw: 0xE8A0_0078 }, // stmia r0!, {r3-r6}
+                        IrInsn { pc: b3 + 0x1C, raw: 0xE252_2020 }, // subs r2, r2, #32
+                        IrInsn { pc: b3 + 0x20, raw: 0xE8A0_0780 }, // stmia r0!, {r7-r10}
+                        IrInsn { pc: b3 + 0x24, raw: 0x28B1_0078 }, // ldmiacs r1!, {r3-r6}
+                        IrInsn { pc: b3 + 0x28, raw: 0xF5D1_F040 }, // pld [r1, #64]
+                        IrInsn { pc: b3 + 0x2C, raw: 0x28B1_0780 }, // ldmiacs r1!, {r7-r10}
+                        IrInsn { pc: b3 + 0x30, raw: 0x2AFF_FFF8 }, // bcs b3+0x18
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, target: Some(b3 + 0x18), site: b3 + 0x30, has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, target: Some(b3 + 0x34), site: b3 + 0x30, has_cond: true },
+                    ],
+                },
+                IrBlock {
+                    pc: b3 + 0x34,
+                    end_pc: b3 + 0x50,
+                    insns: vec![
+                        IrInsn { pc: b3 + 0x34, raw: 0xE1B0_CE02 }, // movs r12, r2, lsl #28
+                        IrInsn { pc: b3 + 0x38, raw: 0x28B1_5018 }, // ldmiacs r1!, {r3,r4,r12,lr}
+                        IrInsn { pc: b3 + 0x3C, raw: 0x28A0_5018 }, // stmiacs r0!, {r3,r4,r12,lr}
+                        IrInsn { pc: b3 + 0x40, raw: 0x48B1_0018 }, // ldmiani r1!, {r3,r4}
+                        IrInsn { pc: b3 + 0x44, raw: 0x48A0_0018 }, // stmiani r0!, {r3,r4}
+                        IrInsn { pc: b3 + 0x48, raw: 0xE8BD_47F0 }, // pop {r4-r10, lr}
+                        IrInsn { pc: b3 + 0x4C, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, target: None, site: b3 + 0x4C, has_cond: false }],
+                },
+            ],
+        };
+
+        let funcs = vec![f_streq, f_vfp_loop, f_memcpy];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let cfg = EmitConfig::default();
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // BF2b check: `f_streq` uses post-inc `ldrb w*, [x15], #1` & `ldrb w*, [x5], #1` (mode=1, simm9=+1)!
+        let (elf1, _) = compile_shard_to_elf(1, &funcs, &[0], &ctx, true, None).unwrap();
+        let w1: Vec<u32> = elf1.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // ldrb w*, [x15], #1 => 0x3840_15E0 (mask 0xFFFF_FFE0); ldrb w*, [x5], #1 => 0x3840_14A0
+        assert!(w1.iter().any(|&w| (w & 0xFFFF_FFE0) == 0x3840_15E0), "BF2b: missing post-inc `ldrb w*, [x15], #1`");
+        assert!(w1.iter().any(|&w| (w & 0xFFFF_FFE0) == 0x3840_14A0), "BF2b: missing post-inc `ldrb w*, [x5], #1`");
+        assert!(w1.contains(&0x713F_FE1F), "BF2b: missing `cmp w16, #0xfff`");
+        assert!(w1.contains(&0x713F_FE3F), "BF2b: missing `cmp w17, #0xfff`");
+
+        // BG1 check: `f_vfp_loop` outlines loop VFP ZA inline into `.cold` (`tst w10, #0x7f000000; b.eq`) with NO Za* helper call!
+        let (elf2, _) = compile_shard_to_elf(1, &funcs, &[1], &ctx, true, None).unwrap();
+        let w2: Vec<u32> = elf2.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(
+            !elf2.windows(16).any(|w| w == b"sm3dl_hlp_s01_za"),
+            "BG1: loop VFP ZA should be inline in `.cold`, not calling ShardHelper::Za*"
+        );
+        assert!(
+            w2.windows(2).any(|w| w[0] == 0x7208_195F && (w[1] & 0xFF00_001F) == 0x5400_0000),
+            "BG1: loop VFP op must emit 5-insn `.hot` `tst w10, #0x7f000000; b.eq za_lbl`"
+        );
+
+        // BG2b + BG2a check: `f_memcpy` emits pipelined 32B `stp q0, q1, [x7]` + `ldp q0, q1, [x15]` loop
+        // with streaming `cmp w17, #0xfe0` / `cmp w16, #0xfe0` AND coalesced conditional `ldr q0` / `str q0` tail!
+        let (elf3, _) = compile_shard_to_elf(1, &funcs, &[2], &ctx, true, None).unwrap();
+        let w3: Vec<u32> = elf3.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(w3.contains(&0x713F_823F), "BG2b: missing streaming `cmp w17, #0xfe0`");
+        assert!(w3.contains(&0x713F_821F), "BG2b: missing streaming `cmp w16, #0xfe0`");
+        assert!(w3.contains(&0xAD40_05E0), "BG2b: missing pipelined `ldp q0, q1, [x15]`");
+        assert!(
+            w3.iter().any(|&w| (w & 0xFFFF_FC1F) == 0xAD00_0400),
+            "BG2b: missing pipelined `stp q0, q1, [x<ptr_c>]`"
+        );
+        // BG2a: conditional `ldmiacs+stmiacs` 16B tail fuses into `ldr q0, [x9]` (0x3DC0_0120) + `str q0, [x12]` (0x3D80_0180)!
+        assert!(w3.contains(&0x3DC0_0120) && w3.contains(&0x3D80_0180), "BG2a: missing fused conditional 16B `ldr q0 / str q0`");
     }
 }

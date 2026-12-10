@@ -217,7 +217,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if self.plan.needs_mem_reads {
             self.scratch.cold.movz_w(16, 0x2000, 0);
         }
-        if self.plan.wcache_fp_reg.is_some() {
+        if self.plan.wcache_fp_reg.is_some() || self.plan.stream_read_bases[1].is_some() {
             self.scratch.cold.movz_w(17, 0x2000, 0);
         }
         if load_entry {

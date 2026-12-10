@@ -478,6 +478,13 @@ pub trait A64EmitExt: EmitA64 {
     #[inline] fn ldur_q(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(0, true, 3, 0, rt, rn, off as i64).unwrap()); }
     #[inline] fn stur_q(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(0, true, 2, 0, rt, rn, off as i64).unwrap()); }
 
+    // Post-indexed loads (simm9, mode = 1): ldr* rt, [rn], #off
+    #[inline] fn ldr_w_post(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(2, false, 1, 1, rt, rn, off as i64).unwrap()); }
+    #[inline] fn ldrh_post(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(1, false, 1, 1, rt, rn, off as i64).unwrap()); }
+    #[inline] fn ldrsh_w_post(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(1, false, 3, 1, rt, rn, off as i64).unwrap()); }
+    #[inline] fn ldrb_post(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(0, false, 1, 1, rt, rn, off as i64).unwrap()); }
+    #[inline] fn ldrsb_w_post(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(0, false, 3, 1, rt, rn, off as i64).unwrap()); }
+
     // Register-offset loads/stores
     #[inline] fn ldr_x_reg_lsl3(&mut self, rt: u32, rn: u32, rm: u32) { self.word(enc_ldst_reg(3, false, 1, rt, rn, rm, 0b011, true)); }
     #[inline] fn ldr_w_uxtw(&mut self, rt: u32, rn: u32, rm: u32) { self.word(enc_ldst_reg(2, false, 1, rt, rn, rm, 0b010, false)); }

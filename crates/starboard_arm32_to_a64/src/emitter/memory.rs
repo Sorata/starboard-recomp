@@ -1013,6 +1013,141 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.b_lbl(done_lbl);
     }
 
+    /// BF2b: Read-only leaf streaming post-inc load (`LDR`/`LDRB`/`LDRH`/`LDRSB`/`LDRSH [rn], #imm`).
+    /// Uses `(x15, w16)` for slot 0 and `(x5, w17)` for slot 1:
+    /// - First unconditional load in `fn_entry` seeds inline with zero cold bounces;
+    /// - Subsequent loads hit in 5 hot insns (`cmp; b.hi cold; ldr* [x_ptr], #imm; add w_off; add w_rn`)
+    ///   with zero `flat_read` table lookups per element and a fast inline `.cold` page-cross reseed.
+    pub fn try_emit_stream_read(
+        &mut self,
+        size: u32,
+        signed: bool,
+        pc: u32,
+        rn: u8,
+        rd: u8,
+        imm: u32,
+    ) -> bool {
+        if self.in_cond_depth != 0 || rn >= 15 || rd >= 15 || rd == rn || imm == 0 || imm > 255 {
+            return false;
+        }
+        let slot = if self.plan.stream_read_bases[0] == Some(rn) {
+            0usize
+        } else if self.plan.stream_read_bases[1] == Some(rn) {
+            1usize
+        } else {
+            return false;
+        };
+        let Some(h_u8) = self.plan.reg_map[rn as usize] else {
+            return false;
+        };
+        let h = h_u8 as u32;
+        let (ptr_reg, off_reg) = if slot == 0 { (15u32, 16u32) } else { (5u32, 17u32) };
+        let sh = match size {
+            1 => ShardHelper::Rd8,
+            2 => ShardHelper::Rd16,
+            4 => ShardHelper::Rd32,
+            _ => return false,
+        };
+        let _ = self.scratch.helpers.get_or_alloc(self.obj, sh);
+        let had_w8 = self.w8_has_fpscr_bad;
+        let dst_w = self.dst_reg(0, rd);
+        let done_lbl = self.new_label();
+        let slow_lbl = self.new_label();
+        let fault_epi = self.fault_epilogue_label();
+
+        let do_entry_seed = !self.stream_seeded[slot]
+            && self.cur_block_pc == self.func.entry
+            && self.entry_not_reentered;
+        if do_entry_seed {
+            self.stream_seeded[slot] = true;
+            self.emit_fast_read_check(h, size, slow_lbl, off_reg);
+            if size == 1 {
+                self.hot().and_w_imm(off_reg, h, 0xFFF);
+            }
+            self.hot().add_x_uxtw(ptr_reg, 11, h, 0);
+            match (size, signed) {
+                (1, true) => self.hot().ldrsb_w_post(dst_w, ptr_reg, imm as i32),
+                (1, false) => self.hot().ldrb_post(dst_w, ptr_reg, imm as i32),
+                (2, true) => self.hot().ldrsh_w_post(dst_w, ptr_reg, imm as i32),
+                (2, false) => self.hot().ldrh_post(dst_w, ptr_reg, imm as i32),
+                _ => self.hot().ldr_w_post(dst_w, ptr_reg, imm as i32),
+            }
+            self.hot().add_w_imm(off_reg, off_reg, imm);
+            self.hot().bind(done_lbl);
+            self.commit_dst(dst_w, rd);
+            self.hot().add_w_imm(h, h, imm);
+        } else {
+            let reseed_lbl = self.new_label();
+            self.emit_materialize_nzcv();
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+            self.hot().cmp_w_imm(off_reg, 4096 - size);
+            self.emit_cold_b(CC_HI, reseed_lbl);
+            match (size, signed) {
+                (1, true) => self.hot().ldrsb_w_post(dst_w, ptr_reg, imm as i32),
+                (1, false) => self.hot().ldrb_post(dst_w, ptr_reg, imm as i32),
+                (2, true) => self.hot().ldrsh_w_post(dst_w, ptr_reg, imm as i32),
+                (2, false) => self.hot().ldrh_post(dst_w, ptr_reg, imm as i32),
+                _ => self.hot().ldr_w_post(dst_w, ptr_reg, imm as i32),
+            }
+            self.hot().add_w_imm(off_reg, off_reg, imm);
+            self.hot().bind(done_lbl);
+            self.commit_dst(dst_w, rd);
+            self.hot().add_w_imm(h, h, imm);
+
+            // Cold inline 4 KiB page-crossing reseed (zero C++ call on normal page boundaries).
+            self.scratch.cold.bind(reseed_lbl);
+            if let Some(rt) = self.plan.rtab_reg {
+                self.scratch.cold.lsr_w_imm(10, h, 12);
+                self.scratch.cold.ldr_x_reg_lsl3(11, rt as u32, 10);
+            } else {
+                self.scratch.cold.ldur_x(9, 22, OFF_MEM_REL_FLAT_READ);
+                self.scratch.cold.lsr_w_imm(10, h, 12);
+                self.scratch.cold.ldr_x_reg_lsl3(11, 9, 10);
+            }
+            if size == 1 {
+                self.scratch.cold.cbz_lbl(1, 11, slow_lbl);
+                self.scratch.cold.and_w_imm(off_reg, h, 0xFFF);
+            } else {
+                self.scratch.cold.and_w_imm(12, h, 0xFFF);
+                self.scratch.cold.cmp_w_imm(12, 4096 - size);
+                self.scratch.cold.ccmp_x_imm(11, 0, 4, CC_LS);
+                self.scratch.cold.b_cond_lbl(CC_EQ, slow_lbl);
+                self.scratch.cold.mov_w(off_reg, 12);
+            }
+            self.scratch.cold.add_x_uxtw(ptr_reg, 11, h, 0);
+            match (size, signed) {
+                (1, true) => self.scratch.cold.ldrsb_w_post(dst_w, ptr_reg, imm as i32),
+                (1, false) => self.scratch.cold.ldrb_post(dst_w, ptr_reg, imm as i32),
+                (2, true) => self.scratch.cold.ldrsh_w_post(dst_w, ptr_reg, imm as i32),
+                (2, false) => self.scratch.cold.ldrh_post(dst_w, ptr_reg, imm as i32),
+                _ => self.scratch.cold.ldr_w_post(dst_w, ptr_reg, imm as i32),
+            }
+            self.scratch.cold.add_w_imm(off_reg, off_reg, imm);
+            self.scratch.cold.b_lbl(done_lbl);
+        }
+
+        // Cold C++ slow fallback (unmapped / MMIO / cross-page size > 1); Rd* poisons w16 & w17.
+        self.scratch.cold.bind(slow_lbl);
+        self.scratch.cold.mov_w(1, h);
+        self.append_shard_mem_call(sh, pc, true);
+        self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+        if signed {
+            if size == 1 {
+                self.scratch.cold.sxtb_w(dst_w, 0);
+            } else {
+                self.scratch.cold.sxth_w(dst_w, 0);
+            }
+        } else if dst_w != 0 {
+            self.scratch.cold.mov_w(dst_w, 0);
+        }
+        if had_w8 {
+            self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+        }
+        self.scratch.cold.b_lbl(done_lbl);
+        true
+    }
+
     pub fn emit_single_memory(&mut self, raw: u32, pc: u32, allow_pc_load: bool) {
         let reg_offset = (raw & (1 << 25)) != 0;
         let pre_index = (raw & (1 << 24)) != 0;
@@ -1118,6 +1253,25 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
+        // BF2b: Read-only leaf streaming post-inc load (`LDR`/`LDRB rd, [rn], #imm`).
+        if !reg_offset
+            && !pre_index
+            && writeback
+            && add_offset
+            && (raw & (1 << 21)) == 0
+            && load
+            && rn != 15
+            && rd != 15
+            && rd != rn
+            && self.in_cond_depth == 0
+        {
+            let imm = raw & 0xFFF;
+            let size = if byte_xfer { 1 } else { 4 };
+            if self.try_emit_stream_read(size, false, pc, rn, rd, imm) {
+                return;
+            }
+        }
+
         // AJ2d + AK2d + AP2: Post-index `[rn], #±imm` and pre-index writeback `[rn, #±imm]!`
         // `LDR/LDRB` and `STR/STRB` rcache/wcache hit + shift.
         if !reg_offset
@@ -1206,6 +1360,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mut postinc_rcache_shift: Option<(u8, i32)> = None;
         let mut seed_wcache: Option<(u8, i32)> = None;
         let mut postinc_wcache_shift: Option<(u8, i32)> = None;
+        let mut deferred_postinc: Option<(u8, u32, bool)> = None;
         let addr_w = if !reg_offset {
             let imm = raw & 0xFFF;
             if pre_index && !writeback {
@@ -1298,15 +1453,26 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     seed_wcache = Some((rn, 0));
                     postinc_wcache_shift = Some((rn, -signed_imm));
                 }
-                let aw = self.reg_or_load(13, rn, pc);
-                if imm == 0 {
-                    self.hot().mov_w(14, aw);
-                } else if add_offset {
-                    self.hot().add_w_imm(14, aw, imm);
+                // BF2a: When `rn` is promoted and `rd != rn` (or store), read directly from `h`
+                // and increment `h` in place after `done_lbl`, avoiding `add w14` + `mov h, w14`.
+                if writeback
+                    && rn != 15
+                    && self.plan.reg_map[rn as usize].is_some()
+                    && (!load || (rd != 15 && rd != rn))
+                {
+                    deferred_postinc = Some((rn, imm, add_offset));
+                    self.plan.reg_map[rn as usize].unwrap() as u32
                 } else {
-                    self.hot().sub_w_imm(14, aw, imm);
+                    let aw = self.reg_or_load(13, rn, pc);
+                    if imm == 0 {
+                        self.hot().mov_w(14, aw);
+                    } else if add_offset {
+                        self.hot().add_w_imm(14, aw, imm);
+                    } else {
+                        self.hot().sub_w_imm(14, aw, imm);
+                    }
+                    aw
                 }
-                aw
             }
         } else {
             let rm = (raw & 0xF) as u8;
@@ -1355,7 +1521,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if load {
             let dst_w = if rd == 15 {
                 0
-            } else if !writeback && addr_w != 14 {
+            } else if (!writeback || deferred_postinc.is_some()) && addr_w != 14 {
                 self.pick_load_dst_scratch(rd)
             } else {
                 self.dst_reg(0, rd)
@@ -1363,7 +1529,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.emit_fast_read(if byte_xfer { 1 } else { 4 }, pc, addr_w, dst_w, None, seed_rcache, false);
             if rd != 15 {
                 self.commit_dst(dst_w, rd);
-                if writeback {
+                if let Some((prn, pimm, padd)) = deferred_postinc {
+                    self.invalidate_rcache_reg(prn);
+                    if pimm != 0 {
+                        let h = self.plan.reg_map[prn as usize].unwrap() as u32;
+                        if padd {
+                            self.hot().add_w_imm(h, h, pimm);
+                        } else {
+                            self.hot().sub_w_imm(h, h, pimm);
+                        }
+                    }
+                    if let Some(rc) = postinc_rcache_shift {
+                        self.rcache = Some(rc);
+                    }
+                } else if writeback {
                     self.emit_store_guest_reg(14, rn);
                     if let Some(rc) = postinc_rcache_shift {
                         self.rcache = Some(rc);
@@ -1400,7 +1579,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.reg_or_load(2, rd, pc)
             };
             self.emit_fast_write(if byte_xfer { 1 } else { 4 }, pc, addr_w, src_w, None, seed_wcache);
-            if writeback {
+            if let Some((prn, pimm, padd)) = deferred_postinc {
+                self.invalidate_rcache_reg(prn);
+                if pimm != 0 {
+                    let h = self.plan.reg_map[prn as usize].unwrap() as u32;
+                    if padd {
+                        self.hot().add_w_imm(h, h, pimm);
+                    } else {
+                        self.hot().sub_w_imm(h, h, pimm);
+                    }
+                }
+                if let Some(wc) = postinc_wcache_shift {
+                    self.wcache = Some(wc);
+                }
+            } else if writeback {
                 self.emit_store_guest_reg(14, rn);
                 if let Some(wc) = postinc_wcache_shift {
                     self.wcache = Some(wc);
@@ -1527,6 +1719,30 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if self.try_emit_cached_write(2, pc, rn, off, src_w, None) {
                     return;
                 }
+            }
+        }
+
+        // BF2b: Read-only leaf streaming post-inc load (`LDRH`/`LDRSB`/`LDRSH rd, [rn], #imm`).
+        if immediate
+            && !pre_index
+            && writeback
+            && add_offset
+            && (raw & (1 << 21)) == 0
+            && load
+            && !dbl
+            && rn != 15
+            && rd != 15
+            && rd != rn
+            && self.in_cond_depth == 0
+        {
+            let imm = ((raw >> 4) & 0xF0) | (raw & 0xF);
+            let (sz, signed) = match op {
+                1 => (2u32, false),
+                2 => (1u32, true),
+                _ => (2u32, true),
+            };
+            if self.try_emit_stream_read(sz, signed, pc, rn, rd, imm) {
+                return;
             }
         }
 
@@ -1660,6 +1876,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mut postinc_rcache_shift: Option<(u8, i32)> = None;
         let mut seed_wcache: Option<(u8, i32)> = None;
         let mut postinc_wcache_shift: Option<(u8, i32)> = None;
+        let mut deferred_postinc: Option<(u8, u32, bool)> = None;
         let addr_w = if immediate {
             let imm = ((raw >> 4) & 0xF0) | (raw & 0xF);
             let signed_imm = if add_offset { imm as i32 } else { -(imm as i32) };
@@ -1718,6 +1935,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     13
                 }
+            } else if !pre_index
+                && writeback
+                && rn != 15
+                && self.plan.reg_map[rn as usize].is_some()
+                && (!load || (rd != 15 && !aliases_rn))
+            {
+                // BF2a: Direct post-inc increment of promoted `rn` after `done_lbl`.
+                deferred_postinc = Some((rn, imm, add_offset));
+                self.plan.reg_map[rn as usize].unwrap() as u32
             } else {
                 let base = self.reg_or_load(9, rn, pc);
                 if imm == 0 {
@@ -1783,7 +2009,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().orr_x_lsl(2, lo_w, hi_w, 32);
             self.emit_fast_write64(pc, addr_w, seed_wcache);
         } else if load {
-            let dst_w = if !writeback && addr_w != 14 {
+            let dst_w = if (!writeback || deferred_postinc.is_some()) && addr_w != 14 {
                 self.pick_load_dst_scratch(rd)
             } else {
                 self.dst_reg(0, rd)
@@ -1809,7 +2035,23 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.emit_fast_write(2, pc, addr_w, src_w, None, seed_wcache);
         }
 
-        if writeback {
+        if let Some((prn, pimm, padd)) = deferred_postinc {
+            self.invalidate_rcache_reg(prn);
+            if pimm != 0 {
+                let h = self.plan.reg_map[prn as usize].unwrap() as u32;
+                if padd {
+                    self.hot().add_w_imm(h, h, pimm);
+                } else {
+                    self.hot().sub_w_imm(h, h, pimm);
+                }
+            }
+            if let Some(rc) = postinc_rcache_shift {
+                self.rcache = Some(rc);
+            }
+            if let Some(wc) = postinc_wcache_shift {
+                self.wcache = Some(wc);
+            }
+        } else if writeback {
             self.emit_store_guest_reg(14, rn);
             if let Some(rc) = postinc_rcache_shift {
                 self.rcache = Some(rc);
