@@ -6517,4 +6517,164 @@ mod tests {
             "BJ3: caller of preserved_gprs callee must skip reloading r4/r5 after BL (ok={ldp_r45_ok}, bad={ldp_r45_bad})"
         );
     }
+
+    #[test]
+    fn test_batch_bk_single_live_cbz_tail_and_bxeq_fusion() {
+        // BK1: `cmp r0, #0; beq live_ret` where `ft_pc` has live_in == 0 and `live_ret` has live_in != 0
+        // (exact pattern of `#1 0x00292308`!). Must emit `cbz` + cold `movz w24, #0x6000, lsl #16` (0x52AC_0018)!
+        let pc_bk1 = 0x001F_1000u32;
+        let f_bk1 = IrFunction {
+            name: "fn_bk1_single_live_cbz".into(),
+            symbol: "ExecuteFunction_001F1000".into(),
+            entry: pc_bk1,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_bk1,
+                    end_pc: pc_bk1 + 0x08,
+                    insns: vec![
+                        IrInsn { pc: pc_bk1 + 0x00, raw: 0xE350_0000 }, // cmp r0, #0
+                        IrInsn { pc: pc_bk1 + 0x04, raw: 0x0A00_0001 }, // beq pc_bk1 + 0x10 (live_ret)
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: pc_bk1 + 0x04, target: Some(pc_bk1 + 0x10), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: pc_bk1 + 0x04, target: Some(pc_bk1 + 0x08), has_cond: true },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_bk1 + 0x08,
+                    end_pc: pc_bk1 + 0x10,
+                    insns: vec![
+                        IrInsn { pc: pc_bk1 + 0x08, raw: 0xE351_0000 }, // cmp r1, #0 (kills flags -> ft_dead!)
+                        IrInsn { pc: pc_bk1 + 0x0C, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_bk1 + 0x0C, target: None, has_cond: false }],
+                },
+                IrBlock {
+                    pc: pc_bk1 + 0x10,
+                    end_pc: pc_bk1 + 0x18,
+                    insns: vec![
+                        IrInsn { pc: pc_bk1 + 0x10, raw: 0xE3A0_0001 }, // mov r0, #1
+                        IrInsn { pc: pc_bk1 + 0x14, raw: 0xE12F_FF1E }, // bx lr (returns_live != 0 via can_be_indirect_target=true)
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_bk1 + 0x14, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![],
+            dispatch_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // BK3a: `cmp r0, #0; bxeq lr` with `return_flags_dead && ft_dead` (exact `#4 0x001F9A24` pattern!).
+        // Must emit `cbz` to cold return stub with ZERO `mrs x24, NZCV`!
+        let pc_bk3 = 0x001F_1100u32;
+        let f_bk3 = IrFunction {
+            name: "fn_bk3_cmp_bxeq_lr".into(),
+            symbol: "ExecuteFunction_001F1100".into(),
+            entry: pc_bk3,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_bk3,
+                    end_pc: pc_bk3 + 0x08,
+                    insns: vec![
+                        IrInsn { pc: pc_bk3 + 0x00, raw: 0xE350_0000 }, // cmp r0, #0
+                        IrInsn { pc: pc_bk3 + 0x04, raw: 0x012F_FF1E }, // bxeq lr
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Return, site: pc_bk3 + 0x04, target: None, has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: pc_bk3 + 0x04, target: Some(pc_bk3 + 0x08), has_cond: true },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_bk3 + 0x08,
+                    end_pc: pc_bk3 + 0x10,
+                    insns: vec![
+                        IrInsn { pc: pc_bk3 + 0x08, raw: 0xE280_0001 }, // add r0, r0, #1
+                        IrInsn { pc: pc_bk3 + 0x0C, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_bk3 + 0x0C, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![],
+            dispatch_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // Dummy indirect flag reader so `f_bk1` (can_be_indirect_target=true) gets `returns_live != 0`.
+        let pc_ind_reader = 0x001F_1200u32;
+        let f_ind_reader = IrFunction {
+            name: "fn_bk_ind_reader".into(),
+            symbol: "ExecuteFunction_001F1200".into(),
+            entry: pc_ind_reader,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_ind_reader,
+                    end_pc: pc_ind_reader + 0x04,
+                    insns: vec![IrInsn { pc: pc_ind_reader, raw: 0xE12F_FF33 }], // blx r3
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::IndirectCall, site: pc_ind_reader, target: None, has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: pc_ind_reader, target: Some(pc_ind_reader + 4), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_ind_reader + 4,
+                    end_pc: pc_ind_reader + 0x0C,
+                    insns: vec![
+                        IrInsn { pc: pc_ind_reader + 4, raw: 0x03A0_0001 }, // moveq r0, #1 (reads Z!)
+                        IrInsn { pc: pc_ind_reader + 8, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_ind_reader + 8, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![pc_ind_reader + 4],
+            dispatch_entries: vec![pc_ind_reader, pc_ind_reader + 4],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        let funcs = vec![f_bk1, f_bk3, f_ind_reader];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+
+        assert_ne!(cf.returns_live[&pc_bk1], 0, "BK1 test requires live_ret to have live flags");
+        assert_eq!(cf.returns_live[&pc_bk3], 0, "BK3 test requires return_flags_dead");
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        let (elf_bk1, _) = compile_shard_to_elf(1, &funcs, &[0], &ctx, true, None).unwrap();
+        let w_bk1: Vec<u32> = elf_bk1.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // `movz w24, #0x6000, lsl #16` = 0x52AC_0018 (exact NZCV for CMP Rn, #0 when Rn == 0!)
+        assert!(
+            w_bk1.contains(&0x52AC_0018),
+            "BK1: single-live-exit `cmp r0, #0; beq live_ret` must emit constant `movz w24, #0x6000, lsl #16` in .cold"
+        );
+
+        let (elf_bk3, _) = compile_shard_to_elf(2, &funcs, &[1], &ctx, true, None).unwrap();
+        let w_bk3: Vec<u32> = elf_bk3.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(
+            !w_bk3.contains(&0xD53B_4218),
+            "BK3a: fused `cmp r0, #0; bxeq lr` must emit ZERO `mrs x24, NZCV`"
+        );
+        // Must have a `cbz w*, ret_lbl` (not `cbz w4`!) -> (w & 0xFF00_0000) == 0x3400_0000 && (w & 0x1F) != 4
+        assert!(
+            w_bk3.iter().any(|&w| (w & 0xFF00_0000) == 0x3400_0000 && (w & 0x1F) != 4),
+            "BK3a: fused `cmp r0, #0; bxeq lr` must emit `cbz` to cold return stub"
+        );
+    }
 }

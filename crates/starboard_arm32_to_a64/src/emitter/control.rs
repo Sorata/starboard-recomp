@@ -936,6 +936,32 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // BX Rm
         if (raw & 0x0FFF_FFF0) == 0x012F_FF10 {
             let rm = (raw & 0xF) as u8;
+            // BK3b: When `BX{cond} lr` has live HW-only NZCV and flags are dead both on return
+            // (`return_flags_dead`) and on fallthrough (`ft_dead`), branch directly without `mrs x24, NZCV`.
+            if rm == 14
+                && cond < 0xE
+                && !self.ctx.cfg.block_entry_hooks
+                && self.small_function
+                && self.nzcv_in_hw_only
+                && self.return_flags_dead
+            {
+                let ft_pc = pc.wrapping_add(4);
+                if self.block_live_in.get(&ft_pc).copied().unwrap_or(0xF) == 0 {
+                    let skip = self.new_label();
+                    self.scratch.body.b_cond_lbl(invert_cond(cond), skip);
+                    self.nzcv_in_hw_only = false;
+                    self.hw_nzcv_valid = false;
+                    self.hw_nz_valid = false;
+                    self.hw_cond_test = None;
+                    self.clear_recent();
+                    self.emit_load_guest_reg(9, 14, pc);
+                    self.emit_return_flow_reg(0, 9);
+                    self.hot().bind(skip);
+                    self.clear_recent();
+                    self.emit_goto_or_branch(ft_pc);
+                    return;
+                }
+            }
             let skip = self.begin_cond(raw, false);
             self.emit_load_guest_reg(9, rm, pc);
             if rm == 14 {
@@ -1567,10 +1593,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         true
     }
 
-    /// AF3 + AJ3: Fuse penultimate unconditional zero/sign/single-bit test (`CMP/CMN/TEQ Rn, #0`,
-    /// `TST Rn, Rn`, `MOVS Rd, Rm`, or `TST Rn, #(1<<k)`) with terminal `B.EQ`/`B.NE` (CBZ/CBNZ
-    /// or TBZ/TBNZ) or `B.MI`/`B.PL`/`B.LT`/`B.GE` (TBZ/TBNZ #31) when flags are dead at both
-    /// successors.
+    /// AF3 + AJ3 + BK1/BK2/BK3: Fuse penultimate unconditional zero/sign/single-bit test
+    /// (`CMP/CMN/TEQ Rn, #0`, `TST Rn, Rn`, `MOVS Rd, Rm`, or `TST Rn, #(1<<k)`) with:
+    /// - in-function `B.EQ`/`B.NE` (`CBZ`/`CBNZ` or `TBZ`/`TBNZ`) or `B.MI`/`B.PL`/`B.LT`/`B.GE`
+    ///   when flags are dead at both successors (or `BK1` single-live-exit `CMP/CMN #0` with
+    ///   `.cold` / constant `w24` materialization),
+    /// - `BK2`: compiled external tail-call `B.EQ`/`B.NE` when flags are dead at both callee and ft,
+    /// - `BK3a`: conditional return `BXEQ`/`BXNE lr` / `MOVEQ`/`MOVNE pc, lr` -> `CBZ`/`CBNZ` to
+    ///   a `.cold` return stub when `return_flags_dead && ft_dead` (e.g. `#4 0x001F9A24`).
     pub fn try_emit_fused_cmp_branch(
         &mut self,
         block: &IrBlock,
@@ -1578,32 +1608,33 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         term: crate::ir::IrInsn,
     ) -> bool {
         let tcond = (term.raw >> 28) & 0xF;
-        if !matches!(tcond, 0 | 1 | 4 | 5 | 10 | 11) || (term.raw & 0x0F00_0000) != 0x0A00_0000 {
+        let is_br = (term.raw & 0x0F00_0000) == 0x0A00_0000;
+        let is_ret_lr = matches!(term.raw & 0x0FFF_FFFF, 0x012F_FF1E | 0x01A0_F00E);
+        if !is_br && !is_ret_lr {
+            return false;
+        }
+        if is_ret_lr && !matches!(tcond, 0 | 1) {
+            return false;
+        }
+        if is_br && !matches!(tcond, 0 | 1 | 4 | 5 | 10 | 11) {
             return false;
         }
         if !block.successors.iter().any(|e| e.kind == EdgeKind::Fallthrough) {
             return false;
         }
-        let target = branch_target(term.pc, term.raw);
-        let ft_pc = term.pc.wrapping_add(4);
-        if !self.block_pcs.contains(&target) {
-            return false;
-        }
-        if self.block_live_in.get(&target).copied().unwrap_or(0xF) != 0
-            || self.block_live_in.get(&ft_pc).copied().unwrap_or(0xF) != 0
-        {
-            return false;
-        }
-
         let raw = insn.raw;
         if (raw >> 28) != 0xE {
             return false;
         }
+        let ft_pc = term.pc.wrapping_add(4);
+        let ft_dead = self.block_live_in.get(&ft_pc).copied().unwrap_or(0xF) == 0;
 
         // Classify unconditional zero/sign-test penultimate instructions:
         // (src_reg, optional_mov_dst, clears_v_flag)
+        let is_cmp0 = (raw & 0xFFF0_F0FF) == 0xE350_0000;
+        let is_cmn0 = (raw & 0xFFF0_F0FF) == 0xE370_0000;
         let test_info: Option<(u8, Option<u8>, bool)> =
-            if (raw & 0xFFF0_F0FF) == 0xE350_0000 || (raw & 0xFFF0_F0FF) == 0xE370_0000 {
+            if is_cmp0 || is_cmn0 {
                 // CMP/CMN Rn, #0 (V is always 0, so LT<=>MI and GE<=>PL)
                 Some((((raw >> 16) & 0xF) as u8, None, true))
             } else if (raw & 0xFFF0_F0FF) == 0xE330_0000 {
@@ -1624,6 +1655,142 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 None
             };
+
+        // BK3a: Fused zero-test + `BXEQ/BXNE lr` (or `MOVEQ/MOVNE pc, lr`) -> 1-insn hot `cbz/cbnz`
+        // to `.cold` return stub when `return_flags_dead && ft_dead` (zero `cmp`, zero `mrs`, zero taken hot branch!).
+        if is_ret_lr {
+            if !self.return_flags_dead || !ft_dead {
+                return false;
+            }
+            if let Some((rn, mov_dst, _)) = test_info {
+                if rn >= 15 {
+                    return false;
+                }
+                self.nzcv_in_hw_only = false;
+                self.hw_nzcv_valid = false;
+                self.hw_nz_valid = false;
+                self.hw_cond_test = None;
+                let src_w = self.reg_or_load(9, rn, insn.pc);
+                if let Some(rd) = mov_dst {
+                    self.emit_store_guest_reg(src_w, rd);
+                }
+                let ret_lbl = self.new_label();
+                if tcond == 0 {
+                    self.hot().cbz_lbl(0, src_w, ret_lbl);
+                } else {
+                    self.hot().cbnz_lbl(0, src_w, ret_lbl);
+                }
+                self.clear_recent();
+                self.emit_goto_or_branch(ft_pc);
+                self.scratch.cold.bind(ret_lbl);
+                if let Some(hr) = self.plan.reg_map[14] {
+                    self.scratch.cold.lsl_x_imm(0, hr as u32, 32);
+                } else {
+                    self.scratch.cold.ldr_w(9, 21, OFF_STATE_R + 14 * 4);
+                    self.scratch.cold.lsl_x_imm(0, 9, 32);
+                }
+                self.scratch.cold.mov_x(1, XZR);
+                self.epi_nf_reached = true;
+                self.scratch.cold.b_lbl(self.epi_nf_lbl);
+                return true;
+            }
+            return false;
+        }
+
+        let target = branch_target(term.pc, term.raw);
+        let in_func = self.block_pcs.contains(&target);
+        if !in_func {
+            // BK2: Compiled external tail-call `B.EQ`/`B.NE` when flags are dead at both callee and ft.
+            if !matches!(tcond, 0 | 1)
+                || !ft_dead
+                || !self.ctx.function_symbols.contains_key(&target)
+                || (self.uses_flags && self.callee_needs_flags(target))
+            {
+                return false;
+            }
+            if let Some((rn, mov_dst, _)) = test_info {
+                if rn >= 15 {
+                    return false;
+                }
+                self.nzcv_in_hw_only = false;
+                self.hw_nzcv_valid = false;
+                self.hw_nz_valid = false;
+                self.hw_cond_test = None;
+                let src_w = self.reg_or_load(9, rn, insn.pc);
+                if let Some(rd) = mov_dst {
+                    self.emit_store_guest_reg(src_w, rd);
+                }
+                let tail_lbl = self.tail_label(target, self.uses_flags);
+                if tcond == 0 {
+                    self.hot().cbz_lbl(0, src_w, tail_lbl);
+                } else {
+                    self.hot().cbnz_lbl(0, src_w, tail_lbl);
+                }
+                self.clear_recent();
+                self.emit_goto_or_branch(ft_pc);
+                return true;
+            }
+            return false;
+        }
+
+        let tgt_dead = self.block_live_in.get(&target).copied().unwrap_or(0xF) == 0;
+        if !tgt_dead || !ft_dead {
+            // BK1: Single-live-exit `CMP/CMN Rn, #0` + `B.EQ/B.NE` -> `CBZ`/`CBNZ` with exact
+            // `.cold` or constant-NZCV (`0x6000_0000` CMP / `0x4000_0000` CMN) materialization!
+            if (is_cmp0 || is_cmn0) && matches!(tcond, 0 | 1) {
+                let rn = ((raw >> 16) & 0xF) as u8;
+                if rn < 15 {
+                    let zero_nzcv_hi16: u32 = if is_cmn0 { 0x4000 } else { 0x6000 };
+                    if ft_dead && !tgt_dead {
+                        self.nzcv_in_hw_only = false;
+                        self.hw_nzcv_valid = false;
+                        self.hw_nz_valid = false;
+                        self.hw_cond_test = None;
+                        let src_w = self.reg_or_load(9, rn, insn.pc);
+                        let cold_lbl = self.new_label();
+                        let tgt_lbl = self.branch_target_label(target);
+                        if tcond == 0 {
+                            self.hot().cbz_lbl(0, src_w, cold_lbl);
+                        } else {
+                            self.hot().cbnz_lbl(0, src_w, cold_lbl);
+                        }
+                        self.clear_recent();
+                        self.emit_goto_or_branch(ft_pc);
+                        self.touched_w24 = true;
+                        self.flags_dirty_in_block = true;
+                        self.scratch.cold.bind(cold_lbl);
+                        if tcond == 0 {
+                            self.scratch.cold.movz_w(24, zero_nzcv_hi16, 16);
+                        } else {
+                            if is_cmn0 {
+                                self.scratch.cold.cmn_w_imm(src_w, 0);
+                            } else {
+                                self.scratch.cold.cmp_w_imm(src_w, 0);
+                            }
+                            self.scratch.cold.mrs_nzcv(24);
+                        }
+                        self.scratch.cold.b_lbl(tgt_lbl);
+                        return true;
+                    }
+                    if tgt_dead && !ft_dead && tcond == 1 {
+                        self.nzcv_in_hw_only = false;
+                        self.hw_nzcv_valid = false;
+                        self.hw_nz_valid = false;
+                        self.hw_cond_test = None;
+                        let src_w = self.reg_or_load(9, rn, insn.pc);
+                        let tgt_lbl = self.branch_target_label(target);
+                        self.hot().cbnz_lbl(0, src_w, tgt_lbl);
+                        self.clear_recent();
+                        self.touched_w24 = true;
+                        self.flags_dirty_in_block = true;
+                        self.hot().movz_w(24, zero_nzcv_hi16, 16);
+                        self.emit_goto_or_branch(ft_pc);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
 
         if let Some((rn, mov_dst, clears_v)) = test_info {
             if rn >= 15 {
