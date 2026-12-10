@@ -1342,8 +1342,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         let src_w = self.reg_or_load(13, rn, pc0);
         let dst_w = self.reg_or_load(14, rd, pc0);
-        let need_overlap_guard =
-            !can_stream_tail || n_pairs >= 2 || !matches!(chunk_bytes, 8 | 16 | 32);
+        // BM2: For any single-pair copy (`n_pairs == 1 && !stream_copy`), preload all chunks into
+        // free scratch vector regs (`q0..q4` always free + unpromoted `q5..q7`) + `x10`/`w11`
+        // before storing to `dst_ptr`. This is 100% overlap/self-copy exact with zero overlap
+        // guard (`sub; add; cmp; b.ls`) and zero `vfp_slow` / `stm_slow` fallbacks!
+        let mut q_free = [0u32; 8];
+        let mut n_q_free = 0usize;
+        for q in 0..8u32 {
+            if q < 5 || !vfp_map.iter().any(|&m| m == Some(q as u8)) {
+                q_free[n_q_free] = q;
+                n_q_free += 1;
+            }
+        }
+        let n_q_needed = (span / 16) as usize;
+        let single_pair_buffered = n_pairs == 1 && !stream_copy && n_q_needed <= n_q_free;
+        let need_overlap_guard = !single_pair_buffered
+            && (!can_stream_tail || n_pairs >= 2 || !matches!(chunk_bytes, 8 | 16 | 32));
         if need_overlap_guard {
             self.emit_materialize_nzcv();
             self.hw_nzcv_valid = false;
@@ -1423,7 +1437,148 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         };
 
         let tail_src_off = span - chunk_bytes;
-        if can_stream_tail {
+        if single_pair_buffered {
+            // BM2: Load ALL `span` bytes from `src_ptr` first, then store ALL to `dst_ptr`
+            // (and guest state), so arbitrary overlap / `dst == src` is 100% exact on the hot path.
+            let mut off = 0u32;
+            let mut qi = 0usize;
+            while qi + 1 < n_q_needed {
+                self.hot().ldp_q(q_free[qi], q_free[qi + 1], src_ptr, off as i32);
+                off += 32;
+                qi += 2;
+            }
+            if qi < n_q_needed {
+                self.hot().ldr_q(q_free[qi], src_ptr, off);
+                off += 16;
+            }
+            let has_x8 = off + 8 <= span;
+            let x8_off = off;
+            if has_x8 {
+                self.hot().ldr_x(10, src_ptr, off);
+                off += 8;
+            }
+            let has_w4 = off + 4 <= span;
+            let w4_off = off;
+            if has_w4 {
+                self.hot().ldr_w(11, src_ptr, off);
+            }
+
+            // Store ALL to `dst_ptr`.
+            let mut soff = 0u32;
+            let mut sqi = 0usize;
+            while sqi + 1 < n_q_needed {
+                self.hot().stp_q(q_free[sqi], q_free[sqi + 1], dst_ptr, soff as i32);
+                soff += 32;
+                sqi += 2;
+            }
+            if sqi < n_q_needed {
+                self.hot().str_q(q_free[sqi], dst_ptr, soff);
+            }
+            if has_x8 {
+                self.hot().str_x(10, dst_ptr, x8_off);
+            }
+            if has_w4 {
+                self.hot().str_w(11, dst_ptr, w4_off);
+            }
+
+            // Update guest architectural registers / state from buffered regs (or `dst_ptr`,
+            // which now holds the exact pre-store bytes of `src_ptr[0..span]`).
+            if can_stream_tail {
+                let sbo = if is_vfp {
+                    OFF_GUEST_VFP + (first_lane as u32) * 4
+                } else {
+                    OFF_STATE_R + (first_lane as u32) * 4
+                };
+                let state_base = if is_vfp { 23u32 } else { 21u32 };
+                let use_direct_stur_q = chunk_bytes == 16 && (sbo & 15) != 0 && sbo <= 255;
+                let (state_ptr, state_imm_base) = if use_direct_stur_q || (sbo & 15) == 0 {
+                    (state_base, sbo)
+                } else {
+                    self.hot().add_x_imm(11, state_base, sbo);
+                    (11u32, 0u32)
+                };
+                let mut toff = 0u32;
+                let mut tqi = 0usize;
+                while tqi + 1 < n_q_needed {
+                    self.hot().stp_q(q_free[tqi], q_free[tqi + 1], state_ptr, (state_imm_base + toff) as i32);
+                    toff += 32;
+                    tqi += 2;
+                }
+                if tqi < n_q_needed {
+                    if use_direct_stur_q {
+                        self.hot().stur_q(q_free[tqi], state_ptr, (state_imm_base + toff) as i32);
+                    } else {
+                        self.hot().str_q(q_free[tqi], state_ptr, state_imm_base + toff);
+                    }
+                }
+                if has_x8 {
+                    self.hot().str_x(10, state_ptr, state_imm_base + x8_off);
+                }
+            } else if is_vfp {
+                let mut wi = 0usize;
+                while wi + 1 < words {
+                    let l0 = first_lane + wi;
+                    let l1 = l0 + 1;
+                    let dst_o = (wi as i32) * 4;
+                    let d0 = vfp_map[l0].map_or(0u32, |s| s as u32);
+                    let d1 = vfp_map[l1].map_or(1u32, |s| s as u32);
+                    self.hot().ldp_s(d0, d1, dst_ptr, dst_o);
+                    if vfp_map[l0].is_none() && vfp_map[l1].is_none() {
+                        self.hot().stp_s(0, 1, 23, (OFF_GUEST_VFP + (l0 as u32) * 4) as i32);
+                    } else {
+                        if vfp_map[l0].is_none() {
+                            self.hot().str_s(0, 23, OFF_GUEST_VFP + (l0 as u32) * 4);
+                        }
+                        if vfp_map[l1].is_none() {
+                            self.hot().str_s(1, 23, OFF_GUEST_VFP + (l1 as u32) * 4);
+                        }
+                    }
+                    wi += 2;
+                }
+                if wi < words {
+                    let l0 = first_lane + wi;
+                    let dst_o = (wi as u32) * 4;
+                    let d0 = vfp_map[l0].map_or(0u32, |s| s as u32);
+                    self.hot().ldr_s(d0, dst_ptr, dst_o);
+                    if vfp_map[l0].is_none() {
+                        self.hot().str_s(0, 23, OFF_GUEST_VFP + (l0 as u32) * 4);
+                    }
+                }
+            } else {
+                let mut wi = 0usize;
+                while wi + 1 < words {
+                    let r0 = regs[wi];
+                    let r1 = regs[wi + 1];
+                    let dst_o = (wi as i32) * 4;
+                    let d0 = reg_map[r0 as usize].map_or(10u32, |h| h as u32);
+                    let d1 = reg_map[r1 as usize].map_or(11u32, |h| h as u32);
+                    self.hot().ldp_w(d0, d1, dst_ptr, dst_o);
+                    if reg_map[r0 as usize].is_none()
+                        && reg_map[r1 as usize].is_none()
+                        && r1 == r0 + 1
+                    {
+                        self.hot().stp_w(10, 11, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
+                    } else {
+                        if reg_map[r0 as usize].is_none() {
+                            self.hot().str_w(10, 21, OFF_STATE_R + (r0 as u32) * 4);
+                        }
+                        if reg_map[r1 as usize].is_none() {
+                            self.hot().str_w(11, 21, OFF_STATE_R + (r1 as u32) * 4);
+                        }
+                    }
+                    wi += 2;
+                }
+                if wi < words {
+                    let r0 = regs[wi];
+                    let dst_o = (wi as u32) * 4;
+                    let d0 = reg_map[r0 as usize].map_or(10u32, |h| h as u32);
+                    self.hot().ldr_w(d0, dst_ptr, dst_o);
+                    if reg_map[r0 as usize].is_none() {
+                        self.hot().str_w(10, 21, OFF_STATE_R + (r0 as u32) * 4);
+                    }
+                }
+            }
+        } else if can_stream_tail {
             // BC1: Use single-insn unaligned `stur q, [base, #sbo]` when storing one 16B tail chunk
             // at an unaligned offset `<= 255` (e.g. `r3..r6` at `[x21, #12]` or VFP at `[x23, #76+..]`),
             // avoiding `add x11, base, #sbo`!
@@ -2508,6 +2663,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let span_i = (max_off + elem_sz) - min_off;
         let span = span_i as u32;
         let mut reuse_rcache = false;
+        let mut reuse_rcache_from_wc = false;
         let mut cache_base_off = min_off;
         let mut reuse_wcache = false;
         let mut wcache_base_off = min_off;
@@ -2521,6 +2677,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if pos_ok || neg_ok {
                         reuse_rcache = true;
                         cache_base_off = c_off;
+                    }
+                }
+            }
+            // BM3: Fall back to live `wcache` (`w17`, `ptr_c`) on coalesced reads (e.g. stack loads
+            // immediately after `PUSH` in `#7 0x00190F58`), matching `try_emit_cached_read`/`VLDM`.
+            if !reuse_rcache && !is_post_inc && self.plan.wcache_ptr_reg.is_some() {
+                if let Some((wc_rn, c_off)) = self.wcache {
+                    if wc_rn == rn {
+                        let d_min = min_off - c_off;
+                        let d_max = (max_off + elem_sz) - c_off;
+                        let direct_zero_ok = !is_vfp64 && (max_off - c_off) <= 252 && ((min_off - c_off) & 3) == 0;
+                        let pos_ok = d_min >= 0 && d_max <= 4096 && d_min <= 512 && (d_min > 0 || direct_zero_ok);
+                        let neg_ok = d_min < 0 && (-d_min) <= 512 && span_i <= 4096;
+                        if pos_ok || neg_ok {
+                            reuse_rcache = true;
+                            reuse_rcache_from_wc = true;
+                            cache_base_off = c_off;
+                        }
                     }
                 }
             }
@@ -2743,40 +2917,46 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 && run.iter().any(|&(pc_k, _, _)| self.rcache_seed_pcs.contains(&pc_k));
             let mut rc_miss_info: Option<(LabelId, LabelId, bool, bool)> = None;
             let (base_ptr, load_rel_base) = if reuse_rcache {
+                let off_reg = if reuse_rcache_from_wc { 17u32 } else { 16u32 };
+                let ptr_reg = if reuse_rcache_from_wc {
+                    self.plan.wcache_ptr_reg.unwrap() as u32
+                } else {
+                    15u32
+                };
                 let d_min_i = min_off - cache_base_off;
                 let rc_miss_lbl = self.new_label();
-                let direct_rcache = d_min_i > 0
+                let direct_rcache = ((d_min_i > 0 && count <= 4) || (reuse_rcache_from_wc && d_min_i == 0))
                     && !is_vfp64
                     && !is_post_inc
                     && (max_off - cache_base_off) <= 252
-                    && ((min_off - cache_base_off) & 3) == 0
-                    && count <= 4;
+                    && ((min_off - cache_base_off) & 3) == 0;
                 if direct_rcache {
-                    // AU2: Direct [x15, #(off - cache_base_off)] addressing eliminates `add x12, x15, #d_min`.
+                    // AU2 + BM3: Direct [ptr_reg, #(off - cache_base_off)] addressing eliminates `add x12, ptr, #d_min`.
                     let d_max = ((max_off + elem_sz) - cache_base_off) as u32;
-                    self.hot().cmp_w_imm(16, 4096 - d_max);
+                    self.hot().cmp_w_imm(off_reg, 4096 - d_max);
                     self.emit_cold_b(CC_HI, rc_miss_lbl);
                     rc_miss_info = Some((rc_miss_lbl, done_lbl, false, true));
-                    (15u32, cache_base_off)
+                    (ptr_reg, cache_base_off)
                 } else {
                     let load_lbl = self.new_label();
                     let (bp, reseed_x15) = if d_min_i >= 0 {
                         let d_min = d_min_i as u32;
                         let d_max = ((max_off + elem_sz) - cache_base_off) as u32;
-                        self.hot().cmp_w_imm(16, 4096 - d_max);
+                        self.hot().cmp_w_imm(off_reg, 4096 - d_max);
                         self.emit_cold_b(CC_HI, rc_miss_lbl);
                         if d_min == 0 {
+                            debug_assert!(!reuse_rcache_from_wc);
                             (15u32, true)
                         } else {
-                            self.hot().add_x_imm(12, 15, d_min);
+                            self.hot().add_x_imm(12, ptr_reg, d_min);
                             (12u32, false)
                         }
                     } else {
                         let lo = (-d_min_i) as u32;
-                        self.hot().sub_w_imm(9, 16, lo);
+                        self.hot().sub_w_imm(9, off_reg, lo);
                         self.hot().cmp_w_imm(9, 4096 - span);
                         self.emit_cold_b(CC_HI, rc_miss_lbl);
-                        self.hot().sub_x_imm(12, 15, lo);
+                        self.hot().sub_x_imm(12, ptr_reg, lo);
                         (12u32, false)
                     };
                     self.hot().bind(load_lbl);
@@ -2826,7 +3006,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             if seed_rcache {
                 self.rcache = Some((rn, post_rcache_off));
-            } else if reuse_rcache && rn_overwritten {
+            } else if reuse_rcache && !reuse_rcache_from_wc && rn_overwritten {
                 self.rcache = None;
             }
 
@@ -4281,7 +4461,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         };
         let seed_wcache = self.plan.wcache_fp_reg.is_some()
             && sub_sp_imm <= 512
-            && self.wcache_seed_pcs.contains(&push_insn.pc);
+            && (self.wcache_seed_pcs.contains(&push_insn.pc)
+                || self.wcache_seed_pcs.contains(&vpush_insn.pc));
         let seed_rcache = !seed_wcache
             && self.plan.needs_mem_reads
             && sub_sp_imm <= 512

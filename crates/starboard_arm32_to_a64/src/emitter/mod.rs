@@ -2920,6 +2920,113 @@ fn cond_run_reads_other_flags(r: u32) -> bool {
     false
 }
 
+/// BM4: Pure unconditional non-SP, non-PC, non-flag-setting GPR register/immediate instruction
+/// that can safely be emitted after a hoisted `VPUSH` / `SUB sp` in `PUSH + ... + VPUSH [+ SUB sp]`.
+fn is_pure_prologue_hoist_ok(raw: u32) -> bool {
+    if (raw >> 28) != 0xE {
+        return false;
+    }
+    if ((raw >> 26) & 3) != 0 {
+        return false;
+    }
+    // MOVW / MOVT
+    if matches!(raw & 0x0FF0_0000, 0x0300_0000 | 0x0340_0000) {
+        let rd = (raw >> 12) & 0xF;
+        return rd != 13 && rd != 15;
+    }
+    // Non-S data processing (immediate or register), excluding MSR/MRS/misc and multiply/extra load-store.
+    if (raw & (1 << 20)) != 0 || (raw & 0x0190_0000) == 0x0100_0000 {
+        return false;
+    }
+    let op = (raw >> 21) & 0xF;
+    if !matches!(op, 0x0 | 0x1 | 0x2 | 0x3 | 0x4 | 0xC | 0xD | 0xE | 0xF) {
+        return false;
+    }
+    let rd = (raw >> 12) & 0xF;
+    if rd == 13 || rd == 15 {
+        return false;
+    }
+    if !matches!(op, 0xD | 0xF) {
+        let rn = (raw >> 16) & 0xF;
+        if rn == 13 || rn == 15 {
+            return false;
+        }
+    }
+    if (raw & (1 << 25)) != 0 {
+        return true;
+    }
+    if (raw & 0x90) == 0x90 {
+        return false;
+    }
+    let rm = raw & 0xF;
+    if rm == 13 || rm == 15 {
+        return false;
+    }
+    if (raw & (1 << 4)) != 0 {
+        let rs = (raw >> 8) & 0xF;
+        if rs == 13 || rs == 15 {
+            return false;
+        }
+    } else if ((raw >> 5) & 0x7F) == 0x03 {
+        // RRX reads CPSR.C
+        return false;
+    }
+    true
+}
+
+/// BM6: Conservative check for any AArch64 instruction word that reads/writes `SP` or is `BLR`.
+#[inline]
+fn insn_references_sp(w: u32) -> bool {
+    // Load/store instructions: Rn (bits 9:5) == 31 is SP.
+    if (w & 0x0A00_0000) == 0x0800_0000 {
+        return ((w >> 5) & 31) == 31;
+    }
+    // Add/sub immediate: Rn == 31 is SP; Rd == 31 is SP when S == 0.
+    if (w & 0x1F00_0000) == 0x1100_0000 {
+        let rn = (w >> 5) & 31;
+        let rd = w & 31;
+        let s = (w >> 29) & 1;
+        return rn == 31 || (s == 0 && rd == 31);
+    }
+    // Add/sub extended register: Rn == 31 is SP; Rd == 31 is SP when S == 0.
+    if (w & 0x1FE0_0000) == 0x0B20_0000 {
+        let rn = (w >> 5) & 31;
+        let rd = w & 31;
+        let s = (w >> 29) & 1;
+        return rn == 31 || (s == 0 && rd == 31);
+    }
+    // Logical immediate: Rd == 31 is SP when opc != 3 (ANDS).
+    if (w & 0x1F80_0000) == 0x1200_0000 {
+        let opc = (w >> 29) & 3;
+        let rd = w & 31;
+        return opc != 3 && rd == 31;
+    }
+    // BLR (indirect call via register).
+    if (w & 0xFFFF_FC1F) == 0xD63F_0000 {
+        return true;
+    }
+    false
+}
+
+fn ops_have_calls_or_sp(ops: &[ColdOp]) -> bool {
+    ops.iter().any(|&op| match op {
+        ColdOp::BlLbl(_) | ColdOp::BlSym(_) => true,
+        ColdOp::Word(w) => insn_references_sp(w),
+        ColdOp::AddLo12Sym(d, n, _) => d == 31 || n == 31,
+        ColdOp::AdrLbl(d, _) | ColdOp::AdrpSym(d, _) => d == 31,
+        _ => false,
+    })
+}
+
+fn ops_use_sp(ops: &[ColdOp]) -> bool {
+    ops.iter().any(|&op| match op {
+        ColdOp::Word(w) => insn_references_sp(w),
+        ColdOp::AddLo12Sym(d, n, _) => d == 31 || n == 31,
+        ColdOp::AdrLbl(d, _) | ColdOp::AdrpSym(d, _) => d == 31,
+        _ => false,
+    })
+}
+
 fn is_branchless_pred_op(r: u32) -> bool {
     if (r & 0x0FBF_0FD0) == 0x0EB0_0A40
         || ((r & 0x0FBF_0FD0) == 0x0EB0_0B40 && (r & ((1 << 22) | (1 << 5))) == 0)
@@ -6680,30 +6787,50 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         continue;
                     }
                 }
-                // AG1 + AI3: Coalesced PUSH {gpr} [+ VPUSH {vfp}] [+ SUB sp, sp, #imm] prologue
+                // AG1 + AI3 + BM4: Coalesced PUSH {gpr} [+ 0..4 pure non-SP GPR ops] [+ VPUSH {vfp}]
+                // [+ 0..3 pure non-SP GPR ops] [+ SUB sp, sp, #imm] prologue.
                 if self.plan.needs_mem_writes && (raw & 0xFFFF_0000) == 0xE92D_0000 {
+                    let mut k = bi + 1;
+                    let k_cap = (bi + 5).min(coal_limit);
+                    while k < k_cap && is_pure_prologue_hoist_ok(insns[k].raw) {
+                        k += 1;
+                    }
                     if self.plan.needs_guest
-                        && bi + 1 < coal_limit
-                        && (insns[bi + 1].raw & 0xFFBF_0E00) == 0xED2D_0A00
+                        && k < coal_limit
+                        && (insns[k].raw & 0xFFBF_0E00) == 0xED2D_0A00
                     {
-                        let sub_imm = if bi + 2 < coal_limit && (insns[bi + 2].raw & 0xFFFF_F000) == 0xE24D_D000 {
-                            let r2 = insns[bi + 2].raw;
-                            let imm = (r2 & 0xFF).rotate_right(((r2 >> 8) & 0xF) * 2);
+                        let mut m = k + 1;
+                        let m_cap = (k + 4).min(coal_limit);
+                        while m < m_cap && is_pure_prologue_hoist_ok(insns[m].raw) {
+                            m += 1;
+                        }
+                        let sub_imm = if m < coal_limit && (insns[m].raw & 0xFFFF_F000) == 0xE24D_D000 {
+                            let rm = insns[m].raw;
+                            let imm = (rm & 0xFF).rotate_right(((rm >> 8) & 0xF) * 2);
                             if imm > 0 && imm <= 0xFFF { imm } else { 0 }
                         } else {
                             0
                         };
-                        if sub_imm > 0 && self.try_emit_coalesced_push_vpush(insns[bi], insns[bi + 1], sub_imm) {
-                            bi += 3;
+                        if sub_imm > 0 && self.try_emit_coalesced_push_vpush(insns[bi], insns[k], sub_imm) {
+                            for mid in &insns[bi + 1..k] {
+                                self.emit_non_control(mid.raw, mid.pc);
+                            }
+                            for mid in &insns[k + 1..m] {
+                                self.emit_non_control(mid.raw, mid.pc);
+                            }
+                            bi = m + 1;
                             continue;
                         }
-                        if self.try_emit_coalesced_push_vpush(insns[bi], insns[bi + 1], 0) {
-                            bi += 2;
+                        if self.try_emit_coalesced_push_vpush(insns[bi], insns[k], 0) {
+                            for mid in &insns[bi + 1..k] {
+                                self.emit_non_control(mid.raw, mid.pc);
+                            }
+                            bi = k + 1;
                             continue;
                         }
-                    } else if bi + 1 < coal_limit && (insns[bi + 1].raw & 0xFFFF_F000) == 0xE24D_D000 {
-                        let r1 = insns[bi + 1].raw;
-                        let sub_imm = (r1 & 0xFF).rotate_right(((r1 >> 8) & 0xF) * 2);
+                    } else if k < coal_limit && (insns[k].raw & 0xFFFF_F000) == 0xE24D_D000 {
+                        let rk = insns[k].raw;
+                        let sub_imm = (rk & 0xFF).rotate_right(((rk >> 8) & 0xF) * 2);
                         let gpr_mask = raw & 0xFFFF;
                         let gpr_bytes = gpr_mask.count_ones() * 4;
                         if sub_imm > 0
@@ -6712,7 +6839,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             && gpr_bytes + sub_imm <= 0xFFF
                         {
                             self.emit_block_transfer_with_sp_adj(raw, insn.pc, 0, sub_imm);
-                            bi += 2;
+                            for mid in &insns[bi + 1..k] {
+                                self.emit_non_control(mid.raw, mid.pc);
+                            }
+                            bi = k + 1;
                             continue;
                         }
                     }
@@ -7143,12 +7273,35 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let final_saved_d = self.saved_d_regs.clone();
         let fs: u32 = (self.saved_regs_base_off + ((final_saved_regs.len() + final_saved_d.len()) as u32) * 8 + 15) & !15;
 
+        // BM6: Zero-frame leaf emission when no callee-saved regs are spilled, no hot calls or SP
+        // accesses exist in `body`, and no SP accesses exist in `cold` (`.cold` helper calls save/
+        // restore `x29, x30` locally around each `bl`). Eliminates frame push/pop on hot math leaves
+        // such as `#10 0x0027CB64` (`Vec3::sub`) and `0x0027C18C` (`Mtx34::copy`).
+        let zero_frame_leaf = self.fast_abi
+            && final_saved_regs.is_empty()
+            && final_saved_d.is_empty()
+            && !self.ctx.cfg.sample_profile
+            && !self.ctx.cfg.block_entry_hooks
+            && self.fpscr_spill_off < 0
+            && !self.uses_vfp_slow
+            && !self.tail_labels.keys().any(|tpc| {
+                !self.ctx.program_info.map_or(false, |p| p.asm_entries.contains(tpc))
+            })
+            && !(self.tail_ind_lbl.is_some() && !self.fast_indirect)
+            && !ops_have_calls_or_sp(&self.scratch.body.ops)
+            && !ops_use_sp(&self.scratch.cold.ops);
+
         // AO1: Check exact upper-bound displacements BEFORE writing a single byte to `self.obj`.
         // `tiny_function` (`tbz`/`tbnz`, ±32 KB) only branches within `body`.
         // `small_function` (`b.cond`/`cbz`/`cbnz`/`adr`, ±1 MB) only branches within
         // `body + epilogue (<=256 B) + cold + tail epilogues (<=256 B each)`.
         let body_bytes = self.scratch.body.byte_len_upper_bound();
-        let cold_bytes = self.scratch.cold.byte_len_upper_bound();
+        let cold_extra = if zero_frame_leaf {
+            self.scratch.cold.count_bl_ops() * 8
+        } else {
+            0
+        };
+        let cold_bytes = self.scratch.cold.byte_len_upper_bound() + cold_extra;
         let tail_bytes = (self.tail_labels.len() + usize::from(self.tail_ind_lbl.is_some())) * 256;
         let total_bytes = body_bytes + 256 + cold_bytes + tail_bytes;
         if self.small_function && total_bytes > 960_000 {
@@ -7251,47 +7404,49 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let body_sym = self.obj.define_func_sym(body_sym_name, true);
         self.obj.cfi_startproc();
 
-        // Emit frame push + DWARF CFI
-        self.obj.stp_x_pre(FP, LR, SP, -(fs as i32));
-        self.obj.cfi_def_cfa_offset(fs);
-        self.obj.cfi_offset(29, -(fs as i32));
-        self.obj.cfi_offset(30, -((fs - 8) as i32));
-        self.obj.mov_sp(FP, SP);
-
+        // Emit frame push + DWARF CFI (skipped entirely for zero-frame `.cold`-only leaves!)
         let mut save_pairs: Vec<(u32, bool, u8, Option<u8>)> = Vec::new();
-        let mut off = self.saved_regs_base_off;
-        let mut si = 0;
-        while si + 1 < final_saved_regs.len() {
-            let (r0, r1) = (final_saved_regs[si], final_saved_regs[si + 1]);
-            self.obj.stp_x(r0 as u32, r1 as u32, SP, off as i32);
-            self.obj.cfi_offset(r0 as u32, -((fs - off) as i32));
-            self.obj.cfi_offset(r1 as u32, -((fs - (off + 8)) as i32));
-            save_pairs.push((off, false, r0, Some(r1)));
-            off += 16;
-            si += 2;
-        }
-        if si < final_saved_regs.len() {
-            let r0 = final_saved_regs[si];
-            self.obj.str_x(r0 as u32, SP, off);
-            self.obj.cfi_offset(r0 as u32, -((fs - off) as i32));
-            save_pairs.push((off, false, r0, None));
-            off += 8;
-        }
-        let mut di = 0;
-        while di + 1 < final_saved_d.len() {
-            let (d0, d1) = (final_saved_d[di], final_saved_d[di + 1]);
-            self.obj.stp_d(d0 as u32, d1 as u32, SP, off as i32);
-            self.obj.cfi_offset(64 + d0 as u32, -((fs - off) as i32));
-            self.obj.cfi_offset(64 + d1 as u32, -((fs - (off + 8)) as i32));
-            save_pairs.push((off, true, d0, Some(d1)));
-            off += 16;
-            di += 2;
-        }
-        if di < final_saved_d.len() {
-            let d0 = final_saved_d[di];
-            self.obj.str_d(d0 as u32, SP, off);
-            self.obj.cfi_offset(64 + d0 as u32, -((fs - off) as i32));
-            save_pairs.push((off, true, d0, None));
+        if !zero_frame_leaf {
+            self.obj.stp_x_pre(FP, LR, SP, -(fs as i32));
+            self.obj.cfi_def_cfa_offset(fs);
+            self.obj.cfi_offset(29, -(fs as i32));
+            self.obj.cfi_offset(30, -((fs - 8) as i32));
+            self.obj.mov_sp(FP, SP);
+
+            let mut off = self.saved_regs_base_off;
+            let mut si = 0;
+            while si + 1 < final_saved_regs.len() {
+                let (r0, r1) = (final_saved_regs[si], final_saved_regs[si + 1]);
+                self.obj.stp_x(r0 as u32, r1 as u32, SP, off as i32);
+                self.obj.cfi_offset(r0 as u32, -((fs - off) as i32));
+                self.obj.cfi_offset(r1 as u32, -((fs - (off + 8)) as i32));
+                save_pairs.push((off, false, r0, Some(r1)));
+                off += 16;
+                si += 2;
+            }
+            if si < final_saved_regs.len() {
+                let r0 = final_saved_regs[si];
+                self.obj.str_x(r0 as u32, SP, off);
+                self.obj.cfi_offset(r0 as u32, -((fs - off) as i32));
+                save_pairs.push((off, false, r0, None));
+                off += 8;
+            }
+            let mut di = 0;
+            while di + 1 < final_saved_d.len() {
+                let (d0, d1) = (final_saved_d[di], final_saved_d[di + 1]);
+                self.obj.stp_d(d0 as u32, d1 as u32, SP, off as i32);
+                self.obj.cfi_offset(64 + d0 as u32, -((fs - off) as i32));
+                self.obj.cfi_offset(64 + d1 as u32, -((fs - (off + 8)) as i32));
+                save_pairs.push((off, true, d0, Some(d1)));
+                off += 16;
+                di += 2;
+            }
+            if di < final_saved_d.len() {
+                let d0 = final_saved_d[di];
+                self.obj.str_d(d0 as u32, SP, off);
+                self.obj.cfi_offset(64 + d0 as u32, -((fs - off) as i32));
+                save_pairs.push((off, true, d0, None));
+            }
         }
 
         // Flush hot body (popping redundant trailing `b epi` if it falls right into epilogue!)
@@ -7341,11 +7496,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if let Some((sym_pc, prev_off)) = sample_sym_pc {
             Self::emit_sample_restore_raw(self.obj, sym_pc, prev_off);
         }
-        Self::emit_restore_frame(self.obj, &save_pairs, fs);
+        if !zero_frame_leaf {
+            Self::emit_restore_frame(self.obj, &save_pairs, fs);
+        }
         self.obj.ret();
 
         // Flush cold stubs
-        self.scratch.cold.flush_into(self.obj);
+        if zero_frame_leaf {
+            self.scratch.cold.flush_into_zero_frame(self.obj);
+        } else {
+            self.scratch.cold.flush_into(self.obj);
+        }
 
         // Direct tail call epilogues
         let tail_entries: Vec<(u32, LabelId)> = self.tail_labels.iter().map(|(&k, &v)| (k, v)).collect();
@@ -7384,12 +7545,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if let Some((sym_pc, prev_off)) = sample_sym_pc {
                     Self::emit_sample_restore_raw(self.obj, sym_pc, prev_off);
                 }
-                self.obj.cfi_remember_state();
-                Self::emit_restore_frame(self.obj, &save_pairs, fs);
-                self.obj.cfi_def_cfa_offset(0);
-                // Direct `b tgt_sym` resolves to 0 relocations when intra-shard, or R_AARCH64_JUMP26 cross-shard!
-                self.obj.b_sym(tgt_sym);
-                self.obj.cfi_restore_state();
+                if zero_frame_leaf {
+                    self.obj.b_sym(tgt_sym);
+                } else {
+                    self.obj.cfi_remember_state();
+                    Self::emit_restore_frame(self.obj, &save_pairs, fs);
+                    self.obj.cfi_def_cfa_offset(0);
+                    // Direct `b tgt_sym` resolves to 0 relocations when intra-shard, or R_AARCH64_JUMP26 cross-shard!
+                    self.obj.b_sym(tgt_sym);
+                    self.obj.cfi_restore_state();
+                }
             } else if self.fast_abi {
                 let callee_name = mangle_execute_symbol(&self.ctx.function_symbols[&tpc]);
                 let callee_sym = self.scratch.intern_sym(self.obj, &callee_name);
@@ -7450,11 +7615,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if let Some((sym_pc, prev_off)) = sample_sym_pc {
                     Self::emit_sample_restore_raw(self.obj, sym_pc, prev_off);
                 }
-                self.obj.cfi_remember_state();
-                Self::emit_restore_frame(self.obj, &save_pairs, fs);
-                self.obj.cfi_def_cfa_offset(0);
-                self.obj.b_sym(tgt_sym);
-                self.obj.cfi_restore_state();
+                if zero_frame_leaf {
+                    self.obj.b_sym(tgt_sym);
+                } else {
+                    self.obj.cfi_remember_state();
+                    Self::emit_restore_frame(self.obj, &save_pairs, fs);
+                    self.obj.cfi_def_cfa_offset(0);
+                    self.obj.b_sym(tgt_sym);
+                    self.obj.cfi_restore_state();
+                }
             } else if self.fast_abi {
                 let tgt_sym = self.scratch.intern_sym(self.obj, MANGLED_TAIL_INDIRECT);
                 self.obj.mov_w(0, 9);
@@ -7481,11 +7650,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if let Some((sym_pc, prev_off)) = sample_sym_pc {
                     Self::emit_sample_restore_raw(self.obj, sym_pc, prev_off);
                 }
-                self.obj.cfi_remember_state();
-                Self::emit_restore_frame(self.obj, &save_pairs, fs);
-                self.obj.cfi_def_cfa_offset(0);
-                self.obj.b_sym(tgt_sym);
-                self.obj.cfi_restore_state();
+                if zero_frame_leaf {
+                    self.obj.b_sym(tgt_sym);
+                } else {
+                    self.obj.cfi_remember_state();
+                    Self::emit_restore_frame(self.obj, &save_pairs, fs);
+                    self.obj.cfi_def_cfa_offset(0);
+                    self.obj.b_sym(tgt_sym);
+                    self.obj.cfi_restore_state();
+                }
             }
         }
 

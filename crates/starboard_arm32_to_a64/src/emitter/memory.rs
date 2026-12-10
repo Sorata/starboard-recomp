@@ -549,6 +549,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else {
             None
         };
+        let saved_w0 = if self.in_cond_depth == 0 {
+            self.recent_gpr
+                .iter()
+                .position(|&h| h == 0)
+                .filter(|&r| self.plan.reg_map[r].is_none())
+        } else {
+            None
+        };
         if delta >= 0 {
             let limit = (4096i32 - (size as i32) - delta) as u32;
             self.hot().cmp_w_imm(17, limit);
@@ -599,6 +607,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.emit_write_gen_update(fp_c, 1, done_lbl, true);
         if let Some(r_w14) = saved_w14 {
             self.recent_gpr[r_w14] = 14;
+        }
+        if let Some(r_w0) = saved_w0 {
+            self.recent_gpr[r_w0] = 0;
         }
 
         let cold_sh = match size {
@@ -659,6 +670,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if had_w8 {
             self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
         }
+        if let Some(r_w0) = saved_w0 {
+            self.scratch.cold.ldr_w(0, 21, OFF_STATE_R + (r_w0 as u32) * 4);
+        }
         self.scratch.cold.b_lbl(done_lbl);
         true
     }
@@ -711,6 +725,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         let saved_w14 = if self.in_cond_depth == 0 {
             self.recent_gpr.iter().position(|&h| h == 14)
+        } else {
+            None
+        };
+        let saved_w0 = if self.in_cond_depth == 0 {
+            self.recent_gpr
+                .iter()
+                .position(|&h| h == 0)
+                .filter(|&r| self.plan.reg_map[r].is_none())
         } else {
             None
         };
@@ -772,6 +794,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if let Some(r_w14) = saved_w14 {
             self.recent_gpr[r_w14] = 14;
         }
+        if let Some(r_w0) = saved_w0 {
+            self.recent_gpr[r_w0] = 0;
+        }
 
         let cold_sh = if size == 1 { ShardHelper::TryWr8 } else { ShardHelper::TryWr32 };
         let _ = self.scratch.helpers.get_or_alloc(self.obj, cold_sh);
@@ -794,6 +819,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
         if had_w8 {
             self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+        }
+        if let Some(r_w0) = saved_w0 {
+            self.scratch.cold.ldr_w(0, 21, OFF_STATE_R + (r_w0 as u32) * 4);
         }
         self.scratch.cold.b_lbl(done_lbl);
         true
@@ -931,6 +959,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else {
             None
         };
+        let saved_w0 = if seed.is_some() && addr_w != 0 && self.in_cond_depth == 0 {
+            self.recent_gpr
+                .iter()
+                .position(|&h| h == 0)
+                .filter(|&r| self.plan.reg_map[r].is_none())
+        } else {
+            None
+        };
         let (fp_reg, ptr_reg) = if seed.is_some() {
             let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
             self.emit_write_page_resolve_into(addr_w, size, slow_lbl, fp_c, 17)
@@ -976,6 +1012,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if let Some(r_w14) = saved_w14 {
             self.recent_gpr[r_w14] = 14;
         }
+        if let Some(r_w0) = saved_w0 {
+            self.recent_gpr[r_w0] = 0;
+        }
         let fault_epi = self.fault_epilogue_label();
         self.scratch.cold.bind(slow_lbl);
         if let Some(sr) = src_s {
@@ -990,6 +1029,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
         if had_w8 {
             self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+        }
+        if let Some(r_w0) = saved_w0 {
+            self.scratch.cold.ldr_w(0, 21, OFF_STATE_R + (r_w0 as u32) * 4);
         }
         self.scratch.cold.b_lbl(done_lbl);
     }

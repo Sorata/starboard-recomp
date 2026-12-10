@@ -675,6 +675,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     });
 
                 if self.nzcv_in_hw_only
+                    && !tgt_dead
                     && target <= block.pc
                     && self.hw_backedge_safe.contains(&target)
                     && !(self.loop_fwd_labels.contains_key(&target)

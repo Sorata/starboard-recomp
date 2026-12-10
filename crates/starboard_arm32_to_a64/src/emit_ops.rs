@@ -207,6 +207,61 @@ impl ColdBuf {
             }
         }
     }
+
+    /// BM6: Flush a `.cold` buffer for a zero-frame leaf function, bracketing any cold
+    /// `bl`/`bl_sym` helper calls with `stp x29, x30, [sp, #-16]!` / `ldp x29, x30, [sp], #16`
+    /// so the hot path executes with zero stack frame push/pop.
+    pub fn flush_into_zero_frame(&self, dst: &mut A64ObjectBuilder) {
+        for &op in &self.ops {
+            match op {
+                ColdOp::BlLbl(l) => {
+                    dst.cfi_remember_state();
+                    dst.stp_x_pre(FP, LR, SP, -16);
+                    dst.cfi_def_cfa_offset(16);
+                    dst.cfi_offset(29, -16);
+                    dst.cfi_offset(30, -8);
+                    dst.bl_lbl(l);
+                    dst.ldp_x_post(FP, LR, SP, 16);
+                    dst.cfi_def_cfa_offset(0);
+                    dst.cfi_restore_state();
+                }
+                ColdOp::BlSym(s) => {
+                    dst.cfi_remember_state();
+                    dst.stp_x_pre(FP, LR, SP, -16);
+                    dst.cfi_def_cfa_offset(16);
+                    dst.cfi_offset(29, -16);
+                    dst.cfi_offset(30, -8);
+                    dst.bl_sym(s);
+                    dst.ldp_x_post(FP, LR, SP, 16);
+                    dst.cfi_def_cfa_offset(0);
+                    dst.cfi_restore_state();
+                }
+                ColdOp::Word(w) => dst.emit_u32(w),
+                ColdOp::DataWord(w) => dst.emit_data_u32(w),
+                ColdOp::Bind(l) => dst.bind(l),
+                ColdOp::BLbl(l) => dst.b_lbl(l),
+                ColdOp::BCondLbl(c, l) => dst.b_cond_lbl(c, l),
+                ColdOp::CbzLbl(sf, r, l) => dst.cbz_lbl(sf, r, l),
+                ColdOp::CbnzLbl(sf, r, l) => dst.cbnz_lbl(sf, r, l),
+                ColdOp::TbzLbl(r, b, l) => dst.tbz_lbl(r, b, l),
+                ColdOp::TbnzLbl(r, b, l) => dst.tbnz_lbl(r, b, l),
+                ColdOp::AdrLbl(r, l) => dst.adr_lbl(r, l),
+                ColdOp::WordLabelDiff(t, b) => dst.emit_word_label_diff(t, b),
+                ColdOp::BSym(s) => dst.b_sym(s),
+                ColdOp::AdrpSym(r, s) => dst.adrp_sym(r, s),
+                ColdOp::AddLo12Sym(d, n, s) => dst.add_lo12_sym(d, n, s),
+                ColdOp::Align(a) => dst.align(a),
+                ColdOp::CfiDefCfa(o) => dst.cfi_def_cfa_offset(o),
+                ColdOp::CfiOff(r, o) => dst.cfi_offset(r, o),
+                ColdOp::CfiRemember => dst.cfi_remember_state(),
+                ColdOp::CfiRestore => dst.cfi_restore_state(),
+            }
+        }
+    }
+
+    pub fn count_bl_ops(&self) -> usize {
+        self.ops.iter().filter(|op| matches!(op, ColdOp::BlLbl(_) | ColdOp::BlSym(_))).count()
+    }
 }
 
 impl EmitA64 for ColdBuf {
