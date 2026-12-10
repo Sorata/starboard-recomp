@@ -591,9 +591,10 @@ fn cache_event_hits(cur_rn: u8, cur_off: i32, rn: u8, off: i32, sz: u32, is_bloc
     }
 }
 
-/// BR2: Track 1-to-1 unconditional `MOV{S} Rd, Rm` copy aliases within a basic block so
-/// C++ prologues like `MOV r4, r0; LDR r0, [r0, #8]; ... LDR r0, [r4, #4]` (`#2 0x0025065C`,
-/// `#7 0x0032FCEC`) seed and hit `rcache`/`wcache` under the surviving callee-saved alias `r4`.
+/// BR2 + BS4b: Track unconditional `MOV{S} Rd, Rm` copy aliases (symmetric, `delta == 0`) and
+/// `ADD{S}/SUB{S} Rd, Rm, #imm` affine aliases (`rd == base + delta`) within a basic block so
+/// accesses like `MOV r4, r0; LDR r0, [r0, #8]` AND `ADD r1, r4, #8; VLDM r1, {s0, s1}`
+/// (`#8 0x001D4034`) seed and hit `rcache`/`wcache` under the surviving base register `r4`.
 #[inline]
 fn unlink_copy_alias(aliases: &mut [u8; 15], r: u8) {
     if r < 15 {
@@ -605,12 +606,27 @@ fn unlink_copy_alias(aliases: &mut [u8; 15], r: u8) {
     }
 }
 
-fn step_copy_alias(aliases: &mut [u8; 15], raw: u32) {
+#[inline]
+fn invalidate_affine_reg(affine: &mut [Option<(u8, i32)>; 15], r: u8) {
+    if r < 15 {
+        affine[r as usize] = None;
+        for slot in affine.iter_mut() {
+            if let Some((base, _)) = *slot {
+                if base == r {
+                    *slot = None;
+                }
+            }
+        }
+    }
+}
+
+fn step_cache_aliases(aliases: &mut [u8; 15], affine: &mut [Option<(u8, i32)>; 15], raw: u32) {
     if (raw & 0x0F00_0000) == 0x0A00_0000 && (raw >> 28) != 0xF {
         return; // branch: no GPR writes
     }
     if (raw >> 28) != 0xE {
         aliases.fill(0xFF);
+        affine.fill(None);
         return;
     }
     if (raw & 0xFFEF_0FF0) == 0xE1A0_0000 {
@@ -618,10 +634,48 @@ fn step_copy_alias(aliases: &mut [u8; 15], raw: u32) {
         let rm = (raw & 0xF) as u8;
         if rd < 15 && rm < 15 && rd != rm {
             unlink_copy_alias(aliases, rd);
+            invalidate_affine_reg(affine, rd);
             if aliases[rm as usize] == 0xFF {
                 aliases[rd as usize] = rm;
                 aliases[rm as usize] = rd;
             }
+            if let Some((base, d)) = affine[rm as usize] {
+                if base != rd {
+                    affine[rd as usize] = Some((base, d));
+                }
+            }
+            return;
+        }
+    }
+    // BS4b: Unconditional `ADD{S}/SUB{S} Rd, Rn, #imm` (with `rd != rn`).
+    if (raw & 0xFFE0_0000) == 0xE280_0000 || (raw & 0xFFE0_0000) == 0xE240_0000 {
+        let is_add = (raw & 0x0080_0000) != 0;
+        let rn = ((raw >> 16) & 0xF) as u8;
+        let rd = ((raw >> 12) & 0xF) as u8;
+        let rot = ((raw >> 8) & 0xF) * 2;
+        let imm = (raw & 0xFF).rotate_right(rot);
+        if rd < 15 && rn < 15 && rd != rn && imm > 0 && imm <= 2048 {
+            let step = if is_add { imm as i32 } else { -(imm as i32) };
+            let root = if let Some((b0, d0)) = affine[rn as usize] {
+                let nd = d0 + step;
+                if b0 != rd && (-2048..=2048).contains(&nd) {
+                    Some((b0, nd))
+                } else {
+                    Some((rn, step))
+                }
+            } else if aliases[rn as usize] < 15 && aliases[rn as usize] != rd {
+                let alt = aliases[rn as usize];
+                if rn <= 3 && (4..=11).contains(&alt) {
+                    Some((alt, step))
+                } else {
+                    Some((rn, step))
+                }
+            } else {
+                Some((rn, step))
+            };
+            unlink_copy_alias(aliases, rd);
+            invalidate_affine_reg(affine, rd);
+            affine[rd as usize] = root;
             return;
         }
     }
@@ -632,63 +686,126 @@ fn step_copy_alias(aliases: &mut [u8; 15], raw: u32) {
         || (raw & 0x0F00_0000) == 0x0F00_0000
     {
         aliases.fill(0xFF);
+        affine.fill(None);
         return;
     }
     let mut m = gw & 0x7FFF;
     while m != 0 {
         let r = m.trailing_zeros() as u8;
         unlink_copy_alias(aliases, r);
+        invalidate_affine_reg(affine, r);
         m &= m - 1;
     }
 }
 
-/// BR2: Compute deterministic `pc -> surviving_alias_rn` overrides for non-writeback `LDR/LDRB`
-/// and `STR/STRB` inside one basic block (shared identically by `decode_cache_events` and codegen).
-pub(crate) fn compute_block_cache_aliases(insns: &[IrInsn]) -> HashMap<u32, u8> {
+/// BR2 + BS4b: Compute deterministic `pc -> (alias_rn, extra_off)` overrides for non-writeback
+/// `LDR/LDRB`, `STR/STRB`, `LDRH/SB/SH/D`, `STRH/D`, `VLDR/VSTR`, `VLDM/VSTM`, and `LDM/STM`
+/// inside one basic block (shared identically by `decode_cache_events` and codegen).
+pub(crate) fn compute_block_cache_aliases(insns: &[IrInsn]) -> HashMap<u32, (u8, i32)> {
     let mut map = HashMap::new();
     let mut aliases = [0xFFu8; 15];
+    let mut affine: [Option<(u8, i32)>; 15] = [None; 15];
     let mut seen_rd: u16 = 0;
     let mut seen_wr: u16 = 0;
     for insn in insns {
         let raw = insn.raw;
-        if (raw >> 28) == 0xE && ((raw >> 26) & 3) == 1 {
-            let rn = ((raw >> 16) & 0xF) as u8;
-            let rd = ((raw >> 12) & 0xF) as u8;
-            if (raw & 0x0330_0000) == 0x0110_0000 && rn < 15 && rd < 15 {
-                let alt = aliases[rn as usize];
-                if alt < 15
-                    && alt != rd
-                    && (rd == rn
-                        || (rn <= 3
-                            && (4..=11).contains(&alt)
-                            && (seen_rd & (1u16 << rn)) == 0))
-                {
-                    map.insert(insn.pc, alt);
-                    seen_rd |= 1u16 << alt;
-                } else {
-                    seen_rd |= 1u16 << rn;
+        if (raw >> 28) == 0xE {
+            let top = (raw >> 26) & 3;
+            if top == 1 {
+                let rn = ((raw >> 16) & 0xF) as u8;
+                let rd = ((raw >> 12) & 0xF) as u8;
+                if (raw & 0x0330_0000) == 0x0110_0000 && rn < 15 && rd < 15 {
+                    let alt = aliases[rn as usize];
+                    if alt < 15
+                        && alt != rd
+                        && (rd == rn
+                            || (rn <= 3
+                                && (4..=11).contains(&alt)
+                                && (seen_rd & (1u16 << rn)) == 0))
+                    {
+                        map.insert(insn.pc, (alt, 0));
+                        seen_rd |= 1u16 << alt;
+                    } else if let Some((ar, d)) = affine[rn as usize] {
+                        if (seen_rd & (1u16 << rn)) == 0 {
+                            map.insert(insn.pc, (ar, d));
+                            seen_rd |= 1u16 << ar;
+                        } else {
+                            seen_rd |= 1u16 << rn;
+                        }
+                    } else {
+                        seen_rd |= 1u16 << rn;
+                    }
+                } else if (raw & 0x0330_0000) == 0x0100_0000 && rn < 15 && rd < 15 {
+                    let alt = aliases[rn as usize];
+                    if alt < 15
+                        && rn <= 3
+                        && (4..=11).contains(&alt)
+                        && (seen_wr & (1u16 << rn)) == 0
+                    {
+                        map.insert(insn.pc, (alt, 0));
+                        seen_wr |= 1u16 << alt;
+                    } else if let Some((ar, d)) = affine[rn as usize] {
+                        if (seen_wr & (1u16 << rn)) == 0 {
+                            map.insert(insn.pc, (ar, d));
+                            seen_wr |= 1u16 << ar;
+                        } else {
+                            seen_wr |= 1u16 << rn;
+                        }
+                    } else {
+                        seen_wr |= 1u16 << rn;
+                    }
+                } else if rn < 15 {
+                    if (raw & (1 << 20)) != 0 {
+                        seen_rd |= 1u16 << rn;
+                    } else {
+                        seen_wr |= 1u16 << rn;
+                    }
                 }
-            } else if (raw & 0x0330_0000) == 0x0100_0000 && rn < 15 && rd < 15 {
-                let alt = aliases[rn as usize];
-                if alt < 15
-                    && rn <= 3
-                    && (4..=11).contains(&alt)
-                    && (seen_wr & (1u16 << rn)) == 0
-                {
-                    map.insert(insn.pc, alt);
-                    seen_wr |= 1u16 << alt;
-                } else {
-                    seen_wr |= 1u16 << rn;
+            } else if top == 0 && (raw & 0x0F50_0090) == 0x0140_0090 && (raw & (1 << 21)) == 0 {
+                // Non-writeback immediate LDRH/SB/SH/LDRD/STRH/STRD
+                let rn = ((raw >> 16) & 0xF) as u8;
+                if rn < 15 {
+                    if let Some((ar, d)) = affine[rn as usize] {
+                        map.insert(insn.pc, (ar, d));
+                    }
                 }
-            } else if rn < 15 {
-                if (raw & (1 << 20)) != 0 {
-                    seen_rd |= 1u16 << rn;
-                } else {
-                    seen_wr |= 1u16 << rn;
+            } else if top == 3 && (raw & 0x0F20_0E00) == 0x0D00_0A00 {
+                // VLDR/VSTR
+                let rn = ((raw >> 16) & 0xF) as u8;
+                if rn < 15 {
+                    if let Some((ar, d)) = affine[rn as usize] {
+                        map.insert(insn.pc, (ar, d));
+                    }
+                }
+            } else if top == 3 && ((raw & 0x0FB0_0E00) == 0x0C90_0A00 || (raw & 0x0FB0_0E00) == 0x0C80_0A00) {
+                // Non-writeback VLDMIA / VSTMIA (`W == 0`)
+                let rn = ((raw >> 16) & 0xF) as u8;
+                if rn < 15 {
+                    if let Some((ar, d)) = affine[rn as usize] {
+                        map.insert(insn.pc, (ar, d));
+                    } else {
+                        let alt = aliases[rn as usize];
+                        if alt < 15 && rn <= 3 && (4..=11).contains(&alt) {
+                            map.insert(insn.pc, (alt, 0));
+                        }
+                    }
+                }
+            } else if top == 2 && (raw & 0x0220_0000) == 0x0000_0000 {
+                // Non-writeback LDM / STM (`W == 0`)
+                let rn = ((raw >> 16) & 0xF) as u8;
+                if rn < 15 {
+                    if let Some((ar, d)) = affine[rn as usize] {
+                        map.insert(insn.pc, (ar, d));
+                    } else {
+                        let alt = aliases[rn as usize];
+                        if alt < 15 && rn <= 3 && (4..=11).contains(&alt) {
+                            map.insert(insn.pc, (alt, 0));
+                        }
+                    }
                 }
             }
         }
-        step_copy_alias(&mut aliases, raw);
+        step_cache_aliases(&mut aliases, &mut affine, raw);
     }
     map
 }
@@ -700,12 +817,85 @@ fn decode_cache_events(
 ) -> Vec<CacheEvent> {
     let alias_map = compute_block_cache_aliases(insns);
     let mut out = Vec::with_capacity(insns.len());
-    for insn in insns {
+    // BS4a: Recognize trailing predicated ops sharing the exact terminal `B<tcond>` predicate
+    // (`same_cond` fused pred-branch, e.g. `LDREQ r0, [r4, #4]; BEQ tgt` in `#6 0x0025065C`):
+    // on the fallthrough path they NEVER execute, so `rcache`/`wcache` pass through untouched!
+    let same_cond_tail_start: usize = if insns.len() >= 2 {
+        let last = insns.last().unwrap();
+        let tcond = (last.raw >> 28) & 0xF;
+        if tcond < 0xE && (last.raw & 0x0F00_0000) == 0x0A00_0000 {
+            let mut s = insns.len() - 1;
+            let mut ops = 0usize;
+            while s > 0 && ops < 4 {
+                let r = insns[s - 1].raw;
+                if crate::emitter::alu::is_prefetch(r) || (r & 0x0FFF_FFFF) == 0x0320_F000 {
+                    s -= 1;
+                    continue;
+                }
+                if cond_run_op_ok(r, tcond) && !cond_run_writes_flags(r) && !cond_run_reads_other_flags(r) {
+                    s -= 1;
+                    ops += 1;
+                } else {
+                    break;
+                }
+            }
+            if ops > 0 { s } else { insns.len() }
+        } else {
+            insns.len()
+        }
+    } else {
+        insns.len()
+    };
+    for (idx, insn) in insns.iter().enumerate() {
         let raw = insn.raw;
         if (raw & 0x0F00_0000) == 0x0A00_0000 && (raw >> 28) != 0xF {
             continue;
         }
         if (raw & 0xF000_0000) != 0xE000_0000 {
+            let in_same_cond_tail = idx >= same_cond_tail_start && idx + 1 < insns.len();
+            if !is_write && (raw >> 28) < 0xE {
+                // BS4a: Predicated non-writeback immediate loads can hit live `rcache`/`wcache`
+                // via `try_emit_cached_read`! Emit non-seeding `Access` so earlier loads seed for them.
+                let top_c = (raw >> 26) & 3;
+                let mut pred_rd: Option<(u8, i32, u32, u16)> = None;
+                if top_c == 1 && (raw & 0x0330_0000) == 0x0110_0000 {
+                    let rn = ((raw >> 16) & 0xF) as u8;
+                    let rd = ((raw >> 12) & 0xF) as u8;
+                    if rn < 15 && rd < 15 {
+                        let imm = (raw & 0xFFF) as i32;
+                        let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                        let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
+                        pred_rd = Some((rn, off, sz, 1u16 << rd));
+                    }
+                } else if top_c == 3 && (raw & 0x0F30_0E00) == 0x0D10_0A00 {
+                    let is_double = (raw & 0x100) != 0;
+                    let rn = ((raw >> 16) & 0xF) as u8;
+                    if rn < 15 && (!is_double || (raw & (1 << 22)) == 0) {
+                        let imm = ((raw & 0xFF) << 2) as i32;
+                        let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                        pred_rd = Some((rn, off, if is_double { 8 } else { 4 }, 0));
+                    }
+                }
+                if let Some((rn, off, sz, clob)) = pred_rd {
+                    out.push(CacheEvent::Access {
+                        pc: insn.pc,
+                        rn,
+                        off,
+                        sz,
+                        post_shift: 0,
+                        clobbers: if in_same_cond_tail { 0 } else { clob },
+                        allow_seed: false,
+                        is_block_op: false,
+                    });
+                    if !in_same_cond_tail {
+                        out.push(CacheEvent::ClearAll);
+                    }
+                    continue;
+                }
+            }
+            if in_same_cond_tail {
+                continue;
+            }
             if cond_body_preserves_caches(raw) {
                 let (_, gw, _, _, _) = crate::program_info::insn_gpr_vfp_rw(raw);
                 if gw != 0 {
@@ -746,9 +936,13 @@ fn decode_cache_events(
                 let rn = ((raw >> 16) & 0xF) as u8;
                 let rd = ((raw >> 12) & 0xF) as u8;
                 if rn != 15 && rd != 15 {
-                    let use_rn = alias_map.get(&insn.pc).copied().unwrap_or(rn);
                     let imm = (raw & 0xFFF) as i32;
-                    let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                    let base_off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                    let (use_rn, off, alias_d) = alias_map
+                        .get(&insn.pc)
+                        .copied()
+                        .filter(|&(_, d)| (-4095..=4095).contains(&(base_off + d)))
+                        .map_or((rn, base_off, 0), |(ar, d)| (ar, base_off + d, d));
                     let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
                     out.push(CacheEvent::Access {
                         pc: insn.pc,
@@ -757,7 +951,7 @@ fn decode_cache_events(
                         sz,
                         post_shift: 0,
                         clobbers: 1u16 << rd,
-                        allow_seed: rd != use_rn && (-4095..=4095).contains(&off),
+                        allow_seed: alias_d == 0 && rd != use_rn && (-4095..=4095).contains(&off),
                         is_block_op: false,
                     });
                     continue;
@@ -859,22 +1053,27 @@ fn decode_cache_events(
                 let rn = ((raw >> 16) & 0xF) as u8;
                 if rn != 15 && (!is_double || (raw & (1 << 22)) == 0) {
                     let imm = ((raw & 0xFF) << 2) as i32;
-                    let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                    let base_off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                    let (use_rn, off, alias_d) = alias_map
+                        .get(&insn.pc)
+                        .copied()
+                        .filter(|&(_, d)| (-4095..=4095).contains(&(base_off + d)))
+                        .map_or((rn, base_off, 0), |(ar, d)| (ar, base_off + d, d));
                     let sz = if is_double { 8 } else { 4 };
                     out.push(CacheEvent::Access {
                         pc: insn.pc,
-                        rn,
+                        rn: use_rn,
                         off,
                         sz,
                         post_shift: 0,
                         clobbers: 0,
-                        allow_seed: (-4095..=4095).contains(&off),
+                        allow_seed: alias_d == 0 && (-4095..=4095).contains(&off),
                         is_block_op: false,
                     });
                     continue;
                 }
             } else if top == 3 && ((raw & 0x0FBF_0E00) == 0x0CBD_0A00 || (raw & 0x0F90_0E00) == 0x0C90_0A00) {
-                // AP3: VPOP / VLDMIA rcache reuse & zero-cost seeding.
+                // AP3 + BS4b: VPOP / VLDMIA rcache reuse (including `ADD/SUB #imm` aliases) & zero-cost seeding.
                 let is_vpop = (raw & 0x0FBF_0E00) == 0x0CBD_0A00;
                 let rn = if is_vpop { 13u8 } else { ((raw >> 16) & 0xF) as u8 };
                 let words = (raw & 0xFF) as usize;
@@ -886,20 +1085,28 @@ fn decode_cache_events(
                     let writeback = is_vpop || (raw & (1 << 21)) != 0;
                     let post_shift = if writeback { byte_count } else { 0 };
                     let post_off = -post_shift;
+                    let (use_rn, off, alias_d) = if !writeback {
+                        alias_map
+                            .get(&insn.pc)
+                            .copied()
+                            .map_or((rn, 0, 0), |(ar, d)| (ar, d, d))
+                    } else {
+                        (rn, 0, 0)
+                    };
                     out.push(CacheEvent::Access {
                         pc: insn.pc,
-                        rn,
-                        off: 0,
+                        rn: use_rn,
+                        off,
                         sz: byte_count as u32,
                         post_shift,
                         clobbers: 0,
-                        allow_seed: (-4095..=4095).contains(&post_off),
+                        allow_seed: alias_d == 0 && use_rn == rn && (-4095..=4095).contains(&post_off),
                         is_block_op: true,
                     });
                     continue;
                 }
             } else if top == 2 && (raw & 0x0210_0000) == 0x0010_0000 {
-                // AM2 + AW1b: LDM/POP rcache reuse (including POP {..., pc} followed by ClearAll).
+                // AM2 + AW1b + BS4b: LDM/POP rcache reuse (including `ADD/SUB #imm` aliases).
                 let rn = ((raw >> 16) & 0xF) as u8;
                 let mask = raw & 0xFFFF;
                 let count = mask.count_ones() as i32;
@@ -926,14 +1133,22 @@ fn decode_cache_events(
                         -byte_count
                     };
                     let post_off = start_off - post_shift;
+                    let (use_rn, off, alias_d) = if !writeback {
+                        alias_map
+                            .get(&insn.pc)
+                            .copied()
+                            .map_or((rn, start_off, 0), |(ar, d)| (ar, start_off + d, d))
+                    } else {
+                        (rn, start_off, 0)
+                    };
                     out.push(CacheEvent::Access {
                         pc: insn.pc,
-                        rn,
-                        off: start_off,
+                        rn: use_rn,
+                        off,
                         sz: byte_count as u32,
                         post_shift,
                         clobbers: (mask & 0x7FFF) as u16,
-                        allow_seed: !has_pc && (-4095..=4095).contains(&post_off),
+                        allow_seed: !has_pc && alias_d == 0 && use_rn == rn && (-4095..=4095).contains(&post_off),
                         is_block_op: true,
                     });
                     if has_pc {
@@ -971,9 +1186,13 @@ fn decode_cache_events(
                 let rn = ((raw >> 16) & 0xF) as u8;
                 let rd = ((raw >> 12) & 0xF) as u8;
                 if rn != 15 && rd != 15 {
-                    let use_rn = alias_map.get(&insn.pc).copied().unwrap_or(rn);
                     let imm = (raw & 0xFFF) as i32;
-                    let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                    let base_off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                    let (use_rn, off, alias_d) = alias_map
+                        .get(&insn.pc)
+                        .copied()
+                        .filter(|&(_, d)| (-4095..=4095).contains(&(base_off + d)))
+                        .map_or((rn, base_off, 0), |(ar, d)| (ar, base_off + d, d));
                     let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
                     out.push(CacheEvent::Access {
                         pc: insn.pc,
@@ -982,7 +1201,7 @@ fn decode_cache_events(
                         sz,
                         post_shift: 0,
                         clobbers: 0,
-                        allow_seed: (-4095..=4095).contains(&off),
+                        allow_seed: alias_d == 0 && (-4095..=4095).contains(&off),
                         is_block_op: false,
                     });
                     continue;
@@ -1082,16 +1301,21 @@ fn decode_cache_events(
                 let rn = ((raw >> 16) & 0xF) as u8;
                 if rn != 15 && (!is_double || (raw & (1 << 22)) == 0) {
                     let imm = ((raw & 0xFF) << 2) as i32;
-                    let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                    let base_off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                    let (use_rn, off, alias_d) = alias_map
+                        .get(&insn.pc)
+                        .copied()
+                        .filter(|&(_, d)| (-4095..=4095).contains(&(base_off + d)))
+                        .map_or((rn, base_off, 0), |(ar, d)| (ar, base_off + d, d));
                     let sz = if is_double { 8 } else { 4 };
                     out.push(CacheEvent::Access {
                         pc: insn.pc,
-                        rn,
+                        rn: use_rn,
                         off,
                         sz,
                         post_shift: 0,
                         clobbers: 0,
-                        allow_seed: (-4095..=4095).contains(&off),
+                        allow_seed: alias_d == 0 && (-4095..=4095).contains(&off),
                         is_block_op: false,
                     });
                     continue;
@@ -1122,20 +1346,28 @@ fn decode_cache_events(
                         -byte_count
                     };
                     let post_off = start_off - post_shift;
+                    let (use_rn, off, alias_d) = if !writeback {
+                        alias_map
+                            .get(&insn.pc)
+                            .copied()
+                            .map_or((rn, start_off, 0), |(ar, d)| (ar, start_off + d, d))
+                    } else {
+                        (rn, start_off, 0)
+                    };
                     out.push(CacheEvent::Access {
                         pc: insn.pc,
-                        rn,
-                        off: start_off,
+                        rn: use_rn,
+                        off,
                         sz: byte_count as u32,
                         post_shift,
                         clobbers: 0,
-                        allow_seed: (-4095..=4095).contains(&post_off),
+                        allow_seed: alias_d == 0 && use_rn == rn && (-4095..=4095).contains(&post_off),
                         is_block_op: true,
                     });
                     continue;
                 }
             } else if top == 3 && ((raw & 0x0FBF_0E00) == 0x0D2D_0A00 || (raw & 0x0F90_0E00) == 0x0C80_0A00) {
-                // AP3: VPUSH / VSTMIA wcache reuse & zero-cost seeding (VPUSH after PUSH keeps sp seed).
+                // AP3 + BS4b: VPUSH / VSTMIA wcache reuse (including `ADD/SUB #imm` aliases) & zero-cost seeding.
                 let is_vpush = (raw & 0x0FBF_0E00) == 0x0D2D_0A00;
                 let rn = if is_vpush { 13u8 } else { ((raw >> 16) & 0xF) as u8 };
                 let words = (raw & 0xFF) as usize;
@@ -1154,14 +1386,22 @@ fn decode_cache_events(
                         0
                     };
                     let post_off = start_off - post_shift;
+                    let (use_rn, off, alias_d) = if !writeback {
+                        alias_map
+                            .get(&insn.pc)
+                            .copied()
+                            .map_or((rn, start_off, 0), |(ar, d)| (ar, start_off + d, d))
+                    } else {
+                        (rn, start_off, 0)
+                    };
                     out.push(CacheEvent::Access {
                         pc: insn.pc,
-                        rn,
-                        off: start_off,
+                        rn: use_rn,
+                        off,
                         sz: byte_count as u32,
                         post_shift,
                         clobbers: 0,
-                        allow_seed: (-4095..=4095).contains(&post_off),
+                        allow_seed: alias_d == 0 && use_rn == rn && (-4095..=4095).contains(&post_off),
                         is_block_op: true,
                     });
                     continue;
@@ -3168,19 +3408,25 @@ fn is_branchless_pred_op(r: u32) -> bool {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SwarReadLoop {
-    /// BO1: 2-block `strcmp` (`B1: CMP rV, #0; BEQ exit / BNE B2` <->
+    /// BO1 + BS2: 2-block `strcmp` (`B1: CMP rV, #0; BEQ exit / BNE B2` <->
     /// `B2: LDR(S)B v1, [p1], #1; LDR(S)B v2, [p2], #1; CMP v1, v2; BEQ B1`).
     Strcmp {
         p0_slot: usize,
         r_v1: u8,
         r_v2: u8,
         signed: bool,
+        b1_pc: u32,
+        mismatch_pc: u32,
+        cmp_swap: bool,
+        exits_need_stream_ptrs: bool,
     },
-    /// BO1: 1-block `strlen` (`B: LDR(S)B v, [p], #1; CMP v, #0; BNE B`).
+    /// BO1 + BS2: 1-block `strlen` (`B: LDR(S)B v, [p], #1; CMP v, #0; BNE B`).
     Strlen {
         slot: usize,
         r_v: u8,
         signed: bool,
+        exit_pc: u32,
+        exits_need_stream_ptrs: bool,
     },
 }
 
@@ -3220,6 +3466,8 @@ pub struct FnEmitter<'a, 'b> {
     /// BN2: Whole-program live GPR (`r0..r14`) and VFP (`s0..s31`) masks on normal return (`kind == 0`).
     pub return_live_gprs: u16,
     pub return_live_vfp: u32,
+    /// BS1a: Intra-function GPR+VFP live-out mask per block PC (for dead writeback pruning in block copies).
+    pub fn_reg_live_out: HashMap<u32, u64>,
     pub hoist_x3_gen: bool,
     pub x3_need: HashSet<u32>,
 
@@ -3245,8 +3493,12 @@ pub struct FnEmitter<'a, 'b> {
     pub rcache_forward_preds: HashMap<u32, Vec<u32>>,
     pub rcache_loop_headers: HashMap<u32, LoopCarryHeader>,
     pub stream_copy_blocks: HashMap<u32, usize>,
+    /// BS5b: Single-block self-loops with a single post-inc `STR`/`STRB` streaming `wcache` (`bpc -> store_pc`).
+    pub stream_write_blocks: HashMap<u32, u32>,
     pub(crate) pipelined_copy_blocks: HashMap<u32, crate::emitter::coalesce::PipelinedCopyLoop>,
     pub(crate) swar_read_loops: HashMap<u32, SwarReadLoop>,
+    /// BS3: Per-call-site forward dirty promoted GPR/VFP masks (`call_pc -> (dirty_gpr, dirty_vfp)`).
+    pub call_dirty_in: HashMap<u32, (u16, u32)>,
     pub stream_copy_entry_poison: bool,
     pub block_order: HashMap<u32, usize>,
     pub direct_hw_blim_blocks: HashSet<u32>,
@@ -3327,8 +3579,8 @@ pub struct FnEmitter<'a, 'b> {
     pub rcache_seed_pcs: HashSet<u32>,
     pub wcache: Option<(u8, i32)>,
     pub wcache_seed_pcs: HashSet<u32>,
-    /// BR2: Per-block `pc -> surviving_alias_rn` overrides from `MOV{S} Rd, Rm`.
-    pub cache_alias_base: HashMap<u32, u8>,
+    /// BR2 + BS4b: Per-block `pc -> (alias_rn, extra_off)` overrides from `MOV`/`ADD`/`SUB #imm`.
+    pub cache_alias_base: HashMap<u32, (u8, i32)>,
     pub nz_only_hw_pcs: HashSet<u32>,
     pub nz_ephemeral_hw_pcs: HashSet<u32>,
     pub w8_has_fpscr_bad: bool,
@@ -4126,6 +4378,280 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
+        // BS5b: Single-block self-loops with a single post-inc `STR`/`STRB rt, [rn], #+imm`
+        // (e.g. `#13 0x0010C474` Yaz0 decompressor, `memset`, buffer fill loops) streaming `wcache`.
+        let mut stream_write_blocks: HashMap<u32, u32> = HashMap::new();
+        if !cfg.block_entry_hooks
+            && !has_pc_switches
+            && plan.needs_mem_writes
+            && plan.wcache_fp_reg.is_some()
+            && plan.wcache_ptr_reg.is_some()
+        {
+            for blk in blocks {
+                let bpc = blk.pc;
+                if non_entry_disallowed.contains(&bpc)
+                    || blk.insns.len() < 2
+                    || stream_copy_blocks.contains_key(&bpc)
+                    || pipelined_copy_blocks.contains_key(&bpc)
+                {
+                    continue;
+                }
+                let Some(ps) = pred_list.get(&bpc) else { continue };
+                let b_ord = block_order[&bpc];
+                let mut has_self = false;
+                let mut bad_pred = false;
+                for &p in ps {
+                    if p == bpc {
+                        has_self = true;
+                    } else if block_order[&p] >= b_ord {
+                        bad_pred = true;
+                        break;
+                    }
+                }
+                if !has_self || bad_pred {
+                    continue;
+                }
+                let last = blk.insns.last().unwrap();
+                let lcond = (last.raw >> 28) & 0xF;
+                if lcond >= 0xE
+                    || (last.raw & 0x0F00_0000) != 0x0A00_0000
+                    || branch_target(last.pc, last.raw) != bpc
+                {
+                    continue;
+                }
+                let n_body = blk.insns.len() - 1;
+                let mut found: Option<(usize, u32, u8)> = None;
+                let mut ok = true;
+                for (i, ins) in blk.insns[..n_body].iter().enumerate() {
+                    let r = ins.raw;
+                    if (r >> 28) != 0xE {
+                        ok = false;
+                        break;
+                    }
+                    // Post-inc immediate `STR`/`STRB rt, [rn], #+imm` (`I=0, P=0, U=1, W=0, L=0`)
+                    if (r & 0xFFB0_0000) == 0xE480_0000 {
+                        let rn = ((r >> 16) & 0xF) as u8;
+                        let rt = ((r >> 12) & 0xF) as u8;
+                        let imm = r & 0xFFF;
+                        if found.is_some() || rn >= 15 || rt >= 15 || rt == rn || !(1..=255).contains(&imm) {
+                            ok = false;
+                            break;
+                        }
+                        found = Some((i, ins.pc, rn));
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let Some((sidx, spc, s_rn)) = found else { continue };
+                // All other body instructions must not write `s_rn`, throw/call, or perform memory writes.
+                let others_ok = blk.insns[..n_body].iter().enumerate().all(|(i, ins)| {
+                    if i == sidx {
+                        return true;
+                    }
+                    let r = ins.raw;
+                    let (_, gw, _, _, may_throw) = crate::program_info::insn_gpr_vfp_rw(r);
+                    if may_throw || (gw & (1u16 << s_rn)) != 0 {
+                        return false;
+                    }
+                    let top = (r >> 26) & 3;
+                    match top {
+                        0 => {
+                            // Allow pure DP/MUL (exclude LDRH/STRH/LDRD/STRD/LDREX/STREX/MSR/MRS)
+                            if (r & 0x0190_0000) == 0x0100_0000 {
+                                return false;
+                            }
+                            if (r & (1 << 25)) == 0 && (r & 0x90) == 0x90 {
+                                let is_mul = (r & 0x0FC0_00F0) == 0x0000_0090
+                                    || (r & 0x0FF0_00F0) == 0x0060_0090
+                                    || (r & 0x0FF0_00F0) == 0x0040_0090
+                                    || (r & 0x0F80_00F0) == 0x0080_0090;
+                                return is_mul;
+                            }
+                            ((r >> 12) & 0xF) != 15 || matches!((r >> 21) & 0xF, 0x8..=0xB)
+                        }
+                        1 => {
+                            // Allow media ops OR single-word/byte load (`L=1`, non-writeback or pre-index)
+                            if (r & 0x0200_0010) == 0x0200_0010 {
+                                is_native_media_top1(r)
+                            } else {
+                                (r & (1 << 20)) != 0 && ((r >> 12) & 0xF) != 15
+                            }
+                        }
+                        _ => false,
+                    }
+                });
+                if others_ok {
+                    stream_write_blocks.insert(bpc, spc);
+                    if bpc == fn_entry {
+                        stream_copy_entry_poison = true;
+                    }
+                }
+            }
+        }
+
+        // BS3: Forward dataflow computing exact per-call-site dirty promoted GPR/VFP masks so
+        // calls skip flushing promoted regs that are already clean in `[x21]`/`[x23]` (e.g. `#9 0x001C5F78`).
+        // Disabled on functions with PC switches or indirect branches whose intra-function CFG edges
+        // are not fully represented in `blk.successors` (matches `use_fn_rcache`/`known_u5_in`).
+        let has_indirect_branch = has_pc_switches
+            || blocks.iter().any(|b| {
+                b.successors.iter().any(|e| {
+                    matches!(e.kind, EdgeKind::IndirectBranch | EdgeKind::Unknown)
+                })
+            });
+        let mut call_dirty_in: HashMap<u32, (u16, u32)> = HashMap::new();
+        if fast_abi
+            && !cfg.block_entry_hooks
+            && !has_indirect_branch
+            && (written_promoted_gprs != 0 || written_promoted_vfp != 0)
+        {
+            let mut prom_gpr_mask = 0u16;
+            for (r, h) in plan.reg_map.iter().enumerate() {
+                if h.is_some() {
+                    prom_gpr_mask |= 1u16 << r;
+                }
+            }
+            let mut prom_vfp_mask = 0u32;
+            for (l, h) in plan.vfp_map.iter().enumerate() {
+                if h.is_some() {
+                    prom_vfp_mask |= 1u32 << l;
+                }
+            }
+            let mut csgpr_mask = 0u16;
+            for &(r, _) in &csgpr_items {
+                csgpr_mask |= 1u16 << r;
+            }
+            let mut csvfp_mask = 0u32;
+            for &(l, _) in &csvfp_items {
+                csvfp_mask |= 1u32 << l;
+            }
+            let n_blks = blocks.len();
+            let pc_to_bi: HashMap<u32, usize> =
+                blocks.iter().enumerate().map(|(i, b)| (b.pc, i)).collect();
+            let mut blk_in: Vec<(u16, u32)> = vec![(0u16, 0u32); n_blks];
+            if let Some(&ei) = pc_to_bi.get(&fn_entry) {
+                blk_in[ei] = (skipped_prologue_gprs, skipped_prologue_vfp);
+            }
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for (bi, blk) in blocks.iter().enumerate() {
+                    let (mut dg, mut dv) = blk_in[bi];
+                    let n_ins = blk.insns.len();
+                    for (ii, ins) in blk.insns.iter().enumerate() {
+                        let raw = ins.raw;
+                        let is_last = ii + 1 == n_ins;
+                        if is_last {
+                            if let Some(&inl_tgt) = plan.inlined_bl_targets.get(&blk.pc) {
+                                if let Some(sm) = ctx.program_info.and_then(|p| p.callee_summaries.get(&inl_tgt)) {
+                                    dg |= (sm.gpr_writes | (1u16 << 14)) & prom_gpr_mask;
+                                    dv |= sm.vfp_writes & prom_vfp_mask;
+                                } else {
+                                    dg |= prom_gpr_mask;
+                                    dv |= prom_vfp_mask;
+                                }
+                                continue;
+                            }
+                            let cond = (raw >> 28) & 0xF;
+                            if let Some(&target) = direct_calls.get(&ins.pc) {
+                                if cond == 0xE {
+                                    dg |= (1u16 << 14) & prom_gpr_mask;
+                                    let entry = call_dirty_in.entry(ins.pc).or_insert((0, 0));
+                                    entry.0 |= dg;
+                                    entry.1 |= dv;
+                                    if ctx.function_symbols.contains_key(&target) {
+                                        if let Some(sm) = ctx.program_info.and_then(|p| p.callee_summaries.get(&target)) {
+                                            if !sm.may_throw {
+                                                let fg = (prom_gpr_mask & (sm.gpr_reads | sm.gpr_writes | (1u16 << 14))) | csgpr_mask;
+                                                let rg = (prom_gpr_mask & (sm.gpr_writes & !sm.preserved_gprs)) | csgpr_mask;
+                                                let fv = (prom_vfp_mask & (sm.vfp_reads | sm.vfp_writes)) | csvfp_mask;
+                                                let rv = (prom_vfp_mask & (sm.vfp_writes & !sm.preserved_vfp)) | csvfp_mask;
+                                                dg &= !(fg | rg);
+                                                dv &= !(fv | rv);
+                                            } else {
+                                                dg = 0;
+                                                dv = 0;
+                                            }
+                                        } else {
+                                            dg = 0;
+                                            dv = 0;
+                                        }
+                                    } else if let Some(ext) = ctx.external_access.get(&target) {
+                                        let fg = (prom_gpr_mask & (ext.in_gpr_mask | ext.out_gpr_mask | (1u16 << 14))) | csgpr_mask;
+                                        let fv = if ext.touches_vfp { prom_vfp_mask } else { csvfp_mask };
+                                        dg &= !fg;
+                                        dv &= !fv;
+                                    } else {
+                                        dg = 0;
+                                        dv = 0;
+                                    }
+                                } else {
+                                    let entry = call_dirty_in.entry(ins.pc).or_insert((0, 0));
+                                    entry.0 |= dg | ((1u16 << 14) & prom_gpr_mask);
+                                    entry.1 |= dv;
+                                    dg |= (1u16 << 14) & prom_gpr_mask;
+                                }
+                                continue;
+                            }
+                            if (raw & 0x0FFF_FFF0) == 0x012F_FF30 {
+                                if cond == 0xE {
+                                    dg |= (1u16 << 14) & prom_gpr_mask;
+                                    let entry = call_dirty_in.entry(ins.pc).or_insert((0, 0));
+                                    entry.0 |= dg;
+                                    entry.1 |= dv;
+                                    dg = 0;
+                                    dv = 0;
+                                } else {
+                                    let entry = call_dirty_in.entry(ins.pc).or_insert((0, 0));
+                                    entry.0 |= dg | ((1u16 << 14) & prom_gpr_mask);
+                                    entry.1 |= dv;
+                                    dg |= (1u16 << 14) & prom_gpr_mask;
+                                }
+                                continue;
+                            }
+                            let is_ind_call = blk.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall)
+                                && blk.successors.iter().any(|e| e.kind == EdgeKind::Resume && e.target.is_some());
+                            if is_ind_call {
+                                let entry = call_dirty_in.entry(ins.pc).or_insert((0, 0));
+                                entry.0 |= dg;
+                                entry.1 |= dv;
+                                if cond == 0xE {
+                                    dg = 0;
+                                    dv = 0;
+                                }
+                                continue;
+                            }
+                        }
+                        let (_, gw, _, vw, _) = crate::program_info::insn_gpr_vfp_rw(raw);
+                        dg |= gw & prom_gpr_mask;
+                        dv |= vw & prom_vfp_mask;
+                    }
+                    for e in &blk.successors {
+                        if matches!(
+                            e.kind,
+                            EdgeKind::Fallthrough
+                                | EdgeKind::Branch
+                                | EdgeKind::Resume
+                                | EdgeKind::IndirectBranch
+                        ) {
+                            if let Some(t) = e.target {
+                                if let Some(&ti) = pc_to_bi.get(&t) {
+                                    let old = blk_in[ti];
+                                    let ng = old.0 | dg;
+                                    let nv = old.1 | dv;
+                                    if ng != old.0 || nv != old.1 {
+                                        blk_in[ti] = (ng, nv);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // BO1: Game-agnostic 8-byte SWAR fast path for read-only leaf `strcmp` (2-block) and
         // `strlen` (1-block) streaming byte loops (e.g. `#1 0x00292308` at 2.56% of guest CPU).
         let mut swar_read_loops: HashMap<u32, SwarReadLoop> = HashMap::new();
@@ -4193,6 +4719,59 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                                 let bne_br_ok = (j1 & 0xFF00_0000) == 0x1A00_0000
                                                     && branch_target(b1.insns[1].pc, j1) == bpc;
                                                 if z_cmp_ok && (beq_ft_ok || bne_br_ok) {
+                                                    let mismatch_pc = blk
+                                                        .successors
+                                                        .iter()
+                                                        .find(|e| e.kind == EdgeKind::Fallthrough)
+                                                        .and_then(|e| e.target)
+                                                        .unwrap_or_else(|| insns[3].pc.wrapping_add(4));
+                                                    let zero_pc = if beq_ft_ok {
+                                                        branch_target(b1.insns[1].pc, j1)
+                                                    } else {
+                                                        b1.successors
+                                                            .iter()
+                                                            .find(|e| e.kind == EdgeKind::Fallthrough)
+                                                            .and_then(|e| e.target)
+                                                            .unwrap_or_else(|| b1.insns[1].pc.wrapping_add(4))
+                                                    };
+                                                    if !block_pcs.contains(&mismatch_pc) {
+                                                        continue;
+                                                    }
+                                                    let rn2 = ((raw2 >> 16) & 0xF) as u8;
+                                                    let cmp_swap = rn2 == r_v2;
+                                                    let mut exits_need_stream_ptrs = !block_pcs.contains(&zero_pc);
+                                                    if !exits_need_stream_ptrs {
+                                                        let mut vis = HashSet::new();
+                                                        let mut stk = vec![mismatch_pc, zero_pc];
+                                                        while let Some(xpc) = stk.pop() {
+                                                            if !vis.insert(xpc) {
+                                                                continue;
+                                                            }
+                                                            let Some(&xi) = block_order.get(&xpc) else {
+                                                                continue;
+                                                            };
+                                                            for xi_ins in &blocks[xi].insns {
+                                                                if let Some((sr, _, _)) = crate::planner::match_stream_postinc_load(xi_ins.raw) {
+                                                                    if plan.stream_read_bases[0] == Some(sr)
+                                                                        || plan.stream_read_bases[1] == Some(sr)
+                                                                    {
+                                                                        exits_need_stream_ptrs = true;
+                                                                        break;
+                                                                    }
+                                                                }
+                                                            }
+                                                            if exits_need_stream_ptrs {
+                                                                break;
+                                                            }
+                                                            for e in &blocks[xi].successors {
+                                                                if let Some(t) = e.target {
+                                                                    if block_pcs.contains(&t) {
+                                                                        stk.push(t);
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
                                                     swar_read_loops.insert(
                                                         bpc,
                                                         SwarReadLoop::Strcmp {
@@ -4200,6 +4779,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                                             r_v1,
                                                             r_v2,
                                                             signed: s1,
+                                                            b1_pc,
+                                                            mismatch_pc,
+                                                            cmp_swap,
+                                                            exits_need_stream_ptrs,
                                                         },
                                                     );
                                                     continue;
@@ -4229,9 +4812,55 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 && (raw2 & 0xFF00_0000) == 0x1A00_0000
                                 && branch_target(insns[2].pc, raw2) == bpc
                             {
+                                let exit_pc = blk
+                                    .successors
+                                    .iter()
+                                    .find(|e| e.kind == EdgeKind::Fallthrough)
+                                    .and_then(|e| e.target)
+                                    .unwrap_or_else(|| insns[2].pc.wrapping_add(4));
+                                if !block_pcs.contains(&exit_pc) {
+                                    continue;
+                                }
+                                let mut exits_need_stream_ptrs = false;
+                                let mut vis = HashSet::new();
+                                let mut stk = vec![exit_pc];
+                                while let Some(xpc) = stk.pop() {
+                                    if !vis.insert(xpc) {
+                                        continue;
+                                    }
+                                    let Some(&xi) = block_order.get(&xpc) else {
+                                        continue;
+                                    };
+                                    for xi_ins in &blocks[xi].insns {
+                                        if let Some((sr, _, _)) = crate::planner::match_stream_postinc_load(xi_ins.raw) {
+                                            if plan.stream_read_bases[0] == Some(sr)
+                                                || plan.stream_read_bases[1] == Some(sr)
+                                            {
+                                                exits_need_stream_ptrs = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if exits_need_stream_ptrs {
+                                        break;
+                                    }
+                                    for e in &blocks[xi].successors {
+                                        if let Some(t) = e.target {
+                                            if block_pcs.contains(&t) {
+                                                stk.push(t);
+                                            }
+                                        }
+                                    }
+                                }
                                 swar_read_loops.insert(
                                     bpc,
-                                    SwarReadLoop::Strlen { slot, r_v, signed },
+                                    SwarReadLoop::Strlen {
+                                        slot,
+                                        r_v,
+                                        signed,
+                                        exit_pc,
+                                        exits_need_stream_ptrs,
+                                    },
                                 );
                             }
                         }
@@ -4269,6 +4898,73 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let csgpr_reload_lbl = obj.new_label();
         let csvfp_reload_lbl = obj.new_label();
 
+        // BS1a: Intra-function 47-bit GPR+VFP backward liveness (only for functions with LDM/VLDM block copies).
+        let mut fn_reg_live_out: HashMap<u32, u64> = HashMap::new();
+        if !cfg.block_entry_hooks
+            && fast_abi
+            && blocks.iter().any(|b| {
+                b.insns.iter().any(|i| {
+                    (i.raw & 0xFFD0_0000) == 0xE890_0000 || (i.raw & 0xFF90_0E00) == 0xEC90_0A00
+                })
+            })
+        {
+            use crate::liveness::{insn_reg_rw_kills, ALL_GPR_VFP_REGS};
+            let n_blk = blocks.len();
+            let mut rgens = vec![0u64; n_blk];
+            let mut rnkills = vec![ALL_GPR_VFP_REGS; n_blk];
+            let mut rexits = vec![0u64; n_blk];
+            let mut rsuccs: Vec<Vec<usize>> = vec![Vec::new(); n_blk];
+            let ret_mask = (return_live_gprs as u64) | ((return_live_vfp as u64) << 16);
+            for (bi, blk) in blocks.iter().enumerate() {
+                let mut g = 0u64;
+                let mut k = 0u64;
+                for insn in blk.insns.iter().rev() {
+                    let (rr, rk) = insn_reg_rw_kills(insn.raw);
+                    g = (g & !rk) | rr;
+                    k |= rk;
+                }
+                rgens[bi] = g;
+                rnkills[bi] = ALL_GPR_VFP_REGS & !k;
+                if blk.successors.is_empty() {
+                    rexits[bi] = ALL_GPR_VFP_REGS;
+                } else {
+                    for e in &blk.successors {
+                        if let Some(&si) = e.target.and_then(|t| block_order.get(&t)) {
+                            if !rsuccs[bi].contains(&si) {
+                                rsuccs[bi].push(si);
+                            }
+                        } else if e.kind == EdgeKind::Return {
+                            rexits[bi] |= ret_mask;
+                        } else {
+                            rexits[bi] = ALL_GPR_VFP_REGS;
+                        }
+                    }
+                }
+            }
+            let mut rlive_in = vec![0u64; n_blk];
+            let mut rlive_out = vec![0u64; n_blk];
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for bi in (0..n_blk).rev() {
+                    let mut out = rexits[bi];
+                    for &si in &rsuccs[bi] {
+                        out |= rlive_in[si];
+                    }
+                    let lv = (out & rnkills[bi]) | rgens[bi];
+                    if lv != rlive_in[bi] || out != rlive_out[bi] {
+                        rlive_in[bi] = lv;
+                        rlive_out[bi] = out;
+                        changed = true;
+                    }
+                }
+            }
+            fn_reg_live_out.reserve(n_blk);
+            for (bi, blk) in blocks.iter().enumerate() {
+                fn_reg_live_out.insert(blk.pc, rlive_out[bi]);
+            }
+        }
+
         Self {
             func,
             ctx,
@@ -4284,6 +4980,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return_flags_dead,
             return_live_gprs,
             return_live_vfp,
+            fn_reg_live_out,
             hoist_x3_gen,
             x3_need,
             plan,
@@ -4305,8 +5002,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             rcache_forward_preds,
             rcache_loop_headers,
             stream_copy_blocks,
+            stream_write_blocks,
             pipelined_copy_blocks,
             swar_read_loops,
+            call_dirty_in,
             stream_copy_entry_poison,
             block_order,
             direct_hw_blim_blocks: HashSet::new(),
@@ -4550,7 +5249,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let swar_commit = self.new_label();
         let byte_loop = self.new_label();
         match swar {
-            SwarReadLoop::Strcmp { p0_slot, r_v1, r_v2, signed } => {
+            SwarReadLoop::Strcmp {
+                p0_slot,
+                r_v1,
+                r_v2,
+                signed,
+                b1_pc,
+                mismatch_pc,
+                cmp_swap,
+                exits_need_stream_ptrs,
+            } => {
                 let r_s0 = self.plan.stream_read_bases[0].unwrap();
                 let r_s1 = self.plan.stream_read_bases[1].unwrap();
                 let h_s0 = self.plan.reg_map[r_s0 as usize].unwrap() as u32;
@@ -4586,11 +5294,53 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().b_cond_lbl(CC_LO, swar_loop);
                 self.hot().b_lbl(swar_commit);
 
+                // BS2: Direct exit on mismatch or null byte — extracts the exact byte from x9/x10
+                // without re-loading from memory or bouncing through scalar page-boundary checks.
                 self.hot().bind(swar_found);
                 self.hot().rbit_x(11, 11);
                 self.hot().clz_x(11, 11);
+                self.hot().and_x_imm(12, 11, !7u64);
+                self.hot().lsr_x_reg(9, 9, 12);
+                self.hot().lsr_x_reg(10, 10, 12);
                 self.hot().add_x_lsr(1, 1, 11, 3);
-                self.hot().cbz_lbl(1, 1, byte_loop);
+                self.hot().sub_w_sh(4, 4, 1, ShiftKind::Lsl, 1);
+                self.hot().add_x_imm(1, 1, 1);
+                self.hot().add_w(h_s0, h_s0, 1);
+                self.hot().add_w(h_s1, h_s1, 1);
+                if exits_need_stream_ptrs {
+                    self.hot().add_x(15, 15, 1);
+                    self.hot().add_x(5, 5, 1);
+                    self.hot().add_w(16, 16, 1);
+                    self.hot().add_w(17, 17, 1);
+                }
+                let (raw_v1, raw_v2) = if p0_slot == 0 { (9u32, 10u32) } else { (10u32, 9u32) };
+                let dst_v1 = self.dst_reg(11, r_v1);
+                let dst_v2 = self.dst_reg(12, r_v2);
+                if signed {
+                    self.hot().sxtb_w(dst_v1, raw_v1);
+                    self.hot().sxtb_w(dst_v2, raw_v2);
+                } else {
+                    self.hot().and_w_imm(dst_v1, raw_v1, 0xFF);
+                    self.hot().and_w_imm(dst_v2, raw_v2, 0xFF);
+                }
+                self.commit_dst(dst_v1, r_v1);
+                self.commit_dst(dst_v2, r_v2);
+                if cmp_swap {
+                    self.hot().cmp_w(dst_v2, dst_v1);
+                } else {
+                    self.hot().cmp_w(dst_v1, dst_v2);
+                }
+                let b1_lbl = self.branch_target_label(b1_pc);
+                self.hot().b_cond_lbl(CC_EQ, b1_lbl);
+                if self.uses_flags
+                    && self.block_live_in.get(&mismatch_pc).copied().unwrap_or(0xF) != 0
+                {
+                    self.hot().mrs_nzcv(24);
+                    self.touched_w24 = true;
+                    self.flags_dirty_in_block = true;
+                }
+                let mm_lbl = self.branch_target_label(mismatch_pc);
+                self.hot().b_lbl(mm_lbl);
 
                 self.hot().bind(swar_commit);
                 self.hot().add_x(15, 15, 1);
@@ -4600,20 +5350,26 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().add_w(h_s0, h_s0, 1);
                 self.hot().add_w(h_s1, h_s1, 1);
                 self.hot().sub_w_sh(4, 4, 1, ShiftKind::Lsl, 1);
-                let dst_v1 = self.dst_reg(9, r_v1);
+                let dst_v1_c = self.dst_reg(9, r_v1);
                 if signed {
-                    self.hot().ldursb_w(dst_v1, ptr_p0, -1);
+                    self.hot().ldursb_w(dst_v1_c, ptr_p0, -1);
                 } else {
-                    self.hot().ldur_b(dst_v1, ptr_p0, -1);
+                    self.hot().ldur_b(dst_v1_c, ptr_p0, -1);
                 }
-                self.commit_dst(dst_v1, r_v1);
+                self.commit_dst(dst_v1_c, r_v1);
                 if let Some(h_v2) = self.plan.reg_map[r_v2 as usize] {
-                    self.hot().mov_w(h_v2 as u32, dst_v1);
+                    self.hot().mov_w(h_v2 as u32, dst_v1_c);
                 } else {
-                    self.hot().str_w(dst_v1, 21, OFF_STATE_R + (r_v2 as u32) * 4);
+                    self.hot().str_w(dst_v1_c, 21, OFF_STATE_R + (r_v2 as u32) * 4);
                 }
             }
-            SwarReadLoop::Strlen { slot, r_v, signed } => {
+            SwarReadLoop::Strlen {
+                slot,
+                r_v,
+                signed,
+                exit_pc,
+                exits_need_stream_ptrs,
+            } => {
                 let (ptr_reg, off_reg) = if slot == 0 { (15u32, 16u32) } else { (5u32, 17u32) };
                 let r_p = self.plan.stream_read_bases[slot].unwrap();
                 let h_p = self.plan.reg_map[r_p as usize].unwrap() as u32;
@@ -4643,11 +5399,33 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().b_cond_lbl(CC_LO, swar_loop);
                 self.hot().b_lbl(swar_commit);
 
+                // BS2: Direct exit on null byte found by SWAR.
                 self.hot().bind(swar_found);
                 self.hot().rbit_x(11, 11);
                 self.hot().clz_x(11, 11);
                 self.hot().add_x_lsr(1, 1, 11, 3);
-                self.hot().cbz_lbl(1, 1, byte_loop);
+                self.hot().sub_w(4, 4, 1);
+                self.hot().add_x_imm(1, 1, 1);
+                self.hot().add_w(h_p, h_p, 1);
+                if exits_need_stream_ptrs {
+                    self.hot().add_x(ptr_reg, ptr_reg, 1);
+                    self.hot().add_w(off_reg, off_reg, 1);
+                }
+                if let Some(h_v) = self.plan.reg_map[r_v as usize] {
+                    self.hot().mov_w(h_v as u32, WZR);
+                } else {
+                    self.hot().str_w(WZR, 21, OFF_STATE_R + (r_v as u32) * 4);
+                }
+                if self.uses_flags
+                    && self.block_live_in.get(&exit_pc).copied().unwrap_or(0xF) != 0
+                {
+                    self.hot().cmp_w_imm(WZR, 0);
+                    self.hot().mrs_nzcv(24);
+                    self.touched_w24 = true;
+                    self.flags_dirty_in_block = true;
+                }
+                let ex_lbl = self.branch_target_label(exit_pc);
+                self.hot().b_lbl(ex_lbl);
 
                 self.hot().bind(swar_commit);
                 self.hot().add_x(ptr_reg, ptr_reg, 1);
@@ -4763,11 +5541,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let br_cond = if same_cond { invert_cond(tcond) } else { tcond };
         let br_lbl = if let Some(sl) = skip_lbl { sl } else { tgt_lbl };
 
+        let lazy_mrs = self.nzcv_in_hw_only
+            && ((same_cond && ft_dead && !tgt_dead) || (!same_cond && !ft_dead && tgt_dead));
         if self.nzcv_in_hw_only {
-            if !ft_dead || !tgt_dead {
+            if !lazy_mrs && (!ft_dead || !tgt_dead) {
                 self.emit_materialize_nzcv();
             }
             self.scratch.body.b_cond_lbl(br_cond, br_lbl);
+            if lazy_mrs {
+                self.emit_materialize_nzcv();
+            }
             self.nzcv_in_hw_only = false;
             self.hw_nzcv_valid = false;
             self.hw_nz_valid = false;
@@ -4827,6 +5610,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if let Some(sl) = skip_lbl {
             self.hot().b_lbl(tgt_lbl);
             self.hot().bind(sl);
+            // BS4a: On `same_cond` (`LDREQ; BEQ tgt`), the fallthrough path at `skip_lbl` NEVER
+            // executed `uncond_only`, so all caches, `w8`, and `x3` survive identically from entry!
+            self.rcache = pre_rc;
+            self.wcache = pre_wc;
+            self.w8_has_fpscr_bad = pre_w8;
+            self.x3_gen_valid = pre_x3;
+            self.clear_recent();
+            self.emit_goto_or_branch(ft_pc);
+            return true;
         }
         self.emit_goto_or_branch(ft_pc);
 
@@ -6685,11 +7477,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.loop_fwd_labels.insert(hpc, lbl);
             }
         }
-        // BC1 + BG2b: Allocate forward-entry poison labels for non-entry streaming/pipelined copy self-loops.
+        // BC1 + BG2b + BS5b: Allocate forward-entry poison labels for non-entry streaming/pipelined loops.
         let sc_pcs: Vec<u32> = self
             .stream_copy_blocks
             .keys()
             .chain(self.pipelined_copy_blocks.keys())
+            .chain(self.stream_write_blocks.keys())
             .copied()
             .collect();
         for hpc in sc_pcs {
@@ -6893,7 +7686,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 self.dirty_in.get(&bpc).copied().unwrap_or(true)
             };
-            let (wc_seeds, wc_claimed) = if wc_locked {
+            let is_sw_block = !wc_locked && self.stream_write_blocks.contains_key(&bpc);
+            if is_sw_block {
+                self.wcache = None;
+            }
+            let (wc_seeds, wc_claimed) = if wc_locked || is_sw_block {
                 (HashSet::new(), None)
             } else if use_fn_wcache {
                 (fn_wcache_seeds.clone(), None)
@@ -6977,6 +7774,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let sc_needs_fwd_poison = bpc != fn_entry
                 && (self.stream_copy_blocks.contains_key(&bpc)
                     || self.pipelined_copy_blocks.contains_key(&bpc));
+            let sw_needs_fwd_poison = bpc != fn_entry && is_sw_block;
             if let Some(&fwd_lbl) = self.loop_fwd_labels.get(&bpc) {
                 self.scratch.body.bind(fwd_lbl);
                 if sc_needs_fwd_poison {
@@ -6990,7 +7788,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             self.scratch.body.movz_w(16, 0x2000, 0);
                         }
                     }
-                    if wc_needs_fwd_poison {
+                    if sw_needs_fwd_poison {
+                        self.scratch.body.movz_w(17, 0x2000, 0);
+                    } else if wc_needs_fwd_poison {
                         if let Some((wc_rn, wc_off)) = self.wcache {
                             self.emit_fwd_wcache_preseed(wc_rn, wc_off);
                         } else {
@@ -7179,6 +7979,72 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let coal_limit = if fallthrough_target.is_some() { n_insns } else { n_body };
             let can_coal_vfp = self.ctx.cfg.vfp_mode != 0;
 
+            // BS5a: Non-adjacent flag-setting ALU (`SUBS/ADDS/ANDS/ORRS/EORS/BICS/MOVS/MVNS/RSBS`)
+            // + non-flag-touching/non-clobbering ops + `BEQ`/`BNE` with dead outgoing flags ->
+            // strip S-bit (`raw & !(1<<20)`) and fuse `BEQ`/`BNE` into `cbz`/`cbnz reg(r_z), target`!
+            let deferred_cbz: Option<(usize, u8, u32, u32, u32)> = if self.uses_flags
+                && !self.ctx.cfg.block_entry_hooks
+                && self.small_function
+                && n_insns >= 3
+                && fallthrough_target.is_none()
+                && !self.pipelined_copy_blocks.contains_key(&bpc)
+                && !self.swar_read_loops.contains_key(&bpc)
+            {
+                let term = insns[n_body];
+                let tcond = (term.raw >> 28) & 0xF;
+                let target = branch_target(term.pc, term.raw);
+                let ft_pc = term.pc.wrapping_add(4);
+                if (tcond == 0 || tcond == 1)
+                    && (term.raw & 0x0F00_0000) == 0x0A00_0000
+                    && self.block_pcs.contains(&target)
+                    && block.successors.iter().any(|e| e.kind == EdgeKind::Fallthrough)
+                    && self.block_live_in.get(&target).copied().unwrap_or(0xF) == 0
+                    && self.block_live_in.get(&ft_pc).copied().unwrap_or(0xF) == 0
+                {
+                    let mut found_z: Option<(usize, u8)> = None;
+                    for j in (0..n_body).rev() {
+                        let rj = insns[j].raw;
+                        if (rj >> 28) != 0xE {
+                            break;
+                        }
+                        let eff = instruction_effects_raw(rj);
+                        if eff.flag_writes != 0 {
+                            if j + 1 < n_body
+                                && eff.flag_reads == 0
+                                && ((rj >> 26) & 3) == 0
+                                && (rj & (1 << 20)) != 0
+                                && ((rj & (1 << 25)) != 0 || (rj & 0x90) != 0x90)
+                                && (rj & 0x0190_0000) != 0x0100_0000
+                            {
+                                let op = (rj >> 21) & 0xF;
+                                let is_rrx = (rj & (1 << 25)) == 0
+                                    && (rj & (1 << 4)) == 0
+                                    && ((rj >> 5) & 0x7F) == 0x03;
+                                let r_z = ((rj >> 12) & 0xF) as u8;
+                                if !is_rrx
+                                    && matches!(op, 0x0..=0x4 | 0xC..=0xF)
+                                    && r_z < 15
+                                    && insns[j + 1..n_body].iter().all(|mid| {
+                                        (crate::program_info::insn_gpr_vfp_rw(mid.raw).1 & (1u16 << r_z)) == 0
+                                    })
+                                {
+                                    found_z = Some((j, r_z));
+                                }
+                            }
+                            break;
+                        }
+                        if eff.flag_reads != 0 {
+                            break;
+                        }
+                    }
+                    found_z.map(|(zi, rz)| (zi, rz, tcond, target, ft_pc))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             let mut bi = 0usize;
             let mut u5_stepped_to = 0usize;
             if let Some(pcl) = self.pipelined_copy_blocks.get(&bpc).cloned() {
@@ -7205,6 +8071,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 let insn = insns[bi];
                 let raw = insn.raw;
+                if let Some((z_idx, _, _, _, _)) = deferred_cbz {
+                    if bi == z_idx {
+                        self.emit_non_control(raw & !(1 << 20), insn.pc);
+                        bi += 1;
+                        continue;
+                    }
+                }
                 // Fused VCMP(E).F32/F64 + VMRS APSR_nzcv, FPSCR
                 if check_vcmp
                     && bi + 1 < coal_limit
@@ -7471,6 +8344,23 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hw_nz_valid = false;
                 }
                 self.emit_goto_or_branch(ft);
+            } else if let Some((_, r_z, tcond, target, ft_pc)) = deferred_cbz {
+                while u5_stepped_to < bi {
+                    self.known_u5_regs = step_known_u5(self.known_u5_regs, insns[u5_stepped_to].raw);
+                    u5_stepped_to += 1;
+                }
+                self.nzcv_in_hw_only = false;
+                self.hw_nzcv_valid = false;
+                self.hw_nz_valid = false;
+                self.hw_cond_test = None;
+                let z_w = self.reg_or_load(9, r_z, insns[n_body].pc);
+                let tgt_lbl = self.branch_target_label(target);
+                if tcond == 0 {
+                    self.hot().cbz_lbl(0, z_w, tgt_lbl);
+                } else {
+                    self.hot().cbnz_lbl(0, z_w, tgt_lbl);
+                }
+                self.emit_goto_or_branch(ft_pc);
             } else if n_insns > 0 {
                 while u5_stepped_to < bi {
                     self.known_u5_regs = step_known_u5(self.known_u5_regs, insns[u5_stepped_to].raw);

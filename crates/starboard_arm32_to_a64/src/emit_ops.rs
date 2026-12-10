@@ -372,6 +372,7 @@ pub trait A64EmitExt: EmitA64 {
     #[inline] fn sub_x(&mut self, rd: u32, rn: u32, rm: u32) { self.word(enc_add_sub_shifted(1, 1, 0, rd, rn, rm, ShiftKind::Lsl, 0).unwrap()); }
     #[inline] fn subs_x(&mut self, rd: u32, rn: u32, rm: u32) { self.word(enc_add_sub_shifted(1, 1, 1, rd, rn, rm, ShiftKind::Lsl, 0).unwrap()); }
     #[inline] fn adds_x(&mut self, rd: u32, rn: u32, rm: u32) { self.word(enc_add_sub_shifted(1, 0, 1, rd, rn, rm, ShiftKind::Lsl, 0).unwrap()); }
+    #[inline] fn adds_x_lsl(&mut self, rd: u32, rn: u32, rm: u32, sh: u32) { self.word(enc_add_sub_shifted(1, 0, 1, rd, rn, rm, ShiftKind::Lsl, sh).unwrap()); }
     #[inline] fn cmp_w(&mut self, rn: u32, rm: u32) { self.subs_w(WZR, rn, rm); }
     #[inline] fn cmp_w_sh(&mut self, rn: u32, rm: u32, sh: ShiftKind, amt: u32) { self.subs_w_sh(WZR, rn, rm, sh, amt); }
     #[inline] fn cmp_x(&mut self, rn: u32, rm: u32) { self.word(enc_add_sub_shifted(1, 1, 1, XZR, rn, rm, ShiftKind::Lsl, 0).unwrap()); }
@@ -549,6 +550,11 @@ pub trait A64EmitExt: EmitA64 {
     #[inline] fn ldr_x_post(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(3, false, 1, 1, rt, rn, off as i64).unwrap()); }
     #[inline] fn str_d_pre(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(3, true, 0, 3, rt, rn, off as i64).unwrap()); }
     #[inline] fn ldr_d_post(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(3, true, 1, 1, rt, rn, off as i64).unwrap()); }
+    #[inline] fn ldr_q_post(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(0, true, 3, 1, rt, rn, off as i64).unwrap()); }
+    #[inline] fn str_q_post(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(0, true, 2, 1, rt, rn, off as i64).unwrap()); }
+    #[inline] fn strb_post(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(0, false, 0, 1, rt, rn, off as i64).unwrap()); }
+    #[inline] fn strh_post(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(1, false, 0, 1, rt, rn, off as i64).unwrap()); }
+    #[inline] fn str_w_post(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(2, false, 0, 1, rt, rn, off as i64).unwrap()); }
 
     // Register-offset loads/stores
     #[inline] fn ldr_x_reg(&mut self, rt: u32, rn: u32, rm: u32) { self.word(enc_ldst_reg(3, false, 1, rt, rn, rm, 0b011, false)); }
@@ -585,6 +591,8 @@ pub trait A64EmitExt: EmitA64 {
     #[inline] fn ldp_d_post(&mut self, t1: u32, t2: u32, rn: u32, off: i32) { self.word(enc_ldp_stp(1, true, 1, true, t1, t2, rn, off as i64).unwrap()); }
     #[inline] fn stp_q(&mut self, t1: u32, t2: u32, rn: u32, off: i32) { self.word(enc_ldp_stp(2, true, 2, false, t1, t2, rn, off as i64).unwrap()); }
     #[inline] fn ldp_q(&mut self, t1: u32, t2: u32, rn: u32, off: i32) { self.word(enc_ldp_stp(2, true, 2, true, t1, t2, rn, off as i64).unwrap()); }
+    #[inline] fn stp_q_post(&mut self, t1: u32, t2: u32, rn: u32, off: i32) { self.word(enc_ldp_stp(2, true, 1, false, t1, t2, rn, off as i64).unwrap()); }
+    #[inline] fn ldp_q_post(&mut self, t1: u32, t2: u32, rn: u32, off: i32) { self.word(enc_ldp_stp(2, true, 1, true, t1, t2, rn, off as i64).unwrap()); }
 
     // Scalar FP (single-precision ftype=0, double ftype=1)
     #[inline] fn fmov_s(&mut self, sd: u32, sn: u32) { self.word(enc_fp_1src(0, 0x0, sd, sn)); }

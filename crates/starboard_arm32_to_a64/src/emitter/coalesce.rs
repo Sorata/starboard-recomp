@@ -1293,6 +1293,283 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.b_lbl(fault_epi);
     }
 
+    /// BS1a: Compute the 47-bit GPR+VFP live mask immediately after `insns[..after_idx]`
+    /// inside the current block (only when `in_cond_depth == 0` and intra-function liveness is built).
+    fn block_copy_live_after(&self, insns: &[IrInsn], after_idx: usize) -> u64 {
+        use crate::liveness::{insn_reg_rw_kills, ALL_GPR_VFP_REGS};
+        if self.in_cond_depth != 0 || self.ctx.cfg.block_entry_hooks || !self.fast_abi {
+            return ALL_GPR_VFP_REGS;
+        }
+        let Some(&blk_out) = self.fn_reg_live_out.get(&self.cur_block_pc) else {
+            return ALL_GPR_VFP_REGS;
+        };
+        let mut live = blk_out;
+        for ins in insns[after_idx..].iter().rev() {
+            let (rr, rk) = insn_reg_rw_kills(ins.raw);
+            live = (live & !rk) | rr;
+        }
+        live
+    }
+
+    /// BS1a: Populate only the live guest GPRs from `base_ptr[base_off + wi*4]`, pairing adjacent
+    /// live words into `ldp`/`stp` and skipping every dead register writeback.
+    fn emit_populate_live_gprs(
+        &mut self,
+        base_ptr: u32,
+        base_off: u32,
+        regs: &[u8],
+        live_mask: u64,
+    ) {
+        let reg_map = self.plan.reg_map;
+        let mut live: [(usize, u8); 16] = [(0, 0); 16];
+        let mut n_live = 0usize;
+        for (wi, &r) in regs.iter().enumerate() {
+            if (live_mask & (1u64 << r)) != 0 {
+                live[n_live] = (wi, r);
+                n_live += 1;
+            }
+        }
+        let mut i = 0usize;
+        while i < n_live {
+            let (wi0, r0) = live[i];
+            if i + 1 < n_live && live[i + 1].0 == wi0 + 1 {
+                let r1 = live[i + 1].1;
+                let src_o = (base_off + (wi0 as u32) * 4) as i32;
+                let d0 = reg_map[r0 as usize].map_or(10u32, |h| h as u32);
+                let d1 = reg_map[r1 as usize].map_or(11u32, |h| h as u32);
+                self.hot().ldp_w(d0, d1, base_ptr, src_o);
+                if reg_map[r0 as usize].is_none()
+                    && reg_map[r1 as usize].is_none()
+                    && r1 == r0 + 1
+                {
+                    self.hot().stp_w(10, 11, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
+                } else {
+                    if reg_map[r0 as usize].is_none() {
+                        self.hot().str_w(10, 21, OFF_STATE_R + (r0 as u32) * 4);
+                    }
+                    if reg_map[r1 as usize].is_none() {
+                        self.hot().str_w(11, 21, OFF_STATE_R + (r1 as u32) * 4);
+                    }
+                }
+                i += 2;
+            } else {
+                let src_o = base_off + (wi0 as u32) * 4;
+                let d0 = reg_map[r0 as usize].map_or(10u32, |h| h as u32);
+                self.hot().ldr_w(d0, base_ptr, src_o);
+                if reg_map[r0 as usize].is_none() {
+                    self.hot().str_w(10, 21, OFF_STATE_R + (r0 as u32) * 4);
+                }
+                i += 1;
+            }
+        }
+    }
+
+    /// BS1a: Populate only the live guest VFP lanes from `base_ptr[base_off + wi*4]`.
+    fn emit_populate_live_vfp(
+        &mut self,
+        base_ptr: u32,
+        base_off: u32,
+        first_lane: usize,
+        words: usize,
+        live_mask: u64,
+    ) {
+        let vfp_map = self.plan.vfp_map;
+        let mut live: [(usize, usize); 32] = [(0, 0); 32];
+        let mut n_live = 0usize;
+        for wi in 0..words {
+            let lane = first_lane + wi;
+            if (live_mask & (1u64 << (16 + lane))) != 0 {
+                live[n_live] = (wi, lane);
+                n_live += 1;
+            }
+        }
+        let mut i = 0usize;
+        while i < n_live {
+            let (wi0, l0) = live[i];
+            if i + 1 < n_live && live[i + 1].0 == wi0 + 1 {
+                let l1 = live[i + 1].1;
+                let src_o = (base_off + (wi0 as u32) * 4) as i32;
+                let d0 = vfp_map[l0].map_or(0u32, |s| s as u32);
+                let d1 = vfp_map[l1].map_or(1u32, |s| s as u32);
+                self.hot().ldp_s(d0, d1, base_ptr, src_o);
+                if vfp_map[l0].is_none() && vfp_map[l1].is_none() && l1 == l0 + 1 {
+                    self.hot().stp_s(0, 1, 23, (OFF_GUEST_VFP + (l0 as u32) * 4) as i32);
+                } else {
+                    if vfp_map[l0].is_none() {
+                        self.hot().str_s(0, 23, OFF_GUEST_VFP + (l0 as u32) * 4);
+                    }
+                    if vfp_map[l1].is_none() {
+                        self.hot().str_s(1, 23, OFF_GUEST_VFP + (l1 as u32) * 4);
+                    }
+                }
+                i += 2;
+            } else {
+                let src_o = base_off + (wi0 as u32) * 4;
+                let d0 = vfp_map[l0].map_or(0u32, |s| s as u32);
+                self.hot().ldr_s(d0, base_ptr, src_o);
+                if vfp_map[l0].is_none() {
+                    self.hot().str_s(0, 23, OFF_GUEST_VFP + (l0 as u32) * 4);
+                }
+                i += 1;
+            }
+        }
+    }
+
+    /// BS1b: Emit a tight multi-iteration batch loop (`ldp q0,q1; stp q0,q1; subs; b.ne`) ahead
+    /// of the final single-iteration body for power-of-2 (`16`/`32`/`64` B) streaming copy
+    /// self-loops (`LDMIA src!, {regs}; [SUBS cnt, cnt, #span;] STMIA dst!, {regs}; [SUBS;] BHS self`).
+    /// Safe even when some payload regs are live after the loop because the trailing single-iter
+    /// body executes the final iteration and populates every live payload reg!
+    /// Preserves exact `blocks_rem` (`w4`), `write_generation` (`x3`), page bounds, and `NZCV`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_stream_copy_batch_loop(
+        &mut self,
+        insns: &[IrInsn],
+        start: usize,
+        consumed: usize,
+        side_op: Option<(u32, u32)>,
+        rn: u8,
+        rd: u8,
+        span: u32,
+        src_advance: u32,
+        dst_advance: u32,
+        fp_reg: u32,
+        src_ptr: u32,
+        dst_ptr: u32,
+        src_w: u32,
+        dst_w: u32,
+        payload_gpr_mask: u32,
+    ) {
+        if start != 0
+            || src_advance != span
+            || dst_advance != span
+            || !matches!(span, 16 | 32 | 64)
+            || self.in_cond_depth != 0
+        {
+            return;
+        }
+        // Locate the `SUBS r_cnt, r_cnt, #span` and terminal `BHS self` instructions.
+        let (subs_raw, br_idx) = if let Some((s_raw, _)) = side_op {
+            if start + consumed + 1 != insns.len() {
+                return;
+            }
+            (s_raw, start + consumed)
+        } else {
+            if start + consumed + 2 != insns.len() {
+                return;
+            }
+            (insns[start + consumed].raw, start + consumed + 1)
+        };
+        // Terminal must be `BHS self` (`cond == 2`, `0x2A...`).
+        let br_ins = insns[br_idx];
+        if (br_ins.raw & 0xFF00_0000) != 0x2A00_0000
+            || crate::emitter::branch_target(br_ins.pc, br_ins.raw) != self.cur_block_pc
+        {
+            return;
+        }
+        // Counter op must be unconditional `SUBS r_cnt, r_cnt, #span` (`r_cnt < 15`, distinct
+        // from `rn`/`rd` and all payload GPRs).
+        if (subs_raw & 0xFFF0_0000) != 0xE250_0000 {
+            return;
+        }
+        let s_rn = ((subs_raw >> 16) & 0xF) as u8;
+        let s_rd = ((subs_raw >> 12) & 0xF) as u8;
+        let rot = ((subs_raw >> 8) & 0xF) * 2;
+        let imm = (subs_raw & 0xFF).rotate_right(rot);
+        if s_rn != s_rd
+            || s_rn >= 15
+            || s_rn == rn
+            || s_rn == rd
+            || (payload_gpr_mask & (1u32 << s_rn)) != 0
+            || imm != span
+        {
+            return;
+        }
+        let r_cnt = s_rn;
+        let sh = span.trailing_zeros();
+        let reg_map = self.plan.reg_map;
+        let cnt_w = if let Some(h) = reg_map[r_cnt as usize] {
+            h as u32
+        } else {
+            self.hot().ldr_w(11, 21, OFF_STATE_R + (r_cnt as u32) * 4);
+            11u32
+        };
+
+        let batch_loop = self.new_label();
+        let single_iter = self.new_label();
+        let batch_wrap = self.new_label();
+        let batch_wrap_done = self.new_label();
+        let _ = fp_reg;
+
+        // `extra = min((4096 - span - w16) >> sh, (4096 - span - w17) >> sh, cnt >> sh, w4)`
+        // Leaves >= 1 full chunk in both pages for the trailing single-iter body + exact `SUBS; BHS`.
+        self.hot().movz_w(9, 4096 - span, 0);
+        self.hot().sub_w(10, 9, 16);
+        self.hot().sub_w(9, 9, 17);
+        self.hot().cmp_w(10, 9);
+        self.hot().csel_w(9, 10, 9, CC_LO);
+        self.hot().lsr_w_imm(9, 9, sh);
+        self.hot().lsr_w_imm(10, cnt_w, sh);
+        self.hot().cmp_w(9, 10);
+        self.hot().csel_w(9, 9, 10, CC_LO);
+        self.hot().cmp_w(9, 4);
+        self.hot().csel_w(9, 9, 4, CC_LO);
+        self.hot().cbz_lbl(0, 9, single_iter);
+
+        self.hot().mov_w(10, 9);
+        self.hot().bind(batch_loop);
+        match span {
+            16 => {
+                self.hot().ldr_q_post(0, src_ptr, 16);
+                self.hot().str_q_post(0, dst_ptr, 16);
+            }
+            32 => {
+                self.hot().ldp_q_post(0, 1, src_ptr, 32);
+                self.hot().stp_q_post(0, 1, dst_ptr, 32);
+            }
+            64 => {
+                self.hot().ldp_q_post(0, 1, src_ptr, 32);
+                self.hot().ldp_q_post(2, 3, src_ptr, 32);
+                self.hot().stp_q_post(0, 1, dst_ptr, 32);
+                self.hot().stp_q_post(2, 3, dst_ptr, 32);
+            }
+            _ => unreachable!(),
+        }
+        self.hot().subs_w_imm(10, 10, 1);
+        self.hot().b_cond_lbl(CC_NE, batch_loop);
+
+        self.hot().lsl_w_imm(10, 9, sh);
+        self.hot().add_w(16, 16, 10);
+        self.hot().add_w(17, 17, 10);
+        if let Some(h) = reg_map[rn as usize] {
+            self.hot().add_w(h as u32, h as u32, 10);
+        } else {
+            self.hot().add_w(src_w, src_w, 10);
+            self.hot().str_w(src_w, 21, OFF_STATE_R + (rn as u32) * 4);
+        }
+        if let Some(h) = reg_map[rd as usize] {
+            self.hot().add_w(h as u32, h as u32, 10);
+        } else {
+            self.hot().add_w(dst_w, dst_w, 10);
+            self.hot().str_w(dst_w, 21, OFF_STATE_R + (rd as u32) * 4);
+        }
+        if let Some(h) = reg_map[r_cnt as usize] {
+            self.hot().sub_w(h as u32, h as u32, 10);
+        } else {
+            self.hot().sub_w(11, 11, 10);
+            self.hot().str_w(11, 21, OFF_STATE_R + (r_cnt as u32) * 4);
+        }
+        self.hot().sub_w(4, 4, 9);
+        self.hot().adds_x_lsl(3, 3, 9, sh - 2);
+        self.emit_cold_b(CC_HS, batch_wrap);
+        self.hot().bind(batch_wrap_done);
+        self.hot().bind(single_iter);
+
+        self.scratch.cold.bind(batch_wrap);
+        self.scratch.cold.stur_b(WZR, 22, OFF_MEM_REL_VERSIONS_VALID);
+        self.scratch.cold.b_lbl(batch_wrap_done);
+    }
+
     pub fn try_emit_coalesced_block_copy(
         &mut self,
         insns: &[IrInsn],
@@ -1548,23 +1825,36 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         };
 
         let tail_src_off = span - chunk_bytes;
-        // BN2: When this block copy is immediately followed by `BX lr` / `MOV pc, lr` and ALL
-        // transferred registers are dead in the function's return-live mask, skip writing the
-        // copied payload back into architectural guest state (`[x23]` / `[x21]` / promoted regs).
-        let followed_by_lr_ret = self.in_cond_depth == 0
-            && self.fast_abi
-            && !self.ctx.cfg.block_entry_hooks
-            && start + n_pairs * 2 + 1 == insns.len()
-            && matches!(insns[start + n_pairs * 2].raw, 0xE12F_FF1E | 0xE1A0_F00E);
-        let skip_all_state_wb = followed_by_lr_ret
-            && if is_vfp {
-                (first_lane..first_lane + words)
-                    .all(|l| (self.return_live_vfp & (1u32 << l)) == 0)
-            } else {
-                regs[..words]
-                    .iter()
-                    .all(|&r| r != 14 && (self.return_live_gprs & (1u16 << r)) == 0)
-            };
+        // BN2 + BS1a: Skip writing back any transferred GPR/VFP lane that is dead after the copy
+        // according to exact intra-function + interprocedural liveness (including self-loops like `memcpy`).
+        let live_after = self.block_copy_live_after(insns, start + n_pairs * 2);
+        let skip_all_state_wb = if is_vfp {
+            (first_lane..first_lane + words)
+                .all(|l| (live_after & (1u64 << (16 + l))) == 0)
+        } else {
+            regs[..words]
+                .iter()
+                .all(|&r| (live_after & (1u64 << r)) == 0)
+        };
+        if stream_copy {
+            self.try_emit_stream_copy_batch_loop(
+                insns,
+                start,
+                n_pairs * 2,
+                None,
+                rn,
+                rd,
+                span,
+                src_advance,
+                dst_advance,
+                fp_reg,
+                src_ptr,
+                dst_ptr,
+                src_w,
+                dst_w,
+                if is_vfp { 0 } else { reg_mask },
+            );
+        }
         if single_pair_buffered {
             // BM2: Load ALL `span` bytes from `src_ptr` first, then store ALL to `dst_ptr`
             // (and guest state), so arbitrary overlap / `dst == src` is 100% exact on the hot path.
@@ -1645,68 +1935,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().str_x(10, state_ptr, state_imm_base + x8_off);
                 }
             } else if is_vfp {
-                let mut wi = 0usize;
-                while wi + 1 < words {
-                    let l0 = first_lane + wi;
-                    let l1 = l0 + 1;
-                    let dst_o = (wi as i32) * 4;
-                    let d0 = vfp_map[l0].map_or(0u32, |s| s as u32);
-                    let d1 = vfp_map[l1].map_or(1u32, |s| s as u32);
-                    self.hot().ldp_s(d0, d1, dst_ptr, dst_o);
-                    if vfp_map[l0].is_none() && vfp_map[l1].is_none() {
-                        self.hot().stp_s(0, 1, 23, (OFF_GUEST_VFP + (l0 as u32) * 4) as i32);
-                    } else {
-                        if vfp_map[l0].is_none() {
-                            self.hot().str_s(0, 23, OFF_GUEST_VFP + (l0 as u32) * 4);
-                        }
-                        if vfp_map[l1].is_none() {
-                            self.hot().str_s(1, 23, OFF_GUEST_VFP + (l1 as u32) * 4);
-                        }
-                    }
-                    wi += 2;
-                }
-                if wi < words {
-                    let l0 = first_lane + wi;
-                    let dst_o = (wi as u32) * 4;
-                    let d0 = vfp_map[l0].map_or(0u32, |s| s as u32);
-                    self.hot().ldr_s(d0, dst_ptr, dst_o);
-                    if vfp_map[l0].is_none() {
-                        self.hot().str_s(0, 23, OFF_GUEST_VFP + (l0 as u32) * 4);
-                    }
-                }
+                self.emit_populate_live_vfp(dst_ptr, 0, first_lane, words, live_after);
             } else {
-                let mut wi = 0usize;
-                while wi + 1 < words {
-                    let r0 = regs[wi];
-                    let r1 = regs[wi + 1];
-                    let dst_o = (wi as i32) * 4;
-                    let d0 = reg_map[r0 as usize].map_or(10u32, |h| h as u32);
-                    let d1 = reg_map[r1 as usize].map_or(11u32, |h| h as u32);
-                    self.hot().ldp_w(d0, d1, dst_ptr, dst_o);
-                    if reg_map[r0 as usize].is_none()
-                        && reg_map[r1 as usize].is_none()
-                        && r1 == r0 + 1
-                    {
-                        self.hot().stp_w(10, 11, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
-                    } else {
-                        if reg_map[r0 as usize].is_none() {
-                            self.hot().str_w(10, 21, OFF_STATE_R + (r0 as u32) * 4);
-                        }
-                        if reg_map[r1 as usize].is_none() {
-                            self.hot().str_w(11, 21, OFF_STATE_R + (r1 as u32) * 4);
-                        }
-                    }
-                    wi += 2;
-                }
-                if wi < words {
-                    let r0 = regs[wi];
-                    let dst_o = (wi as u32) * 4;
-                    let d0 = reg_map[r0 as usize].map_or(10u32, |h| h as u32);
-                    self.hot().ldr_w(d0, dst_ptr, dst_o);
-                    if reg_map[r0 as usize].is_none() {
-                        self.hot().str_w(10, 21, OFF_STATE_R + (r0 as u32) * 4);
-                    }
-                }
+                self.emit_populate_live_gprs(dst_ptr, 0, &regs[..words], live_after);
             }
         } else if can_stream_tail && !skip_all_state_wb {
             // BC1: Use single-insn unaligned `stur q, [base, #sbo]` when storing one 16B tail chunk
@@ -1820,68 +2051,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if skip_all_state_wb {
                 // Dead on return: skip all architectural state writeback!
             } else if is_vfp {
-                let mut wi = 0usize;
-                while wi + 1 < words {
-                    let l0 = first_lane + wi;
-                    let l1 = l0 + 1;
-                    let src_o = (tail_src_off + (wi as u32) * 4) as i32;
-                    let d0 = vfp_map[l0].map_or(0u32, |s| s as u32);
-                    let d1 = vfp_map[l1].map_or(1u32, |s| s as u32);
-                    self.hot().ldp_s(d0, d1, src_ptr, src_o);
-                    if vfp_map[l0].is_none() && vfp_map[l1].is_none() {
-                        self.hot().stp_s(0, 1, 23, (OFF_GUEST_VFP + (l0 as u32) * 4) as i32);
-                    } else {
-                        if vfp_map[l0].is_none() {
-                            self.hot().str_s(0, 23, OFF_GUEST_VFP + (l0 as u32) * 4);
-                        }
-                        if vfp_map[l1].is_none() {
-                            self.hot().str_s(1, 23, OFF_GUEST_VFP + (l1 as u32) * 4);
-                        }
-                    }
-                    wi += 2;
-                }
-                if wi < words {
-                    let l0 = first_lane + wi;
-                    let src_o = tail_src_off + (wi as u32) * 4;
-                    let d0 = vfp_map[l0].map_or(0u32, |s| s as u32);
-                    self.hot().ldr_s(d0, src_ptr, src_o);
-                    if vfp_map[l0].is_none() {
-                        self.hot().str_s(0, 23, OFF_GUEST_VFP + (l0 as u32) * 4);
-                    }
-                }
+                self.emit_populate_live_vfp(src_ptr, tail_src_off, first_lane, words, live_after);
             } else {
-                let mut wi = 0usize;
-                while wi + 1 < words {
-                    let r0 = regs[wi];
-                    let r1 = regs[wi + 1];
-                    let src_o = (tail_src_off + (wi as u32) * 4) as i32;
-                    let d0 = reg_map[r0 as usize].map_or(10u32, |h| h as u32);
-                    let d1 = reg_map[r1 as usize].map_or(11u32, |h| h as u32);
-                    self.hot().ldp_w(d0, d1, src_ptr, src_o);
-                    if reg_map[r0 as usize].is_none()
-                        && reg_map[r1 as usize].is_none()
-                        && r1 == r0 + 1
-                    {
-                        self.hot().stp_w(10, 11, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
-                    } else {
-                        if reg_map[r0 as usize].is_none() {
-                            self.hot().str_w(10, 21, OFF_STATE_R + (r0 as u32) * 4);
-                        }
-                        if reg_map[r1 as usize].is_none() {
-                            self.hot().str_w(11, 21, OFF_STATE_R + (r1 as u32) * 4);
-                        }
-                    }
-                    wi += 2;
-                }
-                if wi < words {
-                    let r0 = regs[wi];
-                    let src_o = tail_src_off + (wi as u32) * 4;
-                    let d0 = reg_map[r0 as usize].map_or(10u32, |h| h as u32);
-                    self.hot().ldr_w(d0, src_ptr, src_o);
-                    if reg_map[r0 as usize].is_none() {
-                        self.hot().str_w(10, 21, OFF_STATE_R + (r0 as u32) * 4);
-                    }
-                }
+                self.emit_populate_live_gprs(src_ptr, tail_src_off, &regs[..words], live_after);
             }
         }
 
@@ -2120,54 +2292,33 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             (fp_r, 9u32, 12u32)
         };
 
-        let followed_by_lr_ret = self.in_cond_depth == 0
-            && self.fast_abi
-            && !self.ctx.cfg.block_entry_hooks
-            && side_op.is_none()
-            && start + m.consumed + 1 == insns.len()
-            && matches!(insns[start + m.consumed].raw, 0xE12F_FF1E | 0xE1A0_F00E);
-        let skip_all_last_regs = followed_by_lr_ret
-            && last_regs
-                .iter()
-                .all(|&r| r != 14 && (self.return_live_gprs & (1u16 << r)) == 0);
+        let mut live_after_split = self.block_copy_live_after(insns, start + m.consumed);
+        if let Some((s_raw, _)) = side_op {
+            live_after_split |= crate::liveness::insn_reg_rw_kills(s_raw).0;
+        }
+        let split_payload_mask = m.groups.iter().fold(0u32, |acc, g| acc | g.all_mask);
+        if stream_copy {
+            self.try_emit_stream_copy_batch_loop(
+                insns,
+                start,
+                m.consumed,
+                side_op,
+                rn,
+                rd,
+                span,
+                src_advance,
+                dst_advance,
+                fp_reg,
+                src_ptr,
+                dst_ptr,
+                src_w,
+                dst_w,
+                split_payload_mask,
+            );
+        }
 
         let emit_populate_last_regs = |this: &mut Self, base_ptr: u32, base_off: u32| {
-            if skip_all_last_regs {
-                return;
-            }
-            let n_last = last_regs.len();
-            let mut wi = 0usize;
-            while wi + 1 < n_last {
-                let r0 = last_regs[wi];
-                let r1 = last_regs[wi + 1];
-                let src_o = (base_off + (wi as u32) * 4) as i32;
-                let d0 = reg_map[r0 as usize].map_or(10u32, |h| h as u32);
-                let d1 = reg_map[r1 as usize].map_or(11u32, |h| h as u32);
-                this.hot().ldp_w(d0, d1, base_ptr, src_o);
-                if reg_map[r0 as usize].is_none()
-                    && reg_map[r1 as usize].is_none()
-                    && r1 == r0 + 1
-                {
-                    this.hot().stp_w(10, 11, 21, (OFF_STATE_R + (r0 as u32) * 4) as i32);
-                } else {
-                    if reg_map[r0 as usize].is_none() {
-                        this.hot().str_w(10, 21, OFF_STATE_R + (r0 as u32) * 4);
-                    }
-                    if reg_map[r1 as usize].is_none() {
-                        this.hot().str_w(11, 21, OFF_STATE_R + (r1 as u32) * 4);
-                    }
-                }
-                wi += 2;
-            }
-            if wi < n_last {
-                let r0 = last_regs[wi];
-                let src_o = base_off + (wi as u32) * 4;
-                let d0 = reg_map[r0 as usize].map_or(10u32, |h| h as u32);
-                this.hot().ldr_w(d0, base_ptr, src_o);
-                if reg_map[r0 as usize].is_none() {
-                    this.hot().str_w(10, 21, OFF_STATE_R + (r0 as u32) * 4);
-                }
-            }
+            this.emit_populate_live_gprs(base_ptr, base_off, &last_regs, live_after_split);
         };
 
         if in_place_safe {
@@ -2986,7 +3137,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mut reuse_wcache = false;
         let mut wcache_base_off = min_off;
         let cache_rn = if !is_post_inc && matches!(kind, Kind::Ldr | Kind::Str) {
-            self.cache_alias_base.get(&run[0].0).copied().unwrap_or(rn)
+            self.cache_alias_base
+                .get(&run[0].0)
+                .copied()
+                .filter(|&(_, d)| d == 0)
+                .map_or(rn, |(ar, _)| ar)
         } else {
             rn
         };

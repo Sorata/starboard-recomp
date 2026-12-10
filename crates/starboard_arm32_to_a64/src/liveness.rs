@@ -665,7 +665,7 @@ fn is_explicit_lr_call_block(blk: &IrBlock) -> bool {
 pub const ALL_GPR_VFP_REGS: u64 = 0x0000_FFFF_FFFF_7FFF;
 
 #[inline]
-const fn insn_reg_rw_kills(raw: u32) -> (u64, u64) {
+pub(crate) const fn insn_reg_rw_kills(raw: u32) -> (u64, u64) {
     // BLX Rm: callee reads are handled by the CFG (`dyn_ind_call`/`dyn_ind_tail`); the
     // instruction itself reads `Rm` and writes `lr` (conservatively not killed).
     if (raw >> 28) != 0xF && (raw & 0x0FFF_FFF0) == 0x012F_FF30 {

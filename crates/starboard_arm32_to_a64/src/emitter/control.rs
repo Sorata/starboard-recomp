@@ -435,36 +435,43 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if let Some(m) = reload_vfp.as_mut() { *m |= csvfp_mask; }
                 }
 
-                let cs_flush_both = self.has_csgpr
-                    && self.has_csvfp
-                    && flush_gprs == Some(csgpr_mask)
-                    && flush_vfp == Some(csvfp_mask);
+                // BS3: Intersect pre-call promoted register flushes with per-call-site forward dirty
+                // masks so promoted regs unmodified since prologue or previous call skip redundant spills.
+                let (dirty_g, dirty_v) = if self.fast_abi && !self.ctx.cfg.block_entry_hooks {
+                    self.call_dirty_in
+                        .get(&pc)
+                        .copied()
+                        .unwrap_or((self.written_promoted_gprs, self.written_promoted_vfp))
+                } else {
+                    (self.written_promoted_gprs, self.written_promoted_vfp)
+                };
+                let eff_fg = flush_gprs
+                    .map_or(self.written_promoted_gprs, |m| m & self.written_promoted_gprs)
+                    & dirty_g;
+                let eff_fv = flush_vfp
+                    .map_or(self.written_promoted_vfp, |m| m & self.written_promoted_vfp)
+                    & dirty_v;
+                let cs_gpr_full = self.has_csgpr
+                    && (csgpr_mask & self.written_promoted_gprs) != 0
+                    && eff_fg == (csgpr_mask & self.written_promoted_gprs);
+                let cs_vfp_full = self.has_csvfp
+                    && (csvfp_mask & self.written_promoted_vfp) != 0
+                    && eff_fv == (csvfp_mask & self.written_promoted_vfp);
+                let cs_flush_both = cs_gpr_full && cs_vfp_full;
                 if cs_flush_both {
                     self.emit_cs_flush_call_to(false);
                 } else {
-                    match flush_gprs {
-                        None => {
-                            let items = self.flush_promoted_gpr_items(self.written_promoted_gprs);
-                            Self::emit_paired_gpr_ops(&mut self.scratch.body, &items, false);
-                            self.clear_recent();
-                        }
-                        Some(m) if self.has_csgpr && m == csgpr_mask => self.emit_csgpr_flush_call_to(false),
-                        Some(m) => {
-                            self.emit_flush_gpr_subset(m, false);
-                            self.clear_recent();
-                        }
+                    if cs_gpr_full {
+                        self.emit_csgpr_flush_call_to(false);
+                    } else if eff_fg != 0 {
+                        self.emit_flush_gpr_subset(eff_fg, false);
+                        self.clear_recent();
                     }
-                    match flush_vfp {
-                        None => {
-                            let items = self.flush_promoted_vfp_items(self.written_promoted_vfp);
-                            Self::emit_paired_vfp_ops(&mut self.scratch.body, &items, false);
-                            self.clear_recent();
-                        }
-                        Some(m) if self.has_csvfp && m == csvfp_mask => self.emit_csvfp_flush_call_to(false),
-                        Some(m) => {
-                            self.emit_flush_vfp_subset(m, false);
-                            self.clear_recent();
-                        }
+                    if cs_vfp_full {
+                        self.emit_csvfp_flush_call_to(false);
+                    } else if eff_fv != 0 {
+                        self.emit_flush_vfp_subset(eff_fv, false);
+                        self.clear_recent();
                     }
                 }
 
@@ -1016,8 +1023,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             self.hot().load_u32(9, return_pc);
             self.emit_store_guest_reg(9, 14);
-            let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs);
-            let vfp_f = self.flush_promoted_vfp_items(self.written_promoted_vfp);
+            let (dirty_g, dirty_v) = if self.fast_abi && !self.ctx.cfg.block_entry_hooks {
+                self.call_dirty_in
+                    .get(&pc)
+                    .copied()
+                    .unwrap_or((self.written_promoted_gprs, self.written_promoted_vfp))
+            } else {
+                (self.written_promoted_gprs, self.written_promoted_vfp)
+            };
+            let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs & dirty_g);
+            let vfp_f = self.flush_promoted_vfp_items(self.written_promoted_vfp & dirty_v);
             Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_f, false);
             Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_f, false);
             self.clear_recent();
@@ -1116,7 +1131,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     14
                 };
                 self.hot().add_w(dst, 9, 10);
-                self.emit_indirect_call_w14(cond, return_pc);
+                self.emit_indirect_call_w14(pc, cond, return_pc);
             } else {
                 self.hot().add_w(14, 9, 10);
                 self.emit_return_flow_reg(1, 14);
@@ -1152,7 +1167,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     14
                 };
                 self.emit_operand2(raw, pc, dst, None);
-                self.emit_indirect_call_w14(cond, return_pc);
+                self.emit_indirect_call_w14(pc, cond, return_pc);
             } else if is_link_return {
                 self.emit_operand2(raw, pc, 9, None);
                 self.emit_return_flow_reg(0, 9);
@@ -1275,9 +1290,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     /// BE1a: Shared indirect-call emission for `ADD pc, rn, op2` and `MOV pc, op2` with
     /// `EdgeKind::IndirectCall` + `EdgeKind::Resume`. Caller places target PC in `w14` and
     /// guest `r14` (`lr`) was already written by the guest's preceding instruction.
-    fn emit_indirect_call_w14(&mut self, cond: u32, return_pc: u32) {
-        let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs);
-        let vfp_f = self.flush_promoted_vfp_items(self.written_promoted_vfp);
+    fn emit_indirect_call_w14(&mut self, pc: u32, cond: u32, return_pc: u32) {
+        let (dirty_g, dirty_v) = if self.fast_abi && !self.ctx.cfg.block_entry_hooks {
+            self.call_dirty_in
+                .get(&pc)
+                .copied()
+                .unwrap_or((self.written_promoted_gprs, self.written_promoted_vfp))
+        } else {
+            (self.written_promoted_gprs, self.written_promoted_vfp)
+        };
+        let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs & dirty_g);
+        let vfp_f = self.flush_promoted_vfp_items(self.written_promoted_vfp & dirty_v);
         Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_f, false);
         Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_f, false);
         self.clear_recent();

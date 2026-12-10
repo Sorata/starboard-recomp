@@ -180,9 +180,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         dst_s: Option<u32>,
         signed: bool,
     ) -> bool {
-        if self.in_cond_depth != 0 {
-            return false;
-        }
+        // BS4a: Allow read-only `rcache`/`wcache` hits even inside `in_cond_depth != 0`
+        // (loop reseeds in `.cold` remain gated on `in_cond_depth == 0` so caches are never modified).
         let (is_wc_hit, c_off, off_reg, ptr_reg) = if let Some((rc_rn, rc_off)) = self.rcache {
             if rc_rn == rn && rcache_delta_ok(size, off - rc_off) {
                 (false, rc_off, 16u32, 15u32)
@@ -287,7 +286,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
         self.scratch.cold.bl_lbl(rc_lbl);
-        if !is_wc_hit && self.cur_in_loop {
+        if !is_wc_hit && self.cur_in_loop && self.in_cond_depth == 0 {
             let cpp_lbl = self.new_label();
             self.scratch.cold.cbnz_lbl(0, 12, cpp_lbl);
             if delta == 0 {
@@ -316,7 +315,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             self.scratch.cold.b_lbl(finish_lbl);
             self.scratch.cold.bind(cpp_lbl);
-        } else if is_wc_hit && self.cur_in_loop {
+        } else if is_wc_hit && self.cur_in_loop && self.in_cond_depth == 0 {
             // BP4: Reseed `wcache` (`fp_c`, `w17`, optional `ptr_c`) on loop read-miss through
             // `wcache` (e.g. `#2 0x001F9A24` after `block_limit` resume poisons `w17=0x2000`)
             // so the immediately following read/store hits `wcache` instead of missing twice.
@@ -1363,27 +1362,32 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && !writeback
             && rn != 15
             && rd != 15
-            && self.in_cond_depth == 0
+            && (load || self.in_cond_depth == 0)
         {
             let imm = (raw & 0xFFF) as i32;
             let off = if add_offset { imm } else { -imm };
             let size = if byte_xfer { 1 } else { 4 };
-            // BR2: Use surviving `MOV Rd, Rm` copy-alias base if present.
-            let cache_rn = self.cache_alias_base.get(&pc).copied().unwrap_or(rn);
+            // BR2 + BS4b: Use surviving `MOV`/`ADD`/`SUB #imm` alias base when total offset fits 12-bit imm.
+            let (cache_rn, cache_off) = self
+                .cache_alias_base
+                .get(&pc)
+                .copied()
+                .filter(|&(_, d)| (-4095..=4095).contains(&(off + d)))
+                .map_or((rn, off), |(ar, d)| (ar, off + d));
             if load {
                 let dst_w = self.pick_load_dst_scratch(rd);
-                if self.try_emit_cached_read(size, pc, cache_rn, off, dst_w, None, false) {
+                if self.try_emit_cached_read(size, pc, cache_rn, cache_off, dst_w, None, false) {
                     self.commit_dst(dst_w, rd);
                     return;
                 }
-            } else if self.can_hit_wcache(size, cache_rn, off) {
+            } else if self.can_hit_wcache(size, cache_rn, cache_off) {
                 // BD1: Reuse live w0/w14 (and w12 when wcache_ptr_reg is dedicated) without `mov w2`.
                 let src_w = if self.plan.wcache_ptr_reg.is_some() {
                     self.reg_or_load_ro_w12(2, rd, pc)
                 } else {
                     self.reg_or_load_ro(2, rd, pc)
                 };
-                if self.try_emit_cached_write(size, pc, cache_rn, off, src_w, None) {
+                if self.try_emit_cached_write(size, pc, cache_rn, cache_off, src_w, None) {
                     return;
                 }
             }
@@ -1415,6 +1419,123 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else if self.try_emit_cached_reg_write(size, pc, rn, rm, rd, op2_sh, amount) {
                     return;
                 }
+            }
+        }
+
+        // BS5b: Streaming post-increment `STR`/`STRB rt, [rn], #+imm` self-loop write cache
+        // (e.g. `#13 0x0010C474` Yaz0 decompressor, `memset`, buffer fills): 0 page-table loads
+        // per iteration after iter 0 with `.cold` 4 KiB page reseeds!
+        if !reg_offset
+            && !pre_index
+            && writeback
+            && add_offset
+            && (raw & (1 << 21)) == 0
+            && !load
+            && rn != 15
+            && rd != 15
+            && rd != rn
+            && self.in_cond_depth == 0
+            && self.stream_write_blocks.get(&self.cur_block_pc) == Some(&pc)
+            && self.plan.wcache_fp_reg.is_some()
+            && self.plan.wcache_ptr_reg.is_some()
+        {
+            let imm = raw & 0xFFF;
+            let size = if byte_xfer { 1u32 } else { 4u32 };
+            if (1..=255).contains(&imm) {
+                let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
+                let ptr_c = self.plan.wcache_ptr_reg.unwrap() as u32;
+                let had_w8 = self.w8_has_fpscr_bad;
+                let reseed_lbl = self.new_label();
+                let ok_lbl = self.new_label();
+                let slow_lbl = self.new_label();
+                let done_lbl = self.new_label();
+                let (sh, wr_sz_bytes) = if byte_xfer {
+                    (ShardHelper::Wr8, 1u32)
+                } else {
+                    (ShardHelper::Wr32, 4u32)
+                };
+                let _ = self.scratch.helpers.get_or_alloc(self.obj, sh);
+
+                self.clear_mem_caches();
+                self.emit_materialize_nzcv();
+                self.hw_nzcv_valid = false;
+                self.hw_nz_valid = false;
+                let src_w = self.reg_or_load_ro(2, rd, pc);
+                self.hot().cmp_w_imm(17, 4096 - wr_sz_bytes);
+                self.emit_cold_b(CC_HI, reseed_lbl);
+                self.hot().bind(ok_lbl);
+                if byte_xfer {
+                    self.hot().strb_post(src_w, ptr_c, imm as i32);
+                } else {
+                    self.hot().str_w_post(src_w, ptr_c, imm as i32);
+                }
+                self.hot().add_w_imm(17, 17, imm);
+                if let Some(h) = self.plan.reg_map[rn as usize] {
+                    self.hot().add_w_imm(h as u32, h as u32, imm);
+                } else {
+                    self.hot().ldr_w(9, 21, OFF_STATE_R + (rn as u32) * 4);
+                    self.hot().add_w_imm(9, 9, imm);
+                    self.hot().str_w(9, 21, OFF_STATE_R + (rn as u32) * 4);
+                }
+                if !self.x3_gen_valid {
+                    self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+                    self.x3_gen_valid = true;
+                }
+                self.emit_write_gen_update(fp_c, 1, done_lbl, true);
+                self.clear_recent();
+
+                // Cold fast-reseed for write page (preserves src_w, x3)
+                self.scratch.cold.bind(reseed_lbl);
+                let dst_w_cold = if let Some(h) = self.plan.reg_map[rn as usize] {
+                    h as u32
+                } else {
+                    self.scratch.cold.ldr_w(9, 21, OFF_STATE_R + (rn as u32) * 4);
+                    9u32
+                };
+                self.scratch.cold.lsr_w_imm(11, dst_w_cold, 20);
+                self.scratch.cold.ldr_x_reg_lsl3(fp_c, 22, 11);
+                self.scratch.cold.and_w_imm(17, dst_w_cold, 0xFFF);
+                self.scratch.cold.cmp_w_imm(17, 4096 - wr_sz_bytes);
+                self.scratch.cold.ccmp_x_imm(fp_c, 0, 4, CC_LS);
+                self.emit_cold_b_to_cold(CC_EQ, slow_lbl);
+                self.scratch.cold.ubfx_x(11, dst_w_cold, 12, 8);
+                self.scratch.cold.add_x_lsl(fp_c, fp_c, 11, 5);
+                self.scratch.cold.ldr_x(12, fp_c, 8);
+                Self::append_cold_cbz_to(&mut self.scratch.cold, self.obj, self.small_function, 1, 12, slow_lbl);
+                self.scratch.cold.add_x_uxtw(ptr_c, 12, 17, 0);
+                self.scratch.cold.b_lbl(ok_lbl);
+
+                // Cold C++ fallback (cross-page / unmapped / fault)
+                let fault_epi = self.fault_epilogue_label();
+                self.scratch.cold.bind(slow_lbl);
+                if let Some(h) = self.plan.reg_map[rn as usize] {
+                    self.scratch.cold.mov_w(1, h as u32);
+                } else {
+                    self.scratch.cold.ldr_w(1, 21, OFF_STATE_R + (rn as u32) * 4);
+                }
+                if let Some(h) = self.plan.reg_map[rd as usize] {
+                    self.scratch.cold.mov_w(2, h as u32);
+                } else {
+                    self.scratch.cold.ldr_w(2, 21, OFF_STATE_R + (rd as u32) * 4);
+                }
+                if size == 1 {
+                    self.scratch.cold.and_w_imm(2, 2, 0xFF);
+                }
+                self.append_shard_mem_call(sh, pc, true);
+                self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+                self.scratch.cold.movz_w(17, 0x2000, 0);
+                if let Some(h) = self.plan.reg_map[rn as usize] {
+                    self.scratch.cold.add_w_imm(h as u32, h as u32, imm);
+                } else {
+                    self.scratch.cold.ldr_w(9, 21, OFF_STATE_R + (rn as u32) * 4);
+                    self.scratch.cold.add_w_imm(9, 9, imm);
+                    self.scratch.cold.str_w(9, 21, OFF_STATE_R + (rn as u32) * 4);
+                }
+                if had_w8 {
+                    self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+                }
+                self.scratch.cold.b_lbl(done_lbl);
+                return;
             }
         }
 
@@ -1529,8 +1650,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let addr_w = if !reg_offset {
             let imm = raw & 0xFFF;
             if pre_index && !writeback {
-                // BR2: Seed under surviving `MOV Rd, Rm` copy-alias base (`rd == rn` ok when `cache_rn != rd`!).
-                let cache_rn = self.cache_alias_base.get(&pc).copied().unwrap_or(rn);
+                // BR2 + BS4b: Seed under surviving `MOV` copy-alias base (`alias_off == 0`, `rd == rn` ok when `cache_rn != rd`!).
+                let cache_rn = self
+                    .cache_alias_base
+                    .get(&pc)
+                    .copied()
+                    .filter(|&(_, d)| d == 0)
+                    .map_or(rn, |(ar, _)| ar);
                 if load
                     && cache_rn != 15
                     && rd != 15
@@ -1841,13 +1967,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && rn != 15
             && rd != 15
             && (!dbl || (rd < 14 && (rd & 1) == 0))
-            && self.in_cond_depth == 0
+            && (load || self.in_cond_depth == 0)
         {
             let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
             let off = if add_offset { imm } else { -imm };
+            let (cache_rn, cache_off) = self
+                .cache_alias_base
+                .get(&pc)
+                .copied()
+                .filter(|&(_, d)| (-4095..=4095).contains(&(off + d)))
+                .map_or((rn, off), |(ar, d)| (ar, off + d));
             if load {
                 if dbl {
-                    if self.try_emit_cached_read(8, pc, rn, off, 0, None, false) {
+                    if self.try_emit_cached_read(8, pc, cache_rn, cache_off, 0, None, false) {
                         self.emit_store_guest_reg(0, rd);
                         self.hot().lsr_x_imm(9, 0, 32);
                         self.emit_store_guest_reg(9, rd + 1);
@@ -1857,13 +1989,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let size = if op == 2 { 1 } else { 2 };
                     let signed = matches!(op, 2 | 3);
                     let dst_w = self.pick_load_dst_scratch(rd);
-                    if self.try_emit_cached_read(size, pc, rn, off, dst_w, None, signed) {
+                    if self.try_emit_cached_read(size, pc, cache_rn, cache_off, dst_w, None, signed) {
                         self.commit_dst(dst_w, rd);
                         return;
                     }
                 }
             } else if dbl {
-                if self.can_hit_wcache(8, rn, off) {
+                if self.can_hit_wcache(8, cache_rn, cache_off) {
                     // BD1: Keep lo_w zero-extended via reg_or_load (64-bit orr_x_lsl reads x_lo[63:32]),
                     // while hi_w (shifted << 32) can read w0/w12/w14 directly without mov.
                     let hi_in_9 = self.plan.reg_map[(rd + 1) as usize].is_none()
@@ -1878,17 +2010,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         (l, h)
                     };
                     self.hot().orr_x_lsl(2, lo_w, hi_w, 32);
-                    if self.try_emit_cached_write(8, pc, rn, off, 2, None) {
+                    if self.try_emit_cached_write(8, pc, cache_rn, cache_off, 2, None) {
                         return;
                     }
                 }
-            } else if self.can_hit_wcache(2, rn, off) {
+            } else if self.can_hit_wcache(2, cache_rn, cache_off) {
                 let src_w = if self.plan.wcache_ptr_reg.is_some() {
                     self.reg_or_load_ro_w12(2, rd, pc)
                 } else {
                     self.reg_or_load_ro(2, rd, pc)
                 };
-                if self.try_emit_cached_write(2, pc, rn, off, src_w, None) {
+                if self.try_emit_cached_write(2, pc, cache_rn, cache_off, src_w, None) {
                     return;
                 }
             }
@@ -2386,29 +2518,36 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let mut reuse_rcache = false;
                 let mut reuse_wcache = false;
                 let mut cache_base_off = start_off;
+                let (eff_rn, alias_off) = if !writeback && pre_add_sp == 0 {
+                    self.cache_alias_base.get(&pc).copied().unwrap_or((rn, 0))
+                } else {
+                    (rn, 0)
+                };
                 if ldm_rc_eligible {
                     if let Some((rc_rn, c_off)) = self.rcache {
-                        if rc_rn == rn {
-                            let d_min = start_off - c_off;
-                            let d_max = (start_off + byte_count as i32) - c_off;
+                        if rc_rn == eff_rn {
+                            let adj_c_off = c_off - alias_off;
+                            let d_min = start_off - adj_c_off;
+                            let d_max = (start_off + byte_count as i32) - adj_c_off;
                             let pos_ok = d_min >= 0 && d_max <= 4096 && d_min <= 512;
                             let neg_ok = d_min < 0 && (-d_min) <= 512 && byte_count <= 4096;
                             if pos_ok || neg_ok {
                                 reuse_rcache = true;
-                                cache_base_off = c_off;
+                                cache_base_off = adj_c_off;
                             }
                         }
                     }
                     if !reuse_rcache && self.plan.wcache_ptr_reg.is_some() {
                         if let Some((wc_rn, c_off)) = self.wcache {
-                            if wc_rn == rn {
-                                let d_min = start_off - c_off;
-                                let d_max = (start_off + byte_count as i32) - c_off;
+                            if wc_rn == eff_rn {
+                                let adj_c_off = c_off - alias_off;
+                                let d_min = start_off - adj_c_off;
+                                let d_max = (start_off + byte_count as i32) - adj_c_off;
                                 let pos_ok = d_min >= 0 && d_max <= 4096 && d_min <= 512;
                                 let neg_ok = d_min < 0 && (-d_min) <= 512 && byte_count <= 4096;
                                 if pos_ok || neg_ok {
                                     reuse_wcache = true;
-                                    cache_base_off = c_off;
+                                    cache_base_off = adj_c_off;
                                 }
                             }
                         }
@@ -2757,16 +2896,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     && (!writeback || (reg_mask & (1 << rn)) == 0);
                 let mut reuse_wcache = false;
                 let mut wcache_base_off = start_off;
+                let (eff_rn, alias_off) = if !writeback && post_sub_sp == 0 {
+                    self.cache_alias_base.get(&pc).copied().unwrap_or((rn, 0))
+                } else {
+                    (rn, 0)
+                };
                 if stm_wc_eligible && post_sub_sp == 0 {
                     if let Some((wc_rn, c_off)) = self.wcache {
-                        if wc_rn == rn {
-                            let d_min = start_off - c_off;
-                            let d_max = (start_off + byte_count as i32) - c_off;
+                        if wc_rn == eff_rn {
+                            let adj_c_off = c_off - alias_off;
+                            let d_min = start_off - adj_c_off;
+                            let d_max = (start_off + byte_count as i32) - adj_c_off;
                             let pos_ok = d_min >= 0 && d_max <= 4096 && d_min <= 512;
                             let neg_ok = d_min < 0 && (-d_min) <= 512 && byte_count <= 4096;
                             if pos_ok || neg_ok {
                                 reuse_wcache = true;
-                                wcache_base_off = c_off;
+                                wcache_base_off = adj_c_off;
                             }
                         }
                     }

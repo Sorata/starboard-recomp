@@ -417,17 +417,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().load_u32(13, addr);
                     13
                 } else {
-                    if self.in_cond_depth == 0 {
+                    if load || self.in_cond_depth == 0 {
                         let signed_off = if add_offset { offset as i32 } else { -(offset as i32) };
+                        // BS4b: Apply affine `MOV`/`ADD`/`SUB #imm` alias when total offset fits 12-bit imm.
+                        let (cache_rn, cache_off) = self
+                            .cache_alias_base
+                            .get(&pc)
+                            .copied()
+                            .filter(|&(_, d)| (-4095..=4095).contains(&(signed_off + d)))
+                            .map_or((rn, signed_off), |(ar, d)| (ar, signed_off + d));
                         if load {
                             if is_double {
-                                if self.try_emit_cached_read(8, pc, rn, signed_off, 0, None, false) {
+                                if self.try_emit_cached_read(8, pc, cache_rn, cache_off, 0, None, false) {
                                     self.hot().stur_x(0, 23, lane_off as i32);
                                     return;
                                 }
                             } else {
                                 let dst_s = self.plan.vfp_map[lane].map_or(0u32, |s| s as u32);
-                                if self.try_emit_cached_read(4, pc, rn, signed_off, 0, Some(dst_s), false) {
+                                if self.try_emit_cached_read(4, pc, cache_rn, cache_off, 0, Some(dst_s), false) {
                                     if self.plan.vfp_map[lane].is_none() {
                                         self.hot().str_s(0, 23, lane_off);
                                     }
@@ -435,13 +442,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 }
                             }
                         } else if is_double {
-                            if self.can_hit_wcache(8, rn, signed_off) {
+                            if self.can_hit_wcache(8, cache_rn, cache_off) {
                                 self.hot().ldur_x(2, 23, lane_off as i32);
-                                if self.try_emit_cached_write(8, pc, rn, signed_off, 2, None) {
+                                if self.try_emit_cached_write(8, pc, cache_rn, cache_off, 2, None) {
                                     return;
                                 }
                             }
-                        } else if self.can_hit_wcache(4, rn, signed_off) {
+                        } else if self.can_hit_wcache(4, cache_rn, cache_off) {
                             let src_s = if let Some(sr) = self.plan.vfp_map[lane] {
                                 sr as u32
                             } else if self.recent_vfp[lane] != 0xFF {
@@ -450,7 +457,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 self.hot().ldr_s(0, 23, lane_off);
                                 0
                             };
-                            if self.try_emit_cached_write(4, pc, rn, signed_off, 2, Some(src_s)) {
+                            if self.try_emit_cached_write(4, pc, cache_rn, cache_off, 2, Some(src_s)) {
                                 return;
                             }
                         }
@@ -586,29 +593,37 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let mut reuse_rcache = false;
                     let mut reuse_wcache_read = false;
                     let mut cache_base_off = 0i32;
+                    // BS4b: Allow non-writeback `VLDM` to hit `rcache`/`wcache` through `ADD/SUB #imm` alias.
+                    let (eff_rn, alias_off) = if !writeback {
+                        self.cache_alias_base.get(&pc).copied().unwrap_or((rn, 0))
+                    } else {
+                        (rn, 0)
+                    };
                     if vldm_rc_eligible {
                         if let Some((rc_rn, c_off)) = saved_rc {
-                            if rc_rn == rn {
-                                let d_min = -c_off;
-                                let d_max = (byte_count as i32) - c_off;
+                            if rc_rn == eff_rn {
+                                let adj_c_off = c_off - alias_off;
+                                let d_min = -adj_c_off;
+                                let d_max = (byte_count as i32) - adj_c_off;
                                 let pos_ok = d_min >= 0 && d_max <= 4096 && d_min <= 512;
                                 let neg_ok = d_min < 0 && (-d_min) <= 512 && byte_count <= 4096;
                                 if pos_ok || neg_ok {
                                     reuse_rcache = true;
-                                    cache_base_off = c_off;
+                                    cache_base_off = adj_c_off;
                                 }
                             }
                         }
                         if !reuse_rcache && self.plan.wcache_ptr_reg.is_some() {
                             if let Some((wc_rn, c_off)) = saved_wc {
-                                if wc_rn == rn {
-                                    let d_min = -c_off;
-                                    let d_max = (byte_count as i32) - c_off;
+                                if wc_rn == eff_rn {
+                                    let adj_c_off = c_off - alias_off;
+                                    let d_min = -adj_c_off;
+                                    let d_max = (byte_count as i32) - adj_c_off;
                                     let pos_ok = d_min >= 0 && d_max <= 4096 && d_min <= 512;
                                     let neg_ok = d_min < 0 && (-d_min) <= 512 && byte_count <= 4096;
                                     if pos_ok || neg_ok {
                                         reuse_wcache_read = true;
-                                        cache_base_off = c_off;
+                                        cache_base_off = adj_c_off;
                                     }
                                 }
                             }
@@ -735,16 +750,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     debug_assert!(self.plan.needs_mem_writes);
                     let vstm_wc_eligible = self.in_cond_depth == 0 && self.plan.wcache_fp_reg.is_some();
                     let mut wcache_base_off = start_off;
+                    let (eff_rn, alias_off) = if !writeback {
+                        self.cache_alias_base.get(&pc).copied().unwrap_or((rn, 0))
+                    } else {
+                        (rn, 0)
+                    };
                     if vstm_wc_eligible {
                         if let Some((wc_rn, c_off)) = saved_wc {
-                            if wc_rn == rn {
-                                let d_min = start_off - c_off;
-                                let d_max = (start_off + byte_count as i32) - c_off;
+                            if wc_rn == eff_rn {
+                                let adj_c_off = c_off - alias_off;
+                                let d_min = start_off - adj_c_off;
+                                let d_max = (start_off + byte_count as i32) - adj_c_off;
                                 let pos_ok = d_min >= 0 && d_max <= 4096 && d_min <= 512;
                                 let neg_ok = d_min < 0 && (-d_min) <= 512 && byte_count <= 4096;
                                 if pos_ok || neg_ok {
                                     reuse_wcache = true;
-                                    wcache_base_off = c_off;
+                                    wcache_base_off = adj_c_off;
                                 }
                             }
                         }
