@@ -3140,22 +3140,18 @@ mod tests {
             program_info: Some(&pinfo),
         };
 
-        // AS1a + AS1b + AS3b check on f_loop:
+        // AS1a + AS1b + AS3b + BH3 check on f_loop:
         let (elf_loop, _) = compile_shard_to_elf(0, &funcs, &[0], &ctx, true, None).unwrap();
         let words_loop: Vec<u32> = elf_loop.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        // add x9, x16, wM, uxtw #2 => 0x8B20_4A09 (mask 0xFFE0_FFFF)
-        assert!(
-            words_loop.iter().any(|&w| (w & 0xFFE0_FFFF) == 0x8B20_4A09),
-            "AS1+AS3b: missing `add x9, x16, wM, uxtw #2` for loop-carried reg-indexed LDR rcache hit"
-        );
-        // add x9, x17, wM, uxtw #2 => 0x8B20_4A29 (mask 0xFFE0_FFFF)
+        // BH3: loop-scaled reg-indexed LDR skips rcache for straight-line inline flat-read (zero rc_miss on multi-page walks),
+        // while loop-carried reg-indexed STR wcache hit still emits `add x9, x17, wM, uxtw #2` => 0x8B20_4A29 (mask 0xFFE0_FFFF).
         assert!(
             words_loop.iter().any(|&w| (w & 0xFFE0_FFFF) == 0x8B20_4A29),
             "AS1+AS3b: missing `add x9, x17, wM, uxtw #2` for loop-carried reg-indexed STR wcache hit"
         );
         // cmp x9, #4092 => 0xF13F_F13F
         let cmp_x9_4092 = words_loop.iter().filter(|&&w| w == 0xF13F_F13F).count();
-        assert!(cmp_x9_4092 >= 2, "AS3b: expected >=2 `cmp x9, #4092`, got {cmp_x9_4092}");
+        assert!(cmp_x9_4092 >= 1, "AS3b: expected >=1 `cmp x9, #4092`, got {cmp_x9_4092}");
 
         // AS2 + AS3a + AS4b + BG1 check on f_vfp:
         let (elf_vfp, _) = compile_shard_to_elf(0, &funcs, &[2], &ctx, true, None).unwrap();
@@ -5749,5 +5745,147 @@ mod tests {
         );
         // BG2a: conditional `ldmiacs+stmiacs` 16B tail fuses into `ldr q0, [x9]` (0x3DC0_0120) + `str q0, [x12]` (0x3D80_0180)!
         assert!(w3.contains(&0x3DC0_0120) && w3.contains(&0x3D80_0180), "BG2a: missing fused conditional 16B `ldr q0 / str q0`");
+    }
+
+    #[test]
+    fn test_batch_bh_ephemeral_nz_cond_dedup_vfp_cache_and_reg_read() {
+        // BH1a: Ephemeral N/Z-only logical flags when C/V are live on return (address-taken/external return),
+        // skipping `and w24, w24, #0x30000000 / #0xbfffffff` bit-packing while preserving C/V in w24.
+        let pc1 = 0x001D_0000u32;
+        let f_ephemeral = IrFunction {
+            name: "fn_bh1a_ephemeral".into(),
+            entry: pc1,
+            symbol: "fn_bh1a_ephemeral".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc1,
+                    end_pc: pc1 + 0x18,
+                    insns: vec![
+                        IrInsn { pc: pc1 + 0x00, raw: 0xE210_0001 }, // ands r0, r0, #1 (ephemeral: killed by tst)
+                        IrInsn { pc: pc1 + 0x04, raw: 0x13A0_0001 }, // movne r0, #1
+                        IrInsn { pc: pc1 + 0x08, raw: 0xE1C1_0000 }, // bic r0, r1, r0
+                        IrInsn { pc: pc1 + 0x0C, raw: 0xE310_0001 }, // tst r0, #1 (ephemeral: N/Z dead at b1 & b2)
+                        IrInsn { pc: pc1 + 0x10, raw: 0x1A00_0001 }, // bne pc1+0x1C (b2)
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: pc1 + 0x10, target: Some(pc1 + 0x1C), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: pc1 + 0x10, target: Some(pc1 + 0x14), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: pc1 + 0x14,
+                    end_pc: pc1 + 0x1C,
+                    insns: vec![
+                        IrInsn { pc: pc1 + 0x14, raw: 0xE212_2001 }, // ands r2, r2, #1 (kills N/Z, preserves C/V)
+                        IrInsn { pc: pc1 + 0x18, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc1 + 0x18, target: None, has_cond: false }],
+                },
+                IrBlock {
+                    pc: pc1 + 0x1C,
+                    end_pc: pc1 + 0x24,
+                    insns: vec![
+                        IrInsn { pc: pc1 + 0x1C, raw: 0xE213_3001 }, // ands r3, r3, #1 (kills N/Z, preserves C/V)
+                        IrInsn { pc: pc1 + 0x20, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc1 + 0x20, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![pc1],
+            dispatch_entries: vec![pc1],
+            direct_calls: vec![],
+        };
+
+        // BH1b: Consecutive predicated GE/LT ops testing packed w24 emit `eor w9, w24, w24, lsl #3` only ONCE!
+        let pc2 = 0x001D_1000u32;
+        let f_cond_dedup = IrFunction {
+            name: "fn_bh1b_cond_dedup".into(),
+            entry: pc2,
+            symbol: "fn_bh1b_cond_dedup".into(),
+            blocks: vec![IrBlock {
+                pc: pc2,
+                end_pc: pc2 + 0x14,
+                insns: vec![
+                    IrInsn { pc: pc2 + 0x00, raw: 0xE150_0001 }, // cmp r0, r1
+                    IrInsn { pc: pc2 + 0x04, raw: 0xE592_3000 }, // ldr r3, [r2] (materializes w24, clobbers HW NZCV)
+                    IrInsn { pc: pc2 + 0x08, raw: 0xA1A0_0003 }, // movge r0, r3
+                    IrInsn { pc: pc2 + 0x0C, raw: 0xB1A0_1002 }, // movlt r1, r2 (reuses HW Z from GE test!)
+                    IrInsn { pc: pc2 + 0x10, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: pc2 + 0x10, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![pc2],
+            dispatch_entries: vec![pc2],
+            direct_calls: vec![],
+        };
+
+        // BH2 + BH3: VFP DP slow helper preserves rcache/wcache (no redundant `mov w16, #0x2000` in vfp_slow stub)
+        // and non-loop `LDR rd, [rn, rm]` rcache miss resolves inline via `rtab_reg` instead of `bl rc_rd32`.
+        let pc3 = 0x001D_2000u32;
+        let f_vfp_regread = IrFunction {
+            name: "fn_bh23_vfp_regread".into(),
+            entry: pc3,
+            symbol: "fn_bh23_vfp_regread".into(),
+            blocks: vec![IrBlock {
+                pc: pc3,
+                end_pc: pc3 + 0x10,
+                insns: vec![
+                    IrInsn { pc: pc3 + 0x00, raw: 0xE590_2000 }, // ldr r2, [r0] (seeds rcache on r0)
+                    IrInsn { pc: pc3 + 0x04, raw: 0xE790_3001 }, // ldr r3, [r0, r1] (non-loop cached reg read)
+                    IrInsn { pc: pc3 + 0x08, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s2 (uses vfp_slow)
+                    IrInsn { pc: pc3 + 0x0C, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: pc3 + 0x0C, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![pc3],
+            dispatch_entries: vec![pc3],
+            direct_calls: vec![],
+        };
+
+        let funcs = vec![f_ephemeral, f_cond_dedup, f_vfp_regread];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        // Pass all_returns_live=true so C/V are live on return (exercising BH1a ephemeral path!).
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, true);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let cfg = EmitConfig::default();
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // BH1a check: in block 0 of `f_ephemeral`, NEITHER `ands` NOR `tst` packs w24 (`and w24, w24, #0xbfffffff`
+        // = 0x1201_7B18 or `#0x30000000` = 0x1204_0718); only the two return-exit blocks pack w24 (2 total, not 4!).
+        let (elf1, _) = compile_shard_to_elf(2, &funcs, &[0], &ctx, true, None).unwrap();
+        let w1: Vec<u32> = elf1.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let pack_count = w1.iter().filter(|&&w| w == 0x1201_7B18 || w == 0x1204_0718).count();
+        assert_eq!(pack_count, 2, "BH1a: expected only 2 w24 packs in return blocks (0 in ephemeral block 0), got {pack_count}");
+
+        // BH1b check: `eor w9, w24, w24, lsl #3` (0x4A18_0F09) must appear ONCE (not twice!) for MOVGE + MOVLT.
+        let (elf2, _) = compile_shard_to_elf(2, &funcs, &[1], &ctx, true, None).unwrap();
+        let w2: Vec<u32> = elf2.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let eor_ge_count = w2.iter().filter(|&&w| w == 0x4A18_0F09).count();
+        assert_eq!(eor_ge_count, 1, "BH1b: expected deduplicated single `eor w9, w24, w24, lsl #3`, got {eor_ge_count}");
+
+        // BH2 + BH3 check: `f_vfp_regread` uses inline `rtab_reg` flat-read in `.cold` (zero `rc_rd32` helper emitted!),
+        // and `emit_vfp_helper` encodes VFP DP mask `0x0F00_0E10` (`movz w10, #0x0e10` = 0x5281_C20A) with 96-byte frame.
+        let (elf3, _) = compile_shard_to_elf(2, &funcs, &[2], &ctx, true, None).unwrap();
+        let w3: Vec<u32> = elf3.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(
+            !elf3.windows(16).any(|w| w == b"sm3dl_hlp_s02_rc"),
+            "BH3: expected inline rtab_reg cold miss (no rc_rd* helper needed)"
+        );
+        assert!(
+            w3.contains(&0x5281_C20A),
+            "BH2: expected VFP DP check `movz w10, #0x0e10` in emit_vfp_helper"
+        );
     }
 }

@@ -818,10 +818,17 @@ fn emit_vfp_helper(
     mode: u32,
     sp: Option<SampleSyms>,
 ) {
-    // AZ2: Always allocate 32 bytes: [sp, #16] holds temporary Sm3dlWholeAotFrame{Guest = x23},
-    // [sp, #24] holds optional sampler previous-PC slot. Eliminates `ldr x2, [sp, #foff]` at
-    // every VFP slow-path caller (`needs_guest == true` guarantees x23 == &Guest).
-    let vfp_fs: i32 = 32;
+    // AZ2 + BH2: Allocate 96 bytes:
+    //   [sp, #0..16]  = saved FP/LR
+    //   [sp, #16..24] = temporary Sm3dlWholeAotFrame{Guest = x23}
+    //   [sp, #24..32] = optional sampler previous-PC slot
+    //   [sp, #32..96] = saved caller-saved cache regs (x5, x6, x7, x8, x15, x16, x17) + raw insn (x0)
+    // VFP Data Processing (`(raw & 0x0F00_0E10) == 0x0E00_0A00 && (raw >> 28) != 0xF`) never
+    // modifies guest RAM or GPRs, so preserving `(x5..x8, x15..x17)` avoids poisoning `rcache`
+    // and `wcache` across zero/subnormal/F64 slow-path fallbacks.
+    let vfp_fs: i32 = 96;
+    let poison_lbl = b.new_label();
+    let keep_lbl = b.new_label();
     b.bind(lbl);
     b.cfi_startproc();
     b.stp_x_pre(FP, LR, SP, -vfp_fs);
@@ -829,6 +836,10 @@ fn emit_vfp_helper(
     b.cfi_offset(FP, -vfp_fs);
     b.cfi_offset(LR, -(vfp_fs - 8));
     b.mov_sp(FP, SP);
+    b.stp_x(5, 6, SP, 32);
+    b.stp_x(7, 8, SP, 48);
+    b.stp_x(15, 16, SP, 64);
+    b.stp_x(17, 0, SP, 80);
     emit_sp_enter(b, sp, 0, Some(4), 24);
     b.str_x(23, SP, 16);
     b.add_x_imm(2, SP, 16);
@@ -844,8 +855,24 @@ fn emit_vfp_helper(
     b.and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
     b.ldr_x(9, 20, OFF_CTX_MEMORY);
     b.ldr_x(3, 9, OFF_MEM_RANGE_GEN as u32);
+    b.ldp_x(5, 6, SP, 32);
+    b.ldp_x(7, 8, SP, 48);
+    b.ldp_x(15, 16, SP, 64);
+    b.ldp_x(17, 9, SP, 80); // w9 = original guest ARM32 `raw`
+    b.movz_w(10, 0x0E10, 0);
+    b.movk_w(10, 0x0F00, 16);
+    b.and_w(10, 9, 10);
+    b.movz_w(11, 0x0A00, 0);
+    b.movk_w(11, 0x0E00, 16);
+    b.cmp_w(10, 11);
+    b.b_cond_lbl(CC_NE, poison_lbl);
+    b.lsr_w_imm(10, 9, 28);
+    b.cmp_w_imm(10, 0xF);
+    b.b_cond_lbl(CC_NE, keep_lbl);
+    b.bind(poison_lbl);
     b.movz_w(16, 0x2000, 0);
     b.movz_w(17, 0x2000, 0);
+    b.bind(keep_lbl);
     emit_sp_leave(b, sp, 24);
     b.ldp_x_post(FP, LR, SP, vfp_fs);
     b.cfi_def_cfa_offset(0);

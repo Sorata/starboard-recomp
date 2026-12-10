@@ -738,6 +738,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else if self.hw_nz_valid && matches!(cond, 0 | 1 | 4 | 5) {
                     self.hw_nz_valid = false;
                     self.hot().b_cond_lbl(cond, tgt_lbl);
+                } else if let Some((cached_pair, even_cc, odd_cc)) = self.hw_cond_test {
+                    if cached_pair == (cond >> 1) {
+                        let cc = if (cond & 1) == 0 { even_cc } else { odd_cc };
+                        self.hot().b_cond_lbl(cc, tgt_lbl);
+                    } else {
+                        self.emit_branch_w24_cond(cond, tgt_lbl, false, false);
+                    }
                 } else {
                     self.emit_branch_w24_cond(cond, tgt_lbl, false, false);
                 }
@@ -778,6 +785,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     } else if self.hw_nz_valid && matches!(cond, 0 | 1 | 4 | 5) {
                         self.hw_nz_valid = false;
                         self.hot().b_cond_lbl(cond, tail_lbl);
+                    } else if let Some((cached_pair, even_cc, odd_cc)) = self.hw_cond_test {
+                        if cached_pair == (cond >> 1) {
+                            let cc = if (cond & 1) == 0 { even_cc } else { odd_cc };
+                            self.hot().b_cond_lbl(cc, tail_lbl);
+                        } else {
+                            self.emit_branch_w24_cond(cond, tail_lbl, false, false);
+                        }
                     } else {
                         self.emit_branch_w24_cond(cond, tail_lbl, false, false);
                     }
@@ -1291,6 +1305,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else if self.hw_nz_valid && matches!(tcond, 0 | 1 | 4 | 5) {
             self.hw_nz_valid = false;
             self.hot().b_cond_lbl(tcond, tgt_lbl);
+        } else if let Some((cached_pair, even_cc, odd_cc)) = self.hw_cond_test {
+            if cached_pair == (tcond >> 1) {
+                let cc = if (tcond & 1) == 0 { even_cc } else { odd_cc };
+                self.hot().b_cond_lbl(cc, tgt_lbl);
+            } else {
+                self.emit_branch_w24_cond(tcond, tgt_lbl, false, true);
+            }
         } else {
             self.emit_branch_w24_cond(tcond, tgt_lbl, false, true);
         }

@@ -976,7 +976,9 @@ pub struct FunctionLiveness {
     pub promoted_gprs: u16,
     pub promoted_flags: u8,
     pub required_by_pc: HashMap<u32, u8>,
+    pub live_after_by_pc: HashMap<u32, u8>,
     pub block_live_in: HashMap<u32, u8>,
+    pub block_live_out: HashMap<u32, u8>,
 }
 
 /// Exact port of `analyze_function_liveness_blocks_int`.
@@ -992,7 +994,9 @@ pub fn analyze_function_liveness(
             promoted_gprs: 0,
             promoted_flags: 0,
             required_by_pc: HashMap::new(),
+            live_after_by_pc: HashMap::new(),
             block_live_in: HashMap::new(),
+            block_live_out: HashMap::new(),
         };
     }
 
@@ -1110,6 +1114,8 @@ pub fn analyze_function_liveness(
     }
 
     let mut required_by_pc = HashMap::new();
+    let mut live_after_by_pc = HashMap::new();
+    let mut block_live_out = HashMap::with_capacity(n);
     let mut promoted_gprs = 0u16;
     let mut promoted_flags = 0u8;
     for (bi, blk) in blocks.iter().enumerate() {
@@ -1117,8 +1123,10 @@ pub fn analyze_function_liveness(
         for &s in &succ_idxs[bi] {
             live |= live_in[s];
         }
+        block_live_out.insert(blk.pc, live);
         for (insn, eff) in blk.insns.iter().zip(effs_list[bi].iter()).rev() {
             required_by_pc.insert(insn.pc, eff.flag_writes & live);
+            live_after_by_pc.insert(insn.pc, live);
             if eff.predicated {
                 live |= eff.flag_reads;
             } else {
@@ -1137,7 +1145,9 @@ pub fn analyze_function_liveness(
         promoted_gprs,
         promoted_flags,
         required_by_pc,
+        live_after_by_pc,
         block_live_in,
+        block_live_out,
     }
 }
 

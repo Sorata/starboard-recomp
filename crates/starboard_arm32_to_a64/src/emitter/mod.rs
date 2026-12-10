@@ -326,6 +326,7 @@ pub struct HotStream<'a> {
     hw_nzcv_valid: &'a mut bool,
     hw_nz_valid: &'a mut bool,
     nzcv_in_hw_only: &'a mut bool,
+    hw_cond_test: &'a mut Option<(u32, u32, u32)>,
     touched_w24: &'a mut bool,
     recent_gpr: &'a mut [u8; 15],
     recent_vfp: &'a mut [u8; 32],
@@ -346,6 +347,7 @@ impl<'a> HotStream<'a> {
             *self.hw_nzcv_valid = false;
             *self.hw_nz_valid = false;
         }
+        *self.hw_cond_test = None;
         *self.recent_gpr = [0xFF; 15];
         *self.recent_vfp = [0xFF; 32];
     }
@@ -354,7 +356,8 @@ impl<'a> HotStream<'a> {
 impl<'a> EmitA64 for HotStream<'a> {
     #[inline]
     fn word(&mut self, w: u32) {
-        if (*self.hw_nzcv_valid || *self.hw_nz_valid) && insn_clobbers_nzcv(w) {
+        let clobbers = insn_clobbers_nzcv(w);
+        if clobbers && (*self.hw_nzcv_valid || *self.hw_nz_valid) {
             if self.overwrite_all_nzcv {
                 *self.nzcv_in_hw_only = false;
             } else if *self.nzcv_in_hw_only {
@@ -364,6 +367,13 @@ impl<'a> EmitA64 for HotStream<'a> {
             }
             *self.hw_nzcv_valid = false;
             *self.hw_nz_valid = false;
+        }
+        if self.hw_cond_test.is_some()
+            && (clobbers
+                || (w & 31) == 24
+                || (((w >> 10) & 31) == 24 && (w & 0x3A00_0000) == 0x2800_0000))
+        {
+            *self.hw_cond_test = None;
         }
         track_emitted_word(w, self.recent_gpr, self.recent_vfp);
         self.body.word(w);
@@ -2361,7 +2371,10 @@ pub fn scan_block_nz_only_hw_pcs(
                 | block_live_in.get(&ft).copied().unwrap_or(0xF);
             cv_live = (m & FLAG_CV) != 0;
         }
-    } else if matches!(lraw, 0xE12F_FF1E | 0xE1A0_F00E) && return_flags_dead {
+    } else if (matches!(lraw, 0xE12F_FF1E | 0xE1A0_F00E)
+        || (lcond == 0xE && (lraw & 0x0FF0_8000) == 0x08B0_8000 && ((lraw >> 16) & 0xF) == 13))
+        && return_flags_dead
+    {
         cv_live = false;
     } else if block.successors.len() == 1 && block.successors[0].kind == EdgeKind::Fallthrough {
         if let Some(ft) = block.successors[0].target {
@@ -2430,12 +2443,139 @@ pub fn scan_block_nz_only_hw_pcs(
             || (matches!(raw & 0x0FF0_0070, 0x0680_0010 | 0x0680_0050) && ((raw >> 12) & 0xF) != 15)
             || (matches!(raw & 0x0FF0_00F0, 0x06A0_0070 | 0x06B0_0070 | 0x06E0_0070 | 0x06F0_0070)
                 && ((raw >> 12) & 0xF) != 15)
+            || (top == 1
+                && ((raw >> 12) & 0xF) != 15
+                && !((raw & (1 << 25)) != 0 && (raw & (1 << 4)) != 0))
+            || (top == 0
+                && (raw & 0x0E00_0090) == 0x0000_0090
+                && (raw & 0x60) != 0
+                && ((raw >> 12) & 0xF) != 15
+                && !((raw & 0x0010_0060) == 0x0000_0040 && ((raw >> 12) & 0xF) == 14))
+            || (top == 2
+                && (raw & (1 << 25)) == 0
+                && (raw & (1 << 22)) == 0
+                && (raw & (1 << 15)) == 0)
+            || (raw & 0x0F20_0E00) == 0x0D00_0A00
         {
             continue;
         }
         cv_live = true;
     }
     nz_only
+}
+
+/// BH1a: Identify unconditional `N/Z`-only flag-setting instructions (`ANDS`/`ORRS`/`EORS`/
+/// `TST`/`TEQ`/`MOVS`/`MVNS`/`BICS`/`MULS`/`MLAS`) whose `N`/`Z` outputs are strictly
+/// ephemeral: dead on block exit (or killed in-block by a later unconditional `N`/`Z` writer),
+/// and consumed exclusively by `EQ/NE/MI/PL` ops that read HW `NZ` directly with zero
+/// intervening HW-`NZCV`-clobbering ops or `begin_cond` labels.
+pub fn scan_block_nz_ephemeral_hw_pcs(
+    block: &IrBlock,
+    block_live_out: &HashMap<u32, u8>,
+    block_entry_hooks: bool,
+) -> HashSet<u32> {
+    let mut ephemeral = HashSet::new();
+    if block.insns.is_empty() || block_entry_hooks {
+        return ephemeral;
+    }
+    let live_out = block_live_out.get(&block.pc).copied().unwrap_or(0xF);
+    let mut nz_ephemeral_ok = (live_out & crate::liveness::FLAG_NZ) == 0;
+    let mut has_nz_consumer = !nz_ephemeral_ok;
+
+    for (idx, insn) in block.insns.iter().enumerate().rev() {
+        let raw = insn.raw;
+        let cond = (raw >> 28) & 0xF;
+        let top = (raw >> 26) & 3;
+        let is_dp = top == 0
+            && ((raw & (1 << 25)) != 0 || (raw & 0x90) != 0x90)
+            && (raw & 0x0190_0000) != 0x0100_0000;
+        let is_rrx = is_dp
+            && (raw & (1 << 25)) == 0
+            && (raw & (1 << 4)) == 0
+            && ((raw >> 5) & 0x7F) == 0x03;
+        let dp_op = (raw >> 21) & 0xF;
+        let rd = (raw >> 12) & 0xF;
+
+        let is_uncond_logical_s = cond == 0xE
+            && is_dp
+            && !is_rrx
+            && (raw & (1 << 20)) != 0
+            && matches!(dp_op, 0x0 | 0x1 | 0x8 | 0x9 | 0xC | 0xD | 0xE | 0xF)
+            && (matches!(dp_op, 0x8 | 0x9) || rd != 15);
+        let is_uncond_muls = cond == 0xE
+            && (raw & 0x0FD0_00F0) == 0x0010_0090
+            && ((raw >> 16) & 0xF) != 15;
+        if (is_uncond_logical_s || is_uncond_muls) && nz_ephemeral_ok {
+            ephemeral.insert(insn.pc);
+        }
+
+        let is_uncond_arith_s = cond == 0xE
+            && is_dp
+            && (raw & (1 << 20)) != 0
+            && matches!(dp_op, 0x2 | 0x3 | 0x4 | 0x5 | 0x6 | 0x7 | 0xA | 0xB)
+            && (matches!(dp_op, 0xA | 0xB) || rd != 15);
+        let is_uncond_vmrs_apsr = raw == 0xEEF1_FA10;
+        if is_uncond_logical_s || is_uncond_muls || is_uncond_arith_s || is_uncond_vmrs_apsr {
+            nz_ephemeral_ok = true;
+            has_nz_consumer = false;
+            continue;
+        }
+
+        let is_pure_dp_no_s = is_dp
+            && !is_rrx
+            && (raw & (1 << 20)) == 0
+            && matches!(dp_op, 0x0 | 0x1 | 0x2 | 0x3 | 0x4 | 0xC | 0xD | 0xE | 0xF)
+            && rd != 15
+            && ((raw & (1 << 25)) != 0
+                || ((raw & (1 << 4)) == 0 && {
+                    let st = (raw >> 5) & 3;
+                    let amt = (raw >> 7) & 0x1F;
+                    let is_logical = matches!(dp_op, 0x0 | 0x1 | 0xC | 0xD | 0xE | 0xF);
+                    st == 0 || ((st == 1 || st == 2) && amt != 0) || (st == 3 && amt != 0 && is_logical)
+                }));
+        let is_pure_uncond_alu = cond == 0xE
+            && (is_pure_dp_no_s
+                || (matches!(raw & 0x0FF0_0000, 0x0300_0000 | 0x0340_0000) && rd != 15)
+                || ((raw & 0x0FFF_0FF0) == 0x016F_0F10 && rd != 15 && (raw & 0xF) != 15)
+                || ((raw & 0x0FD0_00F0) == 0x0000_0090 && ((raw >> 16) & 0xF) != 15)
+                || (matches!(raw & 0x0FFF_0FF0, 0x06BF_0F30 | 0x06BF_0FB0 | 0x06FF_0FB0) && rd != 15)
+                || (matches!(raw & 0x0FF0_00F0, 0x06A0_0070 | 0x06B0_0070 | 0x06E0_0070 | 0x06F0_0070) && rd != 15));
+        let is_pure_nz_pred_csel = matches!(cond, 0 | 1 | 4 | 5)
+            && (is_pure_dp_no_s
+                || (matches!(raw & 0x0FF0_0000, 0x0300_0000 | 0x0340_0000) && rd != 15)
+                || ((raw & 0x0FFF_0FF0) == 0x016F_0F10 && rd != 15 && (raw & 0xF) != 15)
+                || (matches!(raw & 0x0FFF_0FF0, 0x06BF_0F30 | 0x06BF_0FB0 | 0x06FF_0FB0)
+                    && rd != 15
+                    && (raw & 0xF) != 15)
+                || (matches!(raw & 0x0FF0_00F0, 0x06A0_0070 | 0x06B0_0070 | 0x06E0_0070 | 0x06F0_0070)
+                    && rd != 15
+                    && (raw & 0xF) != 15));
+
+        if !has_nz_consumer {
+            if !nz_ephemeral_ok {
+                continue;
+            }
+            let eff = instruction_effects_raw(raw);
+            if (eff.flag_reads & crate::liveness::FLAG_NZ) == 0 {
+                continue;
+            }
+            let is_nz_branch = idx + 1 == block.insns.len()
+                && matches!(cond, 0 | 1 | 4 | 5)
+                && (raw & 0x0F00_0000) == 0x0A00_0000;
+            let is_mrs = (raw & 0x0FBF_0FFF) == 0x010F_0000;
+            if is_nz_branch || is_pure_nz_pred_csel || (matches!(cond, 0 | 1 | 4 | 5) && !is_mrs) {
+                has_nz_consumer = true;
+            } else {
+                nz_ephemeral_ok = false;
+                has_nz_consumer = true;
+            }
+        } else if nz_ephemeral_ok {
+            if !is_pure_uncond_alu && !is_pure_nz_pred_csel {
+                nz_ephemeral_ok = false;
+            }
+        }
+    }
+    ephemeral
 }
 
 // ---------------------------------------------------------------------------
@@ -2465,7 +2605,9 @@ pub struct FnEmitter<'a, 'b> {
     pub block_pcs: HashSet<u32>,
     pub direct_calls: HashMap<u32, u32>,
     pub required_flags_by_pc: HashMap<u32, u8>,
+    pub live_after_by_pc: HashMap<u32, u8>,
     pub block_live_in: HashMap<u32, u8>,
+    pub block_live_out: HashMap<u32, u8>,
     pub self_killing_blocks: HashSet<u32>,
     pub hw_backedge_safe: HashSet<u32>,
     pub dirty_in: HashMap<u32, bool>,
@@ -2533,6 +2675,7 @@ pub struct FnEmitter<'a, 'b> {
     pub hw_nzcv_valid: bool,
     pub hw_nz_valid: bool,
     pub nzcv_in_hw_only: bool,
+    pub hw_cond_test: Option<(u32, u32, u32)>,
     pub in_cond_depth: u32,
     pub touched_w24: bool,
     pub epi_reached: bool,
@@ -2546,6 +2689,7 @@ pub struct FnEmitter<'a, 'b> {
     pub wcache: Option<(u8, i32)>,
     pub wcache_seed_pcs: HashSet<u32>,
     pub nz_only_hw_pcs: HashSet<u32>,
+    pub nz_ephemeral_hw_pcs: HashSet<u32>,
     pub w8_has_fpscr_bad: bool,
     pub cur_in_loop: bool,
     pub skip_vfp_fpscr_guard: bool,
@@ -3318,7 +3462,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             block_pcs,
             direct_calls,
             required_flags_by_pc: liveness.required_by_pc,
+            live_after_by_pc: liveness.live_after_by_pc,
             block_live_in: liveness.block_live_in,
+            block_live_out: liveness.block_live_out,
             self_killing_blocks,
             hw_backedge_safe,
             dirty_in,
@@ -3378,6 +3524,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             hw_nzcv_valid: false,
             hw_nz_valid: false,
             nzcv_in_hw_only: false,
+            hw_cond_test: None,
             in_cond_depth: 0,
             touched_w24: false,
             epi_reached: false,
@@ -3391,6 +3538,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             wcache: None,
             wcache_seed_pcs: HashSet::new(),
             nz_only_hw_pcs: HashSet::new(),
+            nz_ephemeral_hw_pcs: HashSet::new(),
             w8_has_fpscr_bad: false,
             cur_in_loop: false,
             skip_vfp_fpscr_guard: false,
@@ -3840,6 +3988,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             hw_nzcv_valid: &mut self.hw_nzcv_valid,
             hw_nz_valid: &mut self.hw_nz_valid,
             nzcv_in_hw_only: &mut self.nzcv_in_hw_only,
+            hw_cond_test: &mut self.hw_cond_test,
             touched_w24: &mut self.touched_w24,
             recent_gpr: &mut self.recent_gpr,
             recent_vfp: &mut self.recent_vfp,
@@ -3854,6 +4003,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             hw_nzcv_valid: &mut self.hw_nzcv_valid,
             hw_nz_valid: &mut self.hw_nz_valid,
             nzcv_in_hw_only: &mut self.nzcv_in_hw_only,
+            hw_cond_test: &mut self.hw_cond_test,
             touched_w24: &mut self.touched_w24,
             recent_gpr: &mut self.recent_gpr,
             recent_vfp: &mut self.recent_vfp,
@@ -3865,6 +4015,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     pub fn clear_recent(&mut self) {
         self.recent_gpr = [0xFF; 15];
         self.recent_vfp = [0xFF; 32];
+        self.hw_cond_test = None;
     }
 
     #[inline]
@@ -4049,6 +4200,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.scratch.body.mrs_nzcv(24);
             self.touched_w24 = true;
             self.nzcv_in_hw_only = false;
+            self.hw_cond_test = None;
         }
     }
 
@@ -4059,6 +4211,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.touched_w24 = true;
             self.hw_nzcv_valid = true;
             self.hw_nz_valid = false;
+            self.hw_cond_test = None;
         }
     }
 
@@ -4073,6 +4226,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     pub fn emit_capture_hw_nzcv(&mut self) {
         debug_assert!(self.uses_flags);
         self.hw_nz_valid = false;
+        self.hw_cond_test = None;
         if self.in_cond_depth == 0 {
             self.hw_nzcv_valid = true;
             self.nzcv_in_hw_only = true;
@@ -4179,11 +4333,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if self.hw_nzcv_valid || (self.hw_nz_valid && matches!(cond, 0 | 1 | 4 | 5)) {
             return (cond, invert_cond(cond));
         }
+        // BH1b: Deduplicate consecutive `emit_cond_to_hw_cc` calls on the same ARM32 condition
+        // pair (e.g. `MOVGE` + `MOVLT` / `VMOVGT` + `VMOVLE`) while HW NZCV and `w24` remain untouched.
+        let pair = cond >> 1;
+        if let Some((cached_pair, even_cc, odd_cc)) = self.hw_cond_test {
+            if cached_pair == pair {
+                return if (cond & 1) == 0 {
+                    (even_cc, odd_cc)
+                } else {
+                    (odd_cc, even_cc)
+                };
+            }
+        }
         self.touched_w24 = true;
         self.hw_nzcv_valid = false;
         self.hw_nz_valid = false;
+        self.hw_cond_test = None;
         inv_gpr(&mut self.recent_gpr, 9);
-        if cond <= 7 {
+        let (true_cc, false_cc) = if cond <= 7 {
             let (bit, is_nz) = match cond {
                 0 => (30u32, true),
                 1 => (30, false),
@@ -4195,22 +4362,30 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 _ => (28, false),
             };
             self.scratch.body.tst_w_imm(24, 1u32 << bit);
-            return if is_nz { (CC_NE, CC_EQ) } else { (CC_EQ, CC_NE) };
-        }
-        if cond == 8 || cond == 9 {
+            if is_nz { (CC_NE, CC_EQ) } else { (CC_EQ, CC_NE) }
+        } else if cond == 8 || cond == 9 {
             self.scratch.body.bic_w_lsr(9, 24, 24, 1);
             self.scratch.body.tst_w_imm(9, 0x2000_0000);
-            return if cond == 8 { (CC_NE, CC_EQ) } else { (CC_EQ, CC_NE) };
-        }
-        if cond == 10 || cond == 11 {
+            if cond == 8 { (CC_NE, CC_EQ) } else { (CC_EQ, CC_NE) }
+        } else if cond == 10 || cond == 11 {
             self.scratch.body.eor_w_lsl(9, 24, 24, 3);
             self.scratch.body.tst_w_imm(9, 0x8000_0000);
-            return if cond == 10 { (CC_EQ, CC_NE) } else { (CC_NE, CC_EQ) };
+            if cond == 10 { (CC_EQ, CC_NE) } else { (CC_NE, CC_EQ) }
+        } else {
+            self.scratch.body.eor_w_lsl(9, 24, 24, 3);
+            self.scratch.body.orr_w_lsl(9, 9, 24, 1);
+            self.scratch.body.tst_w_imm(9, 0x8000_0000);
+            if cond == 12 { (CC_EQ, CC_NE) } else { (CC_NE, CC_EQ) }
+        };
+        if self.in_cond_depth == 0 {
+            let (even_cc, odd_cc) = if (cond & 1) == 0 {
+                (true_cc, false_cc)
+            } else {
+                (false_cc, true_cc)
+            };
+            self.hw_cond_test = Some((pair, even_cc, odd_cc));
         }
-        self.scratch.body.eor_w_lsl(9, 24, 24, 3);
-        self.scratch.body.orr_w_lsl(9, 9, 24, 1);
-        self.scratch.body.tst_w_imm(9, 0x8000_0000);
-        if cond == 12 { (CC_EQ, CC_NE) } else { (CC_NE, CC_EQ) }
+        (true_cc, false_cc)
     }
 
     // -----------------------------------------------------------------------
@@ -4956,6 +5131,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hw_nzcv_valid = false;
             self.hw_nz_valid = false;
             self.nzcv_in_hw_only = false;
+            self.hw_cond_test = None;
             self.clear_mem_caches();
             Self::emit_reload_flags_raw(&mut self.scratch.body);
             inv_gpr(&mut self.recent_gpr, 11);
@@ -5662,12 +5838,47 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 HashSet::new()
             };
-            self.nz_only_hw_pcs = if self.uses_flags {
-                scan_block_nz_only_hw_pcs(
+            self.nz_only_hw_pcs = if self.uses_flags && !self.ctx.cfg.block_entry_hooks {
+                // BH1a: Exact CFG+interprocedural C/V deadness from `live_after_by_pc` (passes
+                // through LDR/STR/LDM/STM/VLDR/VSTR/POP/BL transparently).
+                const FLAG_CV: u8 = crate::liveness::FLAG_C | crate::liveness::FLAG_V;
+                let mut set = HashSet::new();
+                for insn in &block.insns {
+                    if (self.live_after_by_pc.get(&insn.pc).copied().unwrap_or(0xF) & FLAG_CV) != 0 {
+                        continue;
+                    }
+                    let raw = insn.raw;
+                    let cond = (raw >> 28) & 0xF;
+                    if cond != 0xE {
+                        continue;
+                    }
+                    let top = (raw >> 26) & 3;
+                    let is_dp = top == 0
+                        && ((raw & (1 << 25)) != 0 || (raw & 0x90) != 0x90)
+                        && (raw & 0x0190_0000) != 0x0100_0000;
+                    let is_rrx = is_dp
+                        && (raw & (1 << 25)) == 0
+                        && (raw & (1 << 4)) == 0
+                        && ((raw >> 5) & 0x7F) == 0x03;
+                    if is_dp && !is_rrx && (raw & (1 << 20)) != 0 {
+                        let op = (raw >> 21) & 0xF;
+                        if matches!(op, 0x0 | 0x1 | 0x8 | 0x9 | 0xC | 0xD | 0xE | 0xF)
+                            && (matches!(op, 0x8 | 0x9) || ((raw >> 12) & 0xF) != 15)
+                        {
+                            set.insert(insn.pc);
+                        }
+                    } else if (raw & 0x0FD0_00F0) == 0x0010_0090 && ((raw >> 16) & 0xF) != 15 {
+                        set.insert(insn.pc);
+                    }
+                }
+                set
+            } else {
+                HashSet::new()
+            };
+            self.nz_ephemeral_hw_pcs = if self.uses_flags {
+                scan_block_nz_ephemeral_hw_pcs(
                     block,
-                    &self.block_pcs,
-                    &self.block_live_in,
-                    self.return_flags_dead,
+                    &self.block_live_out,
                     self.ctx.cfg.block_entry_hooks,
                 )
             } else {
@@ -6257,12 +6468,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.emit_csgpr_flush_call_to(true);
             self.scratch.cold.bl_lbl(sh_lbl);
             self.scratch.cold.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
-            if self.plan.needs_mem_reads {
-                self.scratch.cold.movz_w(16, 0x2000, 0);
-            }
-            if self.plan.wcache_fp_reg.is_some() || self.plan.stream_read_bases[1].is_some() {
-                self.scratch.cold.movz_w(17, 0x2000, 0);
-            }
+            // BH2: `emit_vfp_helper` preserves (x5..x8, x15..x17) for VFP Data Processing and
+            // poisons w16/w17 to 0x2000 for all non-DP VFP ops; no redundant poison needed here.
             if self.plan.use_fpscr_cache && self.plan.fpscr_bad_reg.is_none() {
                 self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
             }

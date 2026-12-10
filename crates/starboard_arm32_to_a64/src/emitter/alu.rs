@@ -251,6 +251,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.emit_capture_hw_nzcv();
             return;
         }
+        // BH1a: Ephemeral N/Z-only flags (dead at block exit or killed in-block; all consumers
+        // read HW NZ directly). Preserve C/V in w24 and skip all w24 bit-packing.
+        if !need_c
+            && self.in_cond_depth == 0
+            && self.nz_ephemeral_hw_pcs.contains(&pc)
+        {
+            self.emit_materialize_nzcv();
+            if !hw_nz_set {
+                let rw = res_w.unwrap();
+                debug_assert_ne!(rw, WZR);
+                self.hot().cmp_w_imm(rw, 0);
+            }
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = true;
+            self.nzcv_in_hw_only = false;
+            self.hw_cond_test = None;
+            return;
+        }
         // Preserve C/V from hw NZCV if not yet materialized in w24.
         self.emit_materialize_nzcv();
         self.touched_w24 = true;
@@ -314,6 +332,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             debug_assert_ne!(res_w, WZR);
             self.hot_overwrite_nzcv().cmp_w_imm(res_w, 0);
             self.emit_capture_hw_nzcv();
+            return;
+        }
+        if self.in_cond_depth == 0 && self.nz_ephemeral_hw_pcs.contains(&pc) {
+            debug_assert_ne!(res_w, WZR);
+            self.emit_materialize_nzcv();
+            self.hot().cmp_w_imm(res_w, 0);
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = true;
+            self.nzcv_in_hw_only = false;
+            self.hw_cond_test = None;
             return;
         }
         self.emit_materialize_nzcv();
@@ -394,6 +422,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hw_nz_valid = false;
             self.scratch.body.b_cond_lbl(inv, skip);
             self.clear_recent();
+        } else if let Some((cached_pair, even_cc, odd_cc)) = self.hw_cond_test {
+            if cached_pair == (cond >> 1) {
+                let inv_cc = if (cond & 1) == 0 { odd_cc } else { even_cc };
+                self.hw_nz_valid = false;
+                self.scratch.body.b_cond_lbl(inv_cc, skip);
+                self.clear_recent();
+            } else {
+                self.hw_nz_valid = false;
+                self.emit_branch_w24_cond(cond, skip, true, true);
+            }
         } else {
             self.hw_nz_valid = false;
             self.emit_branch_w24_cond(cond, skip, true, true);

@@ -329,8 +329,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         true
     }
 
-    /// AS3b + AW1a: Register-indexed `LDR`/`LDRB rd, [rn, rm{, shift #amt}]` rcache/wcache hit
+    /// AS3b + AW1a + BH3: Register-indexed `LDR`/`LDRB rd, [rn, rm{, shift #amt}]` rcache/wcache hit
     /// when `self.rcache == Some((rn, 0))` (or `self.wcache == Some((rn, 0))` with `wcache_ptr_reg`).
+    /// BH3: Inside loops with scaled indexing (`op2_amt > 0`) and a pinned `rtab_reg`, skip `rcache`
+    /// so `emit_single_memory` emits a straight-line inline flat-read (0 `.cold` page-cross misses
+    /// on multi-page table walks). For remaining sites with `rtab_reg`, resolve misses inline via
+    /// `x[rt]` in `.cold` instead of calling `rc_rd*`.
     pub fn try_emit_cached_reg_read(
         &mut self,
         size: u32,
@@ -342,6 +346,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         dst_w: u32,
     ) -> bool {
         if self.in_cond_depth != 0 {
+            return false;
+        }
+        if self.cur_in_loop && self.plan.rtab_reg.is_some() && op2_amt > 0 {
             return false;
         }
         let (off_reg, ptr_reg) = if self.rcache == Some((rn, 0)) {
@@ -363,7 +370,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             (ShardHelper::Rd32, ShardHelper::RcRd32)
         };
         let _ = self.scratch.helpers.get_or_alloc(self.obj, sh);
-        let rc_lbl = self.scratch.helpers.get_or_alloc(self.obj, rc_sh);
+        let rc_lbl = if self.plan.rtab_reg.is_none() {
+            Some(self.scratch.helpers.get_or_alloc(self.obj, rc_sh))
+        } else {
+            None
+        };
         let had_w8 = self.w8_has_fpscr_bad;
         let done_lbl = self.new_label();
         let miss_lbl = self.new_label();
@@ -432,18 +443,45 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.scratch.cold.ldr_w(9, 21, OFF_STATE_R + (rm as u32) * 4);
             self.scratch.cold.add_w_sh(1, 1, 9, op2_sh, op2_amt);
         }
-        self.scratch.cold.bl_lbl(rc_lbl);
-        self.scratch.cold.cbz_lbl(0, 12, finish_lbl);
-        self.append_shard_mem_call(sh, pc, true);
-        self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
-        self.scratch.cold.bind(finish_lbl);
-        if dst_w != 0 {
-            self.scratch.cold.mov_w(dst_w, 0);
+        if let Some(rt) = self.plan.rtab_reg {
+            let slow_lbl = self.new_label();
+            self.scratch.cold.lsr_w_imm(10, 1, 12);
+            self.scratch.cold.ldr_x_reg_lsl3(11, rt as u32, 10);
+            if size == 1 {
+                self.scratch.cold.cbz_lbl(1, 11, slow_lbl);
+                self.scratch.cold.ldrb_uxtw(dst_w, 11, 1);
+            } else {
+                self.scratch.cold.and_w_imm(12, 1, 0xFFF);
+                self.scratch.cold.cmp_w_imm(12, 4096 - size);
+                self.scratch.cold.ccmp_x_imm(11, 0, 4, CC_LS);
+                self.scratch.cold.b_cond_lbl(CC_EQ, slow_lbl);
+                self.scratch.cold.ldr_w_uxtw(dst_w, 11, 1);
+            }
+            self.scratch.cold.b_lbl(done_lbl);
+            self.scratch.cold.bind(slow_lbl);
+            self.append_shard_mem_call(sh, pc, true);
+            self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+            if dst_w != 0 {
+                self.scratch.cold.mov_w(dst_w, 0);
+            }
+            if had_w8 {
+                self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+            }
+            self.scratch.cold.b_lbl(done_lbl);
+        } else {
+            self.scratch.cold.bl_lbl(rc_lbl.unwrap());
+            self.scratch.cold.cbz_lbl(0, 12, finish_lbl);
+            self.append_shard_mem_call(sh, pc, true);
+            self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+            self.scratch.cold.bind(finish_lbl);
+            if dst_w != 0 {
+                self.scratch.cold.mov_w(dst_w, 0);
+            }
+            if had_w8 {
+                self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+            }
+            self.scratch.cold.b_lbl(done_lbl);
         }
-        if had_w8 {
-            self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
-        }
-        self.scratch.cold.b_lbl(done_lbl);
         true
     }
 
