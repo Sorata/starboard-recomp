@@ -6677,4 +6677,104 @@ mod tests {
             "BK3a: fused `cmp r0, #0; bxeq lr` must emit `cbz` to cold return stub"
         );
     }
+
+    #[test]
+    fn test_batch_bl_nop_fusion_hils_and_w0_preserve() {
+        let mk_edge = |kind: EdgeKind, target: Option<u32>, site: u32, has_cond: bool| IrEdge {
+            kind,
+            target,
+            site,
+            has_cond,
+        };
+        let to_words = |elf: &[u8]| -> Vec<u32> {
+            elf.chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+        // BL1: `cmp r0, #0; nop; beq ret` + `cmp r1, #0; bls ret` -> both fuse to `cbz` with ZERO `cmp #0`!
+        let pc_bl1: u32 = 0x0017_0200;
+        let f_bl1 = IrFunction {
+            entry: pc_bl1,
+            name: "bl1_nop_hils".into(),
+            symbol: "sm3dl_afast_00170200".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_bl1 + 0x00,
+                    end_pc: pc_bl1 + 0x0C,
+                    insns: vec![
+                        IrInsn { pc: pc_bl1 + 0x00, raw: 0xE350_0000 }, // cmp r0, #0
+                        IrInsn { pc: pc_bl1 + 0x04, raw: 0xE320_F000 }, // nop
+                        IrInsn { pc: pc_bl1 + 0x08, raw: 0x0A00_0002 }, // beq pc_bl1+0x18
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_bl1 + 0x18), pc_bl1 + 0x08, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_bl1 + 0x0C), pc_bl1 + 0x08, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_bl1 + 0x0C,
+                    end_pc: pc_bl1 + 0x14,
+                    insns: vec![
+                        IrInsn { pc: pc_bl1 + 0x0C, raw: 0xE351_0000 }, // cmp r1, #0
+                        IrInsn { pc: pc_bl1 + 0x10, raw: 0x9A00_0000 }, // bls pc_bl1+0x18
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_bl1 + 0x18), pc_bl1 + 0x10, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_bl1 + 0x14), pc_bl1 + 0x10, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_bl1 + 0x14,
+                    end_pc: pc_bl1 + 0x18,
+                    insns: vec![IrInsn { pc: pc_bl1 + 0x14, raw: 0xE3A0_0001 }], // mov r0, #1
+                    successors: vec![mk_edge(EdgeKind::Fallthrough, Some(pc_bl1 + 0x18), pc_bl1 + 0x14, false)],
+                },
+                IrBlock {
+                    pc: pc_bl1 + 0x18,
+                    end_pc: pc_bl1 + 0x1C,
+                    insns: vec![IrInsn { pc: pc_bl1 + 0x18, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_bl1 + 0x18, false)],
+                },
+            ],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_bl1],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        let funcs = vec![f_bl1];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+
+        assert_eq!(cf.returns_live[&pc_bl1], 0);
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        let (elf_bl1, _) = compile_shard_to_elf(1, &funcs, &[0], &ctx, true, None).unwrap();
+        let w_bl1 = to_words(&elf_bl1);
+        let non_w4_cbz = w_bl1
+            .iter()
+            .filter(|&&w| (w & 0xFF00_0000) == 0x3400_0000 && (w & 0x1F) != 4)
+            .count();
+        assert_eq!(non_w4_cbz, 2, "BL1: expected 2 fused non-w4 `cbz` instructions (got {non_w4_cbz})");
+        assert!(
+            !w_bl1.iter().any(|&w| (w & 0xFFFF_FC1F) == 0x7100_001F),
+            "BL1: fused `cmp #0; nop; beq` and `cmp #0; bls` must emit ZERO `cmp w*, #0`"
+        );
+    }
 }

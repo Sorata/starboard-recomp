@@ -238,6 +238,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else {
             None
         };
+        let saved_w0 = if (dst_s.is_some() || dst_w != 0) && size < 8 && self.in_cond_depth == 0 {
+            self.recent_gpr
+                .iter()
+                .position(|&h| h == 0)
+                .filter(|&r| self.plan.reg_map[r].is_none())
+        } else {
+            None
+        };
         // AJ1 + AW1a: Out-of-line cold miss path -> 2-3 straight-line hot insns, 0 taken branches on hit.
         self.emit_cold_b(CC_HI, miss_lbl);
         let (rt, is_fp) = if let Some(s) = dst_s {
@@ -252,6 +260,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hot().bind(done_lbl);
         if let Some(r_w14) = saved_w14 {
             self.recent_gpr[r_w14] = 14;
+        }
+        if let Some(r_w0) = saved_w0 {
+            self.recent_gpr[r_w0] = 0;
         }
 
         // Cold miss path: fast flat-read probe (RcRd*) falling straight through to C++ Rd* on miss,
@@ -324,6 +335,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         if had_w8 {
             self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+        }
+        if let Some(r_w0) = saved_w0 {
+            self.scratch.cold.ldr_w(0, 21, OFF_STATE_R + (r_w0 as u32) * 4);
         }
         self.scratch.cold.b_lbl(done_lbl);
         true
@@ -813,6 +827,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else {
             None
         };
+        let saved_w0 = if (dst_s.is_some() || dst_w != 0) && addr_w != 0 && self.in_cond_depth == 0 {
+            self.recent_gpr
+                .iter()
+                .position(|&h| h == 0)
+                .filter(|&r| self.plan.reg_map[r].is_none())
+        } else {
+            None
+        };
         self.emit_fast_read_check(addr_w, size, slow_lbl, off_reg);
         if let Some(s) = seed {
             if size == 1 {
@@ -849,6 +871,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if let Some(r_w14) = saved_w14 {
             self.recent_gpr[r_w14] = 14;
         }
+        if let Some(r_w0) = saved_w0 {
+            self.recent_gpr[r_w0] = 0;
+        }
         let fault_epi = self.fault_epilogue_label();
         self.scratch.cold.bind(slow_lbl);
         if addr_w != 1 {
@@ -869,6 +894,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         if had_w8 {
             self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+        }
+        if let Some(r_w0) = saved_w0 {
+            self.scratch.cold.ldr_w(0, 21, OFF_STATE_R + (r_w0 as u32) * 4);
         }
         self.scratch.cold.b_lbl(done_lbl);
     }

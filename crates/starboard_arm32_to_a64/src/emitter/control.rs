@@ -1613,10 +1613,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if !is_br && !is_ret_lr {
             return false;
         }
-        if is_ret_lr && !matches!(tcond, 0 | 1) {
+        if is_ret_lr && !matches!(tcond, 0 | 1 | 8 | 9) {
             return false;
         }
-        if is_br && !matches!(tcond, 0 | 1 | 4 | 5 | 10 | 11) {
+        if is_br && !matches!(tcond, 0 | 1 | 4 | 5 | 8 | 9 | 10 | 11) {
             return false;
         }
         if !block.successors.iter().any(|e| e.kind == EdgeKind::Fallthrough) {
@@ -1633,6 +1633,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // (src_reg, optional_mov_dst, clears_v_flag)
         let is_cmp0 = (raw & 0xFFF0_F0FF) == 0xE350_0000;
         let is_cmn0 = (raw & 0xFFF0_F0FF) == 0xE370_0000;
+        // BL3: For `CMP Rn, #0` (Rn - 0), C is always 1, so unsigned `HI` (8: >0) <=> `NE` (1)
+        // and unsigned `LS` (9: <=0) <=> `EQ` (0)!
+        let eff_tcond = if is_cmp0 {
+            match tcond {
+                8 => 1,
+                9 => 0,
+                _ => tcond,
+            }
+        } else {
+            if matches!(tcond, 8 | 9) {
+                return false;
+            }
+            tcond
+        };
         let test_info: Option<(u8, Option<u8>, bool)> =
             if is_cmp0 || is_cmn0 {
                 // CMP/CMN Rn, #0 (V is always 0, so LT<=>MI and GE<=>PL)
@@ -1656,10 +1670,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 None
             };
 
-        // BK3a: Fused zero-test + `BXEQ/BXNE lr` (or `MOVEQ/MOVNE pc, lr`) -> 1-insn hot `cbz/cbnz`
-        // to `.cold` return stub when `return_flags_dead && ft_dead` (zero `cmp`, zero `mrs`, zero taken hot branch!).
+        // BK3a: Fused zero-test + `BXEQ/BXNE lr` (or `MOVEQ/MOVNE pc, lr`, plus `CMP #0; BXHI/BXLS lr`)
+        // -> 1-insn hot `cbz/cbnz` to `.cold` return stub when `return_flags_dead && ft_dead`.
         if is_ret_lr {
-            if !self.return_flags_dead || !ft_dead {
+            if !self.return_flags_dead || !ft_dead || !matches!(eff_tcond, 0 | 1) {
                 return false;
             }
             if let Some((rn, mov_dst, _)) = test_info {
@@ -1675,7 +1689,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.emit_store_guest_reg(src_w, rd);
                 }
                 let ret_lbl = self.new_label();
-                if tcond == 0 {
+                if eff_tcond == 0 {
                     self.hot().cbz_lbl(0, src_w, ret_lbl);
                 } else {
                     self.hot().cbnz_lbl(0, src_w, ret_lbl);
@@ -1700,8 +1714,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let target = branch_target(term.pc, term.raw);
         let in_func = self.block_pcs.contains(&target);
         if !in_func {
-            // BK2: Compiled external tail-call `B.EQ`/`B.NE` when flags are dead at both callee and ft.
-            if !matches!(tcond, 0 | 1)
+            // BK2: Compiled external tail-call `B.EQ`/`B.NE` (or `CMP #0; B.HI/B.LS`) when flags are dead.
+            if !matches!(eff_tcond, 0 | 1)
                 || !ft_dead
                 || !self.ctx.function_symbols.contains_key(&target)
                 || (self.uses_flags && self.callee_needs_flags(target))
@@ -1721,7 +1735,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.emit_store_guest_reg(src_w, rd);
                 }
                 let tail_lbl = self.tail_label(target, self.uses_flags);
-                if tcond == 0 {
+                if eff_tcond == 0 {
                     self.hot().cbz_lbl(0, src_w, tail_lbl);
                 } else {
                     self.hot().cbnz_lbl(0, src_w, tail_lbl);
@@ -1735,9 +1749,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         let tgt_dead = self.block_live_in.get(&target).copied().unwrap_or(0xF) == 0;
         if !tgt_dead || !ft_dead {
-            // BK1: Single-live-exit `CMP/CMN Rn, #0` + `B.EQ/B.NE` -> `CBZ`/`CBNZ` with exact
-            // `.cold` or constant-NZCV (`0x6000_0000` CMP / `0x4000_0000` CMN) materialization!
-            if (is_cmp0 || is_cmn0) && matches!(tcond, 0 | 1) {
+            // BK1: Single-live-exit `CMP/CMN Rn, #0` + `B.EQ/B.NE` (or `CMP #0; B.HI/B.LS`) ->
+            // `CBZ`/`CBNZ` with exact `.cold` or constant-NZCV (`0x6000_0000` CMP / `0x4000_0000` CMN)!
+            if (is_cmp0 || is_cmn0) && matches!(eff_tcond, 0 | 1) {
                 let rn = ((raw >> 16) & 0xF) as u8;
                 if rn < 15 {
                     let zero_nzcv_hi16: u32 = if is_cmn0 { 0x4000 } else { 0x6000 };
@@ -1749,7 +1763,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let src_w = self.reg_or_load(9, rn, insn.pc);
                         let cold_lbl = self.new_label();
                         let tgt_lbl = self.branch_target_label(target);
-                        if tcond == 0 {
+                        if eff_tcond == 0 {
                             self.hot().cbz_lbl(0, src_w, cold_lbl);
                         } else {
                             self.hot().cbnz_lbl(0, src_w, cold_lbl);
@@ -1759,7 +1773,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.touched_w24 = true;
                         self.flags_dirty_in_block = true;
                         self.scratch.cold.bind(cold_lbl);
-                        if tcond == 0 {
+                        if eff_tcond == 0 {
                             self.scratch.cold.movz_w(24, zero_nzcv_hi16, 16);
                         } else {
                             if is_cmn0 {
@@ -1772,7 +1786,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.scratch.cold.b_lbl(tgt_lbl);
                         return true;
                     }
-                    if tgt_dead && !ft_dead && tcond == 1 {
+                    if tgt_dead && !ft_dead && eff_tcond == 1 {
                         self.nzcv_in_hw_only = false;
                         self.hw_nzcv_valid = false;
                         self.hw_nz_valid = false;
@@ -1796,7 +1810,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if rn >= 15 {
                 return false;
             }
-            if tcond == 0 || tcond == 1 {
+            if eff_tcond == 0 || eff_tcond == 1 {
                 // Case 1: Zero test -> CBZ / CBNZ (safe for all small_function <= 3000 insns, ±1 MB range)
                 self.nzcv_in_hw_only = false;
                 self.hw_nzcv_valid = false;
@@ -1806,7 +1820,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.emit_store_guest_reg(src_w, rd);
                 }
                 let tgt_lbl = self.branch_target_label(target);
-                if tcond == 0 {
+                if eff_tcond == 0 {
                     self.hot().cbz_lbl(0, src_w, tgt_lbl);
                 } else {
                     self.hot().cbnz_lbl(0, src_w, tgt_lbl);

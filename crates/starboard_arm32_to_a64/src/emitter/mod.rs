@@ -6873,8 +6873,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         continue;
                     }
                 }
-                // AF3: Dead-flag compare/test + conditional branch fusion (CBZ/CBNZ & TBZ/TBNZ)
-                if bi + 1 == n_body
+                // AF3 + BK + BL3: Compare/test [+ ARM32 NOP(s)] + conditional branch/return fusion
+                if n_body < n_insns
+                    && (bi + 1 == n_body
+                        || (bi + 1 < n_body
+                            && insns[bi + 1..n_body]
+                                .iter()
+                                .all(|i| matches!(i.raw, 0xE320_F000 | 0xE1A0_0000))))
                     && !self.ctx.cfg.block_entry_hooks
                     && self.small_function
                     && self.try_emit_fused_cmp_branch(block, insn, insns[n_body])
