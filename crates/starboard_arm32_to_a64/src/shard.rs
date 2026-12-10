@@ -10,10 +10,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use starboard_a64_elf::builder::A64ObjectBuilder;
+use starboard_a64_elf::builder::{A64ObjectBuilder, CompiledObjectUnit};
+use starboard_a64_elf::et_dyn::{link_aarch64_et_dyn, LinkedEtDynStats};
 use starboard_arm32::sha256::sha256_hex;
 
-use crate::abi::{sm3dl_default_external_access, ExternalAccess};
+use crate::abi::{fast_execute_symbol, sm3dl_default_external_access, ExternalAccess};
+use crate::emit_ops::{A64EmitExt, CC_NE, XZR};
 use crate::emitter::{EmitConfig, FnEmitter, ShardContext, ShardScratch};
 use crate::helpers::emit_fast_dispatch_helpers;
 use crate::ir::{IrFunction, LiteralImage};
@@ -80,6 +82,52 @@ pub struct CompileOutput {
     pub fast_dispatch: bool,
 }
 
+/// Result of compiling a complete program directly into a standalone AArch64 `ET_DYN` Switch plugin.
+#[derive(Debug)]
+pub struct SwitchPluginOutput {
+    pub output_path: PathBuf,
+    pub total_functions: usize,
+    pub total_instructions: usize,
+    pub folded_literals: usize,
+    pub elf_stats: LinkedEtDynStats,
+}
+
+/// Compile a single shard of functions into an in-memory `CompiledObjectUnit`.
+fn compile_shard_to_unit(
+    shard_idx: usize,
+    functions: &[IrFunction],
+    indices: &[usize],
+    ctx: &ShardContext<'_>,
+    emit_fast_dispatch: bool,
+    dispatch_tables: Option<&DispatchTableData>,
+) -> Result<(CompiledObjectUnit, HashSet<u32>), String> {
+    let mut obj = A64ObjectBuilder::new();
+    obj.resolve_hidden_intra_section = true;
+    let mut scratch = ShardScratch::new();
+
+    for &fn_idx in indices {
+        let func = &functions[fn_idx];
+        FnEmitter::emit_function_with_retry(func, ctx, &mut obj, &mut scratch);
+    }
+
+    // Emit shard-local cold helpers & hi16 trampolines in the same `.text` section.
+    scratch.helpers.emit_all(&mut obj, shard_idx, ctx.cfg.sample_profile);
+
+    // On shard 0, emit fast-ABI indirect dispatch & outer-loop helpers when enabled,
+    // plus optional binary dispatch tables (.data.rel.ro + .rodata) for `.o` builds.
+    if shard_idx == 0 {
+        if emit_fast_dispatch {
+            emit_fast_dispatch_helpers(&mut obj, ctx.cfg.sample_profile);
+        }
+        if let Some(dt) = dispatch_tables {
+            emit_dispatch_tables_elf(&mut obj, functions, dt, emit_fast_dispatch);
+        }
+    }
+
+    let unit = obj.into_compiled_unit()?;
+    Ok((unit, scratch.folded_literals))
+}
+
 /// Compile a single shard of functions directly into ELF64 relocatable object bytes.
 pub fn compile_shard_to_elf(
     shard_idx: usize,
@@ -98,12 +146,8 @@ pub fn compile_shard_to_elf(
         FnEmitter::emit_function_with_retry(func, ctx, &mut obj, &mut scratch);
     }
 
-    // Emit shard-local cold helpers & hi16 trampolines in the same `.text` section.
     scratch.helpers.emit_all(&mut obj, shard_idx, ctx.cfg.sample_profile);
 
-    // On shard 0, emit fast-ABI indirect dispatch & outer-loop helpers when enabled,
-    // plus the binary dispatch tables (.data.rel.ro + .rodata) so sm3dl_whole_aot_generated.cpp
-    // stays ~4 KB regardless of function count.
     if shard_idx == 0 {
         if emit_fast_dispatch {
             emit_fast_dispatch_helpers(&mut obj, ctx.cfg.sample_profile);
@@ -115,6 +159,329 @@ pub fn compile_shard_to_elf(
 
     let bytes = obj.finish_elf64()?;
     Ok((bytes, scratch.folded_literals))
+}
+
+/// Build the pure-Rust Switch plugin descriptor unit (`Sm3dlRustAotPluginV1`,
+/// compact 12-byte RO dispatch table, `.bss` fast-entry cache, and exported
+/// `sm3dl_title_rust_aot_query` entry point).
+fn build_rust_switch_plugin_unit(
+    functions: &[IrFunction],
+    data: &DispatchTableData,
+    native_vfp: bool,
+    sample_profile: bool,
+) -> Result<CompiledObjectUnit, String> {
+    let mut obj = A64ObjectBuilder::new();
+    obj.resolve_hidden_intra_section = true;
+
+    // 1. `.bss`: fast-entry dispatch cache (2048 sets * 16 bytes = 32 KiB) + optional sampler buffers.
+    obj.switch_bss(64);
+    let sym_fcache = obj.define_object_sym("gSm3dlAotFastEntryCache", true);
+    obj.emit_zero_bytes(2048 * 16);
+    obj.end_sym_size(sym_fcache);
+
+    let sample_bss = if sample_profile {
+        obj.align(4);
+        let sym_spc = obj.define_object_sym("gSm3dlAotSamplePc", true);
+        obj.emit_zero_bytes(4);
+        obj.end_sym_size(sym_spc);
+
+        obj.align(8);
+        let sym_hc = obj.define_object_sym("gSm3dlAotHelperCounts", true);
+        obj.emit_zero_bytes(16 * 8);
+        obj.end_sym_size(sym_hc);
+
+        obj.align(64);
+        let sym_fs = obj.define_object_sym("gSm3dlAotFnSlow", true);
+        obj.emit_zero_bytes(16384 * 64);
+        obj.end_sym_size(sym_fs);
+        Some((sym_spc, sym_hc, sym_fs))
+    } else {
+        None
+    };
+
+    // 2. `.rodata`: sorted entry points, 4 KiB page directory, compact 12-byte dispatch entries.
+    obj.switch_rodata();
+    obj.align(4);
+    let sym_ep = obj.define_object_sym("gSm3dlRustAotEntryPoints", true);
+    if data.entries.is_empty() {
+        obj.emit_data_u32(0);
+    } else {
+        for &(pc, _owner) in &data.entries {
+            obj.emit_data_u32(pc);
+        }
+    }
+    obj.end_sym_size(sym_ep);
+
+    obj.align(4);
+    let sym_pages = obj.define_object_sym("gSm3dlRustAotDispatchPageOffsets", true);
+    for &off in &data.page_offsets {
+        obj.emit_data_u32(off);
+    }
+    obj.end_sym_size(sym_pages);
+
+    obj.align(4);
+    let sym_entries = obj.define_object_sym("gSm3dlRustAotDispatchEntries", true);
+    if data.entries.is_empty() {
+        obj.emit_data_u32(0);
+        obj.emit_data_u32(0);
+        obj.emit_data_u32(0);
+    } else {
+        let mut owner_syms = HashMap::with_capacity(functions.len());
+        for &(pc, owner) in &data.entries {
+            let target_sym = *owner_syms
+                .entry(owner)
+                .or_insert_with(|| obj.intern_sym(&fast_execute_symbol(owner)));
+            obj.emit_data_u32(pc);
+            obj.emit_data_u32(owner);
+            obj.emit_abs32_sym(target_sym, 0);
+        }
+    }
+    obj.end_sym_size(sym_entries);
+
+    let sample_ro = if sample_profile {
+        let mut sorted_fns: Vec<(u32, &str)> =
+            functions.iter().map(|f| (f.entry, f.name.as_str())).collect();
+        sorted_fns.sort_unstable_by_key(|&(e, _)| e);
+
+        let mut names_blob: Vec<u8> = Vec::with_capacity(sorted_fns.len() * 20 + 1);
+        names_blob.push(0);
+        let mut name_offs: Vec<u32> = Vec::with_capacity(sorted_fns.len());
+        for &(_, name) in &sorted_fns {
+            name_offs.push(names_blob.len() as u32);
+            names_blob.extend_from_slice(name.as_bytes());
+            names_blob.push(0);
+        }
+
+        obj.align(4);
+        let sym_snames = obj.define_object_sym("gSm3dlRustAotSampleFnNames", true);
+        obj.emit_bytes(&names_blob);
+        obj.end_sym_size(sym_snames);
+
+        obj.align(4);
+        let sym_sfns = obj.define_object_sym("gSm3dlRustAotSampleFns", true);
+        for (&(entry, _), &noff) in sorted_fns.iter().zip(name_offs.iter()) {
+            obj.emit_data_u32(entry);
+            obj.emit_data_u32(noff);
+        }
+        obj.end_sym_size(sym_sfns);
+
+        Some((sym_sfns, sorted_fns.len() as u64, sym_snames, names_blob.len() as u64))
+    } else {
+        None
+    };
+
+    // 3. `.data.rel.ro`: Sm3dlRustAotPluginV1 descriptor (160 bytes, 8..13 R_AARCH64_RELATIVE).
+    let sym_run_loop = obj.intern_sym("sm3dl_afast_run_loop");
+    let sym_call_one = obj.intern_sym("sm3dl_afast_call_one");
+
+    obj.switch_data_rel_ro();
+    obj.align(8);
+    let sym_desc = obj.define_object_sym("gSm3dlRustAotPluginDescriptor", true);
+    let flags: u32 = (if native_vfp { 1 } else { 0 }) | (if sample_profile { 2 } else { 0 });
+    obj.emit_data_u32(1); // AbiVersion = kSm3dlRustAotPluginAbiV1
+    obj.emit_data_u32(160); // StructSize = sizeof(Sm3dlRustAotPluginV1)
+    obj.emit_data_u32(2); // WholeAotAbiVersion = kSm3dlWholeAotPluginAbiV2
+    obj.emit_data_u32(3); // MemoryWriteObservationVersion = 3
+    obj.emit_data_u32(flags);
+    obj.emit_data_u32(data.page_shift);
+    obj.emit_data_u32(data.base_page);
+    obj.emit_data_u32(data.last_page);
+    obj.emit_relative_base(0); // PluginBase
+    obj.emit_abs64_sym(sym_ep, 0); // EntryPoints
+    obj.emit_u64(data.entries.len() as u64); // EntryPointCount
+    obj.emit_abs64_sym(sym_entries, 0); // DispatchEntries
+    obj.emit_abs64_sym(sym_pages, 0); // DispatchPageOffsets
+    obj.emit_u64(data.page_offsets.len() as u64); // DispatchPageOffsetCount
+    obj.emit_abs64_sym(sym_run_loop, 0); // RunLoop
+    obj.emit_abs64_sym(sym_call_one, 0); // CallOne
+    obj.emit_abs64_sym(sym_fcache, 0); // FastEntryCache
+    if let (Some((sym_spc, sym_hc, sym_fs)), Some((sym_sfns, sfn_cnt, sym_snames, snames_sz))) =
+        (sample_bss, sample_ro)
+    {
+        obj.emit_abs64_sym(sym_spc, 0);
+        obj.emit_abs64_sym(sym_hc, 0);
+        obj.emit_abs64_sym(sym_fs, 0);
+        obj.emit_abs64_sym(sym_sfns, 0);
+        obj.emit_u64(sfn_cnt);
+        obj.emit_abs64_sym(sym_snames, 0);
+        obj.emit_u64(snames_sz);
+    } else {
+        for _ in 0..7 {
+            obj.emit_u64(0);
+        }
+    }
+    obj.end_sym_size(sym_desc);
+
+    // 4. `.text`: Exported `sm3dl_title_rust_aot_query(uint32_t requestedAbi)`.
+    obj.switch_text();
+    obj.align(4);
+    let null_lbl = obj.new_label();
+    let sym_query = obj.define_func_sym("sm3dl_title_rust_aot_query", false);
+    obj.cfi_startproc();
+    obj.cmp_w_imm(0, 1);
+    obj.b_cond_lbl(CC_NE, null_lbl);
+    obj.adrp_sym(0, sym_desc);
+    obj.add_lo12_sym(0, 0, sym_desc);
+    obj.ret();
+    obj.bind(null_lbl);
+    obj.mov_x(0, XZR);
+    obj.ret();
+    obj.cfi_endproc();
+    obj.end_sym_size(sym_query);
+
+    obj.into_compiled_unit()
+}
+
+/// Compile an entire program directly into a zero-dependency standalone AArch64 `ET_DYN`
+/// Switch title plugin (`sm3dl_title_aot.so`) with zero external compiler/linker required.
+pub fn compile_program_to_switch_plugin(
+    functions: &[IrFunction],
+    external_entries: &[u32],
+    code_bytes: &[u8],
+    out_path: &Path,
+    opts: &CompileOptions,
+) -> Result<SwitchPluginOutput, String> {
+    if opts.emit.block_entry_hooks || !opts.emit.lean_stats || !opts.emit.fast_indirect {
+        return Err(
+            "direct Switch plugin emission requires fast-ABI mode (no block-entry hooks, lean stats, fast indirect)".into(),
+        );
+    }
+
+    let mut cfg = opts.emit;
+    cfg.omit_cpp_wrapper = true;
+
+    let function_symbols: HashMap<u32, String> =
+        functions.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+    let function_entries: HashSet<u32> = functions.iter().map(|f| f.entry).collect();
+    let external_set: HashSet<u32> = external_entries.iter().copied().collect();
+
+    let lit_img = if cfg.fold_literals && !code_bytes.is_empty() {
+        Some(LiteralImage::with_excluded(
+            opts.code_base,
+            code_bytes,
+            opts.excluded_literal_ranges.clone(),
+        ))
+    } else {
+        None
+    };
+
+    let callee_flags = compute_interprocedural_flags_with_ext(
+        functions,
+        &external_set,
+        &opts.external_access,
+        false,
+    );
+    let program_info = compute_asm_program_info_with_ext(
+        functions,
+        &external_set,
+        &opts.external_access,
+        function_entries.clone(),
+    );
+    let dispatch_data = build_dispatch_table_data(functions);
+
+    let shard_ctx = ShardContext {
+        cfg,
+        function_symbols: &function_symbols,
+        function_entries: &function_entries,
+        external_entries: &external_set,
+        external_access: &opts.external_access,
+        literal_image: lit_img.as_ref(),
+        callee_flags: Some(&callee_flags),
+        program_info: Some(&program_info),
+    };
+
+    let shard_count = opts.shard_count.max(1);
+    let buckets = partition_shards(functions, shard_count);
+
+    let mut order: Vec<usize> = (0..shard_count).collect();
+    order.sort_by(|&a, &b| {
+        let wa: usize = buckets[a].iter().map(|&i| functions[i].insn_count()).sum();
+        let wb: usize = buckets[b].iter().map(|&i| functions[i].insn_count()).sum();
+        wb.cmp(&wa).then_with(|| a.cmp(&b))
+    });
+
+    let num_workers = opts.jobs.max(1).min(shard_count);
+    let next_task = AtomicUsize::new(0);
+    let mut shard_results: Vec<Option<Result<(CompiledObjectUnit, HashSet<u32>), String>>> =
+        (0..shard_count).map(|_| None).collect();
+
+    if num_workers == 1 {
+        for &sidx in &order {
+            shard_results[sidx] = Some(compile_shard_to_unit(
+                sidx,
+                functions,
+                &buckets[sidx],
+                &shard_ctx,
+                true,
+                None,
+            ));
+        }
+    } else {
+        let slot_mutexes: Vec<
+            std::sync::Mutex<Option<Result<(CompiledObjectUnit, HashSet<u32>), String>>>,
+        > = (0..shard_count)
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        std::thread::scope(|scope| {
+            let order_ref = &order;
+            let buckets_ref = &buckets;
+            let ctx_ref = &shard_ctx;
+            let next_ref = &next_task;
+            let slots_ref = &slot_mutexes;
+            for _ in 0..num_workers {
+                scope.spawn(move || loop {
+                    let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if pos >= order_ref.len() {
+                        break;
+                    }
+                    let sidx = order_ref[pos];
+                    let res = compile_shard_to_unit(
+                        sidx,
+                        functions,
+                        &buckets_ref[sidx],
+                        ctx_ref,
+                        true,
+                        None,
+                    );
+                    *slots_ref[sidx].lock().unwrap() = Some(res);
+                });
+            }
+        });
+        for (i, m) in slot_mutexes.into_iter().enumerate() {
+            shard_results[i] = m.into_inner().unwrap();
+        }
+    }
+
+    let mut units: Vec<CompiledObjectUnit> = Vec::with_capacity(shard_count + 1);
+    let mut folded_set: HashSet<u32> = HashSet::new();
+    for sidx in 0..shard_count {
+        let (unit, folded) = shard_results[sidx].take().unwrap()?;
+        units.push(unit);
+        folded_set.extend(folded);
+    }
+
+    let native_vfp = cfg.vfp_mode > 0;
+    let desc_unit =
+        build_rust_switch_plugin_unit(functions, &dispatch_data, native_vfp, cfg.sample_profile)?;
+    units.push(desc_unit);
+
+    let (so_bytes, elf_stats) = link_aarch64_et_dyn(&units)?;
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create parent dir {}: {e}", parent.display()))?;
+        }
+    }
+    write_if_changed(out_path, &so_bytes)?;
+
+    let total_instructions: usize = functions.iter().map(|f| f.insn_count()).sum();
+    Ok(SwitchPluginOutput {
+        output_path: out_path.to_path_buf(),
+        total_functions: functions.len(),
+        total_instructions,
+        folded_literals: folded_set.len(),
+        elf_stats,
+    })
 }
 
 /// Compile an entire program into `sm3dl_whole_aot_shard_XX.o` + C++ registry + manifest.

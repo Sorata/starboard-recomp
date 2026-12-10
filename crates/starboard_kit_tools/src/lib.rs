@@ -5,7 +5,9 @@ pub mod fingerprint;
 pub mod jpeg;
 pub mod manifest;
 pub mod ninja;
+pub mod switch_setup;
 pub mod unwind;
+pub mod zip_store;
 
 #[cfg(test)]
 mod tests {

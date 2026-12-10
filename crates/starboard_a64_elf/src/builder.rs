@@ -10,14 +10,24 @@ use std::collections::HashMap;
 
 use crate::eh_frame::{build_eh_frame, CfiOp, FdeRecord};
 use crate::elf64::{
-    write_elf64, ElfReloc, ElfSection, ElfSymbol, R_AARCH64_ABS64, R_AARCH64_ADD_ABS_LO12_NC,
-    R_AARCH64_ADR_PREL_LO21, R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_CALL26, R_AARCH64_CONDBR19,
-    R_AARCH64_JUMP26, R_AARCH64_LDST128_ABS_LO12_NC, R_AARCH64_LDST16_ABS_LO12_NC,
-    R_AARCH64_LDST32_ABS_LO12_NC, R_AARCH64_LDST64_ABS_LO12_NC, R_AARCH64_LDST8_ABS_LO12_NC,
-    R_AARCH64_PREL32, R_AARCH64_TSTBR14, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHT_PROGBITS,
-    STB_GLOBAL, STB_LOCAL, STT_FUNC, STT_NOTYPE, STT_OBJECT, STV_DEFAULT, STV_HIDDEN,
+    write_elf64, ElfReloc, ElfSection, ElfSymbol, R_AARCH64_ABS32, R_AARCH64_ABS64,
+    R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_PREL_LO21, R_AARCH64_ADR_PREL_PG_HI21,
+    R_AARCH64_CALL26, R_AARCH64_CONDBR19, R_AARCH64_JUMP26, R_AARCH64_LDST128_ABS_LO12_NC,
+    R_AARCH64_LDST16_ABS_LO12_NC, R_AARCH64_LDST32_ABS_LO12_NC, R_AARCH64_LDST64_ABS_LO12_NC,
+    R_AARCH64_LDST8_ABS_LO12_NC, R_AARCH64_PREL32, R_AARCH64_RELATIVE, R_AARCH64_TSTBR14,
+    SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHT_NOBITS, SHT_PROGBITS, STB_GLOBAL, STB_LOCAL,
+    STT_FUNC, STT_NOTYPE, STT_OBJECT, STV_DEFAULT, STV_HIDDEN,
 };
 use crate::encode::*;
+
+/// Finalized in-memory object unit ready for either ELF64 `.o` emission or
+/// pure-Rust `ET_DYN` shared-object linking without round-tripping through disk.
+#[derive(Debug, Clone)]
+pub struct CompiledObjectUnit {
+    pub sections: Vec<ElfSection>,
+    pub symbols: Vec<ElfSymbol>,
+    pub fdes: Vec<FdeRecord>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LabelId(pub u32);
@@ -137,6 +147,42 @@ impl A64ObjectBuilder {
 
     pub fn switch_data_rel_ro(&mut self) -> usize {
         self.switch_section(".data.rel.ro", SHF_ALLOC | SHF_WRITE, 8)
+    }
+
+    pub fn switch_bss(&mut self, align: u64) -> usize {
+        if let Some(&idx) = self.sec_map.get(".bss") {
+            if align > self.sections[idx].align {
+                self.sections[idx].align = align;
+            }
+            self.cur_sec = idx;
+            return idx;
+        }
+        let idx = self.sections.len();
+        self.sections.push(ElfSection {
+            name: ".bss".to_owned(),
+            sh_type: SHT_NOBITS,
+            sh_flags: SHF_ALLOC | SHF_WRITE,
+            align: align.max(1),
+            data: Vec::new(),
+            relocs: Vec::new(),
+        });
+        self.sec_map_state.push(0);
+        self.sec_map.insert(".bss".to_owned(), idx);
+        self.cur_sec = idx;
+        idx
+    }
+
+    /// Emit raw data bytes into the current section (or advance length for `.bss`).
+    pub fn emit_bytes(&mut self, bytes: &[u8]) {
+        self.mark_mapping(false);
+        self.sections[self.cur_sec].data.extend_from_slice(bytes);
+    }
+
+    /// Emit `len` zero bytes into the current section (takes zero file bytes in `SHT_NOBITS`).
+    pub fn emit_zero_bytes(&mut self, len: usize) {
+        self.mark_mapping(false);
+        let data = &mut self.sections[self.cur_sec].data;
+        data.resize(data.len() + len, 0);
     }
 
     #[inline]
@@ -546,8 +592,33 @@ impl A64ObjectBuilder {
         self.sym_fixups.push((self.cur_sec, off, sym, R_AARCH64_ABS64, addend));
     }
 
-    /// Resolve all local fixups + symbol relocations and emit the final ELF64 `.o` bytes.
-    pub fn finish_elf64(mut self) -> Result<Vec<u8>, String> {
+    /// Emit a 32-bit unsigned word resolved statically by the `ET_DYN` linker
+    /// to `(target_vaddr + addend) as u32` (relative to the module load base).
+    #[inline]
+    pub fn emit_abs32_sym(&mut self, sym: SymId, addend: i64) {
+        let off = self.cur_offset();
+        self.emit_data_u32(0);
+        self.sym_fixups.push((self.cur_sec, off, sym, R_AARCH64_ABS32, addend));
+    }
+
+    /// Emit a 64-bit pointer relocated to `runtimeLoadBias + vaddr_addend` (`R_AARCH64_RELATIVE`).
+    #[inline]
+    pub fn emit_relative_base(&mut self, vaddr_addend: i64) {
+        let off = self.cur_offset();
+        self.emit_u64(0);
+        self.sections[self.cur_sec].relocs.push(ElfReloc {
+            offset: off as u64,
+            sym_name: String::new(),
+            target_sec: None,
+            r_type: R_AARCH64_RELATIVE,
+            addend: vaddr_addend,
+        });
+    }
+
+    /// Resolve all local fixups + intra-section hidden symbol calls and return
+    /// an in-memory `CompiledObjectUnit` suitable for direct `ET_DYN` linking or
+    /// `.o` serialization.
+    pub fn into_compiled_unit(mut self) -> Result<CompiledObjectUnit, String> {
         for fx in self.local_fixups {
             let tdef = self.labels[fx.target.0 as usize];
             if !tdef.bound {
@@ -645,29 +716,6 @@ impl A64ObjectBuilder {
             });
         }
 
-        if !self.fdes.is_empty() {
-            let eh = build_eh_frame(&self.fdes);
-            let relocs = eh
-                .relocs
-                .into_iter()
-                .map(|r| ElfReloc {
-                    offset: r.eh_offset,
-                    sym_name: String::new(),
-                    target_sec: Some(r.target_sec_idx),
-                    r_type: R_AARCH64_PREL32,
-                    addend: r.addend,
-                })
-                .collect();
-            self.sections.push(ElfSection {
-                name: ".eh_frame".to_owned(),
-                sh_type: SHT_PROGBITS,
-                sh_flags: SHF_ALLOC,
-                align: 8,
-                data: eh.bytes,
-                relocs,
-            });
-        }
-
         let mut elf_syms: Vec<ElfSymbol> =
             Vec::with_capacity(self.mapping_syms.len() + self.syms.len());
         for (sec_idx, value, is_code) in self.mapping_syms {
@@ -693,7 +741,40 @@ impl A64ObjectBuilder {
             });
         }
 
-        Ok(write_elf64(&self.sections, &elf_syms))
+        Ok(CompiledObjectUnit {
+            sections: self.sections,
+            symbols: elf_syms,
+            fdes: self.fdes,
+        })
+    }
+
+    /// Resolve all local fixups + symbol relocations and emit the final ELF64 `.o` bytes.
+    pub fn finish_elf64(self) -> Result<Vec<u8>, String> {
+        let mut unit = self.into_compiled_unit()?;
+        if !unit.fdes.is_empty() {
+            let eh = build_eh_frame(&unit.fdes);
+            let relocs = eh
+                .relocs
+                .into_iter()
+                .map(|r| ElfReloc {
+                    offset: r.eh_offset,
+                    sym_name: String::new(),
+                    target_sec: Some(r.target_sec_idx),
+                    r_type: R_AARCH64_PREL32,
+                    addend: r.addend,
+                })
+                .collect();
+            unit.sections.push(ElfSection {
+                name: ".eh_frame".to_owned(),
+                sh_type: SHT_PROGBITS,
+                sh_flags: SHF_ALLOC,
+                align: 8,
+                data: eh.bytes,
+                relocs,
+            });
+        }
+
+        Ok(write_elf64(&unit.sections, &unit.symbols))
     }
 }
 

@@ -14,12 +14,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use starboard_kit_tools::{ctr_extract, fingerprint, manifest, ninja, unwind};
+use starboard_kit_tools::{ctr_extract, fingerprint, manifest, ninja, switch_setup, unwind};
 
 fn print_usage() {
     eprintln!(
         "Usage: starboard-kit-tools <subcommand> [args...]\n\
          Subcommands:\n\
+         \x20 setup-switch [DUMP] [--nro N] [--out DIR]         Zero-dep Switch SD card setup (~2s)\n\
          \x20 check-elf <ELF>                                   Verify 0 FEAT_GCS unwind insns\n\
          \x20 patch-unwind [--self-test | --compiler/--libgcc]  Strip FEAT_GCS from unwind-dw2.o\n\
          \x20 runtime-fingerprint [REPO_DIR]                    Compute Switch runtime SHA-256\n\
@@ -219,6 +220,85 @@ fn cmd_ninja_progress(args: &[String]) -> Result<i32, String> {
     ninja::run_ninja_progress(Path::new(&args[0]), &args[sep + 1..])
 }
 
+fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let mut dump_path: Option<PathBuf> = None;
+    let mut nro_path: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut supported_path: Option<PathBuf> = None;
+    let mut allow_any = false;
+    let mut sample_profile = false;
+    let mut version_override: Option<String> = None;
+    let mut jobs = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = |idx: &mut usize, flag: &str| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("missing argument for {flag}"))
+        };
+        match a {
+            "--nro" => nro_path = Some(PathBuf::from(next(&mut i, a)?)),
+            "--out" | "-o" => out_dir = Some(PathBuf::from(next(&mut i, a)?)),
+            "--supported" => supported_path = Some(PathBuf::from(next(&mut i, a)?)),
+            "--allow-any" => allow_any = true,
+            "--aot-sample-profile" => sample_profile = true,
+            "--version" => version_override = Some(next(&mut i, a)?),
+            "--jobs" | "-j" => {
+                jobs = next(&mut i, a)?
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --jobs: {e}"))?;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option for setup-switch: {other}"));
+            }
+            pos => {
+                if dump_path.is_some() {
+                    return Err(format!("unexpected extra argument for setup-switch: {pos}"));
+                }
+                dump_path = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+
+    let dump_path = match dump_path {
+        Some(p) => p,
+        None => switch_setup::find_single_dump_in_dir(&cwd)?
+            .ok_or("usage: starboard-kit-tools setup-switch <DUMP> [--nro sm3dl.nro] [--out DIR]")?,
+    };
+    if nro_path.is_none() {
+        nro_path = switch_setup::find_default_nro(exe_dir.as_deref(), &cwd);
+    }
+    let out_sd_root = out_dir.unwrap_or_else(|| cwd.join("sd"));
+    let summary = switch_setup::run_switch_setup(&switch_setup::SwitchSetupOptions {
+        dump_path,
+        nro_path,
+        out_sd_root,
+        supported_path,
+        allow_any,
+        jobs,
+        sample_profile,
+        version_override,
+    })?;
+    println!(
+        "setup-switch complete in {:.2}s ({} functions, {:.1} MB plugin -> {})",
+        summary.elapsed_secs,
+        summary.total_functions,
+        summary.plugin_bytes as f64 / (1024.0 * 1024.0),
+        summary.plugin_path.display()
+    );
+    Ok(0)
+}
+
 fn run() -> Result<i32, String> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
@@ -228,6 +308,7 @@ fn run() -> Result<i32, String> {
     let sub = args[0].as_str();
     let rest = &args[1..];
     match sub {
+        "setup-switch" => cmd_setup_switch(rest),
         "check-elf" => {
             if rest.len() != 1 {
                 return Err("usage: starboard-kit-tools check-elf <ELF>".into());

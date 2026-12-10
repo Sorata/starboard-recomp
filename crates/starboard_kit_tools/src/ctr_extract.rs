@@ -533,13 +533,15 @@ pub struct SupportedVersion {
     pub exheader_sha256: String,
 }
 
-/// Minimal zero-dep parser for `kit/supported.json`.
-pub fn load_supported_versions(path: &Path) -> Result<Vec<SupportedVersion>, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+/// Minimal zero-dep parser for `kit/supported.json` text.
+pub fn parse_supported_versions_str(
+    text: &str,
+    label: &str,
+) -> Result<Vec<SupportedVersion>, String> {
     let mut out = Vec::new();
-    let mut rest = text.as_str();
+    let mut rest = text;
     let Some(vpos) = rest.find("\"versions\"") else {
-        return Err(format!("missing 'versions' array in {}", path.display()));
+        return Err(format!("missing 'versions' array in {label}"));
     };
     rest = &rest[vpos..];
     while let Some(obj_start) = rest.find('{') {
@@ -584,6 +586,12 @@ pub fn load_supported_versions(path: &Path) -> Result<Vec<SupportedVersion>, Str
         }
     }
     Ok(out)
+}
+
+/// Minimal zero-dep parser for `kit/supported.json`.
+pub fn load_supported_versions(path: &Path) -> Result<Vec<SupportedVersion>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    parse_supported_versions_str(&text, &path.display().to_string())
 }
 
 fn verify_supported(
@@ -864,6 +872,18 @@ pub fn extract_dump_opt(
     out: &Path,
     supported_path: Option<&Path>,
 ) -> Result<(), String> {
+    let supported = match supported_path {
+        Some(p) => Some(load_supported_versions(p)?),
+        None => None,
+    };
+    extract_dump_with_versions(dump, out, supported.as_deref())
+}
+
+pub fn extract_dump_with_versions(
+    dump: &Path,
+    out: &Path,
+    supported: Option<&[SupportedVersion]>,
+) -> Result<(), String> {
     if !dump.exists() {
         return Err(format!("no such file or folder: {}", dump.display()));
     }
@@ -882,12 +902,8 @@ pub fn extract_dump_opt(
         ));
     }
 
-    let supported = match supported_path {
-        Some(p) => Some(load_supported_versions(p)?),
-        None => None,
-    };
     let fp = dump_fingerprint_token(dump)?;
-    if let Some((name, title)) = try_reuse_extraction(out, &fp, supported.as_deref()) {
+    if let Some((name, title)) = try_reuse_extraction(out, &fp, supported) {
         println!("dump: {name}, title '{title}' (reused)");
         return Ok(());
     }
@@ -958,7 +974,7 @@ pub fn extract_dump_opt(
     let regions = fs::read(out.join("exefs").join("icon"))
         .map(|b| release_regions_from_smdh(&b))
         .unwrap_or_default();
-    let name = match supported.as_deref() {
+    let name = match supported {
         Some(list) => match verify_supported(list, &code_hash, &exheader_hash, &regions) {
             Ok(n) => n,
             Err(e) => {

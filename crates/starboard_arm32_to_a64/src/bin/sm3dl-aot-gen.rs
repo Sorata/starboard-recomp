@@ -26,7 +26,9 @@ use starboard_arm32_to_a64::abi::{
 use starboard_arm32_to_a64::cpp_emitter::{compile_program_to_cpp_dir, CppCompileOptions};
 use starboard_arm32_to_a64::ir::build_ir_from_program;
 use starboard_arm32_to_a64::json_loader::{load_program_and_selection, load_selection_only};
-use starboard_arm32_to_a64::shard::{compile_program_to_dir, CompileOptions};
+use starboard_arm32_to_a64::shard::{
+    compile_program_to_dir, compile_program_to_switch_plugin, CompileOptions,
+};
 use starboard_ctr_discover::{
     discover_program, parse_exheader_segments, render_closed_selection_json, render_inventory_csv,
     render_program_manifest_json,
@@ -54,6 +56,7 @@ fn print_usage() {
          \x20 Mode 1 (JSON): sm3dl-aot-gen --program <json> --selection <json> --code <bin> --out-dir <dir> [opts]\n\
          \x20 Mode 2 (ROM):  sm3dl-aot-gen --code <bin> --exheader <bin> [--selection <json>] --out-dir <dir> [opts]\n\
          Options:\n\
+         \x20 --emit-switch-plugin PATH   Emit a standalone zero-dependency AArch64 ET_DYN Switch plugin (.so)\n\
          \x20 --emit-cpp                  Emit portable C++20 shards (.cpp) instead of AArch64 ELF64 .o\n\
          \x20 --shards N                  Number of output shards (default: 16)\n\
          \x20 --jobs N                    Parallel worker threads (default: available CPUs)\n\
@@ -93,6 +96,7 @@ fn run() -> Result<(), String> {
     let mut code_path: Option<PathBuf> = None;
     let mut exheader_path: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
+    let mut switch_plugin_out: Option<PathBuf> = None;
     let mut write_program_dir: Option<PathBuf> = None;
     let mut profile = String::from("ctr");
 
@@ -122,6 +126,7 @@ fn run() -> Result<(), String> {
             "--code" => code_path = Some(PathBuf::from(next(&mut i, a)?)),
             "--exheader" => exheader_path = Some(PathBuf::from(next(&mut i, a)?)),
             "--out-dir" | "--output" => out_dir = Some(PathBuf::from(next(&mut i, a)?)),
+            "--emit-switch-plugin" => switch_plugin_out = Some(PathBuf::from(next(&mut i, a)?)),
             "--write-program-dir" => write_program_dir = Some(PathBuf::from(next(&mut i, a)?)),
             "--profile" => profile = next(&mut i, a)?,
             "--emit-cpp" => emit_cpp = true,
@@ -211,7 +216,12 @@ fn run() -> Result<(), String> {
     opts.excluded_literal_ranges.extend(extra_excluded_literals);
     cpp_opts.excluded_literal_ranges = opts.excluded_literal_ranges.clone();
 
-    let out_dir = out_dir.ok_or("missing required --out-dir")?;
+    if switch_plugin_out.is_none() && out_dir.is_none() {
+        return Err("missing required --out-dir or --emit-switch-plugin <PATH>".into());
+    }
+    if switch_plugin_out.is_some() && emit_cpp {
+        return Err("--emit-switch-plugin cannot be combined with --emit-cpp".into());
+    }
     let t0 = Instant::now();
 
     let code_bytes = if let Some(ref cp) = code_path {
@@ -313,14 +323,40 @@ fn run() -> Result<(), String> {
     };
 
     let t_load = t0.elapsed();
-    if emit_cpp {
+    if let Some(ref plugin_path) = switch_plugin_out {
+        let result = compile_program_to_switch_plugin(
+            &functions,
+            &external_entries,
+            literal_bytes,
+            plugin_path,
+            &opts,
+        )?;
+        let t_total = t0.elapsed();
+        eprintln!(
+            "sm3dl-aot-gen: compiled {} functions ({} ARM32 insns) -> {} ({:.2} MB ET_DYN, rx={:.2} MB, rw={:.2} KB mem, {} imports, {} relocs, {} folded literals, sample_profile={}) in {:.3}s (load/discover={:.3}s, codegen+link={:.3}s)",
+            result.total_functions,
+            result.total_instructions,
+            result.output_path.display(),
+            result.elf_stats.total_bytes as f64 / (1024.0 * 1024.0),
+            result.elf_stats.rx_bytes as f64 / (1024.0 * 1024.0),
+            result.elf_stats.rw_mem_bytes as f64 / 1024.0,
+            result.elf_stats.import_count,
+            result.elf_stats.rela_dyn_count + result.elf_stats.rela_plt_count,
+            result.folded_literals,
+            opts.emit.sample_profile,
+            t_total.as_secs_f64(),
+            t_load.as_secs_f64(),
+            (t_total - t_load).as_secs_f64(),
+        );
+    } else if emit_cpp {
+        let out_dir = out_dir.as_ref().unwrap();
         let result = compile_program_to_cpp_dir(
             &functions,
             &external_entries,
             literal_bytes,
             &program_sha256,
             &selection_sha256,
-            Path::new(&out_dir),
+            Path::new(out_dir),
             &cpp_opts,
         )?;
         let t_total = t0.elapsed();
@@ -337,13 +373,14 @@ fn run() -> Result<(), String> {
             (t_total - t_load).as_secs_f64(),
         );
     } else {
+        let out_dir = out_dir.as_ref().unwrap();
         let result = compile_program_to_dir(
             &functions,
             &external_entries,
             literal_bytes,
             &program_sha256,
             &selection_sha256,
-            Path::new(&out_dir),
+            Path::new(out_dir),
             &opts,
         )?;
         let t_total = t0.elapsed();

@@ -6,7 +6,13 @@ description = "Zero-dependency Rust build-kit & Switch toolchain utilities (chec
 
 [dependencies]
 starboard_arm32 = { path = "../starboard_arm32" }
+starboard_arm32_to_a64 = { path = "../starboard_arm32_to_a64" }
+starboard_ctr_discover = { path = "../starboard_ctr_discover" }
 
 [[bin]]
 name = "starboard-kit-tools"
 path = "src/bin/starboard-kit-tools.rs"
+
+[[bin]]
+name = "sm3dl-switch-setup"
+path = "src/bin/sm3dl-switch-setup.rs"

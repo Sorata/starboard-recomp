@@ -31,4 +31,6 @@ name = "starboard_kit_tools"
 version = "0.1.0"
 dependencies = [
  "starboard_arm32",
+ "starboard_arm32_to_a64",
+ "starboard_ctr_discover",
 ]

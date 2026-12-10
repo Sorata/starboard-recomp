@@ -7,13 +7,35 @@ use std::collections::HashMap;
 
 pub const EM_AARCH64: u16 = 183;
 pub const ET_REL: u16 = 1;
+pub const ET_DYN: u16 = 3;
+
+pub const PT_LOAD: u32 = 1;
+pub const PT_DYNAMIC: u32 = 2;
+
+pub const PF_X: u32 = 1;
+pub const PF_W: u32 = 2;
+pub const PF_R: u32 = 4;
 
 pub const SHT_NULL: u32 = 0;
 pub const SHT_PROGBITS: u32 = 1;
 pub const SHT_SYMTAB: u32 = 2;
 pub const SHT_STRTAB: u32 = 3;
 pub const SHT_RELA: u32 = 4;
+pub const SHT_DYNAMIC: u32 = 6;
 pub const SHT_NOBITS: u32 = 8;
+pub const SHT_DYNSYM: u32 = 11;
+
+pub const DT_NULL: u64 = 0;
+pub const DT_PLTRELSZ: u64 = 2;
+pub const DT_STRTAB: u64 = 5;
+pub const DT_SYMTAB: u64 = 6;
+pub const DT_RELA: u64 = 7;
+pub const DT_RELASZ: u64 = 8;
+pub const DT_RELAENT: u64 = 9;
+pub const DT_STRSZ: u64 = 10;
+pub const DT_SYMENT: u64 = 11;
+pub const DT_PLTREL: u64 = 20;
+pub const DT_JMPREL: u64 = 23;
 
 pub const SHF_WRITE: u64 = 0x1;
 pub const SHF_ALLOC: u64 = 0x2;
@@ -33,6 +55,7 @@ pub const STV_HIDDEN: u8 = 2;
 
 // Standard AArch64 ELF64 relocation types.
 pub const R_AARCH64_ABS64: u32 = 257;
+pub const R_AARCH64_ABS32: u32 = 258;
 pub const R_AARCH64_PREL32: u32 = 261;
 pub const R_AARCH64_ADR_PREL_LO21: u32 = 274;
 pub const R_AARCH64_ADR_PREL_PG_HI21: u32 = 275;
@@ -46,6 +69,9 @@ pub const R_AARCH64_LDST16_ABS_LO12_NC: u32 = 284;
 pub const R_AARCH64_LDST32_ABS_LO12_NC: u32 = 285;
 pub const R_AARCH64_LDST64_ABS_LO12_NC: u32 = 286;
 pub const R_AARCH64_LDST128_ABS_LO12_NC: u32 = 299;
+pub const R_AARCH64_GLOB_DAT: u32 = 1025;
+pub const R_AARCH64_JUMP_SLOT: u32 = 1026;
+pub const R_AARCH64_RELATIVE: u32 = 1027;
 
 #[derive(Debug, Clone)]
 pub struct ElfReloc {

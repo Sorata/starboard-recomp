@@ -8,9 +8,11 @@ pub mod builder;
 pub mod eh_frame;
 pub mod elf64;
 pub mod encode;
+pub mod et_dyn;
 pub mod gas_parser;
 
-pub use builder::{A64ObjectBuilder, LabelId, SymId};
+pub use builder::{A64ObjectBuilder, CompiledObjectUnit, LabelId, SymId};
+pub use et_dyn::{link_aarch64_et_dyn, LinkedEtDynStats};
 pub use gas_parser::assemble_gas_to_elf64;
 
 #[cfg(test)]
@@ -142,5 +144,74 @@ sample_fn:
         assert!(elf.windows(b".data.rel.ro".len()).any(|w| w == b".data.rel.ro"));
         assert!(elf.windows(b".rela.data.rel.ro".len()).any(|w| w == b".rela.data.rel.ro"));
         assert!(elf.windows(b".eh_frame".len()).any(|w| w == b".eh_frame"));
+    }
+
+    #[test]
+    fn link_et_dyn_multi_unit_plt_relocs_bss_and_eh_frame() {
+        // Unit 0: hidden callee calling external host helper + referencing .bss symbol
+        let mut u0 = A64ObjectBuilder::new();
+        u0.switch_text();
+        let ext_helper = u0.intern_sym("host_helper");
+        let bss_cache = u0.intern_sym("g_cache");
+        let callee = u0.define_func_sym("internal_callee", true);
+        u0.cfi_startproc();
+        u0.adrp_sym(10, bss_cache);
+        u0.add_lo12_sym(10, 10, bss_cache);
+        u0.bl_sym(ext_helper);
+        u0.emit_u32(encode::enc_br_blr_ret(2, 30));
+        u0.cfi_endproc();
+        u0.end_sym_size(callee);
+        let unit0 = u0.into_compiled_unit().expect("unit0");
+
+        // Unit 1: exported query fn + descriptor in .data.rel.ro + RO offset table + .bss
+        let mut u1 = A64ObjectBuilder::new();
+        u1.switch_bss(64);
+        let sym_cache = u1.define_object_sym("g_cache", true);
+        u1.emit_zero_bytes(32768);
+        u1.end_sym_size(sym_cache);
+
+        u1.switch_rodata();
+        u1.align(4);
+        let sym_callee = u1.intern_sym("internal_callee");
+        let sym_offsets = u1.define_object_sym("g_offsets", true);
+        u1.emit_abs32_sym(sym_callee, 0);
+        u1.end_sym_size(sym_offsets);
+
+        u1.switch_data_rel_ro();
+        u1.align(8);
+        let sym_desc = u1.define_object_sym("g_desc", true);
+        u1.emit_relative_base(0);
+        u1.emit_abs64_sym(sym_offsets, 0);
+        u1.emit_abs64_sym(sym_cache, 0);
+        u1.end_sym_size(sym_desc);
+
+        u1.switch_text();
+        u1.align(4);
+        let query = u1.define_func_sym("my_export_query", false);
+        u1.cfi_startproc();
+        u1.adrp_sym(0, sym_desc);
+        u1.add_lo12_sym(0, 0, sym_desc);
+        u1.bl_sym(sym_callee);
+        u1.emit_u32(encode::enc_br_blr_ret(2, 30));
+        u1.cfi_endproc();
+        u1.end_sym_size(query);
+        let unit1 = u1.into_compiled_unit().expect("unit1");
+
+        let (so, stats) = link_aarch64_et_dyn(&[unit0, unit1]).expect("link et_dyn");
+        assert_eq!(&so[0..4], b"\x7fELF");
+        assert_eq!(so[4], 2); // ELFCLASS64
+        assert_eq!(so[5], 1); // ELFDATA2LSB
+        assert_eq!(u16::from_le_bytes([so[16], so[17]]), elf64::ET_DYN);
+        assert_eq!(u16::from_le_bytes([so[18], so[19]]), elf64::EM_AARCH64);
+        assert_eq!(stats.export_count, 1);
+        assert_eq!(stats.import_count, 1);
+        assert_eq!(stats.rela_dyn_count, 3); // base + offsets + cache
+        assert_eq!(stats.rela_plt_count, 1); // host_helper
+        assert!(stats.rw_mem_bytes >= stats.rw_file_bytes + 32768);
+        assert!(stats.eh_frame_bytes >= 8);
+        assert!(so.windows(b"my_export_query\0".len()).any(|w| w == b"my_export_query\0"));
+        assert!(so.windows(b"host_helper\0".len()).any(|w| w == b"host_helper\0"));
+        // Verify internal_callee is NOT leaked into .dynstr (it's STV_HIDDEN).
+        assert!(!so.windows(b"internal_callee\0".len()).any(|w| w == b"internal_callee\0"));
     }
 }
