@@ -1,10 +1,13 @@
 //! Zero-dependency Rust build-kit & Switch toolchain utilities.
 
 pub mod ctr_extract;
+pub mod dev_checks;
 pub mod fingerprint;
 pub mod jpeg;
+pub mod log_tools;
 pub mod manifest;
 pub mod ninja;
+pub mod release_manifest;
 pub mod switch_setup;
 pub mod unwind;
 pub mod zip_store;

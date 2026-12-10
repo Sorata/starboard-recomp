@@ -14,20 +14,35 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use starboard_kit_tools::{ctr_extract, fingerprint, manifest, ninja, switch_setup, unwind};
+use starboard_kit_tools::{
+    ctr_extract, dev_checks, fingerprint, log_tools, manifest, ninja, release_manifest,
+    switch_setup, unwind,
+};
 
 fn print_usage() {
     eprintln!(
         "Usage: starboard-kit-tools <subcommand> [args...]\n\
          Subcommands:\n\
-         \x20 setup-switch [DUMP] [--nro N] [--out DIR]         Zero-dep Switch SD card setup (~2s)\n\
-         \x20 check-elf <ELF>                                   Verify 0 FEAT_GCS unwind insns\n\
-         \x20 patch-unwind [--self-test | --compiler/--libgcc]  Strip FEAT_GCS from unwind-dw2.o\n\
-         \x20 runtime-fingerprint [REPO_DIR]                    Compute Switch runtime SHA-256\n\
-         \x20 generated-digest <DIR>                            Compute generated C++/H SHA-256\n\
-         \x20 process-manifest --exheader ... --output ...      Build CTR process manifest JSON\n\
-         \x20 extract-dump [--check-only] [--supported P] D [O] Extract decrypted 3DS dump + icon.jpg\n\
-         \x20 ninja-progress <LOG_FILE> -- <CMD> [ARGS...]      Run Ninja with concise live progress"
+         \x20 setup-switch [DUMP] [--nro N] [--out DIR]          Zero-dep Switch SD card setup (~0.6s)\n\
+         \x20 pack-switch-release-manifest --nro N ...           Emit/verify sm3dl-switch-release.json\n\
+         \x20 check-elf <ELF>                                    Verify 0 FEAT_GCS unwind insns\n\
+         \x20 patch-unwind [--self-test | --compiler/--libgcc]   Strip FEAT_GCS from unwind-dw2.o\n\
+         \x20 runtime-fingerprint [REPO_DIR]                     Compute Switch runtime SHA-256\n\
+         \x20 generated-digest <DIR>                             Compute generated C++/H SHA-256\n\
+         \x20 process-manifest --exheader ... --output ...       Build CTR process manifest JSON\n\
+         \x20 extract-dump [--check-only] [--supported P] D [O]  Extract decrypted 3DS dump + icon.jpg\n\
+         \x20 ninja-progress <LOG_FILE> -- <CMD> [ARGS...]       Run Ninja with concise live progress\n\
+         \x20 check-menu-defaults [FILE]                         Static check settings menu off-values\n\
+         \x20 check-pica-shaders [PATHS...]                      Verify PICA shader inventory hashes\n\
+         \x20 check-legacy-names [REPO_DIR]                      Verify 0 legacy pre-B41 tokens outside LICENSES/\n\
+         \x20 console-log-summary <LOGDIR>                       Summarize Switch perf.txt + deko3d.txt\n\
+         \x20 soak-summary <LOGDIR> [LABEL]                      Summarize long soak perf/deko3d/hang\n\
+         \x20 abcycle-summary <LOGDIR|PERF> [FIELD ...]          Summarize config/ab_cycle comparisons\n\
+         \x20 held-split <PERF> [PERF ...]                       Split pica_submit in held vs even windows\n\
+         \x20 hang-symbols <REPORT> <ELF> [--module M] ...       Symbolize hang.txt / Atmosphere crashes\n\
+         \x20 runs-table <LOGDIR>                                Per-run table for perf-split folders\n\
+         \x20 sweep-compare [--dir DIR] <NEW> [OLD ...]          Compare flicker sweeps against baselines\n\
+         \x20 perf-split <LOGDIR>                                Split appended perf.txt/hitches.txt into runN"
     );
 }
 
@@ -299,6 +314,200 @@ fn cmd_setup_switch(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+fn cmd_pack_release_manifest(args: &[String]) -> Result<i32, String> {
+    let mut nro: Option<PathBuf> = None;
+    let mut verify: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut version = String::new();
+    let mut nro_url = String::new();
+    let mut tag = String::new();
+    let mut commit = String::new();
+    let mut published_at = String::new();
+    let mut title_plugin_abi: Option<u32> = None;
+    let mut memory_write_obs_abi: Option<u32> = None;
+    let mut notes = String::new();
+    let mut check_elf: Option<PathBuf> = None;
+    let mut repo_root: Option<PathBuf> = None;
+    let mut write_sha256 = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = |idx: &mut usize, flag: &str| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("missing argument for {flag}"))
+        };
+        match a {
+            "--nro" => nro = Some(PathBuf::from(next(&mut i, a)?)),
+            "--verify" => verify = Some(PathBuf::from(next(&mut i, a)?)),
+            "--out" => out = Some(PathBuf::from(next(&mut i, a)?)),
+            "--version" => version = next(&mut i, a)?,
+            "--nro-url" => nro_url = next(&mut i, a)?,
+            "--tag" => tag = next(&mut i, a)?,
+            "--commit" => commit = next(&mut i, a)?,
+            "--published-at" => published_at = next(&mut i, a)?,
+            "--title-plugin-abi" => {
+                title_plugin_abi = Some(
+                    next(&mut i, a)?
+                        .parse::<u32>()
+                        .map_err(|e| format!("invalid --title-plugin-abi: {e}"))?,
+                );
+            }
+            "--memory-write-obs-abi" => {
+                memory_write_obs_abi = Some(
+                    next(&mut i, a)?
+                        .parse::<u32>()
+                        .map_err(|e| format!("invalid --memory-write-obs-abi: {e}"))?,
+                );
+            }
+            "--notes" => notes = next(&mut i, a)?,
+            "--check-elf" => check_elf = Some(PathBuf::from(next(&mut i, a)?)),
+            "--repo-root" => repo_root = Some(PathBuf::from(next(&mut i, a)?)),
+            "--write-sha256" => write_sha256 = true,
+            other => return Err(format!("unknown argument for pack-switch-release-manifest: {other}")),
+        }
+        i += 1;
+    }
+
+    let nro_path = nro.ok_or("missing required --nro")?;
+    if let Some(verify_path) = verify {
+        let m = match release_manifest::verify_manifest_against_nro(&verify_path, &nro_path) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("pack-switch-release-manifest: {e}");
+                return Ok(2);
+            }
+        };
+        println!(
+            "verified {} against {} (version={} abi={}/{} size={} sha256={}...)",
+            verify_path.display(),
+            nro_path.display(),
+            m.version,
+            m.title_plugin_abi,
+            m.memory_write_obs_abi,
+            m.nro_size,
+            &m.nro_sha256[..12.min(m.nro_sha256.len())]
+        );
+        return Ok(0);
+    }
+
+    let out_path = out.ok_or("--version, --nro-url, and --out are required unless --verify is used")?;
+    if version.is_empty() || nro_url.is_empty() {
+        return Err("--version, --nro-url, and --out are required unless --verify is used".into());
+    }
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let eff_repo = repo_root.or_else(|| {
+        if cwd
+            .join("tools/sm3dl/native_game_runtime/sm3dl_title_whole_aot_abi.h")
+            .is_file()
+        {
+            Some(cwd.clone())
+        } else {
+            None
+        }
+    });
+    if commit.is_empty() {
+        if let Some(ref rr) = eff_repo {
+            commit = release_manifest::git_head_short(rr);
+        }
+    }
+
+    let m = match release_manifest::build_manifest(
+        &nro_path,
+        &release_manifest::BuildManifestOptions {
+            version: &version,
+            nro_url: &nro_url,
+            tag: &tag,
+            commit: &commit,
+            published_at: &published_at,
+            title_plugin_abi,
+            memory_write_obs_abi,
+            notes: &notes,
+            check_elf: check_elf.as_deref(),
+            repo_root: eff_repo.as_deref(),
+        },
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("pack-switch-release-manifest: {e}");
+            return Ok(2);
+        }
+    };
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+    }
+    fs::write(&out_path, m.to_json_pretty().as_bytes())
+        .map_err(|e| format!("write {}: {e}", out_path.display()))?;
+    if write_sha256 {
+        let nro_name = nro_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("sm3dl.nro");
+        let sha_path = out_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!("{nro_name}.sha256"));
+        fs::write(&sha_path, format!("{}  {nro_name}\n", m.nro_sha256))
+            .map_err(|e| format!("write {}: {e}", sha_path.display()))?;
+    }
+    println!(
+        "wrote {} (version={} abi={}/{} size={} sha256={})",
+        out_path.display(),
+        m.version,
+        m.title_plugin_abi,
+        m.memory_write_obs_abi,
+        m.nro_size,
+        m.nro_sha256
+    );
+    Ok(0)
+}
+
+fn cmd_check_menu_defaults(args: &[String]) -> Result<i32, String> {
+    let path = args.first().map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from("tools/sm3dl/native_game_runtime/sm3dl_native_settings_menu_runtime.cpp")
+    });
+    let text = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let bad = dev_checks::check_menu_defaults_text(&text);
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    if !bad.is_empty() {
+        eprintln!(
+            "{fname}: rows on by default without an explicit off text (std::string(\"0\")): {}",
+            bad.join(", ")
+        );
+        return Ok(1);
+    }
+    println!("check-menu-defaults: every default-on row of {fname} writes 0 for off");
+    Ok(0)
+}
+
+fn cmd_check_pica_shaders(args: &[String]) -> Result<i32, String> {
+    let targets: Vec<PathBuf> = if args.is_empty() {
+        vec![PathBuf::from("tools/sm3dl/native_pica_frontend/profiles")]
+    } else {
+        args.iter().map(PathBuf::from).collect()
+    };
+    match dev_checks::check_pica_shader_inventories(&targets) {
+        Ok((files, shaders)) => {
+            println!("check-pica-shaders: ok ({files} file(s), {shaders} shaders verified)");
+            Ok(0)
+        }
+        Err(errs) => {
+            for e in errs.iter().take(20) {
+                eprintln!("FAIL: {e}");
+            }
+            if errs.len() > 20 {
+                eprintln!("... and {} more error(s)", errs.len() - 20);
+            }
+            Ok(1)
+        }
+    }
+}
+
 fn run() -> Result<i32, String> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
@@ -309,6 +518,7 @@ fn run() -> Result<i32, String> {
     let rest = &args[1..];
     match sub {
         "setup-switch" => cmd_setup_switch(rest),
+        "pack-switch-release-manifest" => cmd_pack_release_manifest(rest),
         "check-elf" => {
             if rest.len() != 1 {
                 return Err("usage: starboard-kit-tools check-elf <ELF>".into());
@@ -337,6 +547,143 @@ fn run() -> Result<i32, String> {
         "process-manifest" => cmd_process_manifest(rest),
         "extract-dump" => cmd_extract_dump(rest),
         "ninja-progress" => cmd_ninja_progress(rest),
+        "check-menu-defaults" => cmd_check_menu_defaults(rest),
+        "check-pica-shaders" => cmd_check_pica_shaders(rest),
+        "check-legacy-names" => {
+            let repo = rest
+                .first()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let (bad_paths, bad_files) = dev_checks::check_legacy_names(&repo)?;
+            if !bad_paths.is_empty() {
+                eprintln!("Paths still matching ({}):", bad_paths.len());
+                for p in bad_paths.iter().take(30) {
+                    eprintln!("  {p}");
+                }
+            }
+            if !bad_files.is_empty() {
+                eprintln!("Files still matching ({}):", bad_files.len());
+                for p in bad_files.iter().take(30) {
+                    eprintln!("  {p}");
+                }
+            }
+            if bad_paths.is_empty() && bad_files.is_empty() {
+                println!("check-legacy-names: ok (zero legacy matches outside LICENSES/)");
+                Ok(0)
+            } else {
+                Ok(1)
+            }
+        }
+        "console-log-summary" => {
+            if rest.len() != 1 {
+                return Err("usage: starboard-kit-tools console-log-summary <LOGDIR>".into());
+            }
+            print!("{}", dev_checks::format_console_log_summary(Path::new(&rest[0]))?);
+            Ok(0)
+        }
+        "soak-summary" => {
+            if rest.is_empty() {
+                return Err("usage: starboard-kit-tools soak-summary <LOGDIR> [LABEL]".into());
+            }
+            let dir = Path::new(&rest[0]);
+            let label = rest
+                .get(1)
+                .map(|s| s.as_str())
+                .or_else(|| dir.file_name().and_then(|s| s.to_str()))
+                .unwrap_or("soak");
+            print!("{}", dev_checks::format_soak_summary(dir, label)?);
+            Ok(0)
+        }
+        "abcycle-summary" => {
+            if rest.is_empty() {
+                return Err(
+                    "usage: starboard-kit-tools abcycle-summary <LOGDIR_OR_PERF> [FIELD ...]".into(),
+                );
+            }
+            print!(
+                "{}",
+                log_tools::format_abcycle_summary(Path::new(&rest[0]), &rest[1..])?
+            );
+            Ok(0)
+        }
+        "held-split" => {
+            if rest.is_empty() {
+                return Err("usage: starboard-kit-tools held-split <PERF> [PERF ...]".into());
+            }
+            let paths: Vec<PathBuf> = rest.iter().map(PathBuf::from).collect();
+            print!("{}", log_tools::format_held_split(&paths)?);
+            Ok(0)
+        }
+        "hang-symbols" => {
+            let mut opts = log_tools::HangSymbolsOptions::default();
+            let mut pos: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--module" => {
+                        i += 1;
+                        opts.module = Some(rest.get(i).ok_or("missing --module")?.clone());
+                    }
+                    "--nm" => {
+                        i += 1;
+                        opts.nm = rest.get(i).ok_or("missing --nm")?.clone();
+                    }
+                    "--cxxfilt" => {
+                        i += 1;
+                        opts.cxxfilt = rest.get(i).ok_or("missing --cxxfilt")?.clone();
+                    }
+                    "--only-named" => opts.only_named = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown option for hang-symbols: {other}"));
+                    }
+                    p => pos.push(p.to_string()),
+                }
+                i += 1;
+            }
+            if pos.len() != 2 {
+                return Err(
+                    "usage: starboard-kit-tools hang-symbols <REPORT> <ELF> [--module M] [--nm NM] [--cxxfilt F] [--only-named]".into(),
+                );
+            }
+            let (stdout, stderr) =
+                log_tools::format_hang_symbols(Path::new(&pos[0]), Path::new(&pos[1]), &opts)?;
+            print!("{stdout}");
+            eprint!("{stderr}");
+            Ok(0)
+        }
+        "runs-table" => {
+            if rest.len() != 1 {
+                return Err("usage: starboard-kit-tools runs-table <LOGDIR>".into());
+            }
+            print!("{}", log_tools::format_runs_table(Path::new(&rest[0]))?);
+            Ok(0)
+        }
+        "sweep-compare" => {
+            let mut flicker_dir =
+                PathBuf::from(env::var("FLICKER_DIR").unwrap_or_else(|_| "work/flicker".into()));
+            let mut slice = rest;
+            if slice.len() >= 2 && slice[0] == "--dir" {
+                flicker_dir = PathBuf::from(&slice[1]);
+                slice = &slice[2..];
+            }
+            if slice.is_empty() {
+                return Err(
+                    "usage: starboard-kit-tools sweep-compare [--dir DIR] <NEW> [OLD ...]".into(),
+                );
+            }
+            print!(
+                "{}",
+                log_tools::format_sweep_compare(&flicker_dir, &slice[0], &slice[1..])?
+            );
+            Ok(0)
+        }
+        "perf-split" => {
+            if rest.len() != 1 {
+                return Err("usage: starboard-kit-tools perf-split <LOGDIR>".into());
+            }
+            print!("{}", log_tools::run_perf_split(Path::new(&rest[0]))?);
+            Ok(0)
+        }
         other => Err(format!("unknown subcommand: {other} (run with --help)")),
     }
 }
