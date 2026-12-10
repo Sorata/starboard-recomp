@@ -392,6 +392,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
 
 #[cfg(test)]
 mod tests {
+    #[cfg(has_embedded_game_config)]
     use super::*;
 
     #[cfg(has_embedded_game_config)]
