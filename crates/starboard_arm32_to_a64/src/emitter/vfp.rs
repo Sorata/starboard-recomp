@@ -109,6 +109,11 @@ pub fn vfp_coalesce_kind(raw: u32) -> u8 {
 }
 
 impl<'a, 'b> FnEmitter<'a, 'b> {
+    /// BR1: Compute compact `fpscr_bad = ((fpscr >> 8) & 0x1FFFF) - 0x10000` in 3 insns
+    /// (`ldr; ubfx #8,#17; sub #0x10, lsl #12`) instead of 5 (`ldr; eor; mov; movk; and`).
+    /// Zero iff `FZ=1`, `RMode=RN(0)`, `Stride=0`, `Len=0`, exception enables=0, RAZ bits=0
+    /// (strictly implies `(fpscr ^ 0x0100_0000) & 0x0137_9F00 == 0` while preserving `DN` bit 25,
+    /// `NZCV` bits 31..28, and cumulative exception flags bits 7..0; non-zero routes safely to `slow_lbl`).
     pub fn emit_refresh_fpscr_cache(&mut self, to_cold: bool) {
         if !self.plan.use_fpscr_cache {
             return;
@@ -117,31 +122,23 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let reg = reg as u32;
             if to_cold {
                 self.scratch.cold.ldr_w(10, 23, OFF_GUEST_FPSCR);
-                self.scratch.cold.eor_w_imm(10, 10, 0x0100_0000);
-                self.scratch.cold.movz_w(11, 0x9F00, 0);
-                self.scratch.cold.movk_w(11, 0x0137, 16);
-                self.scratch.cold.and_w(reg, 10, 11);
+                self.scratch.cold.ubfx_w(10, 10, 8, 17);
+                self.scratch.cold.sub_w_imm(reg, 10, 0x10000);
             } else {
                 self.hot().ldr_w(10, 23, OFF_GUEST_FPSCR);
-                self.hot().eor_w_imm(10, 10, 0x0100_0000);
-                self.hot().movz_w(11, 0x9F00, 0);
-                self.hot().movk_w(11, 0x0137, 16);
-                self.hot().and_w(reg, 10, 11);
+                self.hot().ubfx_w(10, 10, 8, 17);
+                self.hot().sub_w_imm(reg, 10, 0x10000);
             }
         } else if to_cold {
             self.scratch.cold.ldr_w(8, 23, OFF_GUEST_FPSCR);
-            self.scratch.cold.eor_w_imm(10, 8, 0x0100_0000);
-            self.scratch.cold.movz_w(11, 0x9F00, 0);
-            self.scratch.cold.movk_w(11, 0x0137, 16);
-            self.scratch.cold.and_w(8, 10, 11);
+            self.scratch.cold.ubfx_w(8, 8, 8, 17);
+            self.scratch.cold.sub_w_imm(8, 8, 0x10000);
             self.scratch.cold.str_w(8, SP, self.fpscr_spill_off as u32);
         } else {
             let foff = self.fpscr_spill_off as u32;
             self.hot().ldr_w(8, 23, OFF_GUEST_FPSCR);
-            self.hot().eor_w_imm(10, 8, 0x0100_0000);
-            self.hot().movz_w(11, 0x9F00, 0);
-            self.hot().movk_w(11, 0x0137, 16);
-            self.hot().and_w(8, 10, 11);
+            self.hot().ubfx_w(8, 8, 8, 17);
+            self.hot().sub_w_imm(8, 8, 0x10000);
             self.hot().str_w(8, SP, foff);
             self.w8_has_fpscr_bad = self.in_cond_depth == 0;
         }
@@ -165,24 +162,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 8
             };
             let _ = require_fz;
-            // AT2: `reg = (fpscr ^ 0x0100_0000) & 0x0137_9F00` is always 0 in standard FZ=1 mode,
-            // so `cbnz reg, slow_lbl` saves 1 hot `bic` insn on every VCMP/VABS/VNEG/VCVT while
-            // remaining bit-exact for FZ=0 via `slow_lbl`.
+            // AT2 + BR1: `reg == 0` in standard FZ=1/RN mode; `cbnz reg, slow_lbl` routes
+            // any non-standard mode (including FZ=0) bit-exactly to `slow_lbl`.
             self.emit_cold_cbnz(0, reg, slow_lbl);
             return;
         }
+        // BR1: Uncached guard in 4 insns (require_fz) or 3 insns (!require_fz), zero NZCV clobber!
         self.hot().ldr_w(13, 23, OFF_GUEST_FPSCR);
         if require_fz {
-            self.hot().eor_w_imm(10, 13, 0x0100_0000);
-            self.hot().movz_w(11, 0x9F00, 0);
-            self.hot().movk_w(11, 0x0137, 16);
-            self.hot().tst_w(10, 11);
-            self.emit_cold_b(CC_NE, slow_lbl);
+            self.hot().ubfx_w(10, 13, 8, 17);
+            self.hot().sub_w_imm(10, 10, 0x10000);
+            self.emit_cold_cbnz(0, 10, slow_lbl);
         } else {
-            self.hot().movz_w(11, 0x9F00, 0);
-            self.hot().movk_w(11, 0x0037, 16);
-            self.hot().tst_w(13, 11);
-            self.emit_cold_b(CC_NE, slow_lbl);
+            self.hot().ubfx_w(10, 13, 8, 16);
+            self.emit_cold_cbnz(0, 10, slow_lbl);
         }
     }
 

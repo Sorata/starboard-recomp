@@ -591,11 +591,114 @@ fn cache_event_hits(cur_rn: u8, cur_off: i32, rn: u8, off: i32, sz: u32, is_bloc
     }
 }
 
+/// BR2: Track 1-to-1 unconditional `MOV{S} Rd, Rm` copy aliases within a basic block so
+/// C++ prologues like `MOV r4, r0; LDR r0, [r0, #8]; ... LDR r0, [r4, #4]` (`#2 0x0025065C`,
+/// `#7 0x0032FCEC`) seed and hit `rcache`/`wcache` under the surviving callee-saved alias `r4`.
+#[inline]
+fn unlink_copy_alias(aliases: &mut [u8; 15], r: u8) {
+    if r < 15 {
+        let o = aliases[r as usize];
+        if o < 15 {
+            aliases[o as usize] = 0xFF;
+            aliases[r as usize] = 0xFF;
+        }
+    }
+}
+
+fn step_copy_alias(aliases: &mut [u8; 15], raw: u32) {
+    if (raw & 0x0F00_0000) == 0x0A00_0000 && (raw >> 28) != 0xF {
+        return; // branch: no GPR writes
+    }
+    if (raw >> 28) != 0xE {
+        aliases.fill(0xFF);
+        return;
+    }
+    if (raw & 0xFFEF_0FF0) == 0xE1A0_0000 {
+        let rd = ((raw >> 12) & 0xF) as u8;
+        let rm = (raw & 0xF) as u8;
+        if rd < 15 && rm < 15 && rd != rm {
+            unlink_copy_alias(aliases, rd);
+            if aliases[rm as usize] == 0xFF {
+                aliases[rd as usize] = rm;
+                aliases[rm as usize] = rd;
+            }
+            return;
+        }
+    }
+    let (_, gw, _, _, may_throw) = crate::program_info::insn_gpr_vfp_rw(raw);
+    if may_throw
+        || (raw & 0x0F00_0000) == 0x0B00_0000
+        || (raw & 0x0FFF_FFF0) == 0x012F_FF30
+        || (raw & 0x0F00_0000) == 0x0F00_0000
+    {
+        aliases.fill(0xFF);
+        return;
+    }
+    let mut m = gw & 0x7FFF;
+    while m != 0 {
+        let r = m.trailing_zeros() as u8;
+        unlink_copy_alias(aliases, r);
+        m &= m - 1;
+    }
+}
+
+/// BR2: Compute deterministic `pc -> surviving_alias_rn` overrides for non-writeback `LDR/LDRB`
+/// and `STR/STRB` inside one basic block (shared identically by `decode_cache_events` and codegen).
+pub(crate) fn compute_block_cache_aliases(insns: &[IrInsn]) -> HashMap<u32, u8> {
+    let mut map = HashMap::new();
+    let mut aliases = [0xFFu8; 15];
+    let mut seen_rd: u16 = 0;
+    let mut seen_wr: u16 = 0;
+    for insn in insns {
+        let raw = insn.raw;
+        if (raw >> 28) == 0xE && ((raw >> 26) & 3) == 1 {
+            let rn = ((raw >> 16) & 0xF) as u8;
+            let rd = ((raw >> 12) & 0xF) as u8;
+            if (raw & 0x0330_0000) == 0x0110_0000 && rn < 15 && rd < 15 {
+                let alt = aliases[rn as usize];
+                if alt < 15
+                    && alt != rd
+                    && (rd == rn
+                        || (rn <= 3
+                            && (4..=11).contains(&alt)
+                            && (seen_rd & (1u16 << rn)) == 0))
+                {
+                    map.insert(insn.pc, alt);
+                    seen_rd |= 1u16 << alt;
+                } else {
+                    seen_rd |= 1u16 << rn;
+                }
+            } else if (raw & 0x0330_0000) == 0x0100_0000 && rn < 15 && rd < 15 {
+                let alt = aliases[rn as usize];
+                if alt < 15
+                    && rn <= 3
+                    && (4..=11).contains(&alt)
+                    && (seen_wr & (1u16 << rn)) == 0
+                {
+                    map.insert(insn.pc, alt);
+                    seen_wr |= 1u16 << alt;
+                } else {
+                    seen_wr |= 1u16 << rn;
+                }
+            } else if rn < 15 {
+                if (raw & (1 << 20)) != 0 {
+                    seen_rd |= 1u16 << rn;
+                } else {
+                    seen_wr |= 1u16 << rn;
+                }
+            }
+        }
+        step_copy_alias(&mut aliases, raw);
+    }
+    map
+}
+
 fn decode_cache_events(
     insns: &[IrInsn],
     is_write: bool,
     wcache_claimed: Option<&HashSet<u32>>,
 ) -> Vec<CacheEvent> {
+    let alias_map = compute_block_cache_aliases(insns);
     let mut out = Vec::with_capacity(insns.len());
     for insn in insns {
         let raw = insn.raw;
@@ -643,17 +746,18 @@ fn decode_cache_events(
                 let rn = ((raw >> 16) & 0xF) as u8;
                 let rd = ((raw >> 12) & 0xF) as u8;
                 if rn != 15 && rd != 15 {
+                    let use_rn = alias_map.get(&insn.pc).copied().unwrap_or(rn);
                     let imm = (raw & 0xFFF) as i32;
                     let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
                     let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
                     out.push(CacheEvent::Access {
                         pc: insn.pc,
-                        rn,
+                        rn: use_rn,
                         off,
                         sz,
                         post_shift: 0,
                         clobbers: 1u16 << rd,
-                        allow_seed: rd != rn && (-4095..=4095).contains(&off),
+                        allow_seed: rd != use_rn && (-4095..=4095).contains(&off),
                         is_block_op: false,
                     });
                     continue;
@@ -867,12 +971,13 @@ fn decode_cache_events(
                 let rn = ((raw >> 16) & 0xF) as u8;
                 let rd = ((raw >> 12) & 0xF) as u8;
                 if rn != 15 && rd != 15 {
+                    let use_rn = alias_map.get(&insn.pc).copied().unwrap_or(rn);
                     let imm = (raw & 0xFFF) as i32;
                     let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
                     let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
                     out.push(CacheEvent::Access {
                         pc: insn.pc,
-                        rn,
+                        rn: use_rn,
                         off,
                         sz,
                         post_shift: 0,
@@ -3222,6 +3327,8 @@ pub struct FnEmitter<'a, 'b> {
     pub rcache_seed_pcs: HashSet<u32>,
     pub wcache: Option<(u8, i32)>,
     pub wcache_seed_pcs: HashSet<u32>,
+    /// BR2: Per-block `pc -> surviving_alias_rn` overrides from `MOV{S} Rd, Rm`.
+    pub cache_alias_base: HashMap<u32, u8>,
     pub nz_only_hw_pcs: HashSet<u32>,
     pub nz_ephemeral_hw_pcs: HashSet<u32>,
     pub w8_has_fpscr_bad: bool,
@@ -4269,6 +4376,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             rcache_seed_pcs: HashSet::new(),
             wcache: None,
             wcache_seed_pcs: HashSet::new(),
+            cache_alias_base: HashMap::new(),
             nz_only_hw_pcs: HashSet::new(),
             nz_ephemeral_hw_pcs: HashSet::new(),
             w8_has_fpscr_bad: false,
@@ -6805,6 +6913,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 HashSet::new()
             };
+            self.cache_alias_base = compute_block_cache_aliases(&block.insns);
             self.nz_only_hw_pcs = if self.uses_flags && !self.ctx.cfg.block_entry_hooks {
                 // BH1a: Exact CFG+interprocedural C/V deadness from `live_after_by_pc` (passes
                 // through LDR/STR/LDM/STM/VLDR/VSTR/POP/BL transparently).

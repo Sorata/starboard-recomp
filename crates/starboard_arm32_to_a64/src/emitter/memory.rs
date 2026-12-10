@@ -1368,20 +1368,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let imm = (raw & 0xFFF) as i32;
             let off = if add_offset { imm } else { -imm };
             let size = if byte_xfer { 1 } else { 4 };
+            // BR2: Use surviving `MOV Rd, Rm` copy-alias base if present.
+            let cache_rn = self.cache_alias_base.get(&pc).copied().unwrap_or(rn);
             if load {
                 let dst_w = self.pick_load_dst_scratch(rd);
-                if self.try_emit_cached_read(size, pc, rn, off, dst_w, None, false) {
+                if self.try_emit_cached_read(size, pc, cache_rn, off, dst_w, None, false) {
                     self.commit_dst(dst_w, rd);
                     return;
                 }
-            } else if self.can_hit_wcache(size, rn, off) {
+            } else if self.can_hit_wcache(size, cache_rn, off) {
                 // BD1: Reuse live w0/w14 (and w12 when wcache_ptr_reg is dedicated) without `mov w2`.
                 let src_w = if self.plan.wcache_ptr_reg.is_some() {
                     self.reg_or_load_ro_w12(2, rd, pc)
                 } else {
                     self.reg_or_load_ro(2, rd, pc)
                 };
-                if self.try_emit_cached_write(size, pc, rn, off, src_w, None) {
+                if self.try_emit_cached_write(size, pc, cache_rn, off, src_w, None) {
                     return;
                 }
             }
@@ -1527,29 +1529,36 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let addr_w = if !reg_offset {
             let imm = raw & 0xFFF;
             if pre_index && !writeback {
+                // BR2: Seed under surviving `MOV Rd, Rm` copy-alias base (`rd == rn` ok when `cache_rn != rd`!).
+                let cache_rn = self.cache_alias_base.get(&pc).copied().unwrap_or(rn);
                 if load
-                    && rn != 15
+                    && cache_rn != 15
                     && rd != 15
-                    && rd != rn
+                    && rd != cache_rn
                     && self.in_cond_depth == 0
                     && self.rcache_seed_pcs.contains(&pc)
                 {
                     let off = if add_offset { imm as i32 } else { -(imm as i32) };
-                    seed_rcache = Some((rn, off));
+                    seed_rcache = Some((cache_rn, off));
                 } else if !load
-                    && rn != 15
+                    && cache_rn != 15
                     && rd != 15
                     && self.in_cond_depth == 0
                     && self.plan.wcache_fp_reg.is_some()
                     && self.wcache_seed_pcs.contains(&pc)
                 {
                     let off = if add_offset { imm as i32 } else { -(imm as i32) };
-                    seed_wcache = Some((rn, off));
+                    seed_wcache = Some((cache_rn, off));
                 }
+                // BR3: Zero-copy `recent_gpr` base register (eliminates `mov w13, w14` & `mov w9, w14`).
                 if imm == 0 {
-                    self.reg_or_load(13, rn, pc)
+                    if load {
+                        self.reg_or_load_ro(13, rn, pc)
+                    } else {
+                        self.reg_or_load_ro_w14(13, rn, pc)
+                    }
                 } else {
-                    let base = self.reg_or_load(9, rn, pc);
+                    let base = self.reg_or_load_ro(9, rn, pc);
                     if add_offset {
                         self.hot().add_w_imm(13, base, imm);
                     } else {
@@ -1581,7 +1590,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     seed_wcache = Some((rn, 0));
                     postinc_wcache_shift = Some((rn, 0));
                 }
-                let base = self.reg_or_load(9, rn, pc);
+                let base = self.reg_or_load_ro(9, rn, pc);
                 if imm == 0 {
                     self.hot().mov_w(14, base);
                 } else if add_offset {

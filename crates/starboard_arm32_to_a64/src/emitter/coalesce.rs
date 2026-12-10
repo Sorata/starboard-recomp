@@ -2985,9 +2985,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mut cache_base_off = min_off;
         let mut reuse_wcache = false;
         let mut wcache_base_off = min_off;
+        let cache_rn = if !is_post_inc && matches!(kind, Kind::Ldr | Kind::Str) {
+            self.cache_alias_base.get(&run[0].0).copied().unwrap_or(rn)
+        } else {
+            rn
+        };
+        let cache_rn_overwritten = if cache_rn == rn {
+            rn_overwritten
+        } else {
+            kind == Kind::Ldr && run.iter().any(|&(_, _, rk)| rk == cache_rn)
+        };
         if is_load && self.in_cond_depth == 0 {
             if let Some((rc_rn, c_off)) = self.rcache {
-                if rc_rn == rn {
+                if rc_rn == cache_rn {
                     let d_min = min_off - c_off;
                     let d_max = (max_off + elem_sz) - c_off;
                     let pos_ok = d_min >= 0 && d_max <= 4096 && d_min <= 512;
@@ -3002,7 +3012,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             // immediately after `PUSH` in `#7 0x00190F58`), matching `try_emit_cached_read`/`VLDM`.
             if !reuse_rcache && !is_post_inc && self.plan.wcache_ptr_reg.is_some() {
                 if let Some((wc_rn, c_off)) = self.wcache {
-                    if wc_rn == rn {
+                    if wc_rn == cache_rn {
                         let d_min = min_off - c_off;
                         let d_max = (max_off + elem_sz) - c_off;
                         let direct_zero_ok = !is_vfp64 && (max_off - c_off) <= 252 && ((min_off - c_off) & 3) == 0;
@@ -3018,7 +3028,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         } else if !is_load && self.in_cond_depth == 0 && self.plan.wcache_fp_reg.is_some() {
             if let Some((wc_rn, c_off)) = self.wcache {
-                if wc_rn == rn {
+                if wc_rn == cache_rn {
                     let d_min = min_off - c_off;
                     let d_max = (max_off + elem_sz) - c_off;
                     let pos_ok = d_min >= 0 && d_max <= 4096 && (d_min & 3) == 0 && d_min <= 512;
@@ -3229,7 +3239,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
             let post_rcache_off = if is_post_inc { -span_i } else { min_off };
             let seed_rcache = !reuse_rcache
-                && !rn_overwritten
+                && !cache_rn_overwritten
                 && (-4095..=4095).contains(&post_rcache_off)
                 && self.in_cond_depth == 0
                 && run.iter().any(|&(pc_k, _, _)| self.rcache_seed_pcs.contains(&pc_k));
@@ -3323,8 +3333,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.recent_gpr[r0 as usize] = 0;
             }
             if seed_rcache {
-                self.rcache = Some((rn, post_rcache_off));
-            } else if reuse_rcache && !reuse_rcache_from_wc && rn_overwritten {
+                self.rcache = Some((cache_rn, post_rcache_off));
+            } else if reuse_rcache && !reuse_rcache_from_wc && cache_rn_overwritten {
                 self.rcache = None;
             }
 
@@ -3689,7 +3699,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.recent_gpr[r_w14] = 14;
         }
         if seed_wcache {
-            self.wcache = Some((rn, post_wcache_off));
+            self.wcache = Some((cache_rn, post_wcache_off));
         }
 
         if let Some((wc_miss_lbl, store_lbl, fp_c)) = wc_miss_info {

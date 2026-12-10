@@ -1101,7 +1101,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             self.emit_operand2(raw, pc, 10, None);
             self.emit_load_guest_reg(9, rn, pc);
-            self.hot().add_w(14, 9, 10);
             if indirect_call {
                 let return_pc = block
                     .successors
@@ -1110,8 +1109,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     .unwrap()
                     .target
                     .unwrap();
+                let dst = if self.fast_indirect {
+                    self.x3_gen_valid = false;
+                    3
+                } else {
+                    14
+                };
+                self.hot().add_w(dst, 9, 10);
                 self.emit_indirect_call_w14(cond, return_pc);
             } else {
+                self.hot().add_w(14, 9, 10);
                 self.emit_return_flow_reg(1, 14);
             }
             self.end_cond(skip);
@@ -1137,7 +1144,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     .unwrap()
                     .target
                     .unwrap();
-                self.emit_operand2(raw, pc, 14, None);
+                // BR4: Place indirect target directly in `w3` when `fast_indirect`, skipping `mov w3, w14`.
+                let dst = if self.fast_indirect {
+                    self.x3_gen_valid = false;
+                    3
+                } else {
+                    14
+                };
+                self.emit_operand2(raw, pc, dst, None);
                 self.emit_indirect_call_w14(cond, return_pc);
             } else if is_link_return {
                 self.emit_operand2(raw, pc, 9, None);
@@ -1285,7 +1299,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         self.x3_gen_valid = false;
         if self.fast_indirect {
-            self.hot().mov_w(3, 14);
             self.emit_inline_fast_indirect_call();
         } else {
             let sym_name = if self.ctx.cfg.lean_stats {
