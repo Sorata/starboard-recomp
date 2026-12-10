@@ -4460,17 +4460,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().b_cond_lbl(CC_LT, byte_loop);
 
                 self.hot().and_w_imm(0, 9, !7u32);
-                self.hot().ldr_x(9, 15, 0);
-                self.hot().ldr_x(10, 5, 0);
-                self.hot().eor_x(11, 9, 10);
-                // Fast byte-0 mismatch reject: skips SWAR constants + rbit/clz when 1st chars differ.
-                self.hot().tst_w_imm(11, 0xFF);
-                self.hot().b_cond_lbl(CC_NE, byte_loop);
                 self.hot().orr_x_imm(13, XZR, 0x0101_0101_0101_0101u64);
                 self.hot().orr_x_imm(14, XZR, 0x8080_8080_8080_8080u64);
                 self.hot().mov_x(1, XZR);
 
                 self.hot().bind(swar_loop);
+                self.hot().ldr_x_reg(9, 15, 1);
+                self.hot().ldr_x_reg(10, 5, 1);
+                self.hot().eor_x(11, 9, 10);
                 self.hot().sub_x(12, 9, 13);
                 self.hot().bic_x(12, 12, 9);
                 self.hot().and_x(12, 12, 14);
@@ -4478,11 +4475,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().cbnz_lbl(1, 11, swar_found);
                 self.hot().add_x_imm(1, 1, 8);
                 self.hot().cmp_x(1, 0);
-                self.hot().b_cond_lbl(CC_HS, swar_commit);
-                self.hot().ldr_x_reg(9, 15, 1);
-                self.hot().ldr_x_reg(10, 5, 1);
-                self.hot().eor_x(11, 9, 10);
-                self.hot().b_lbl(swar_loop);
+                self.hot().b_cond_lbl(CC_LO, swar_loop);
+                self.hot().b_lbl(swar_commit);
 
                 self.hot().bind(swar_found);
                 self.hot().rbit_x(11, 11);
@@ -7593,15 +7587,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         );
         let final_saved_d = self.saved_d_regs.clone();
-        let fs: u32 = (self.saved_regs_base_off + ((final_saved_regs.len() + final_saved_d.len()) as u32) * 8 + 15) & !15;
-
-        // BM6 + BN1: Zero-frame leaf emission when no callee-saved regs are spilled, no hot calls or SP
-        // accesses exist in `body`, and no SP accesses exist in `cold` (`.cold` helper calls and
-        // `vfp_slow_raw_lbl` save/restore `x29, x30` locally around each `bl`). Eliminates frame
-        // push/pop on hot math leaves such as `#7 0x0027CB64` (`Vec3::sub`) and `0x0027C18C` (`Mtx34::copy`).
-        let zero_frame_leaf = self.fast_abi
-            && final_saved_regs.is_empty()
-            && final_saved_d.is_empty()
+        // BM6 + BN1 + BQ2: Omit `x29`/`x30` (FP/LR) from hot prologue/epilogue on ALL `.cold`-only
+        // leaves (no hot calls or SP accesses in `body`, no SP accesses in `cold`, `.cold` helper
+        // calls and `vfp_slow_raw_lbl` wrap `x29, x30` locally around each `bl`).
+        // - When `final_saved_regs` & `final_saved_d` are empty -> `zero_frame_leaf` (`fs = 0`).
+        // - Otherwise -> lean-leaf frame saving ONLY callee-saved regs (`stp x24, x25, [sp, #-16]!`
+        //   on `#1 0x00292308`, saving 3 hot insns + 16-32 B stack traffic per leaf call!).
+        let omit_fp_lr = self.fast_abi
             && !self.ctx.cfg.sample_profile
             && !self.ctx.cfg.block_entry_hooks
             && self.fpscr_spill_off < 0
@@ -7611,13 +7603,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && !(self.tail_ind_lbl.is_some() && !self.fast_indirect)
             && !ops_have_calls_or_sp(&self.scratch.body.ops)
             && !ops_use_sp(&self.scratch.cold.ops);
+        let zero_frame_leaf = omit_fp_lr && final_saved_regs.is_empty() && final_saved_d.is_empty();
+        let fs: u32 = if zero_frame_leaf {
+            0
+        } else if omit_fp_lr {
+            (((final_saved_regs.len() + final_saved_d.len()) as u32) * 8 + 15) & !15
+        } else {
+            (self.saved_regs_base_off + ((final_saved_regs.len() + final_saved_d.len()) as u32) * 8 + 15) & !15
+        };
 
         // AO1: Check exact upper-bound displacements BEFORE writing a single byte to `self.obj`.
         // `tiny_function` (`tbz`/`tbnz`, ±32 KB) only branches within `body`.
         // `small_function` (`b.cond`/`cbz`/`cbnz`/`adr`, ±1 MB) only branches within
         // `body + epilogue (<=512 B) + cold + vfp_slow (<=256 B) + tail epilogues (<=256 B each)`.
         let body_bytes = self.scratch.body.byte_len_upper_bound();
-        let cold_extra = if zero_frame_leaf {
+        let cold_extra = if omit_fp_lr {
             self.scratch.cold.count_bl_ops() * 8
         } else {
             0
@@ -7726,17 +7726,59 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let body_sym = self.obj.define_func_sym(body_sym_name, true);
         self.obj.cfi_startproc();
 
-        // Emit frame push + DWARF CFI (skipped entirely for zero-frame `.cold`-only leaves!)
+        // Emit frame push + DWARF CFI (skipped entirely for zero-frame leaves; omits FP/LR on lean leaves!)
         let mut save_pairs: Vec<(u32, bool, u8, Option<u8>)> = Vec::new();
         if !zero_frame_leaf {
-            self.obj.stp_x_pre(FP, LR, SP, -(fs as i32));
-            self.obj.cfi_def_cfa_offset(fs);
-            self.obj.cfi_offset(29, -(fs as i32));
-            self.obj.cfi_offset(30, -((fs - 8) as i32));
-            self.obj.mov_sp(FP, SP);
-
-            let mut off = self.saved_regs_base_off;
+            let mut off = if omit_fp_lr { 0u32 } else { self.saved_regs_base_off };
             let mut si = 0;
+            let mut di = 0;
+            if omit_fp_lr {
+                if final_saved_regs.len() >= 2 {
+                    let (r0, r1) = (final_saved_regs[0], final_saved_regs[1]);
+                    self.obj.stp_x_pre(r0 as u32, r1 as u32, SP, -(fs as i32));
+                    self.obj.cfi_def_cfa_offset(fs);
+                    self.obj.cfi_offset(r0 as u32, -(fs as i32));
+                    self.obj.cfi_offset(r1 as u32, -((fs - 8) as i32));
+                    save_pairs.push((0, false, r0, Some(r1)));
+                    off = 16;
+                    si = 2;
+                } else if final_saved_regs.len() == 1 {
+                    let r0 = final_saved_regs[0];
+                    self.obj.str_x_pre(r0 as u32, SP, -(fs as i32));
+                    self.obj.cfi_def_cfa_offset(fs);
+                    self.obj.cfi_offset(r0 as u32, -(fs as i32));
+                    save_pairs.push((0, false, r0, None));
+                    off = 8;
+                    si = 1;
+                } else if final_saved_d.len() >= 2 {
+                    let (d0, d1) = (final_saved_d[0], final_saved_d[1]);
+                    self.obj.stp_d_pre(d0 as u32, d1 as u32, SP, -(fs as i32));
+                    self.obj.cfi_def_cfa_offset(fs);
+                    self.obj.cfi_offset(64 + d0 as u32, -(fs as i32));
+                    self.obj.cfi_offset(64 + d1 as u32, -((fs - 8) as i32));
+                    save_pairs.push((0, true, d0, Some(d1)));
+                    off = 16;
+                    di = 2;
+                } else if final_saved_d.len() == 1 {
+                    let d0 = final_saved_d[0];
+                    self.obj.str_d_pre(d0 as u32, SP, -(fs as i32));
+                    self.obj.cfi_def_cfa_offset(fs);
+                    self.obj.cfi_offset(64 + d0 as u32, -(fs as i32));
+                    save_pairs.push((0, true, d0, None));
+                    off = 8;
+                    di = 1;
+                } else {
+                    self.obj.sub_x_imm(SP, SP, fs);
+                    self.obj.cfi_def_cfa_offset(fs);
+                }
+            } else {
+                self.obj.stp_x_pre(FP, LR, SP, -(fs as i32));
+                self.obj.cfi_def_cfa_offset(fs);
+                self.obj.cfi_offset(29, -(fs as i32));
+                self.obj.cfi_offset(30, -((fs - 8) as i32));
+                self.obj.mov_sp(FP, SP);
+            }
+
             while si + 1 < final_saved_regs.len() {
                 let (r0, r1) = (final_saved_regs[si], final_saved_regs[si + 1]);
                 self.obj.stp_x(r0 as u32, r1 as u32, SP, off as i32);
@@ -7753,7 +7795,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 save_pairs.push((off, false, r0, None));
                 off += 8;
             }
-            let mut di = 0;
             while di + 1 < final_saved_d.len() {
                 let (d0, d1) = (final_saved_d[di], final_saved_d[di + 1]);
                 self.obj.stp_d(d0 as u32, d1 as u32, SP, off as i32);
@@ -7830,7 +7871,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 Self::emit_sample_restore_raw(self.obj, sym_pc, prev_off);
             }
             if !zero_frame_leaf {
-                Self::emit_restore_frame(self.obj, &save_pairs, fs);
+                Self::emit_restore_frame(self.obj, &save_pairs, fs, omit_fp_lr);
             }
             self.obj.ret();
 
@@ -7881,20 +7922,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 Self::emit_sample_restore_raw(self.obj, sym_pc, prev_off);
             }
             if !zero_frame_leaf {
-                Self::emit_restore_frame(self.obj, &save_pairs, fs);
+                Self::emit_restore_frame(self.obj, &save_pairs, fs, omit_fp_lr);
             }
             self.obj.ret();
         }
 
         // Flush cold stubs
-        if zero_frame_leaf {
-            self.scratch.cold.flush_into_zero_frame(self.obj);
+        if omit_fp_lr {
+            self.scratch.cold.flush_into_zero_frame(self.obj, fs);
         } else {
             self.scratch.cold.flush_into(self.obj);
         }
 
-        // BN1: Shared VFP slow helper stub emitted directly into `self.obj` (supports zero-frame
-        // leaves with local `stp/ldp x29, x30` + fault pop into `epi_lbl`).
+        // BN1 + BQ2: Shared VFP slow helper stub emitted directly into `self.obj` (supports
+        // omit_fp_lr leaves with local `stp/ldp x29, x30` + fault pop into `epi_lbl`).
         if let Some(sh_lbl) = vfp_slow_sh_lbl {
             self.obj.bind(self.vfp_slow_lbl);
             if fn_hi16 != 0 {
@@ -7902,12 +7943,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             self.obj.bind(self.vfp_slow_raw_lbl);
             let vfp_r = self.flush_promoted_vfp_items(0xFFFF_FFFF);
-            if zero_frame_leaf {
+            if omit_fp_lr {
                 self.obj.cfi_remember_state();
                 self.obj.stp_x_pre(FP, LR, SP, -16);
-                self.obj.cfi_def_cfa_offset(32);
-                self.obj.cfi_offset(29, -32);
-                self.obj.cfi_offset(30, -24);
+                self.obj.cfi_def_cfa_offset(fs + 32);
+                self.obj.cfi_offset(29, -((fs + 32) as i32));
+                self.obj.cfi_offset(30, -((fs + 24) as i32));
                 Self::emit_paired_vfp_ops(self.obj, &vfp_flush_all, false);
                 if Self::paired_ops_len(&csgpr_flush_items) <= 1 {
                     Self::emit_paired_gpr_ops(self.obj, &csgpr_flush_items, false);
@@ -7923,14 +7964,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 Self::emit_paired_vfp_ops(self.obj, &vfp_r, true);
                 self.obj.ldp_x_post(FP, LR, SP, 16);
-                self.obj.cfi_def_cfa_offset(16);
+                self.obj.cfi_def_cfa_offset(fs + 16);
                 self.obj.tst_w_imm(0, 0xFF);
                 let vfp_fault_pop = self.obj.new_label();
                 self.obj.b_cond_lbl(CC_NE, vfp_fault_pop);
                 self.obj.ret();
                 self.obj.bind(vfp_fault_pop);
                 self.obj.ldp_x_post(FP, LR, SP, 16);
-                self.obj.cfi_def_cfa_offset(0);
+                self.obj.cfi_def_cfa_offset(fs);
                 self.obj.b_lbl(self.epi_lbl);
                 self.obj.cfi_restore_state();
             } else {
@@ -8007,7 +8048,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.obj.b_sym(tgt_sym);
                 } else {
                     self.obj.cfi_remember_state();
-                    Self::emit_restore_frame(self.obj, &save_pairs, fs);
+                    Self::emit_restore_frame(self.obj, &save_pairs, fs, omit_fp_lr);
                     self.obj.cfi_def_cfa_offset(0);
                     // Direct `b tgt_sym` resolves to 0 relocations when intra-shard, or R_AARCH64_JUMP26 cross-shard!
                     self.obj.b_sym(tgt_sym);
@@ -8042,7 +8083,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     Self::emit_sample_restore_raw(self.obj, sym_pc, prev_off);
                 }
                 self.obj.cfi_remember_state();
-                Self::emit_restore_frame(self.obj, &save_pairs, fs);
+                Self::emit_restore_frame(self.obj, &save_pairs, fs, false);
                 self.obj.cfi_def_cfa_offset(0);
                 self.obj.b_sym(callee_sym);
                 self.obj.cfi_restore_state();
@@ -8076,7 +8117,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 if !zero_frame_leaf {
                     self.obj.cfi_remember_state();
-                    Self::emit_restore_frame(self.obj, &save_pairs, fs);
+                    Self::emit_restore_frame(self.obj, &save_pairs, fs, omit_fp_lr);
                     self.obj.cfi_def_cfa_offset(0);
                 }
                 // BP1: Per-site inlined 2-way `gSm3dlAotFastEntryCache` probe + `br x16` tail jump.
@@ -8139,7 +8180,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.obj.b_sym(tgt_sym);
                 } else {
                     self.obj.cfi_remember_state();
-                    Self::emit_restore_frame(self.obj, &save_pairs, fs);
+                    Self::emit_restore_frame(self.obj, &save_pairs, fs, omit_fp_lr);
                     self.obj.cfi_def_cfa_offset(0);
                     self.obj.b_sym(tgt_sym);
                     self.obj.cfi_restore_state();
@@ -8275,7 +8316,37 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         obj: &mut A64ObjectBuilder,
         save_pairs: &[(u32, bool, u8, Option<u8>)],
         fs: u32,
+        omit_fp_lr: bool,
     ) {
+        if omit_fp_lr {
+            if let Some(&(0, is_d0, r0, r1_opt)) = save_pairs.first() {
+                for &(off, is_d, a, b_opt) in save_pairs[1..].iter().rev() {
+                    match (is_d, b_opt) {
+                        (false, Some(b)) => obj.ldp_x(a as u32, b as u32, SP, off as i32),
+                        (false, None) => obj.ldr_x(a as u32, SP, off),
+                        (true, Some(b)) => obj.ldp_d(a as u32, b as u32, SP, off as i32),
+                        (true, None) => obj.ldr_d(a as u32, SP, off),
+                    }
+                }
+                match (is_d0, r1_opt) {
+                    (false, Some(r1)) => obj.ldp_x_post(r0 as u32, r1 as u32, SP, fs as i32),
+                    (false, None) => obj.ldr_x_post(r0 as u32, SP, fs as i32),
+                    (true, Some(d1)) => obj.ldp_d_post(r0 as u32, d1 as u32, SP, fs as i32),
+                    (true, None) => obj.ldr_d_post(r0 as u32, SP, fs as i32),
+                }
+            } else {
+                for &(off, is_d, a, b_opt) in save_pairs.iter().rev() {
+                    match (is_d, b_opt) {
+                        (false, Some(b)) => obj.ldp_x(a as u32, b as u32, SP, off as i32),
+                        (false, None) => obj.ldr_x(a as u32, SP, off),
+                        (true, Some(b)) => obj.ldp_d(a as u32, b as u32, SP, off as i32),
+                        (true, None) => obj.ldr_d(a as u32, SP, off),
+                    }
+                }
+                obj.add_x_imm(SP, SP, fs);
+            }
+            return;
+        }
         for &(off, is_d, r0, r1_opt) in save_pairs.iter().rev() {
             match (is_d, r1_opt) {
                 (false, Some(r1)) => obj.ldp_x(r0 as u32, r1 as u32, SP, off as i32),

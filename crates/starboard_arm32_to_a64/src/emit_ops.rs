@@ -211,29 +211,29 @@ impl ColdBuf {
     /// BM6: Flush a `.cold` buffer for a zero-frame leaf function, bracketing any cold
     /// `bl`/`bl_sym` helper calls with `stp x29, x30, [sp, #-16]!` / `ldp x29, x30, [sp], #16`
     /// so the hot path executes with zero stack frame push/pop.
-    pub fn flush_into_zero_frame(&self, dst: &mut A64ObjectBuilder) {
+    pub fn flush_into_zero_frame(&self, dst: &mut A64ObjectBuilder, base_fs: u32) {
         for &op in &self.ops {
             match op {
                 ColdOp::BlLbl(l) => {
                     dst.cfi_remember_state();
                     dst.stp_x_pre(FP, LR, SP, -16);
-                    dst.cfi_def_cfa_offset(16);
-                    dst.cfi_offset(29, -16);
-                    dst.cfi_offset(30, -8);
+                    dst.cfi_def_cfa_offset(base_fs + 16);
+                    dst.cfi_offset(29, -((base_fs + 16) as i32));
+                    dst.cfi_offset(30, -((base_fs + 8) as i32));
                     dst.bl_lbl(l);
                     dst.ldp_x_post(FP, LR, SP, 16);
-                    dst.cfi_def_cfa_offset(0);
+                    dst.cfi_def_cfa_offset(base_fs);
                     dst.cfi_restore_state();
                 }
                 ColdOp::BlSym(s) => {
                     dst.cfi_remember_state();
                     dst.stp_x_pre(FP, LR, SP, -16);
-                    dst.cfi_def_cfa_offset(16);
-                    dst.cfi_offset(29, -16);
-                    dst.cfi_offset(30, -8);
+                    dst.cfi_def_cfa_offset(base_fs + 16);
+                    dst.cfi_offset(29, -((base_fs + 16) as i32));
+                    dst.cfi_offset(30, -((base_fs + 8) as i32));
                     dst.bl_sym(s);
                     dst.ldp_x_post(FP, LR, SP, 16);
-                    dst.cfi_def_cfa_offset(0);
+                    dst.cfi_def_cfa_offset(base_fs);
                     dst.cfi_restore_state();
                 }
                 ColdOp::Word(w) => dst.emit_u32(w),
@@ -539,12 +539,16 @@ pub trait A64EmitExt: EmitA64 {
     #[inline] fn ldur_q(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(0, true, 3, 0, rt, rn, off as i64).unwrap()); }
     #[inline] fn stur_q(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(0, true, 2, 0, rt, rn, off as i64).unwrap()); }
 
-    // Post-indexed loads (simm9, mode = 1): ldr* rt, [rn], #off
+    // Post-indexed loads / pre-indexed stores (simm9: mode=1 post, mode=3 pre)
     #[inline] fn ldr_w_post(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(2, false, 1, 1, rt, rn, off as i64).unwrap()); }
     #[inline] fn ldrh_post(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(1, false, 1, 1, rt, rn, off as i64).unwrap()); }
     #[inline] fn ldrsh_w_post(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(1, false, 3, 1, rt, rn, off as i64).unwrap()); }
     #[inline] fn ldrb_post(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(0, false, 1, 1, rt, rn, off as i64).unwrap()); }
     #[inline] fn ldrsb_w_post(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(0, false, 3, 1, rt, rn, off as i64).unwrap()); }
+    #[inline] fn str_x_pre(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(3, false, 0, 3, rt, rn, off as i64).unwrap()); }
+    #[inline] fn ldr_x_post(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(3, false, 1, 1, rt, rn, off as i64).unwrap()); }
+    #[inline] fn str_d_pre(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(3, true, 0, 3, rt, rn, off as i64).unwrap()); }
+    #[inline] fn ldr_d_post(&mut self, rt: u32, rn: u32, off: i32) { self.word(enc_ldst_simm9(3, true, 1, 1, rt, rn, off as i64).unwrap()); }
 
     // Register-offset loads/stores
     #[inline] fn ldr_x_reg(&mut self, rt: u32, rn: u32, rm: u32) { self.word(enc_ldst_reg(3, false, 1, rt, rn, rm, 0b011, false)); }
@@ -577,6 +581,8 @@ pub trait A64EmitExt: EmitA64 {
     #[inline] fn ldp_s(&mut self, t1: u32, t2: u32, rn: u32, off: i32) { self.word(enc_ldp_stp(0, true, 2, true, t1, t2, rn, off as i64).unwrap()); }
     #[inline] fn stp_d(&mut self, t1: u32, t2: u32, rn: u32, off: i32) { self.word(enc_ldp_stp(1, true, 2, false, t1, t2, rn, off as i64).unwrap()); }
     #[inline] fn ldp_d(&mut self, t1: u32, t2: u32, rn: u32, off: i32) { self.word(enc_ldp_stp(1, true, 2, true, t1, t2, rn, off as i64).unwrap()); }
+    #[inline] fn stp_d_pre(&mut self, t1: u32, t2: u32, rn: u32, off: i32) { self.word(enc_ldp_stp(1, true, 3, false, t1, t2, rn, off as i64).unwrap()); }
+    #[inline] fn ldp_d_post(&mut self, t1: u32, t2: u32, rn: u32, off: i32) { self.word(enc_ldp_stp(1, true, 1, true, t1, t2, rn, off as i64).unwrap()); }
     #[inline] fn stp_q(&mut self, t1: u32, t2: u32, rn: u32, off: i32) { self.word(enc_ldp_stp(2, true, 2, false, t1, t2, rn, off as i64).unwrap()); }
     #[inline] fn ldp_q(&mut self, t1: u32, t2: u32, rn: u32, off: i32) { self.word(enc_ldp_stp(2, true, 2, true, t1, t2, rn, off as i64).unwrap()); }
 

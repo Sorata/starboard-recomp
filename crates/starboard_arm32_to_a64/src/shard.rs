@@ -7894,4 +7894,201 @@ mod tests {
             "BP4: loop read-through-wcache cold miss must lookup mFastPageGroups (`ldr x9, [x22, x11, lsl #3]`) to reseed wcache (got {fpg_loads})"
         );
     }
+
+    #[test]
+    fn test_batch_bq_swar_lean_leaf_frame() {
+        let mk_edge = |kind: EdgeKind, target: Option<u32>, site: u32, has_cond: bool| IrEdge {
+            kind,
+            target,
+            site,
+            has_cond,
+        };
+        let to_words = |elf: &[u8]| -> Vec<u32> {
+            let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+            let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+            let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+            let mut out = Vec::new();
+            for s in 0..shnum {
+                let off = shoff + s * shentsize;
+                let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+                let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+                let sh_offset = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                let sh_size = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                if sh_type == 1 && (sh_flags & 4) != 0 {
+                    for c in elf[sh_offset..sh_offset + sh_size].chunks_exact(4) {
+                        out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                }
+            }
+            out
+        };
+
+        // BQ1 + BQ2a: 2-block `strcmp` (exact `#1 0x00292308` shape) with live-out flags & 1 promoted CS-GPR (`x24 + x25`)!
+        let pc_sc = 0x0010_B000u32;
+        let f_strcmp = IrFunction {
+            entry: pc_sc,
+            name: "fn_bq_strcmp".into(),
+            symbol: "fn_bq_strcmp".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_sc,
+                    end_pc: pc_sc + 0x10,
+                    insns: vec![
+                        IrInsn { pc: pc_sc + 0x00, raw: 0xE0D1_30D1 }, // ldrsb r3, [r1], #1
+                        IrInsn { pc: pc_sc + 0x04, raw: 0xE0D0_20D1 }, // ldrsb r2, [r0], #1
+                        IrInsn { pc: pc_sc + 0x08, raw: 0xE152_0003 }, // cmp r2, r3
+                        IrInsn { pc: pc_sc + 0x0C, raw: 0x1A00_0006 }, // bne ret0 (+0x2C)
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_sc + 0x2C), pc_sc + 0x0C, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_sc + 0x10), pc_sc + 0x0C, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_sc + 0x10,
+                    end_pc: pc_sc + 0x18,
+                    insns: vec![
+                        IrInsn { pc: pc_sc + 0x10, raw: 0xE352_0000 }, // cmp r2, #0
+                        IrInsn { pc: pc_sc + 0x14, raw: 0x0A00_0006 }, // beq ret1 (+0x34)
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_sc + 0x34), pc_sc + 0x14, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_sc + 0x18), pc_sc + 0x14, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_sc + 0x18,
+                    end_pc: pc_sc + 0x28,
+                    insns: vec![
+                        IrInsn { pc: pc_sc + 0x18, raw: 0xE0D0_20D1 }, // ldrsb r2, [r0], #1
+                        IrInsn { pc: pc_sc + 0x1C, raw: 0xE0D1_30D1 }, // ldrsb r3, [r1], #1
+                        IrInsn { pc: pc_sc + 0x20, raw: 0xE152_0003 }, // cmp r2, r3
+                        IrInsn { pc: pc_sc + 0x24, raw: 0x0AFF_FFF9 }, // beq B_chk (+0x10)
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_sc + 0x10), pc_sc + 0x24, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_sc + 0x2C), pc_sc + 0x24, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_sc + 0x2C,
+                    end_pc: pc_sc + 0x34,
+                    insns: vec![
+                        IrInsn { pc: pc_sc + 0x2C, raw: 0xE3A0_0000 }, // mov r0, #0
+                        IrInsn { pc: pc_sc + 0x30, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_sc + 0x30, false)],
+                },
+                IrBlock {
+                    pc: pc_sc + 0x34,
+                    end_pc: pc_sc + 0x3C,
+                    insns: vec![
+                        IrInsn { pc: pc_sc + 0x34, raw: 0xE3A0_0001 }, // mov r0, #1
+                        IrInsn { pc: pc_sc + 0x38, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_sc + 0x38, false)],
+                },
+            ],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_sc, pc_sc + 0x10, pc_sc + 0x18, pc_sc + 0x2C, pc_sc + 0x34],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // BQ2b: 1-saved-reg lean leaf (2 blocks with live-out NZCV -> needs ONLY `x24`, 0 CS-GPRs!).
+        let pc_1r = 0x0010_B100u32;
+        let f_one_reg = IrFunction {
+            entry: pc_1r,
+            name: "fn_bq_one_reg".into(),
+            symbol: "fn_bq_one_reg".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_1r,
+                    end_pc: pc_1r + 0x08,
+                    insns: vec![
+                        IrInsn { pc: pc_1r + 0x00, raw: 0xE090_0001 }, // adds r0, r0, r1
+                        IrInsn { pc: pc_1r + 0x04, raw: 0x0A00_0001 }, // beq b1 (+0x10)
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_1r + 0x10), pc_1r + 0x04, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_1r + 0x08), pc_1r + 0x04, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_1r + 0x08,
+                    end_pc: pc_1r + 0x10,
+                    insns: vec![
+                        IrInsn { pc: pc_1r + 0x08, raw: 0xE280_0002 }, // add r0, r0, #2
+                        IrInsn { pc: pc_1r + 0x0C, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_1r + 0x0C, false)],
+                },
+                IrBlock {
+                    pc: pc_1r + 0x10,
+                    end_pc: pc_1r + 0x18,
+                    insns: vec![
+                        IrInsn { pc: pc_1r + 0x10, raw: 0xE280_0005 }, // add r0, r0, #5
+                        IrInsn { pc: pc_1r + 0x14, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_1r + 0x14, false)],
+                },
+            ],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_1r],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        let funcs = vec![f_strcmp, f_one_reg];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // BQ1 + BQ2a: `fn_bq_strcmp` has branch-free SWAR (NO `tst w11, #0xFF` = 0x7200_1D7F),
+        // NO `mov x29, sp` (0x9100_03FD) in function hot body, lean-leaf `stp x24, x25, [sp, #-16]!` / `ldp x24, x25, [sp], #16`,
+        // AND local cold `stp x29, x30, [sp, #-16]!` (0xA9BF_7BFD) around `.cold` helper `bl`s!
+        let (elf_sc, _) = compile_shard_to_elf(1, &funcs, &[0], &ctx, true, None).unwrap();
+        let w_sc = to_words(&elf_sc);
+        assert!(w_sc.contains(&0xB200_C3ED), "BQ1: missing SWAR 0x0101.. constant");
+        assert!(!w_sc.contains(&0x7200_1D7F), "BQ1: unexpected mispredicting `tst w11, #0xFF` in strcmp SWAR");
+        let ret_pos = w_sc.iter().position(|&w| w == 0xD65F_03C0).expect("BQ2a: expected ret");
+        assert!(!w_sc[..ret_pos].contains(&0x9100_03FD), "BQ2a: lean leaf must omit `mov x29, sp`");
+        assert!(
+            w_sc[..ret_pos].contains(&0xA9BF_67F8) || w_sc[..ret_pos].contains(&0xF81F_0FF8),
+            "BQ2a: lean leaf prologue must push callee-saved regs directly without FP/LR (got first={:#010x})",
+            w_sc[0]
+        );
+        assert!(
+            w_sc[..ret_pos].contains(&0xA8C1_67F8) || w_sc[..ret_pos].contains(&0xF841_07F8),
+            "BQ2a: lean leaf epilogue must pop callee-saved regs directly without FP/LR"
+        );
+        assert!(
+            w_sc[ret_pos..].contains(&0xA9BF_7BFD) && w_sc[ret_pos..].contains(&0xA8C1_7BFD),
+            "BQ2a: cold helper calls must wrap x29, x30 locally"
+        );
+
+        // BQ2b: 1-saved-reg lean leaf (`x24` only) -> single-insn `str x24, [sp, #-16]!` (0xF81F_0FF8)
+        // and `ldr x24, [sp], #16` (0xF841_07F8), ZERO `mov x29, sp`!
+        let (elf_1r, _) = compile_shard_to_elf(2, &funcs, &[1], &ctx, true, None).unwrap();
+        let w_1r = to_words(&elf_1r);
+        let ret_1r = w_1r.iter().position(|&w| w == 0xD65F_03C0).expect("BQ2b: expected ret");
+        assert!(!w_1r[..ret_1r].contains(&0x9100_03FD), "BQ2b: 1-reg lean leaf must omit `mov x29, sp`");
+        assert!(w_1r[..ret_1r].contains(&0xF81F_0FF8), "BQ2b: 1-reg lean leaf must emit `str x24, [sp, #-16]!`");
+        assert!(w_1r[..ret_1r].contains(&0xF841_07F8), "BQ2b: 1-reg lean leaf must emit `ldr x24, [sp], #16`");
+    }
 }
