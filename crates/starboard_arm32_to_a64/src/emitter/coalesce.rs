@@ -1293,6 +1293,57 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.b_lbl(fault_epi);
     }
 
+    /// BT1b: Returns true if `insns[from..limit]` has an unconditional memory read using base `rn`
+    /// before any write to `rn` (and before any read using existing `cur_rc_rn`).
+    fn block_prefers_rcache_base(
+        insns: &[IrInsn],
+        from: usize,
+        limit: usize,
+        rn: u8,
+        cur_rc_rn: Option<u8>,
+    ) -> bool {
+        for ins in &insns[from..limit] {
+            let raw = ins.raw;
+            if (raw >> 28) != 0xE {
+                break;
+            }
+            let top = (raw >> 26) & 3;
+            let read_base: Option<u8> = if top == 1 && (raw & (1 << 20)) != 0 {
+                // LDR / LDRB (imm or reg)
+                Some(((raw >> 16) & 0xF) as u8)
+            } else if top == 0
+                && (raw & 0x0E00_0090) == 0x0000_0090
+                && (raw & 0x60) != 0
+                && (raw & 0x0180_00F0) != 0x0180_0090
+                && ((raw & (1 << 20)) != 0 || ((raw >> 5) & 3) == 2)
+            {
+                // LDRH / LDRSB / LDRSH / LDRD
+                Some(((raw >> 16) & 0xF) as u8)
+            } else if top == 2 && (raw & (1 << 25)) == 0 && (raw & (1 << 20)) != 0 {
+                // LDM
+                Some(((raw >> 16) & 0xF) as u8)
+            } else if top == 3 && (raw & 0x0E10_0E00) == 0x0C10_0A00 {
+                // VLDR / VLDM
+                Some(((raw >> 16) & 0xF) as u8)
+            } else {
+                None
+            };
+            if let Some(b) = read_base {
+                if b == rn {
+                    return true;
+                }
+                if cur_rc_rn == Some(b) {
+                    return false;
+                }
+            }
+            let (_, gw, _, _, may_throw) = crate::program_info::insn_gpr_vfp_rw(raw);
+            if may_throw || (gw & (1u16 << rn)) != 0 {
+                break;
+            }
+        }
+        false
+    }
+
     /// BS1a: Compute the 47-bit GPR+VFP live mask immediately after `insns[..after_idx]`
     /// inside the current block (only when `in_cond_depth == 0` and intra-function liveness is built).
     fn block_copy_live_after(&self, insns: &[IrInsn], after_idx: usize) -> u64 {
@@ -1756,6 +1807,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.emit_cold_b(CC_LS, slow_lbl);
         }
 
+        let seed_src_rc = !stream_copy
+            && src_advance == 0
+            && self.in_cond_depth == 0
+            && self.plan.needs_mem_reads
+            && Self::block_prefers_rcache_base(insns, start + n_pairs * 2, insns.len(), rn, None);
         let (fp_reg, src_ptr, dst_ptr) = if stream_copy {
             self.emit_materialize_nzcv();
             self.hw_nzcv_valid = false;
@@ -1816,6 +1872,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.scratch.cold.b_lbl(dst_ok_lbl);
 
             (fp_c, 15u32, ptr_c)
+        } else if seed_src_rc {
+            self.emit_fast_read_check(src_w, span, slow_lbl, 16);
+            self.hot().add_x_uxtw(15, 11, src_w, 0);
+            let (fp_r, ptr_r) = self.emit_write_page_resolve(dst_w, span, slow_lbl, 0);
+            self.hot().add_x_uxtw(12, ptr_r, 10, 0);
+            (fp_r, 15u32, 12u32)
         } else {
             self.emit_fast_read_check(src_w, span, slow_lbl, 12);
             self.hot().add_x_uxtw(9, 11, src_w, 0);
@@ -2083,6 +2145,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
 
         self.emit_write_gen_update(fp_reg, total_words, done_lbl, true);
+        if seed_src_rc {
+            self.rcache = Some((rn, 0));
+        }
 
         // Cold slow path
         let gpr_f = self.flush_promoted_gpr_items(self.written_promoted_gprs);
@@ -2148,6 +2213,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if stream_copy {
                 self.scratch.cold.movz_w(16, 0x2000, 0);
                 self.scratch.cold.movz_w(17, 0x2000, 0);
+            } else if seed_src_rc {
+                self.scratch.cold.movz_w(16, 0x2000, 0);
             }
         }
         Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
@@ -2228,6 +2295,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.emit_cold_b(CC_LS, slow_lbl);
         }
 
+        let seed_src_rc = !stream_copy
+            && src_advance == 0
+            && side_op.is_none()
+            && self.in_cond_depth == 0
+            && self.plan.needs_mem_reads
+            && Self::block_prefers_rcache_base(insns, start + m.consumed, insns.len(), rn, None);
         let (fp_reg, src_ptr, dst_ptr) = if stream_copy {
             self.emit_materialize_nzcv();
             self.hw_nzcv_valid = false;
@@ -2284,6 +2357,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.scratch.cold.b_lbl(dst_ok_lbl);
 
             (fp_c, 15u32, ptr_c)
+        } else if seed_src_rc {
+            self.emit_fast_read_check(src_w, span, slow_lbl, 16);
+            self.hot().add_x_uxtw(15, 11, src_w, 0);
+            let (fp_r, ptr_r) = self.emit_write_page_resolve(dst_w, span, slow_lbl, 0);
+            self.hot().add_x_uxtw(12, ptr_r, 10, 0);
+            (fp_r, 15u32, 12u32)
         } else {
             self.emit_fast_read_check(src_w, span, slow_lbl, 12);
             self.hot().add_x_uxtw(9, 11, src_w, 0);
@@ -2393,6 +2472,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         self.emit_write_gen_update(fp_reg, total_words, done_lbl, true);
         self.clear_recent();
+        if seed_src_rc {
+            self.rcache = Some((rn, 0));
+        }
 
         if let Some((s_raw, s_pc)) = side_op {
             self.emit_non_control(s_raw, s_pc);
@@ -2449,6 +2531,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if stream_copy {
             self.scratch.cold.movz_w(16, 0x2000, 0);
             self.scratch.cold.movz_w(17, 0x2000, 0);
+        } else if seed_src_rc {
+            self.scratch.cold.movz_w(16, 0x2000, 0);
         }
         Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
         Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
@@ -2717,7 +2801,25 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let done_lbl = self.new_label();
         let pc0 = insns[start].pc;
 
-        let provably_disjoint = rn == rd && d_off0.abs_diff(s_off0) >= span;
+        let reg_map = self.plan.reg_map;
+        let vfp_map = self.plan.vfp_map;
+        // BT1a: Buffer all loads into free scratch regs (`q0..q4` + unpromoted `q5..q7` + `x10` + `w11`)
+        // before storing to `dst_ptr` so backward overlap (`dst < src`) is 100% exact, cutting the
+        // overlap check from 4 insns (`sub; add; cmp; b.ls`) to 3 (`sub; cmp #span; b.lo`) and
+        // eliminating it completely for `rn == rd && d_off0 <= s_off0`.
+        let mut q_free = [0u32; 8];
+        let mut n_q_free = 0usize;
+        for q in 0..8u32 {
+            if q < 5 || !vfp_map.iter().any(|&m| m == Some(q as u8)) {
+                q_free[n_q_free] = q;
+                n_q_free += 1;
+            }
+        }
+        let n_q_needed = (span / 16) as usize;
+        let buffered = !is_post && n_q_needed <= n_q_free;
+
+        let provably_disjoint =
+            rn == rd && (d_off0.abs_diff(s_off0) >= span || (buffered && d_off0 <= s_off0));
         let need_src_w = !provably_disjoint || (!reuse_src_rc && !reuse_src_wc) || is_post;
         let need_dst_w = !provably_disjoint || !reuse_dst_wc || is_post;
         let src_w = if need_src_w {
@@ -2743,14 +2845,39 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             14
         };
 
+        // Determine architectural transfer regs (and whether `rn` is overwritten) BEFORE `src_ptr`
+        // resolution so BT1b can seed `(x15, w16)` (`rcache`) cleanly with zero extra moves.
+        let mut last_idx: Vec<(u8, usize)> = Vec::new();
+        for (k, &(_, _, rtk, _, _)) in pairs.iter().enumerate() {
+            if let Some(entry) = last_idx.iter_mut().find(|e| e.0 == rtk) {
+                entry.1 = k;
+            } else {
+                last_idx.push((rtk, k));
+            }
+        }
+        let rn_written = is_post || (!is_vfp && !is_vfp64 && last_idx.iter().any(|&(r, _)| r == rn));
+        let cur_rc_rn = self.rcache.map(|(r, _)| r);
+        let seed_src_rc = !is_post
+            && !reuse_src_rc
+            && !reuse_src_wc
+            && self.in_cond_depth == 0
+            && self.plan.needs_mem_reads
+            && !rn_written
+            && Self::block_prefers_rcache_base(insns, start + count * 2, insns.len(), rn, cur_rc_rn);
+
         self.emit_materialize_nzcv();
         self.hw_nzcv_valid = false;
         self.hw_nz_valid = false;
         if !provably_disjoint {
             self.hot().sub_w(9, dst_w, src_w);
-            self.hot().add_w_imm(9, 9, span - 1);
-            self.hot().cmp_w_imm(9, 2 * span - 2);
-            self.emit_cold_b(CC_LS, slow_lbl);
+            if buffered {
+                self.hot().cmp_w_imm(9, span);
+                self.emit_cold_b(CC_LO, slow_lbl);
+            } else {
+                self.hot().add_w_imm(9, 9, span - 1);
+                self.hot().cmp_w_imm(9, 2 * span - 2);
+                self.emit_cold_b(CC_LS, slow_lbl);
+            }
         }
 
         let src_ptr = if reuse_src_rc || reuse_src_wc {
@@ -2779,6 +2906,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().sub_x_imm(9, base_p, lo);
                 9
             }
+        } else if seed_src_rc {
+            self.emit_fast_read_check(src_w, span, slow_lbl, 16);
+            self.hot().add_x_uxtw(15, 11, src_w, 0);
+            15
         } else {
             self.emit_fast_read_check(src_w, span, slow_lbl, 12);
             self.hot().add_x_uxtw(9, 11, src_w, 0);
@@ -2815,25 +2946,28 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         };
 
         // Commit only the last written word/doubleword for each distinct transferred reg (in order
-        // of first appearance), pruning registers dead on immediate `BX lr` / `MOV pc, lr` return (BN2).
+        // of first appearance), pruning registers dead via intra-function/interprocedural liveness
+        // (BT1c) or immediate `BX lr` / `MOV pc, lr` return (BN2).
         let followed_by_lr_ret = self.in_cond_depth == 0
             && self.fast_abi
             && !self.ctx.cfg.block_entry_hooks
             && start + count * 2 + 1 == insns.len()
             && matches!(insns[start + count * 2].raw, 0xE12F_FF1E | 0xE1A0_F00E);
-        let mut last_idx: Vec<(u8, usize)> = Vec::new();
-        for (k, &(_, _, rtk, _, _)) in pairs.iter().enumerate() {
-            if let Some(entry) = last_idx.iter_mut().find(|e| e.0 == rtk) {
-                entry.1 = k;
-            } else {
-                last_idx.push((rtk, k));
-            }
-        }
         if !is_post && !is_vfp && !is_vfp64 {
             for &(rtk, _) in &last_idx {
                 self.invalidate_rcache_reg(rtk);
             }
         }
+        let live_after = self.block_copy_live_after(insns, start + count * 2);
+        last_idx.retain(|&(rtk, _)| {
+            if is_vfp64 {
+                (live_after & (3u64 << (16 + rtk * 2))) != 0
+            } else if is_vfp {
+                (live_after & (1u64 << (16 + rtk))) != 0
+            } else {
+                (live_after & (1u64 << rtk)) != 0
+            }
+        });
         if followed_by_lr_ret {
             last_idx.retain(|&(rtk, _)| {
                 if is_vfp64 {
@@ -2846,62 +2980,121 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             });
         }
 
-        let reg_map = self.plan.reg_map;
-        let vfp_map = self.plan.vfp_map;
         // BN3: When an odd-word GPR copy has only a single live reg at the trailing 4B word,
-        // load directly into its target reg (or `w10`) and store to `[x21]` without reloading!
+        // load directly into its target reg (or `w10`/`w11`) and store to `[x21]` without reloading!
         let fuse_tail_w4 = !is_vfp
             && !is_vfp64
             && (span & 7) == 4
             && last_idx.len() == 1
             && last_idx[0].1 == count - 1;
 
-        let mut off = 0u32;
-        while off + 32 <= span {
-            self.hot().ldp_q(0, 1, src_ptr, off as i32);
-            self.hot().stp_q(0, 1, dst_ptr, off as i32);
-            off += 32;
-        }
-        while off + 16 <= span {
-            self.hot().ldr_q(0, src_ptr, off);
-            self.hot().str_q(0, dst_ptr, off);
-            off += 16;
-        }
-        while off + 8 <= span {
-            self.hot().ldr_x(10, src_ptr, off);
-            self.hot().str_x(10, dst_ptr, off);
-            off += 8;
-        }
-        if off + 4 <= span {
-            if fuse_tail_w4 {
-                let rtk = last_idx[0].0;
-                let d0 = reg_map[rtk as usize].map_or(10u32, |h| h as u32);
-                self.hot().ldr_w(d0, src_ptr, off);
-                self.hot().str_w(d0, dst_ptr, off);
-                if reg_map[rtk as usize].is_none() {
-                    self.hot().str_w(10, 21, OFF_STATE_R + (rtk as u32) * 4);
+        if buffered {
+            let mut off = 0u32;
+            let mut qi = 0usize;
+            while qi + 1 < n_q_needed {
+                self.hot().ldp_q(q_free[qi], q_free[qi + 1], src_ptr, off as i32);
+                off += 32;
+                qi += 2;
+            }
+            if qi < n_q_needed {
+                self.hot().ldr_q(q_free[qi], src_ptr, off);
+                off += 16;
+            }
+            let has_x8 = off + 8 <= span;
+            let x8_off = off;
+            if has_x8 {
+                self.hot().ldr_x(10, src_ptr, off);
+                off += 8;
+            }
+            let has_w4 = off + 4 <= span;
+            let w4_off = off;
+            let w4_reg = if has_w4 {
+                if fuse_tail_w4 {
+                    let rtk = last_idx[0].0;
+                    let d0 = reg_map[rtk as usize].map_or(11u32, |h| h as u32);
+                    self.hot().ldr_w(d0, src_ptr, off);
+                    d0
+                } else {
+                    self.hot().ldr_w(11, src_ptr, off);
+                    11
                 }
             } else {
-                self.hot().ldr_w(10, src_ptr, off);
-                self.hot().str_w(10, dst_ptr, off);
+                11
+            };
+
+            let mut soff = 0u32;
+            let mut sqi = 0usize;
+            while sqi + 1 < n_q_needed {
+                self.hot().stp_q(q_free[sqi], q_free[sqi + 1], dst_ptr, soff as i32);
+                soff += 32;
+                sqi += 2;
+            }
+            if sqi < n_q_needed {
+                self.hot().str_q(q_free[sqi], dst_ptr, soff);
+            }
+            if has_x8 {
+                self.hot().str_x(10, dst_ptr, x8_off);
+            }
+            if has_w4 {
+                self.hot().str_w(w4_reg, dst_ptr, w4_off);
+                if fuse_tail_w4 {
+                    let rtk = last_idx[0].0;
+                    if reg_map[rtk as usize].is_none() {
+                        self.hot().str_w(11, 21, OFF_STATE_R + (rtk as u32) * 4);
+                    }
+                }
+            }
+        } else {
+            let mut off = 0u32;
+            while off + 32 <= span {
+                self.hot().ldp_q(0, 1, src_ptr, off as i32);
+                self.hot().stp_q(0, 1, dst_ptr, off as i32);
+                off += 32;
+            }
+            while off + 16 <= span {
+                self.hot().ldr_q(0, src_ptr, off);
+                self.hot().str_q(0, dst_ptr, off);
+                off += 16;
+            }
+            while off + 8 <= span {
+                self.hot().ldr_x(10, src_ptr, off);
+                self.hot().str_x(10, dst_ptr, off);
+                off += 8;
+            }
+            if off + 4 <= span {
+                if fuse_tail_w4 {
+                    let rtk = last_idx[0].0;
+                    let d0 = reg_map[rtk as usize].map_or(10u32, |h| h as u32);
+                    self.hot().ldr_w(d0, src_ptr, off);
+                    self.hot().str_w(d0, dst_ptr, off);
+                    if reg_map[rtk as usize].is_none() {
+                        self.hot().str_w(10, 21, OFF_STATE_R + (rtk as u32) * 4);
+                    }
+                } else {
+                    self.hot().ldr_w(10, src_ptr, off);
+                    self.hot().str_w(10, dst_ptr, off);
+                }
             }
         }
 
         if !fuse_tail_w4 {
+            // In buffered mode, `dst_ptr` holds the exact pre-store bytes of `src_ptr[0..span]`
+            // even under backward overlap (`dst < src`).
+            let wb_ptr = if buffered { dst_ptr } else { src_ptr };
             for (rtk, last_k) in last_idx {
                 let src_o = (last_k as u32) * elem_sz;
                 if is_vfp64 {
-                    self.hot().ldr_x(10, src_ptr, src_o);
+                    self.hot().ldr_x(10, wb_ptr, src_o);
                     self.hot().stur_x(10, 23, (OFF_GUEST_VFP + (rtk as u32) * 8) as i32);
                 } else if is_vfp {
                     let d0 = vfp_map[rtk as usize].map_or(0u32, |s| s as u32);
-                    self.hot().ldr_s(d0, src_ptr, src_o);
+                    self.hot().ldr_s(d0, wb_ptr, src_o);
                     if vfp_map[rtk as usize].is_none() {
                         self.hot().str_s(0, 23, OFF_GUEST_VFP + (rtk as u32) * 4);
                     }
                 } else {
                     let d0 = reg_map[rtk as usize].map_or(10u32, |h| h as u32);
-                    self.hot().ldr_w(d0, src_ptr, src_o);
+                    self.hot().ldr_w(d0, wb_ptr, src_o);
                     if reg_map[rtk as usize].is_none() {
                         self.hot().str_w(10, 21, OFF_STATE_R + (rtk as u32) * 4);
                     }
@@ -2925,6 +3118,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
 
         self.emit_write_gen_update(fp_reg, count as u32, done_lbl, true);
+        if seed_src_rc {
+            self.rcache = Some((rn, s_off0 as i32));
+        }
 
         // Cold fallback
         let fault_epi = self.fault_epilogue_label();
@@ -2987,7 +3183,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
         }
-        if had_rc && self.plan.needs_mem_reads {
+        if (had_rc || seed_src_rc) && self.plan.needs_mem_reads {
             self.scratch.cold.movz_w(16, 0x2000, 0);
         }
         if had_wc && self.plan.wcache_fp_reg.is_some() {

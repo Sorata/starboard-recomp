@@ -3467,6 +3467,7 @@ pub struct FnEmitter<'a, 'b> {
     pub return_live_gprs: u16,
     pub return_live_vfp: u32,
     /// BS1a: Intra-function GPR+VFP live-out mask per block PC (for dead writeback pruning in block copies).
+    pub fn_reg_live_in: HashMap<u32, u64>,
     pub fn_reg_live_out: HashMap<u32, u64>,
     pub hoist_x3_gen: bool,
     pub x3_need: HashSet<u32>,
@@ -4898,16 +4899,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let csgpr_reload_lbl = obj.new_label();
         let csvfp_reload_lbl = obj.new_label();
 
-        // BS1a: Intra-function 47-bit GPR+VFP backward liveness (only for functions with LDM/VLDM block copies).
+        // BS1a + BT2: Intra-function 47-bit GPR+VFP backward liveness (`fn_reg_live_in` /
+        // `fn_reg_live_out`) using exact interprocedural `return_live_gprs`/`return_live_vfp`
+        // on normal returns. Used for per-register dead-writeback pruning on coalesced copies
+        // (BS1a/BT1c) and post-call dead promoted GPR/VFP reload pruning (BT2).
+        let mut fn_reg_live_in: HashMap<u32, u64> = HashMap::new();
         let mut fn_reg_live_out: HashMap<u32, u64> = HashMap::new();
-        if !cfg.block_entry_hooks
-            && fast_abi
-            && blocks.iter().any(|b| {
-                b.insns.iter().any(|i| {
-                    (i.raw & 0xFFD0_0000) == 0xE890_0000 || (i.raw & 0xFF90_0E00) == 0xEC90_0A00
-                })
-            })
-        {
+        if !cfg.block_entry_hooks && fast_abi && !has_pc_switches {
             use crate::liveness::{insn_reg_rw_kills, ALL_GPR_VFP_REGS};
             let n_blk = blocks.len();
             let mut rgens = vec![0u64; n_blk];
@@ -4929,7 +4927,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     rexits[bi] = ALL_GPR_VFP_REGS;
                 } else {
                     for e in &blk.successors {
-                        if let Some(&si) = e.target.and_then(|t| block_order.get(&t)) {
+                        if e.kind == EdgeKind::DirectCall {
+                            rexits[bi] = ALL_GPR_VFP_REGS;
+                        } else if let Some(&si) = e.target.and_then(|t| block_order.get(&t)) {
                             if !rsuccs[bi].contains(&si) {
                                 rsuccs[bi].push(si);
                             }
@@ -4959,8 +4959,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                 }
             }
+            fn_reg_live_in.reserve(n_blk);
             fn_reg_live_out.reserve(n_blk);
             for (bi, blk) in blocks.iter().enumerate() {
+                fn_reg_live_in.insert(blk.pc, rlive_in[bi]);
                 fn_reg_live_out.insert(blk.pc, rlive_out[bi]);
             }
         }
@@ -4980,6 +4982,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return_flags_dead,
             return_live_gprs,
             return_live_vfp,
+            fn_reg_live_in,
             fn_reg_live_out,
             hoist_x3_gen,
             x3_need,

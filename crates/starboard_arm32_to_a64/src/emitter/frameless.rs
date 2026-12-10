@@ -2071,9 +2071,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
-        // Epilogue
-        if dirty_cached != 0 {
-            emit_leaf_state_ops(self.obj, state_reg, &cache_map, dirty_cached, false);
+        // Epilogue (BT3: skip dead-at-return GPR flushes on normal `BX lr` / `MOV pc, lr` returns)
+        let flush_cached = if matches!(term, LeafTerm::RetLr)
+            && self.fast_abi
+            && !self.ctx.cfg.block_entry_hooks
+        {
+            dirty_cached & self.return_live_gprs
+        } else {
+            dirty_cached
+        };
+        if flush_cached != 0 {
+            emit_leaf_state_ops(self.obj, state_reg, &cache_map, flush_cached, false);
         }
         if !self.omit_cpp_wrapper {
             self.obj.str_w(4, 1, OFF_CTX_BLOCKS_REM);

@@ -577,6 +577,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if !self.fast_abi {
                     self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
                 }
+                // BT2: Prune post-call reloads of promoted GPRs/VFP lanes proven dead at `return_pc`.
+                let (live_g, live_v) = self.post_call_live_masks(cond, return_pc);
+                if live_g != 0x7FFF {
+                    reload_gprs = Some(reload_gprs.unwrap_or(0x7FFF) & live_g);
+                }
+                if live_v != 0xFFFF_FFFF {
+                    reload_vfp = Some(reload_vfp.unwrap_or(0xFFFF_FFFF) & live_v);
+                }
                 let cs_reload_both = self.has_csgpr
                     && self.has_csvfp
                     && reload_gprs == Some(csgpr_mask)
@@ -1076,8 +1084,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if !self.fast_abi {
                 self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
             }
-            let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
-            let vfp_r = self.flush_promoted_vfp_items(0xFFFF_FFFF);
+            let (live_g, live_v) = self.post_call_live_masks(cond, return_pc);
+            let gpr_r = self.reload_promoted_gpr_items(live_g);
+            let vfp_r = self.flush_promoted_vfp_items(live_v);
             Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_r, true);
             Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_r, true);
             self.clear_recent();
@@ -1287,6 +1296,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.b_lbl(done_lbl);
     }
 
+    /// BT2: Exact `(live_gprs, live_vfp)` bitmasks at `return_pc` after an unconditional call.
+    fn post_call_live_masks(&self, cond: u32, return_pc: u32) -> (u16, u32) {
+        if cond == 0xE
+            && self.fast_abi
+            && !self.ctx.cfg.block_entry_hooks
+            && !self.has_pc_switches
+        {
+            let m = self
+                .fn_reg_live_in
+                .get(&return_pc)
+                .copied()
+                .unwrap_or(crate::liveness::ALL_GPR_VFP_REGS);
+            (((m as u16) & 0x7FFF) | (1 << 13), ((m >> 16) & 0xFFFF_FFFF) as u32)
+        } else {
+            (0x7FFF, 0xFFFF_FFFF)
+        }
+    }
+
     /// BE1a: Shared indirect-call emission for `ADD pc, rn, op2` and `MOV pc, op2` with
     /// `EdgeKind::IndirectCall` + `EdgeKind::Resume`. Caller places target PC in `w14` and
     /// guest `r14` (`lr`) was already written by the guest's preceding instruction.
@@ -1345,8 +1372,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if !self.fast_abi {
             self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
         }
-        let gpr_r = self.reload_promoted_gpr_items(0x7FFF);
-        let vfp_r = self.flush_promoted_vfp_items(0xFFFF_FFFF);
+        let (live_g, live_v) = self.post_call_live_masks(cond, return_pc);
+        let gpr_r = self.reload_promoted_gpr_items(live_g);
+        let vfp_r = self.flush_promoted_vfp_items(live_v);
         Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_r, true);
         Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_r, true);
         self.clear_recent();

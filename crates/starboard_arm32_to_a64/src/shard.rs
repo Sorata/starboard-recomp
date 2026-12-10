@@ -8677,4 +8677,290 @@ mod tests {
             "BS5b: expected streaming post-inc `strb w*, [x<ptr_c>], #1` inside loop"
         );
     }
+
+    #[test]
+    fn test_batch_bt_buffered_copy_rcache_seed_postcall_reload_frameless_deadret() {
+        let mk_edge = |kind: EdgeKind, target: Option<u32>, site: u32, has_cond: bool| IrEdge {
+            kind,
+            target,
+            site,
+            has_cond,
+        };
+        let to_words = |elf: &[u8]| -> Vec<u32> {
+            elf.chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+
+        // BT1a + BT1b + BT1c: 12-byte LDR+STR copy (`[r1, #0..#8]` -> `[r0, #0..#8]` via r2/r3/r12),
+        // followed by `ldr r0, [r1, #12]; bx lr` (non-frameless due to 2nd dummy branch/compare block).
+        // Caller `f_driver` only reads `r0`, so r2/r3/r12 are dead after copy!
+        let pc_copy = 0x001B_0000u32;
+        let f_copy = IrFunction {
+            name: "bt_copy".into(),
+            symbol: "ExecuteFunction_001B0000".into(),
+            entry: pc_copy,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_copy,
+                    end_pc: pc_copy + 0x08,
+                    insns: vec![
+                        IrInsn { pc: pc_copy + 0x00, raw: 0xE350_0000 }, // cmp r0, #0
+                        IrInsn { pc: pc_copy + 0x04, raw: 0x0A00_0006 }, // beq pc_copy + 0x24
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_copy + 0x24), pc_copy + 0x04, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_copy + 0x08), pc_copy + 0x04, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_copy + 0x08,
+                    end_pc: pc_copy + 0x24,
+                    insns: vec![
+                        IrInsn { pc: pc_copy + 0x08, raw: 0xE591_2000 }, // ldr r2, [r1, #0]
+                        IrInsn { pc: pc_copy + 0x0C, raw: 0xE580_2000 }, // str r2, [r0, #0]
+                        IrInsn { pc: pc_copy + 0x10, raw: 0xE591_3004 }, // ldr r3, [r1, #4]
+                        IrInsn { pc: pc_copy + 0x14, raw: 0xE580_3004 }, // str r3, [r0, #4]
+                        IrInsn { pc: pc_copy + 0x18, raw: 0xE591_C008 }, // ldr r12, [r1, #8]
+                        IrInsn { pc: pc_copy + 0x1C, raw: 0xE580_C008 }, // str r12, [r0, #8]
+                        IrInsn { pc: pc_copy + 0x20, raw: 0xE591_000C }, // ldr r0, [r1, #12]
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Fallthrough, Some(pc_copy + 0x24), pc_copy + 0x20, false)],
+                },
+                IrBlock {
+                    pc: pc_copy + 0x24,
+                    end_pc: pc_copy + 0x28,
+                    insns: vec![IrInsn { pc: pc_copy + 0x24, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_copy + 0x24, false)],
+                },
+            ],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_copy, pc_copy + 0x08, pc_copy + 0x24],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // BT2: Indirect call `blx r3` where promoted `r1` is dead at `return_pc` (immediately
+        // overwritten before read / dead at return), while `r0` and `r4` are live at `return_pc`.
+        let pc_ind = 0x001B_0100u32;
+        let f_ind = IrFunction {
+            name: "bt_ind".into(),
+            symbol: "ExecuteFunction_001B0100".into(),
+            entry: pc_ind,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_ind,
+                    end_pc: pc_ind + 0x18,
+                    insns: vec![
+                        IrInsn { pc: pc_ind + 0x00, raw: 0xE281_1001 }, // add r1, r1, #1 (promotes r1)
+                        IrInsn { pc: pc_ind + 0x04, raw: 0xE281_1002 }, // add r1, r1, #2
+                        IrInsn { pc: pc_ind + 0x08, raw: 0xE284_4001 }, // add r4, r4, #1 (promotes r4)
+                        IrInsn { pc: pc_ind + 0x0C, raw: 0xE080_0001 }, // add r0, r0, r1 (promotes r0)
+                        IrInsn { pc: pc_ind + 0x10, raw: 0xE284_4002 }, // add r4, r4, #2
+                        IrInsn { pc: pc_ind + 0x14, raw: 0xE12F_FF33 }, // blx r3
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::IndirectCall, None, pc_ind + 0x14, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_ind + 0x18), pc_ind + 0x14, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_ind + 0x18,
+                    end_pc: pc_ind + 0x20,
+                    insns: vec![
+                        IrInsn { pc: pc_ind + 0x18, raw: 0xE080_0004 }, // add r0, r0, r4 (r1 is DEAD!)
+                        IrInsn { pc: pc_ind + 0x1C, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_ind + 0x1C, false)],
+                },
+            ],
+            resume_entries: vec![pc_ind + 0x18],
+            dispatch_entries: vec![pc_ind, pc_ind + 0x18],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // BT3: Frameless leaf modifying `r0` and `r2`; sole direct caller `f_driver` only reads `r0`.
+        let pc_leaf = 0x001B_0200u32;
+        let f_leaf = IrFunction {
+            name: "bt_leaf".into(),
+            symbol: "ExecuteFunction_001B0200".into(),
+            entry: pc_leaf,
+            blocks: vec![IrBlock {
+                pc: pc_leaf,
+                end_pc: pc_leaf + 0x14,
+                insns: vec![
+                    IrInsn { pc: pc_leaf + 0x00, raw: 0xE280_2005 }, // add r2, r0, #5 (cached & dirty, dead at return)
+                    IrInsn { pc: pc_leaf + 0x04, raw: 0xE082_2000 }, // add r2, r2, r0
+                    IrInsn { pc: pc_leaf + 0x08, raw: 0xE080_0002 }, // add r0, r0, r2
+                    IrInsn { pc: pc_leaf + 0x0C, raw: 0xE280_0001 }, // add r0, r0, #1
+                    IrInsn { pc: pc_leaf + 0x10, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![mk_edge(EdgeKind::Return, None, pc_leaf + 0x10, false)],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_leaf],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // Driver calling `f_copy`, `f_ind`, and `f_leaf`, reading only `r0` after each call.
+        let pc_drv = 0x001B_0300u32;
+        let f_drv = IrFunction {
+            name: "bt_drv".into(),
+            symbol: "ExecuteFunction_001B0300".into(),
+            entry: pc_drv,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_drv,
+                    end_pc: pc_drv + 0x04,
+                    insns: vec![IrInsn { pc: pc_drv, raw: 0xEBFF_FF3E }], // bl pc_copy
+                    successors: vec![
+                        mk_edge(EdgeKind::DirectCall, Some(pc_copy), pc_drv, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_drv + 0x04), pc_drv, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_drv + 0x04,
+                    end_pc: pc_drv + 0x0C,
+                    insns: vec![
+                        IrInsn { pc: pc_drv + 0x04, raw: 0xE280_0001 }, // add r0, r0, #1
+                        IrInsn { pc: pc_drv + 0x08, raw: 0xEBFF_FF7C }, // bl pc_ind
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::DirectCall, Some(pc_ind), pc_drv + 0x08, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_drv + 0x0C), pc_drv + 0x08, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_drv + 0x0C,
+                    end_pc: pc_drv + 0x14,
+                    insns: vec![
+                        IrInsn { pc: pc_drv + 0x0C, raw: 0xE280_0002 }, // add r0, r0, #2
+                        IrInsn { pc: pc_drv + 0x10, raw: 0xEBFF_FFBA }, // bl pc_leaf
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::DirectCall, Some(pc_leaf), pc_drv + 0x10, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_drv + 0x14), pc_drv + 0x10, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_drv + 0x14,
+                    end_pc: pc_drv + 0x24,
+                    insns: vec![
+                        IrInsn { pc: pc_drv + 0x14, raw: 0xE3A0_1000 }, // mov r1, #0 (kill r1)
+                        IrInsn { pc: pc_drv + 0x18, raw: 0xE3A0_2000 }, // mov r2, #0 (kill r2)
+                        IrInsn { pc: pc_drv + 0x1C, raw: 0xE3A0_3000 }, // mov r3, #0 (kill r3)
+                        IrInsn { pc: pc_drv + 0x20, raw: 0xE3A0_C000 }, // mov r12, #0 (kill r12)
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Fallthrough, Some(pc_drv + 0x24), pc_drv + 0x20, false)],
+                },
+                IrBlock {
+                    pc: pc_drv + 0x24,
+                    end_pc: pc_drv + 0x28,
+                    insns: vec![IrInsn { pc: pc_drv + 0x24, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_drv + 0x24, false)],
+                },
+            ],
+            resume_entries: vec![pc_drv + 0x04, pc_drv + 0x0C, pc_drv + 0x14],
+            dispatch_entries: vec![pc_drv, pc_drv + 0x04, pc_drv + 0x0C, pc_drv + 0x14, pc_drv + 0x24],
+            direct_calls: vec![
+                (pc_drv, pc_copy),
+                (pc_drv + 0x08, pc_ind),
+                (pc_drv + 0x10, pc_leaf),
+            ],
+            can_be_indirect_target: false,
+        };
+
+        let funcs = vec![f_copy, f_ind, f_leaf, f_drv];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // BT1a + BT1b + BT1c check on `f_copy`:
+        //   - Buffered 3-insn overlap guard (`cmp w9, #12` = 0x7100_313F, NO `add w9, w9, #11` = 0x1100_2D29)
+        //   - `rcache` seeded by copy so `ldr r0, [r1, #12]` hits `[x15, #12]` (`(w & 0xFFFF_FFE0) == 0xB940_0DE0`)
+        //   - Dead r2/r3/r12 writebacks skipped (`0` stores to `[x21, #8/#12/#48]` before `ret`)!
+        let (elf_copy, _) = compile_shard_to_elf(20, &funcs, &[0], &ctx, true, None).unwrap();
+        let w_copy = to_words(&elf_copy);
+        let ret_copy = w_copy.iter().position(|&w| w == 0xD65F_03C0).expect("BT1: expected ret");
+        assert!(
+            w_copy[..ret_copy].contains(&0x7100_313F),
+            "BT1a: expected 3-insn buffered overlap guard `cmp w9, #12`"
+        );
+        assert!(
+            !w_copy[..ret_copy].contains(&0x1100_2D29),
+            "BT1a: unexpected 4-insn overlap guard `add w9, w9, #11`"
+        );
+        assert!(
+            w_copy[..ret_copy].iter().any(|&w| (w & 0xFFFF_FFE0) == 0xB940_0DE0),
+            "BT1b: expected `ldr r0, [r1, #12]` to hit rcache seeded by coalesced copy (`[x15, #12]`)"
+        );
+        // Dead r2/r12 writebacks must be pruned (0 stores to `[x21, #8/#48]`), while live r3
+        // (read by `f_ind`'s `blx r3`!) must still be preserved (`>= 1` store to `[x21, #12]`).
+        let dead_state_stores = w_copy[..ret_copy]
+            .iter()
+            .filter(|&&w| matches!(w & 0xFFFF_FFE0, 0xB900_0AA0 | 0xB900_32A0))
+            .count();
+        let live_r3_stores = w_copy[..ret_copy]
+            .iter()
+            .filter(|&&w| (w & 0xFFFF_FFE0) == 0xB900_0EA0)
+            .count();
+        assert_eq!(
+            dead_state_stores, 0,
+            "BT1c: dead r2/r12 copy writebacks must be pruned, found {dead_state_stores}"
+        );
+        assert!(
+            live_r3_stores >= 1,
+            "BT1c: live r3 (read downstream by blx r3) must NOT be pruned"
+        );
+
+        // BT2 check on `f_ind`: after `blr x16` (0xD63F_0200), promoted `r1` (`[x21, #4]`) is dead at
+        // `return_pc` so post-call reload must NOT load `[x21, #4]` (neither `ldr w*, [x21, #4]` nor `ldp w*, w*, [x21, #0]`)!
+        let (elf_ind, _) = compile_shard_to_elf(21, &funcs, &[1], &ctx, true, None).unwrap();
+        let w_ind = to_words(&elf_ind);
+        let blr_pos = w_ind.iter().position(|&w| w == 0xD63F_0200).expect("BT2: expected blr x16");
+        let ret_ind = w_ind[blr_pos..]
+            .iter()
+            .position(|&w| w == 0xD65F_03C0)
+            .map(|p| blr_pos + p)
+            .expect("BT2: expected ret after blr");
+        let r1_reloads = w_ind[blr_pos..ret_ind]
+            .iter()
+            .filter(|&&w| (w & 0xFFFF_FFE0) == 0xB940_06A0 || (w & 0xFFFF_83E0) == 0x2940_02A0)
+            .count();
+        assert_eq!(
+            r1_reloads, 0,
+            "BT2: dead promoted r1 must not be reloaded after BLX, found {r1_reloads}"
+        );
+
+        // BT3 check on `f_leaf`: frameless leaf must flush live `r0` (`[x21, #0]` = 0xB900_02A0)
+        // and skip flushing dead `r2` (`[x21, #8]` = 0xB900_0AA0)!
+        let (elf_leaf, _) = compile_shard_to_elf(22, &funcs, &[2], &ctx, true, None).unwrap();
+        let w_leaf = to_words(&elf_leaf);
+        let ret_leaf = w_leaf.iter().position(|&w| w == 0xD65F_03C0).expect("BT3: expected ret");
+        assert!(
+            w_leaf[..ret_leaf].iter().any(|&w| (w & 0xFFFF_FFE0) == 0xB900_02A0),
+            "BT3: frameless leaf must still flush live r0 to `[x21, #0]`"
+        );
+        assert!(
+            !w_leaf[..ret_leaf].iter().any(|&w| (w & 0xFFFF_FFE0) == 0xB900_0AA0),
+            "BT3: frameless leaf must prune dead-at-return r2 store to `[x21, #8]`"
+        );
+    }
 }
