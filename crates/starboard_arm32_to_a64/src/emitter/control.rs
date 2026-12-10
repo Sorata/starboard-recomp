@@ -211,6 +211,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && extra_entries.iter().any(|e| self.x3_need.contains(e));
 
         self.scratch.cold.bind(resume_lbl);
+        if self.skipped_prologue_gprs != 0 {
+            let g_items = self.reload_promoted_gpr_items(self.skipped_prologue_gprs);
+            Self::emit_paired_gpr_ops(&mut self.scratch.cold, &g_items, true);
+        }
+        if self.plan.needs_guest && self.skipped_prologue_vfp != 0 {
+            let v_items = self.flush_promoted_vfp_items(self.skipped_prologue_vfp);
+            Self::emit_paired_vfp_ops(&mut self.scratch.cold, &v_items, true);
+        }
         if self.main_entry_flags_dead && !self.entry_flags_dead {
             self.emit_reload_flags(true);
         }
@@ -381,11 +389,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 let gtouch = sm.gpr_reads | sm.gpr_writes | (1 << 14);
                                 let vtouch = sm.vfp_reads | sm.vfp_writes;
                                 flush_gprs = Some(prom_gpr_mask & gtouch);
-                                reload_gprs = Some(prom_gpr_mask & sm.gpr_writes);
+                                reload_gprs = Some(prom_gpr_mask & (sm.gpr_writes & !sm.preserved_gprs));
                                 flush_vfp = Some(prom_vfp_mask & vtouch);
-                                reload_vfp = Some(prom_vfp_mask & sm.vfp_writes);
+                                reload_vfp = Some(prom_vfp_mask & (sm.vfp_writes & !sm.preserved_vfp));
                                 if !sm.writes_fpscr_mode {
                                     fpscr_preserved = true;
+                                }
+                            } else {
+                                // BJ3: Even when `callee` may_throw (e.g. contains `BLX`), any
+                                // callee-saved GPR/VFP strictly preserved on normal return
+                                // (`x0 == return_pc`) skips reloading into ARM64 callee-saved regs.
+                                if (prom_gpr_mask & sm.preserved_gprs) != 0 {
+                                    reload_gprs = Some(prom_gpr_mask & !sm.preserved_gprs);
+                                }
+                                if (prom_vfp_mask & sm.preserved_vfp) != 0 {
+                                    reload_vfp = Some(prom_vfp_mask & !sm.preserved_vfp);
                                 }
                             }
                         }

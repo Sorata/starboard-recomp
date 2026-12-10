@@ -6226,4 +6226,295 @@ mod tests {
         assert_eq!(csel_cnt, 3, "BI4a: expected 3 branch-free `csel x11, x11, x12, eq` in indirect helpers, got {csel_cnt}");
         assert_eq!(and_bit0_cnt, 3, "BI4a: expected 3 branch-free `and w0, w11, #1` in indirect helpers, got {and_bit0_cnt}");
     }
+
+    #[test]
+    fn test_batch_bj_dead_prologue_pred_branch_and_preserved_regs() {
+        // BJ1a + BJ1b: 1-block VFP leaf like SM3DL `#5 0x0027CB64` (`Vec3f::sub`).
+        // All 9 VFP regs `s0..s8` are defined before first use, and `fpscr_bad` stays in `w8`
+        // (zero callee-saved `x24` save/restore and zero prologue `ldp/ldr s*, [x23]` loads!).
+        let pc_vec3 = 0x001F_0000u32;
+        let f_vec3 = IrFunction {
+            name: "fn_bj1_vec3_sub".into(),
+            symbol: "ExecuteFunction_001F0000".into(),
+            entry: pc_vec3,
+            blocks: vec![IrBlock {
+                pc: pc_vec3,
+                end_pc: pc_vec3 + 0x1C,
+                insns: vec![
+                    IrInsn { pc: pc_vec3 + 0x00, raw: 0xEC91_0A03 }, // vldmia r1, {s0-s2}
+                    IrInsn { pc: pc_vec3 + 0x04, raw: 0xECD2_1A03 }, // vldmia r2, {s3-s5}
+                    IrInsn { pc: pc_vec3 + 0x08, raw: 0xEE30_3A61 }, // vsub.f32 s6, s0, s3
+                    IrInsn { pc: pc_vec3 + 0x0C, raw: 0xEE70_3AC2 }, // vsub.f32 s7, s1, s4
+                    IrInsn { pc: pc_vec3 + 0x10, raw: 0xEE31_4A62 }, // vsub.f32 s8, s2, s5
+                    IrInsn { pc: pc_vec3 + 0x14, raw: 0xEC80_3A03 }, // vstmia r0, {s6-s8}
+                    IrInsn { pc: pc_vec3 + 0x18, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_vec3 + 0x18, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // BJ2: `cmp r0, #0; ldreq r0, [r4, #4]; beq target` (same-cond) and
+        //      `cmp r1, #0; ldrne r1, [r4, #8]; beq target` (inverse-cond) -> ZERO `mrs x24, NZCV`!
+        let pc_bj2 = 0x001F_0100u32;
+        let f_bj2 = IrFunction {
+            name: "fn_bj2_pred_branch".into(),
+            symbol: "ExecuteFunction_001F0100".into(),
+            entry: pc_bj2,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_bj2,
+                    end_pc: pc_bj2 + 0x0C,
+                    insns: vec![
+                        IrInsn { pc: pc_bj2 + 0x00, raw: 0xE350_0000 }, // cmp r0, #0
+                        IrInsn { pc: pc_bj2 + 0x04, raw: 0x0594_0004 }, // ldreq r0, [r4, #4]
+                        IrInsn { pc: pc_bj2 + 0x08, raw: 0x0A00_0002 }, // beq pc_bj2 + 0x18
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: pc_bj2 + 0x08, target: Some(pc_bj2 + 0x18), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: pc_bj2 + 0x08, target: Some(pc_bj2 + 0x0C), has_cond: true },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_bj2 + 0x0C,
+                    end_pc: pc_bj2 + 0x18,
+                    insns: vec![
+                        IrInsn { pc: pc_bj2 + 0x0C, raw: 0xE351_0000 }, // cmp r1, #0
+                        IrInsn { pc: pc_bj2 + 0x10, raw: 0x1594_1008 }, // ldrne r1, [r4, #8]
+                        IrInsn { pc: pc_bj2 + 0x14, raw: 0x0A00_0000 }, // beq pc_bj2 + 0x1C
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: pc_bj2 + 0x14, target: Some(pc_bj2 + 0x1C), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: pc_bj2 + 0x14, target: Some(pc_bj2 + 0x18), has_cond: true },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_bj2 + 0x18,
+                    end_pc: pc_bj2 + 0x1C,
+                    insns: vec![IrInsn { pc: pc_bj2 + 0x18, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_bj2 + 0x18, target: None, has_cond: false }],
+                },
+                IrBlock {
+                    pc: pc_bj2 + 0x1C,
+                    end_pc: pc_bj2 + 0x24,
+                    insns: vec![
+                        IrInsn { pc: pc_bj2 + 0x1C, raw: 0xE080_0001 }, // add r0, r0, r1
+                        IrInsn { pc: pc_bj2 + 0x20, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_bj2 + 0x20, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![],
+            dispatch_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // BJ3 positive: may_throw callee (contains `BLX r3`) that strictly pushes/pops `{r4, r5, lr}`
+        // with local frame `sub sp, sp, #8` and writes only `[sp, #0]` -> `preserved_gprs == (1<<4)|(1<<5)`.
+        let pc_cal_ok = 0x001F_0200u32;
+        let f_cal_ok = IrFunction {
+            name: "fn_bj3_callee_ok".into(),
+            symbol: "ExecuteFunction_001F0200".into(),
+            entry: pc_cal_ok,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_cal_ok,
+                    end_pc: pc_cal_ok + 0x14,
+                    insns: vec![
+                        IrInsn { pc: pc_cal_ok + 0x00, raw: 0xE92D_4030 }, // push {r4, r5, lr}
+                        IrInsn { pc: pc_cal_ok + 0x04, raw: 0xE24D_D008 }, // sub sp, sp, #8
+                        IrInsn { pc: pc_cal_ok + 0x08, raw: 0xE58D_0000 }, // str r0, [sp, #0] (local, < saved r4!)
+                        IrInsn { pc: pc_cal_ok + 0x0C, raw: 0xE1A0_4000 }, // mov r4, r0
+                        IrInsn { pc: pc_cal_ok + 0x10, raw: 0xE12F_FF33 }, // blx r3 (forces may_throw=true!)
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::IndirectCall, site: pc_cal_ok + 0x10, target: None, has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: pc_cal_ok + 0x10, target: Some(pc_cal_ok + 0x14), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_cal_ok + 0x14,
+                    end_pc: pc_cal_ok + 0x1C,
+                    insns: vec![
+                        IrInsn { pc: pc_cal_ok + 0x14, raw: 0xE28D_D008 }, // add sp, sp, #8
+                        IrInsn { pc: pc_cal_ok + 0x18, raw: 0xE8BD_8030 }, // pop {r4, r5, pc}
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_cal_ok + 0x18, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![pc_cal_ok + 0x14],
+            dispatch_entries: vec![pc_cal_ok, pc_cal_ok + 0x14],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // BJ3 negative: callee that stores into `[sp, #8]` (overwriting saved `r4`!) -> `preserved_gprs == 0`.
+        let pc_cal_bad = 0x001F_0300u32;
+        let f_cal_bad = IrFunction {
+            name: "fn_bj3_callee_bad".into(),
+            symbol: "ExecuteFunction_001F0300".into(),
+            entry: pc_cal_bad,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_cal_bad,
+                    end_pc: pc_cal_bad + 0x14,
+                    insns: vec![
+                        IrInsn { pc: pc_cal_bad + 0x00, raw: 0xE92D_4030 }, // push {r4, r5, lr}
+                        IrInsn { pc: pc_cal_bad + 0x04, raw: 0xE24D_D008 }, // sub sp, sp, #8
+                        IrInsn { pc: pc_cal_bad + 0x08, raw: 0xE58D_0008 }, // str r0, [sp, #8] (clobbers saved r4!)
+                        IrInsn { pc: pc_cal_bad + 0x0C, raw: 0xE12F_FF33 }, // blx r3
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::IndirectCall, site: pc_cal_bad + 0x0C, target: None, has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: pc_cal_bad + 0x0C, target: Some(pc_cal_bad + 0x10), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_cal_bad + 0x10,
+                    end_pc: pc_cal_bad + 0x18,
+                    insns: vec![
+                        IrInsn { pc: pc_cal_bad + 0x10, raw: 0xE28D_D008 }, // add sp, sp, #8
+                        IrInsn { pc: pc_cal_bad + 0x14, raw: 0xE8BD_8030 }, // pop {r4, r5, pc}
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_cal_bad + 0x14, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![pc_cal_bad + 0x10],
+            dispatch_entries: vec![pc_cal_bad, pc_cal_bad + 0x10],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // BJ3 caller promoting `r4` & `r5` (callee-saved `w25/w26`) across `BL f_cal_ok` vs `BL f_cal_bad`.
+        let make_caller = |pc: u32, name: &str, sym: &str, callee: u32| -> IrFunction {
+            let bl_off = ((callee as i64 - (pc + 0x18 + 8) as i64) >> 2) as u32 & 0x00FF_FFFF;
+            IrFunction {
+                name: name.into(),
+                symbol: sym.into(),
+                entry: pc,
+                blocks: vec![
+                    IrBlock {
+                        pc,
+                        end_pc: pc + 0x1C,
+                        insns: vec![
+                            IrInsn { pc: pc + 0x00, raw: 0xE92D_4030 }, // push {r4, r5, lr}
+                            IrInsn { pc: pc + 0x04, raw: 0xE284_4001 }, // add r4, r4, #1
+                            IrInsn { pc: pc + 0x08, raw: 0xE285_5002 }, // add r5, r5, #2
+                            IrInsn { pc: pc + 0x0C, raw: 0xE284_4003 }, // add r4, r4, #3
+                            IrInsn { pc: pc + 0x10, raw: 0xE285_5004 }, // add r5, r5, #4
+                            IrInsn { pc: pc + 0x14, raw: 0xE084_0005 }, // add r0, r4, r5
+                            IrInsn { pc: pc + 0x18, raw: 0xEB00_0000 | bl_off }, // bl callee
+                        ],
+                        successors: vec![
+                            IrEdge { kind: EdgeKind::DirectCall, site: pc + 0x18, target: Some(callee), has_cond: false },
+                            IrEdge { kind: EdgeKind::Resume, site: pc + 0x18, target: Some(pc + 0x1C), has_cond: false },
+                        ],
+                    },
+                    IrBlock {
+                        pc: pc + 0x1C,
+                        end_pc: pc + 0x2C,
+                        insns: vec![
+                            IrInsn { pc: pc + 0x1C, raw: 0xE084_4000 }, // add r4, r4, r0
+                            IrInsn { pc: pc + 0x20, raw: 0xE085_5004 }, // add r5, r5, r4
+                            IrInsn { pc: pc + 0x24, raw: 0xE084_0005 }, // add r0, r4, r5
+                            IrInsn { pc: pc + 0x28, raw: 0xE8BD_8030 }, // pop {r4, r5, pc}
+                        ],
+                        successors: vec![IrEdge { kind: EdgeKind::Return, site: pc + 0x28, target: None, has_cond: false }],
+                    },
+                ],
+                resume_entries: vec![pc + 0x1C],
+                dispatch_entries: vec![pc, pc + 0x1C],
+                direct_calls: vec![(pc + 0x18, callee)],
+                can_be_indirect_target: false,
+            }
+        };
+        let pc_caller_ok = 0x001F_0400u32;
+        let pc_caller_bad = 0x001F_0500u32;
+        let f_caller_ok = make_caller(pc_caller_ok, "fn_bj3_caller_ok", "ExecuteFunction_001F0400", pc_cal_ok);
+        let f_caller_bad = make_caller(pc_caller_bad, "fn_bj3_caller_bad", "ExecuteFunction_001F0500", pc_cal_bad);
+
+        let funcs = vec![f_vec3, f_bj2, f_cal_ok, f_cal_bad, f_caller_ok, f_caller_bad];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+
+        // BJ3 summary assertions:
+        let sm_ok = pinfo.callee_summaries[&pc_cal_ok];
+        let sm_bad = pinfo.callee_summaries[&pc_cal_bad];
+        assert!(sm_ok.may_throw, "BJ3: callee with BLX must have may_throw=true");
+        assert_eq!(sm_ok.preserved_gprs, (1 << 4) | (1 << 5), "BJ3: verified push/pop callee must preserve r4..r5");
+        assert_eq!(sm_bad.preserved_gprs, 0, "BJ3 negative: store to saved r4 slot must clear preserved_gprs");
+
+        // BJ1a planner assertion: all 3 VSUBs coalesce into 1 FPSCR guard -> skip fpscr_cache entirely!
+        let plan_vec3 = crate::planner::plan_function_resources(
+            &funcs[0],
+            false,
+            2,
+            Some(&pinfo),
+            false,
+            &fn_entries,
+            &ext_access,
+            true,
+        );
+        assert!(!plan_vec3.use_fpscr_cache, "BJ1a: single-run VFP leaf must skip fpscr_cache (0 x24 save, 0 w8 spill)");
+        assert_eq!(plan_vec3.fpscr_bad_reg, None, "BJ1a: single-run VFP leaf must allocate no fpscr_bad_reg");
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // BJ1a + BJ1b codegen assertions on vec3_sub:
+        let (elf_v3, _) = compile_shard_to_elf(1, &funcs, &[0], &ctx, true, None).unwrap();
+        let w_v3: Vec<u32> = elf_v3.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // Zero `str x24, [sp, #...]` (0xF900_03F8 mask 0xFFC0_03FF):
+        assert!(
+            !w_v3.iter().any(|&w| (w & 0xFFC0_03FF) == 0xF900_03F8),
+            "BJ1a: 1-block VFP leaf must not save callee-saved x24"
+        );
+        // Look at the first 25 instructions after `stp x29, x30` (the hot prologue before `cbz w4`):
+        // Zero `ldp s*, s*, [x23, #...]` ((w & 0xFFC0_03E0) == 0x2D40_02E0) in the hot prologue!
+        let stp_idx = w_v3.iter().position(|&w| (w & 0xFFC0_7FFF) == 0xA980_7BFD).unwrap();
+        let pro_slice = &w_v3[stp_idx..stp_idx + 20];
+        assert!(
+            !pro_slice.iter().any(|&w| (w & 0xFFC0_03E0) == 0x2D40_02E0),
+            "BJ1b: def_before_use VFP regs s0..s8 must not be loaded from [x23] in hot prologue"
+        );
+
+        // BJ2 codegen assertion: ZERO `mrs x24, NZCV` (0xD53B_4218) in f_bj2!
+        let (elf_bj2, _) = compile_shard_to_elf(2, &funcs, &[1], &ctx, true, None).unwrap();
+        let w_bj2: Vec<u32> = elf_bj2.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(
+            !w_bj2.contains(&0xD53B_4218),
+            "BJ2: fused predicated LDR + B.EQ (same-cond & inv-cond) must emit ZERO `mrs x24, NZCV`"
+        );
+
+        // BJ3 codegen assertion: `f_caller_ok` reloads FEWER promoted GPRs from `[x21]` than `f_caller_bad`!
+        let (elf_cok, _) = compile_shard_to_elf(3, &funcs, &[4], &ctx, true, None).unwrap();
+        let (elf_cbad, _) = compile_shard_to_elf(3, &funcs, &[5], &ctx, true, None).unwrap();
+        let w_cok: Vec<u32> = elf_cok.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let w_cbad: Vec<u32> = elf_cbad.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // Count `ldp w*, w*, [x21, #0x10]` (r4+r5 pair load: imm7=4 at bits 21..15 -> 0x2942_02A0, mask 0xFFFF_83E0):
+        let ldp_r45_ok = w_cok.iter().filter(|&&w| (w & 0xFFFF_83E0) == 0x2942_02A0).count();
+        let ldp_r45_bad = w_cbad.iter().filter(|&&w| (w & 0xFFFF_83E0) == 0x2942_02A0).count();
+        assert!(
+            ldp_r45_ok < ldp_r45_bad,
+            "BJ3: caller of preserved_gprs callee must skip reloading r4/r5 after BL (ok={ldp_r45_ok}, bad={ldp_r45_bad})"
+        );
+    }
 }

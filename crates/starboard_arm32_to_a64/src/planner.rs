@@ -816,10 +816,65 @@ pub fn plan_function_resources(
         if !needs_memory { pool.push(22); }
     }
 
+    // BJ1a: In a non-loop leaf (`!has_loops && total_call_sites == 0`), count effective FPSCR
+    // guard sites after `try_emit_coalesced_vfp_run` (`min_count = 2` when `!use_fpscr_cache`).
+    // If the entire function emits <= 1 FPSCR guard (e.g. `#5 0x0027CB64` Vec3f::sub), caching
+    // `fpscr_bad` in a callee-saved register or stack spill only adds overhead with zero reuse!
+    let effective_vfp_guards = if needs_guest && !has_loops && total_call_sites == 0 && guarded_vfp_count >= 2 && vfp_mode != 0 {
+        let mut guards = 0u32;
+        for blk in &func.blocks {
+            let insns = &blk.insns;
+            let n = insns.len();
+            let coal_limit = if n >= 2
+                && blk.successors.len() == 1
+                && blk.successors[0].kind == EdgeKind::Fallthrough
+            {
+                n
+            } else {
+                n.saturating_sub(1)
+            };
+            let mut i = 0usize;
+            while i < n {
+                let raw = insns[i].raw;
+                if i + 1 < coal_limit
+                    && matches!(crate::emitter::vfp::vfp_coalesce_kind(raw), 1 | 2)
+                {
+                    let mut run_guarded = 1u32;
+                    let mut last_end = i + 1;
+                    let mut end = i + 1;
+                    let cap = coal_limit.min(i + 24);
+                    while end < cap {
+                        let k = crate::emitter::vfp::vfp_coalesce_kind(insns[end].raw);
+                        if k == 0 {
+                            break;
+                        }
+                        if k == 1 || k == 2 {
+                            run_guarded += 1;
+                            last_end = end + 1;
+                        }
+                        end += 1;
+                    }
+                    if run_guarded >= 2 {
+                        guards += 1;
+                        i = last_end;
+                        continue;
+                    }
+                }
+                if is_guarded_vfp_op(raw, vfp_mode) {
+                    guards += 1;
+                }
+                i += 1;
+            }
+        }
+        guards
+    } else {
+        guarded_vfp_count
+    };
+
     let use_fpscr_cache = needs_guest
         && ((loop_guarded_vfp_count >= 1 && loop_call_sites == 0)
             || (loop_guarded_vfp_count >= 2 && loop_guarded_vfp_count > loop_call_sites)
-            || (!has_loops && guarded_vfp_count >= 2 + total_call_sites));
+            || (!has_loops && effective_vfp_guards >= 2 + total_call_sites));
 
     let mut stream_read_bases = if !block_entry_hooks
         && total_call_sites == 0

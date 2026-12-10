@@ -2578,6 +2578,378 @@ pub fn scan_block_nz_ephemeral_hw_pcs(
     ephemeral
 }
 
+/// BJ1b: Exact unconditional `(may_read_gpr, must_write_gpr, may_read_vfp, must_write_vfp)`
+/// for straight-line entry-block prologue dead-load elimination (`def_before_use`).
+/// Returns `None` on ANY predicated/control/PC-writing/unrecognized instruction so `must_write`
+/// is NEVER over-approximated and `may_read` is NEVER under-approximated.
+fn uncond_must_rw(raw: u32) -> Option<(u16, u16, u32, u32)> {
+    #[inline]
+    const fn gbit(r: u32) -> u16 {
+        if r < 15 { 1u16 << r } else { 0 }
+    }
+    if (raw >> 28) != 0xE {
+        return None;
+    }
+    let top = (raw >> 26) & 3;
+    match top {
+        0 => {
+            if raw == 0xE320_F000 {
+                return Some((0, 0, 0, 0));
+            }
+            if (raw & 0x0FF0_0000) == 0x0300_0000 {
+                // MOVW rd, #imm16
+                let rd = (raw >> 12) & 0xF;
+                if rd == 15 { return None; }
+                return Some((0, gbit(rd), 0, 0));
+            }
+            if (raw & 0x0FF0_0000) == 0x0340_0000 {
+                // MOVT rd, #imm16 (preserves low 16 bits, so reads rd!)
+                let rd = (raw >> 12) & 0xF;
+                if rd == 15 { return None; }
+                let b = gbit(rd);
+                return Some((b, b, 0, 0));
+            }
+            if (raw & 0x0FFF_0FF0) == 0x016F_0F10 {
+                // CLZ rd, rm
+                let rd = (raw >> 12) & 0xF;
+                let rm = raw & 0xF;
+                if rd == 15 || rm == 15 { return None; }
+                return Some((gbit(rm), gbit(rd), 0, 0));
+            }
+            if (raw & 0x0200_0000) != 0 {
+                if (raw & 0x0190_0000) == 0x0100_0000 {
+                    return None; // MSR imm / hints
+                }
+                let op = (raw >> 21) & 0xF;
+                let rn = (raw >> 16) & 0xF;
+                let rd = (raw >> 12) & 0xF;
+                let is_cmp = matches!(op, 0x8..=0xB);
+                if !is_cmp && rd == 15 { return None; }
+                let gr = if op == 0xD || op == 0xF { 0 } else { gbit(rn) };
+                let gw = if is_cmp { 0 } else { gbit(rd) };
+                return Some((gr, gw, 0, 0));
+            }
+            if (raw & 0x90) != 0x90 {
+                if (raw & 0x0190_0000) == 0x0100_0000 {
+                    return None; // BX/BLX/MRS/MSR/sat/halfword-mul
+                }
+                let op = (raw >> 21) & 0xF;
+                let rn = (raw >> 16) & 0xF;
+                let rd = (raw >> 12) & 0xF;
+                let rm = raw & 0xF;
+                let is_cmp = matches!(op, 0x8..=0xB);
+                if !is_cmp && rd == 15 { return None; }
+                let mut gr = gbit(rm) | if op == 0xD || op == 0xF { 0 } else { gbit(rn) };
+                if (raw & 0x10) != 0 {
+                    gr |= gbit((raw >> 8) & 0xF);
+                }
+                let gw = if is_cmp { 0 } else { gbit(rd) };
+                return Some((gr, gw, 0, 0));
+            }
+            if (raw & 0x0FC0_00F0) == 0x0000_0090 {
+                // MUL / MLA
+                let rd = (raw >> 16) & 0xF;
+                let ra = (raw >> 12) & 0xF;
+                let rs = (raw >> 8) & 0xF;
+                let rm = raw & 0xF;
+                if rd == 15 { return None; }
+                let gr = gbit(rm) | gbit(rs) | if (raw & (1 << 21)) != 0 { gbit(ra) } else { 0 };
+                return Some((gr, gbit(rd), 0, 0));
+            }
+            if (raw & 0x0E00_0090) == 0x0000_0090
+                && (raw & 0x60) != 0
+                && (raw & 0x0180_00F0) != 0x0180_0090
+            {
+                // LDRH/STRH/LDRSB/LDRSH/LDRD/STRD
+                let op = (raw >> 5) & 3;
+                let load = (raw & (1 << 20)) != 0;
+                let dbl = (op == 2 || op == 3) && !load;
+                let rn = (raw >> 16) & 0xF;
+                let rt = (raw >> 12) & 0xF;
+                let wb = (raw & (1 << 21)) != 0 || (raw & (1 << 24)) == 0;
+                if rt == 15 || (wb && rn == 15) || (dbl && (rt >= 14 || (rt & 1) != 0)) {
+                    return None;
+                }
+                let mut gr = gbit(rn);
+                if (raw & (1 << 22)) == 0 {
+                    gr |= gbit(raw & 0xF);
+                }
+                let mut gw = if wb { gbit(rn) } else { 0 };
+                if dbl {
+                    let pair = gbit(rt) | gbit(rt + 1);
+                    if op == 2 { gw |= pair; } else { gr |= pair; }
+                } else if load {
+                    gw |= gbit(rt);
+                } else {
+                    gr |= gbit(rt);
+                }
+                return Some((gr, gw, 0, 0));
+            }
+            None
+        }
+        1 => {
+            if (raw & 0x0200_0010) == 0x0200_0010 {
+                let rd = (raw >> 12) & 0xF;
+                if rd == 15 { return None; }
+                if (raw & 0x0F80_0070) == 0x0680_0070 {
+                    // UXT* / SXT*
+                    let rn = (raw >> 16) & 0xF;
+                    let rm = raw & 0xF;
+                    return Some((gbit(rm) | if rn == 15 { 0 } else { gbit(rn) }, gbit(rd), 0, 0));
+                }
+                if (raw & 0x0FA0_0070) == 0x07A0_0050 {
+                    // UBFX / SBFX
+                    return Some((gbit(raw & 0xF), gbit(rd), 0, 0));
+                }
+                if (raw & 0x0FE0_0070) == 0x07C0_0010 {
+                    // BFI / BFC (reads rd!)
+                    let rn = raw & 0xF;
+                    return Some((gbit(rd) | if rn == 15 { 0 } else { gbit(rn) }, gbit(rd), 0, 0));
+                }
+                if (raw & 0x0FBF_0F30) == 0x06BF_0F30 {
+                    // REV / REV16 / REVSH
+                    return Some((gbit(raw & 0xF), gbit(rd), 0, 0));
+                }
+                if matches!(raw & 0x0FF0_0070, 0x0680_0010 | 0x0680_0050) {
+                    // PKHBT / PKHTB
+                    return Some((gbit((raw >> 16) & 0xF) | gbit(raw & 0xF), gbit(rd), 0, 0));
+                }
+                return None;
+            }
+            if (raw & 0x0120_0000) == 0x0020_0000 {
+                return None; // LDRT/STRT
+            }
+            let rn = (raw >> 16) & 0xF;
+            let rt = (raw >> 12) & 0xF;
+            let wb = (raw & (1 << 21)) != 0 || (raw & (1 << 24)) == 0;
+            let load = (raw & (1 << 20)) != 0;
+            if (load && rt == 15) || (wb && rn == 15) {
+                return None;
+            }
+            let mut gr = gbit(rn) | if (raw & (1 << 25)) != 0 { gbit(raw & 0xF) } else { 0 };
+            let mut gw = if wb { gbit(rn) } else { 0 };
+            if load { gw |= gbit(rt); } else { gr |= gbit(rt); }
+            Some((gr, gw, 0, 0))
+        }
+        2 => {
+            if (raw & 0x0200_0000) != 0 || (raw & (1 << 22)) != 0 || (raw & (1 << 15)) != 0 {
+                return None; // B/BL, user-mode LDM/STM, or PC in reglist
+            }
+            let rn = (raw >> 16) & 0xF;
+            let regs = (raw & 0x7FFF) as u16;
+            if rn == 15 || regs == 0 {
+                return None;
+            }
+            let wb = (raw & (1 << 21)) != 0;
+            let load = (raw & (1 << 20)) != 0;
+            let gr = gbit(rn) | if load { 0 } else { regs };
+            let gw = (if wb { gbit(rn) } else { 0 }) | if load { regs } else { 0 };
+            Some((gr, gw, 0, 0))
+        }
+        _ => {
+            if (raw & 0x0F00_0000) == 0x0F00_0000 {
+                return None; // SVC
+            }
+            if matches!(raw & 0x0F30_0E00, 0x0D00_0A00 | 0x0D10_0A00) {
+                // VLDR / VSTR
+                let is_dbl = (raw & (1 << 8)) != 0;
+                if is_dbl && (raw & (1 << 22)) != 0 {
+                    return None;
+                }
+                let vbits = if is_dbl {
+                    3u32 << (((raw >> 12) & 0xF) * 2)
+                } else {
+                    1u32 << ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1))
+                };
+                let load = (raw & (1 << 20)) != 0;
+                let rn = (raw >> 16) & 0xF;
+                return Some((gbit(rn), 0, if load { 0 } else { vbits }, if load { vbits } else { 0 }));
+            }
+            let is_vp = matches!(raw & 0x0FBF_0E00, 0x0D2D_0A00 | 0x0CBD_0A00);
+            if is_vp || (raw & 0x0E00_0E00) == 0x0C00_0A00 {
+                // VLDM / VSTM / VPUSH / VPOP (exclude VMOV pair 0C40/0C50_0B10)
+                if matches!(raw & 0x0FF0_0FD0, 0x0C40_0B10 | 0x0C50_0B10) {
+                    return None;
+                }
+                let is_dbl = (raw & (1 << 8)) != 0;
+                let hb = (raw & (1 << 22)) != 0;
+                let words = raw & 0xFF;
+                if (is_dbl && hb) || words == 0 {
+                    return None;
+                }
+                let first = ((raw >> 12) & 0xF) * 2 + if is_dbl { 0 } else if hb { 1 } else { 0 };
+                if first + words > 32 {
+                    return None;
+                }
+                let vbits = if words == 32 {
+                    0xFFFF_FFFF
+                } else {
+                    ((1u32 << words) - 1) << first
+                };
+                let rn = if is_vp { 13 } else { (raw >> 16) & 0xF };
+                let wb = is_vp || (raw & (1 << 21)) != 0;
+                let load = (raw & (1 << 20)) != 0;
+                return Some((
+                    gbit(rn),
+                    if wb { gbit(rn) } else { 0 },
+                    if load { 0 } else { vbits },
+                    if load { vbits } else { 0 },
+                ));
+            }
+            if (raw & 0x0FE0_0F7F) == 0x0E00_0A10 {
+                // VMOV Sn <-> Rt
+                let rt = (raw >> 12) & 0xF;
+                if rt == 15 { return None; }
+                let lane = (((raw >> 16) & 0xF) * 2) + ((raw >> 7) & 1);
+                let vb = 1u32 << lane;
+                return if (raw & (1 << 20)) != 0 {
+                    Some((0, gbit(rt), vb, 0))
+                } else {
+                    Some((gbit(rt), 0, 0, vb))
+                };
+            }
+            if (raw & 0x0F00_0E10) == 0x0E00_0A00 {
+                // VFP DP (bit 4 == 0, so excludes VMRS/VMSR/VMOV-core)
+                let (vr, vw) = crate::program_info::vfp_insn_rw_masks(raw);
+                if (vr, vw) == (0xFFFF_FFFF, 0xFFFF_FFFF) {
+                    return None;
+                }
+                return Some((0, 0, vr, vw));
+            }
+            None
+        }
+    }
+}
+
+fn cond_run_op_ok(r: u32, cond: u32) -> bool {
+    if (r >> 28) != cond {
+        return false;
+    }
+    if (r & 0x0E00_0000) == 0x0A00_0000
+        || (r & 0x0F00_0000) == 0x0F00_0000
+        || (r & 0x0FFF_FFF0) == 0x012F_FF10
+        || (r & 0x0FFF_FFF0) == 0x012F_FF30
+    {
+        return false;
+    }
+    let op26 = (r >> 26) & 3;
+    match op26 {
+        0 => {
+            if (r & 0x0FB0_F000) == 0x0320_F000
+                || (r & 0x0FBF_0FFF) == 0x010F_0000
+                || (r & 0x0FB0_FFF0) == 0x0120_F000
+                || (r & 0x0F80_0FF0) == 0x0180_0F90
+                || (r & 0x0FB0_0FF0) == 0x0100_0090
+            {
+                return false; // MSR / MRS / hints / LDREX / STREX / SWP
+            }
+            if matches!(r & 0x0FF0_0000, 0x0300_0000 | 0x0340_0000) {
+                return ((r >> 12) & 0xF) != 15;
+            }
+            if (r & (1 << 25)) == 0 && (r & 0x90) == 0x90 {
+                let rd = (r >> 12) & 0xF;
+                let rn = (r >> 16) & 0xF;
+                if (r & 0x60) == 0 {
+                    return rn != 15 && rd != 15; // MUL/MLA/MLS/UMULL/SMULL
+                }
+                let wb = (r & (1 << 21)) != 0 || (r & (1 << 24)) == 0;
+                return rd != 15 && !(wb && rn == 15);
+            }
+            let op = (r >> 21) & 0xF;
+            if !matches!(op, 0x8..=0xB) && ((r >> 12) & 0xF) == 15 {
+                return false;
+            }
+            true
+        }
+        1 => {
+            if (r & 0x0200_0010) == 0x0200_0010 {
+                return is_native_media_top1(r) && ((r >> 12) & 0xF) != 15;
+            }
+            let rd = (r >> 12) & 0xF;
+            let rn = (r >> 16) & 0xF;
+            let wb = (r & (1 << 21)) != 0 || (r & (1 << 24)) == 0;
+            rd != 15 && !(wb && rn == 15)
+        }
+        2 => (r & 0x0200_0000) == 0 && (r & (1 << 22)) == 0 && (r & (1 << 15)) == 0,
+        3 => {
+            if !matches!((r >> 8) & 0xF, 10 | 11) {
+                return false;
+            }
+            if (r & 0x0FEF_0FFF) == 0x0EE1_0A10 {
+                return false; // VMSR
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn cond_run_writes_flags(r: u32) -> bool {
+    if instruction_effects_raw(r).flag_writes != 0 {
+        return true;
+    }
+    if (r & 0x0FFF_FFFF) == 0x0EF1_FA10 {
+        return true;
+    }
+    let op26 = (r >> 26) & 3;
+    if op26 == 0
+        && (r & (1 << 20)) != 0
+        && !matches!(r & 0x0FF0_0000, 0x0300_0000 | 0x0340_0000)
+        && !((r & (1 << 25)) == 0 && (r & 0x90) == 0x90 && (r & 0x60) != 0)
+    {
+        return true;
+    }
+    false
+}
+
+/// BJ2: Rejects instructions that read CPSR flags besides their condition code (`ADC`/`SBC`/`RSC`/`RRX`).
+fn cond_run_reads_other_flags(r: u32) -> bool {
+    let op26 = (r >> 26) & 3;
+    if op26 == 0 && (r & 0x0190_0000) != 0x0100_0000 {
+        let is_imm = (r & (1 << 25)) != 0;
+        if is_imm || (r & 0x90) != 0x90 {
+            let op = (r >> 21) & 0xF;
+            if matches!(op, 0x5 | 0x6 | 0x7) {
+                return true;
+            }
+            if !is_imm && (r & (1 << 4)) == 0 && ((r >> 5) & 0x7F) == 0x03 {
+                return true; // RRX
+            }
+        }
+    }
+    false
+}
+
+fn is_branchless_pred_op(r: u32) -> bool {
+    if (r & 0x0FBF_0FD0) == 0x0EB0_0A40
+        || ((r & 0x0FBF_0FD0) == 0x0EB0_0B40 && (r & ((1 << 22) | (1 << 5))) == 0)
+        || (r & 0x0FE0_0F7F) == 0x0E00_0A10
+        || matches!(r & 0x0FFF_0FF0, 0x06BF_0F30 | 0x06BF_0FB0 | 0x06FF_0FB0)
+        || matches!(r & 0x0FF0_00F0, 0x06A0_0070 | 0x06B0_0070 | 0x06E0_0070 | 0x06F0_0070)
+        || matches!(r & 0x0FF0_0000, 0x0300_0000 | 0x0340_0000)
+        || (r & 0x0FFF_0FF0) == 0x016F_0F10
+    {
+        return true;
+    }
+    let op26 = (r >> 26) & 3;
+    if op26 == 0
+        && (r & (1 << 20)) == 0
+        && (r & 0x0190_0000) != 0x0100_0000
+        && matches!((r >> 21) & 0xF, 0x0 | 0x1 | 0x2 | 0x3 | 0x4 | 0xC | 0xD | 0xE | 0xF)
+    {
+        if (r & (1 << 25)) != 0 {
+            return true;
+        }
+        if (r & 0x90) != 0x90 && (r & (1 << 4)) == 0 {
+            let st = (r >> 5) & 3;
+            let amt = (r >> 7) & 0x1F;
+            let is_logical = matches!((r >> 21) & 0xF, 0x0 | 0x1 | 0xC | 0xD | 0xE | 0xF);
+            return st == 0 || ((st == 1 || st == 2) && amt != 0) || (st == 3 && amt != 0 && is_logical);
+        }
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------
 // FnEmitter: per-function direct binary AArch64 emitter
 // ---------------------------------------------------------------------------
@@ -2646,6 +3018,10 @@ pub struct FnEmitter<'a, 'b> {
     // Promoted GPR / VFP subsets
     pub written_promoted_gprs: u16,
     pub written_promoted_vfp: u32,
+    /// BJ1b: Promoted GPRs / VFP lanes unconditionally overwritten before first read in `fn_entry`
+    /// (skipped in main-entry prologue; reloaded in `.cold` resume/extra-entry dispatch).
+    pub skipped_prologue_gprs: u16,
+    pub skipped_prologue_vfp: u32,
     pub csgpr_items: Vec<(u8, u8)>,
     pub csvfp_items: Vec<(u8, u8)>,
     pub has_csgpr: bool,
@@ -3285,6 +3661,53 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 written_promoted_vfp |= 1u32 << l;
             }
         }
+        // BJ1b: Compute promoted GPRs & VFP lanes unconditionally defined before first use
+        // in `fn_entry` (when `!block_entry_hooks && entry_not_reentered`).
+        let (skipped_prologue_gprs, skipped_prologue_vfp) =
+            if !cfg.block_entry_hooks && entry_not_reentered {
+                if let Some(entry_blk) = blocks.iter().find(|b| b.pc == fn_entry) {
+                    let scan_len = if plan.inlined_bl_targets.contains_key(&fn_entry) {
+                        entry_blk.insns.len().saturating_sub(1)
+                    } else {
+                        entry_blk.insns.len()
+                    };
+                    let mut seen_r_gpr = 0u16;
+                    let mut seen_r_vfp = 0u32;
+                    let mut def_gpr = 0u16;
+                    let mut def_vfp = 0u32;
+                    for slot in &plan.stream_read_bases {
+                        if let Some(rn) = *slot {
+                            seen_r_gpr |= 1u16 << rn;
+                        }
+                    }
+                    for insn in &entry_blk.insns[..scan_len] {
+                        let Some((gr, gw, vr, vw)) = uncond_must_rw(insn.raw) else {
+                            break;
+                        };
+                        seen_r_gpr |= gr;
+                        seen_r_vfp |= vr;
+                        def_gpr |= gw & !seen_r_gpr;
+                        def_vfp |= vw & !seen_r_vfp;
+                    }
+                    let mut prom_g = 0u16;
+                    for (r, h) in plan.reg_map.iter().enumerate() {
+                        if h.is_some() {
+                            prom_g |= 1u16 << r;
+                        }
+                    }
+                    let mut prom_v = 0u32;
+                    for (l, h) in plan.vfp_map.iter().enumerate() {
+                        if h.is_some() {
+                            prom_v |= 1u32 << l;
+                        }
+                    }
+                    (def_gpr & prom_g, def_vfp & prom_v)
+                } else {
+                    (0u16, 0u32)
+                }
+            } else {
+                (0u16, 0u32)
+            };
         let mut csgpr_items = Vec::new();
         for (r, h) in plan.reg_map.iter().enumerate() {
             if let Some(hr) = *h {
@@ -3514,6 +3937,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             saved_regs_base_off,
             written_promoted_gprs,
             written_promoted_vfp,
+            skipped_prologue_gprs,
+            skipped_prologue_vfp,
             csgpr_items,
             csvfp_items,
             has_csgpr,
@@ -3720,6 +4145,192 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
     }
 
+    /// BJ2: Fuse trailing predicated op(s) `insns[bi..n_body]` (1..=4 non-flag-writing,
+    /// non-control ops sharing `pcond == tcond` or `pcond == invert_cond(tcond)`) directly with
+    /// terminal conditional in-function `B<tcond> target`, eliminating `mrs x24, NZCV` + `tst w24`
+    /// + a second conditional branch (e.g. `#11 0x0025065C`: `cmp; ldreq; beq`).
+    fn try_emit_fused_pred_branch(
+        &mut self,
+        block: &IrBlock,
+        insns: &[IrInsn],
+        start: usize,
+        n_body: usize,
+        u5_stepped_to: &mut usize,
+    ) -> bool {
+        if self.ctx.cfg.block_entry_hooks || !self.small_function || self.in_cond_depth != 0 {
+            return false;
+        }
+        let count = n_body.saturating_sub(start);
+        if count == 0 || count > 4 {
+            return false;
+        }
+        let term = insns[n_body];
+        let tcond = (term.raw >> 28) & 0xF;
+        if tcond >= 0xE || (term.raw & 0x0F00_0000) != 0x0A00_0000 {
+            return false;
+        }
+        if !block.successors.iter().any(|e| e.kind == EdgeKind::Fallthrough) {
+            return false;
+        }
+        let target = branch_target(term.pc, term.raw);
+        if !self.block_pcs.contains(&target) {
+            return false;
+        }
+        let pcond = (insns[start].raw >> 28) & 0xF;
+        if pcond != tcond && pcond != invert_cond(tcond) {
+            return false;
+        }
+        let same_cond = pcond == tcond;
+
+        let mut op_count = 0usize;
+        let mut has_non_branchless = false;
+        for j in start..n_body {
+            let r = insns[j].raw;
+            if crate::emitter::alu::is_prefetch(r) || (r & 0x0FFF_FFFF) == 0x0320_F000 {
+                continue;
+            }
+            if !cond_run_op_ok(r, pcond) || cond_run_writes_flags(r) || cond_run_reads_other_flags(r) {
+                return false;
+            }
+            op_count += 1;
+            if !is_branchless_pred_op(r) {
+                has_non_branchless = true;
+            }
+        }
+        if op_count == 0 {
+            return false;
+        }
+        // For a single branchless op with same_cond and valid HW NZCV (e.g. `MOVEQ; BEQ`),
+        // `csel + b.eq` is already a single branch with zero `mrs`.
+        if same_cond && op_count == 1 && !has_non_branchless && self.hw_nzcv_valid {
+            return false;
+        }
+
+        let vfp_mode = self.ctx.cfg.vfp_mode;
+        let mut all_preserve_caches = true;
+        let mut all_preserve_w8 = true;
+        let mut all_gw = 0u16;
+        let mut uncond_insns: Vec<(usize, IrInsn)> = Vec::with_capacity(op_count);
+        for j in start..n_body {
+            let r = insns[j].raw;
+            if crate::emitter::alu::is_prefetch(r) || (r & 0x0FFF_FFFF) == 0x0320_F000 {
+                continue;
+            }
+            if !cond_body_preserves_caches(r) {
+                all_preserve_caches = false;
+            } else {
+                all_gw |= crate::program_info::insn_gpr_vfp_rw(r).1;
+            }
+            if !cond_body_preserves_w8(r, vfp_mode) {
+                all_preserve_w8 = false;
+            }
+            uncond_insns.push((
+                j,
+                IrInsn {
+                    pc: insns[j].pc,
+                    raw: (r & 0x0FFF_FFFF) | 0xE000_0000,
+                },
+            ));
+        }
+
+        let ft_pc = term.pc.wrapping_add(4);
+        let ft_dead = self.block_live_in.get(&ft_pc).copied().unwrap_or(0xF) == 0;
+        let tgt_dead = self.block_live_in.get(&target).copied().unwrap_or(0xF) == 0;
+        let tgt_lbl = self.branch_target_label(target);
+        let skip_lbl = if same_cond { Some(self.new_label()) } else { None };
+        let br_cond = if same_cond { invert_cond(tcond) } else { tcond };
+        let br_lbl = if let Some(sl) = skip_lbl { sl } else { tgt_lbl };
+
+        if self.nzcv_in_hw_only {
+            if !ft_dead || !tgt_dead {
+                self.emit_materialize_nzcv();
+            }
+            self.scratch.body.b_cond_lbl(br_cond, br_lbl);
+            self.nzcv_in_hw_only = false;
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+            self.hw_cond_test = None;
+        } else {
+            if self.hw_nzcv_valid {
+                self.hot().b_cond_lbl(br_cond, br_lbl);
+            } else if self.hw_nz_valid && matches!(br_cond, 0 | 1 | 4 | 5) {
+                self.hot().b_cond_lbl(br_cond, br_lbl);
+            } else if let Some((cached_pair, even_cc, odd_cc)) = self.hw_cond_test {
+                if cached_pair == (br_cond >> 1) {
+                    let cc = if (br_cond & 1) == 0 { even_cc } else { odd_cc };
+                    self.hot().b_cond_lbl(cc, br_lbl);
+                } else {
+                    self.emit_branch_w24_cond(br_cond, br_lbl, false, false);
+                }
+            } else {
+                self.emit_branch_w24_cond(br_cond, br_lbl, false, false);
+            }
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+            self.hw_cond_test = None;
+        }
+        self.clear_recent();
+
+        let pre_rc = self.rcache;
+        let pre_wc = self.wcache;
+        let pre_w8 = self.w8_has_fpscr_bad;
+        let pre_x3 = self.x3_gen_valid;
+
+        self.in_cond_depth += 1;
+        let uncond_only: Vec<IrInsn> = uncond_insns.iter().map(|&(_, ins)| ins).collect();
+        let mut ui = 0usize;
+        while ui < uncond_only.len() {
+            let orig_j = uncond_insns[ui].0;
+            while *u5_stepped_to < orig_j {
+                self.known_u5_regs = step_known_u5(self.known_u5_regs, insns[*u5_stepped_to].raw);
+                *u5_stepped_to += 1;
+            }
+            let uraw = uncond_only[ui].raw;
+            if self.plan.needs_mem_reads
+                && self.plan.needs_mem_writes
+                && ui + 1 < uncond_only.len()
+                && ((uraw & 0xFFD0_0000) == 0xE890_0000 || (uraw & 0xFF90_0E00) == 0xEC90_0A00)
+            {
+                let consumed = self.try_emit_coalesced_block_copy_in_cond(&uncond_only, ui, uncond_only.len());
+                if consumed > 0 {
+                    ui += consumed;
+                    continue;
+                }
+            }
+            self.emit_non_control(uraw, uncond_only[ui].pc);
+            ui += 1;
+        }
+        self.in_cond_depth -= 1;
+
+        if let Some(sl) = skip_lbl {
+            self.hot().b_lbl(tgt_lbl);
+            self.hot().bind(sl);
+        }
+        self.emit_goto_or_branch(ft_pc);
+
+        self.clear_recent();
+        if !all_preserve_caches {
+            self.clear_mem_caches();
+        } else {
+            if self.rcache != pre_rc {
+                self.rcache = None;
+            }
+            if self.wcache != pre_wc {
+                self.wcache = None;
+            }
+            if all_gw != 0 {
+                for r in 0..15u8 {
+                    if (all_gw & (1u16 << r)) != 0 {
+                        self.invalidate_rcache_reg(r);
+                    }
+                }
+            }
+        }
+        self.w8_has_fpscr_bad = pre_w8 && all_preserve_w8 && self.w8_has_fpscr_bad;
+        self.x3_gen_valid = pre_x3 && self.x3_gen_valid;
+        true
+    }
+
     /// BF4: Fuse 2+ consecutive instructions sharing the same ARM32 predicate `cond < 0xE`
     /// (with no flag writes before the last op) under a single `begin_cond` / `end_cond` branch.
     fn try_emit_cond_run(
@@ -3734,118 +4345,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if cond >= 0xE || self.in_cond_depth != 0 {
             return 0;
         }
-        let cond_run_op_ok = |r: u32| -> bool {
-            if (r >> 28) != cond {
-                return false;
-            }
-            if (r & 0x0E00_0000) == 0x0A00_0000
-                || (r & 0x0F00_0000) == 0x0F00_0000
-                || (r & 0x0FFF_FFF0) == 0x012F_FF10
-                || (r & 0x0FFF_FFF0) == 0x012F_FF30
-            {
-                return false;
-            }
-            let op26 = (r >> 26) & 3;
-            match op26 {
-                0 => {
-                    if (r & 0x0FB0_F000) == 0x0320_F000
-                        || (r & 0x0FBF_0FFF) == 0x010F_0000
-                        || (r & 0x0FB0_FFF0) == 0x0120_F000
-                        || (r & 0x0F80_0FF0) == 0x0180_0F90
-                        || (r & 0x0FB0_0FF0) == 0x0100_0090
-                    {
-                        return false; // MSR / MRS / hints / LDREX / STREX / SWP
-                    }
-                    if matches!(r & 0x0FF0_0000, 0x0300_0000 | 0x0340_0000) {
-                        return ((r >> 12) & 0xF) != 15;
-                    }
-                    if (r & (1 << 25)) == 0 && (r & 0x90) == 0x90 {
-                        let rd = (r >> 12) & 0xF;
-                        let rn = (r >> 16) & 0xF;
-                        if (r & 0x60) == 0 {
-                            return rn != 15 && rd != 15; // MUL/MLA/MLS/UMULL/SMULL
-                        }
-                        let wb = (r & (1 << 21)) != 0 || (r & (1 << 24)) == 0;
-                        return rd != 15 && !(wb && rn == 15);
-                    }
-                    let op = (r >> 21) & 0xF;
-                    if !matches!(op, 0x8..=0xB) && ((r >> 12) & 0xF) == 15 {
-                        return false;
-                    }
-                    true
-                }
-                1 => {
-                    if (r & 0x0200_0010) == 0x0200_0010 {
-                        return is_native_media_top1(r) && ((r >> 12) & 0xF) != 15;
-                    }
-                    let rd = (r >> 12) & 0xF;
-                    let rn = (r >> 16) & 0xF;
-                    let wb = (r & (1 << 21)) != 0 || (r & (1 << 24)) == 0;
-                    rd != 15 && !(wb && rn == 15)
-                }
-                2 => {
-                    (r & 0x0200_0000) == 0 && (r & (1 << 22)) == 0 && (r & (1 << 15)) == 0
-                }
-                3 => {
-                    if !matches!((r >> 8) & 0xF, 10 | 11) {
-                        return false;
-                    }
-                    if (r & 0x0FEF_0FFF) == 0x0EE1_0A10 {
-                        return false; // VMSR
-                    }
-                    true
-                }
-                _ => false,
-            }
-        };
-        let cond_run_writes_flags = |r: u32| -> bool {
-            if instruction_effects_raw(r).flag_writes != 0 {
-                return true;
-            }
-            if (r & 0x0FFF_FFFF) == 0x0EF1_FA10 {
-                return true;
-            }
-            let op26 = (r >> 26) & 3;
-            if op26 == 0
-                && (r & (1 << 20)) != 0
-                && !matches!(r & 0x0FF0_0000, 0x0300_0000 | 0x0340_0000)
-                && !((r & (1 << 25)) == 0 && (r & 0x90) == 0x90 && (r & 0x60) != 0)
-            {
-                return true;
-            }
-            false
-        };
-        let is_branchless_pred = |r: u32| -> bool {
-            if (r & 0x0FBF_0FD0) == 0x0EB0_0A40
-                || ((r & 0x0FBF_0FD0) == 0x0EB0_0B40 && (r & ((1 << 22) | (1 << 5))) == 0)
-                || (r & 0x0FE0_0F7F) == 0x0E00_0A10
-                || matches!(r & 0x0FFF_0FF0, 0x06BF_0F30 | 0x06BF_0FB0 | 0x06FF_0FB0)
-                || matches!(r & 0x0FF0_00F0, 0x06A0_0070 | 0x06B0_0070 | 0x06E0_0070 | 0x06F0_0070)
-                || matches!(r & 0x0FF0_0000, 0x0300_0000 | 0x0340_0000)
-                || (r & 0x0FFF_0FF0) == 0x016F_0F10
-            {
-                return true;
-            }
-            let op26 = (r >> 26) & 3;
-            if op26 == 0
-                && (r & (1 << 20)) == 0
-                && (r & 0x0190_0000) != 0x0100_0000
-                && matches!((r >> 21) & 0xF, 0x0 | 0x1 | 0x2 | 0x3 | 0x4 | 0xC | 0xD | 0xE | 0xF)
-            {
-                if (r & (1 << 25)) != 0 {
-                    return true;
-                }
-                if (r & 0x90) != 0x90 && (r & (1 << 4)) == 0 {
-                    let st = (r >> 5) & 3;
-                    let amt = (r >> 7) & 0x1F;
-                    let is_logical = matches!((r >> 21) & 0xF, 0x0 | 0x1 | 0xC | 0xD | 0xE | 0xF);
-                    return st == 0 || ((st == 1 || st == 2) && amt != 0) || (st == 3 && amt != 0 && is_logical);
-                }
-            }
-            false
-        };
-
-        if !cond_run_op_ok(raw0) {
+        if !cond_run_op_ok(raw0, cond) {
             return 0;
         }
         let mut end = start;
@@ -3858,11 +4358,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 end += 1;
                 continue;
             }
-            if !cond_run_op_ok(r) {
+            if !cond_run_op_ok(r, cond) {
                 break;
             }
             op_count += 1;
-            if !is_branchless_pred(r) {
+            if !is_branchless_pred_op(r) {
                 has_non_branchless = true;
             }
             end += 1;
@@ -5486,13 +5986,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.scratch.body.ldr_x(23, 0, 0);
             }
             self.emit_refresh_fpscr_cache(false);
-            let vfp_items = self.flush_promoted_vfp_items(0xFFFF_FFFF);
+            let vfp_items = self.flush_promoted_vfp_items(0xFFFF_FFFF & !self.skipped_prologue_vfp);
             Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_items, true);
         }
         if !self.main_entry_flags_dead {
             self.emit_reload_flags(false);
         }
-        let gpr_items = self.reload_promoted_gpr_items(0x7FFF);
+        let gpr_items = self.reload_promoted_gpr_items(0x7FFF & !self.skipped_prologue_gprs);
         Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_items, true);
         self.clear_recent();
 
@@ -5568,6 +6068,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.emit_prologue_stream_seeds();
             self.scratch.body.b_lbl(entry_lbl);
             self.scratch.body.bind(skip);
+            if self.skipped_prologue_gprs != 0 {
+                let g_items = self.reload_promoted_gpr_items(self.skipped_prologue_gprs);
+                Self::emit_paired_gpr_ops(&mut self.scratch.body, &g_items, true);
+            }
+            if self.plan.needs_guest && self.skipped_prologue_vfp != 0 {
+                let v_items = self.flush_promoted_vfp_items(self.skipped_prologue_vfp);
+                Self::emit_paired_vfp_ops(&mut self.scratch.body, &v_items, true);
+            }
             if self.main_entry_flags_dead && !self.entry_flags_dead {
                 self.emit_reload_flags(false);
             }
@@ -6349,6 +6857,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 {
                     bi += 2;
                     continue;
+                }
+                // BJ2: Trailing predicated op(s) + same/inverse-cond branch fusion
+                if (raw >> 28) < 0xE
+                    && self.try_emit_fused_pred_branch(block, insns, bi, n_body, &mut u5_stepped_to)
+                {
+                    bi = n_insns + 1;
+                    break;
                 }
                 // BF4: Consecutive same-predicate instruction run fusion -> single branch
                 if (raw >> 28) < 0xE && bi + 1 < coal_limit {
