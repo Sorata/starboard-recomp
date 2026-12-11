@@ -1,0 +1,14 @@
+# Line endings: LF for every text file (the kit's shell scripts and config
+# files are read inside a Linux container, also from a Windows checkout).
+* text=auto eol=lf
+# Windows batch files keep their CRLF bytes as stored.
+*.cmd -text
+*.bat -text
+
+# Binary files
+*.jpg binary
+*.png binary
+*.romfs binary
+*.spvpack binary
+*.dksh binary
+*.zst binary
