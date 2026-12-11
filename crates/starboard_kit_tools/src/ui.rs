@@ -82,6 +82,16 @@ fn detect_color_for_tty(is_tty: bool) -> ColorMode {
     if !is_tty {
         return ColorMode::Plain;
     }
+    // The classic Windows console shows escape codes as text unless the
+    // program turns on its terminal mode; Windows Terminal (WT_SESSION),
+    // ConEmu (ConEmuANSI=ON) and Unix-like shells (TERM) render them.
+    #[cfg(windows)]
+    {
+        let con_emu = env::var("ConEmuANSI").map(|v| v == "ON").unwrap_or(false);
+        if env::var_os("WT_SESSION").is_none() && env::var_os("TERM").is_none() && !con_emu {
+            return ColorMode::Plain;
+        }
+    }
     if let Ok(term) = env::var("TERM") {
         if term.is_empty() || term == "dumb" {
             return ColorMode::Plain;
