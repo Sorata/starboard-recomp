@@ -1456,7 +1456,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && rd != 15
             && rd != rn
             && self.in_cond_depth == 0
-            && self.stream_write_blocks.get(&self.cur_block_pc) == Some(&pc)
+            && self.stream_write_insns.contains(&pc)
             && self.plan.wcache_fp_reg.is_some()
             && self.plan.wcache_ptr_reg.is_some()
         {
@@ -1477,7 +1477,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 };
                 let _ = self.scratch.helpers.get_or_alloc(self.obj, sh);
 
-                self.clear_mem_caches();
+                self.invalidate_rcache_reg(rn);
+                self.wcache = None;
+                self.wcache_gen_stamped = false;
                 self.emit_materialize_nzcv();
                 self.hw_nzcv_valid = false;
                 self.hw_nz_valid = false;

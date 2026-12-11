@@ -10033,4 +10033,343 @@ mod tests {
         assert!(nl_plan.reg_map[4].is_some() && nl_plan.reg_map[5].is_some() && nl_plan.reg_map[6].is_some(),
             "BY5: inner-loop r4/r5/r6 must all be promoted");
     }
+
+    #[test]
+    fn test_batch_bz_short_circuit_stream_write_and_borrow_w24() {
+        use crate::emitter::{insn_clobbers_nzcv, EmitConfig, ShardContext};
+        use crate::ir::{IrBlock, IrEdge, IrFunction, IrInsn};
+        use crate::liveness::compute_interprocedural_flags_with_ext;
+        use crate::program_info::compute_asm_program_info_with_ext;
+        use crate::emit_ops::sysreg_nzcv;
+        use starboard_a64_elf::encode::{enc_mrs, enc_msr};
+        use std::collections::{HashMap, HashSet};
+
+        // BZ0: MRS reads NZCV (never clobbers HW NZCV); MSR writes NZCV (clobbers HW NZCV).
+        assert!(!insn_clobbers_nzcv(enc_mrs(24, sysreg_nzcv())), "BZ0: MRS must not clobber NZCV");
+        assert!(insn_clobbers_nzcv(enc_msr(sysreg_nzcv(), 24)), "BZ0: MSR must clobber NZCV");
+
+        let mk_edge = |kind, target, site, has_cond| IrEdge { kind, target, site, has_cond };
+
+        // BZ1a Fast Path 1 (ccmp): `ANDS r3, r0, #0x80; CMPEQ r1, r2; BNE exit`
+        let pc_ccmp = 0x0027_0000u32;
+        let f_ccmp = IrFunction {
+            name: "fn_bz1a_ccmp".into(),
+            entry: pc_ccmp,
+            symbol: "ExecuteFunction_00270000".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_ccmp,
+                    end_pc: pc_ccmp + 12,
+                    insns: vec![
+                        IrInsn { pc: pc_ccmp + 0, raw: 0xE210_3080 }, // ands r3, r0, #0x80
+                        IrInsn { pc: pc_ccmp + 4, raw: 0x0151_0002 }, // cmpeq r1, r2
+                        IrInsn { pc: pc_ccmp + 8, raw: 0x1A00_0001 }, // bne pc_ccmp + 20
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_ccmp + 20), pc_ccmp + 8, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_ccmp + 12), pc_ccmp + 8, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_ccmp + 12,
+                    end_pc: pc_ccmp + 20,
+                    insns: vec![
+                        IrInsn { pc: pc_ccmp + 12, raw: 0xE3A0_0001 }, // mov r0, #1
+                        IrInsn { pc: pc_ccmp + 16, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_ccmp + 16, false)],
+                },
+                IrBlock {
+                    pc: pc_ccmp + 20,
+                    end_pc: pc_ccmp + 28,
+                    insns: vec![
+                        IrInsn { pc: pc_ccmp + 20, raw: 0xE3A0_0000 }, // mov r0, #0
+                        IrInsn { pc: pc_ccmp + 24, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_ccmp + 24, false)],
+                },
+            ],
+            resume_entries: vec![pc_ccmp + 12, pc_ccmp + 20],
+            dispatch_entries: vec![pc_ccmp, pc_ccmp + 12, pc_ccmp + 20],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // BZ1a Fast Path 2 (predicated self-loop, e.g. memcpy unaligned loop):
+        //   entry: SUBS r2, r2, #32 -> fallthrough to `loop`
+        //   loop:  ADDGE r0, r0, #4; SUBSGES r2, r2, #32; BGE loop
+        //   exit:  ADD r2, r2, #32; BX lr
+        let pc_sl = 0x0027_0100u32;
+        let f_sl = IrFunction {
+            name: "fn_bz1a_selfloop".into(),
+            entry: pc_sl,
+            symbol: "ExecuteFunction_00270100".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_sl,
+                    end_pc: pc_sl + 4,
+                    insns: vec![IrInsn { pc: pc_sl, raw: 0xE252_2020 }], // subs r2, r2, #32
+                    successors: vec![mk_edge(EdgeKind::Fallthrough, Some(pc_sl + 4), pc_sl, false)],
+                },
+                IrBlock {
+                    pc: pc_sl + 4,
+                    end_pc: pc_sl + 16,
+                    insns: vec![
+                        IrInsn { pc: pc_sl + 4, raw: 0xA280_0004 },  // addge r0, r0, #4
+                        IrInsn { pc: pc_sl + 8, raw: 0xA252_2020 },  // subsges r2, r2, #32
+                        IrInsn { pc: pc_sl + 12, raw: 0xAAFF_FFFC }, // bge pc_sl + 4
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_sl + 4), pc_sl + 12, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_sl + 16), pc_sl + 12, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_sl + 16,
+                    end_pc: pc_sl + 24,
+                    insns: vec![
+                        IrInsn { pc: pc_sl + 16, raw: 0xE282_2020 }, // add r2, r2, #32
+                        IrInsn { pc: pc_sl + 20, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_sl + 20, false)],
+                },
+            ],
+            resume_entries: vec![pc_sl + 4, pc_sl + 16],
+            dispatch_entries: vec![pc_sl, pc_sl + 4, pc_sl + 16],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // BZ1b (chained same-predicate cond-run, e.g. `0x002224A4`):
+        //   CMP r2, #0; LDRGT r4, [r0, #4]; CMPGT r4, r2; STRGT r2, [r0, #4]; BX lr
+        let pc_ch = 0x0027_0200u32;
+        let f_ch = IrFunction {
+            name: "fn_bz1b_chain".into(),
+            entry: pc_ch,
+            symbol: "ExecuteFunction_00270200".into(),
+            blocks: vec![IrBlock {
+                pc: pc_ch,
+                end_pc: pc_ch + 20,
+                insns: vec![
+                    IrInsn { pc: pc_ch + 0, raw: 0xE352_0000 },  // cmp r2, #0
+                    IrInsn { pc: pc_ch + 4, raw: 0xC590_4004 },  // ldrgt r4, [r0, #4]
+                    IrInsn { pc: pc_ch + 8, raw: 0xC154_0002 },  // cmpgt r4, r2
+                    IrInsn { pc: pc_ch + 12, raw: 0xC580_2004 }, // strgt r2, [r0, #4]
+                    IrInsn { pc: pc_ch + 16, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![mk_edge(EdgeKind::Return, None, pc_ch + 16, false)],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_ch],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // BZ2 (multi-block natural-loop streaming write, Yaz0 shape):
+        //   entry: MOV r6, #0 -> fallthrough to `hdr`
+        //   hdr:   TST r3, #1; BNE lit
+        //   match: LDRB r4, [r1], #1; STRB r4, [r0], #1; SUBS r5, r5, #1; BNE match
+        //   m_end: SUBS r2, r2, #1; BNE hdr -> B done
+        //   lit:   LDRB r4, [r1], #1; STRB r4, [r0], #1; SUBS r2, r2, #1; BNE hdr
+        //   done:  BX lr
+        let pc_sw = 0x0027_0300u32;
+        let f_sw = IrFunction {
+            name: "fn_bz2_stream_write".into(),
+            entry: pc_sw,
+            symbol: "ExecuteFunction_00270300".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_sw,
+                    end_pc: pc_sw + 4,
+                    insns: vec![IrInsn { pc: pc_sw, raw: 0xE3A0_6000 }], // mov r6, #0
+                    successors: vec![mk_edge(EdgeKind::Fallthrough, Some(pc_sw + 4), pc_sw, false)],
+                },
+                IrBlock {
+                    pc: pc_sw + 4,
+                    end_pc: pc_sw + 12,
+                    insns: vec![
+                        IrInsn { pc: pc_sw + 4, raw: 0xE313_0001 }, // tst r3, #1
+                        IrInsn { pc: pc_sw + 8, raw: 0x1A00_0006 }, // bne pc_sw + 40 (lit)
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_sw + 40), pc_sw + 8, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_sw + 12), pc_sw + 8, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_sw + 12,
+                    end_pc: pc_sw + 28,
+                    insns: vec![
+                        IrInsn { pc: pc_sw + 12, raw: 0xE4D1_4001 }, // ldrb r4, [r1], #1
+                        IrInsn { pc: pc_sw + 16, raw: 0xE4C0_4001 }, // strb r4, [r0], #1
+                        IrInsn { pc: pc_sw + 20, raw: 0xE255_5001 }, // subs r5, r5, #1
+                        IrInsn { pc: pc_sw + 24, raw: 0x1AFF_FFFB }, // bne pc_sw + 12
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_sw + 12), pc_sw + 24, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_sw + 28), pc_sw + 24, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_sw + 28,
+                    end_pc: pc_sw + 40,
+                    insns: vec![
+                        IrInsn { pc: pc_sw + 28, raw: 0xE252_2001 }, // subs r2, r2, #1
+                        IrInsn { pc: pc_sw + 32, raw: 0x1AFF_FFF3 }, // bne pc_sw + 4
+                        IrInsn { pc: pc_sw + 36, raw: 0xEA00_0004 }, // b pc_sw + 60
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_sw + 4), pc_sw + 32, true),
+                        mk_edge(EdgeKind::Branch, Some(pc_sw + 60), pc_sw + 36, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_sw + 40,
+                    end_pc: pc_sw + 56,
+                    insns: vec![
+                        IrInsn { pc: pc_sw + 40, raw: 0xE4D1_4001 }, // ldrb r4, [r1], #1
+                        IrInsn { pc: pc_sw + 44, raw: 0xE4C0_4001 }, // strb r4, [r0], #1
+                        IrInsn { pc: pc_sw + 48, raw: 0xE252_2001 }, // subs r2, r2, #1
+                        IrInsn { pc: pc_sw + 52, raw: 0x1AFF_FFEC }, // bne pc_sw + 4
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_sw + 4), pc_sw + 52, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_sw + 60), pc_sw + 52, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_sw + 60,
+                    end_pc: pc_sw + 64,
+                    insns: vec![IrInsn { pc: pc_sw + 60, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_sw + 60, false)],
+                },
+            ],
+            resume_entries: vec![pc_sw + 4, pc_sw + 12, pc_sw + 28, pc_sw + 40, pc_sw + 60],
+            dispatch_entries: vec![pc_sw, pc_sw + 4, pc_sw + 12, pc_sw + 28, pc_sw + 40, pc_sw + 60],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // BZ3 (optimistic w24 borrowing in register-heavy loop with dead flags):
+        //   Uses r0..r10 + r12 inside a RW loop with CMP/BNE (reserves wcache -> only 2 csgpr +
+        //   5 callee-saved without w24; BZ3 borrows w24 as 6th callee-saved GPR with 0 mrs/msr!).
+        let pc_w24 = 0x0027_0400u32;
+        let f_w24 = IrFunction {
+            name: "fn_bz3_borrow_w24".into(),
+            entry: pc_w24,
+            symbol: "ExecuteFunction_00270400".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_w24,
+                    end_pc: pc_w24 + 40,
+                    insns: vec![
+                        IrInsn { pc: pc_w24 + 0, raw: 0xE590_4000 },  // ldr r4, [r0]
+                        IrInsn { pc: pc_w24 + 4, raw: 0xE084_4005 },  // add r4, r4, r5
+                        IrInsn { pc: pc_w24 + 8, raw: 0xE086_6007 },  // add r6, r6, r7
+                        IrInsn { pc: pc_w24 + 12, raw: 0xE088_8009 }, // add r8, r8, r9
+                        IrInsn { pc: pc_w24 + 16, raw: 0xE08A_A00C }, // add r10, r10, r12
+                        IrInsn { pc: pc_w24 + 20, raw: 0xE581_4000 }, // str r4, [r1]
+                        IrInsn { pc: pc_w24 + 24, raw: 0xE581_6004 }, // str r6, [r1, #4]
+                        IrInsn { pc: pc_w24 + 28, raw: 0xE282_2001 }, // add r2, r2, #1
+                        IrInsn { pc: pc_w24 + 32, raw: 0xE152_0003 }, // cmp r2, r3
+                        IrInsn { pc: pc_w24 + 36, raw: 0x3AFF_FFF5 }, // blo pc_w24
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_w24), pc_w24 + 36, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_w24 + 40), pc_w24 + 36, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_w24 + 40,
+                    end_pc: pc_w24 + 44,
+                    insns: vec![IrInsn { pc: pc_w24 + 40, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_w24 + 40, false)],
+                },
+            ],
+            resume_entries: vec![pc_w24 + 40],
+            dispatch_entries: vec![pc_w24, pc_w24 + 40],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        let funcs = vec![f_ccmp, f_sl, f_ch, f_sw, f_w24];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let extract_text = |elf: &[u8]| -> Vec<u32> {
+            let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+            let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+            let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+            let mut out = Vec::new();
+            for s in 0..shnum {
+                let off = shoff + s * shentsize;
+                let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+                let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+                if sh_type == 1 && (sh_flags & 4) != 0 {
+                    let s_off = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                    let s_sz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                    for c in elf[s_off..s_off + s_sz].chunks_exact(4) {
+                        out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                }
+            }
+            out
+        };
+
+        // BZ1a Fast Path 1: `ccmp w*, w*, #0, eq` emitted, 0 `mrs x24, NZCV`.
+        let (elf_ccmp, _) = compile_shard_to_elf(37, &funcs, &[0], &ctx, true, None).unwrap();
+        let w_ccmp = extract_text(&elf_ccmp);
+        let ccmp_cnt = w_ccmp.iter().filter(|&&w| (w & 0xFFE0_FC1F) == 0x7A40_0000).count();
+        let mrs_ccmp = w_ccmp.iter().filter(|&&w| w == 0xD53B_4218).count();
+        assert_eq!(ccmp_cnt, 1, "BZ1a: expected 1 `ccmp w*, w*, #0, eq`, got {ccmp_cnt}");
+        assert_eq!(mrs_ccmp, 0, "BZ1a: expected 0 `mrs x24, NZCV` for ccmp fusion, got {mrs_ccmp}");
+
+        // BZ1a Fast Path 2: predicated self-loop keeps NZCV in HW across back-edge (only cold blim_hw + entry has mrs).
+        let (elf_sl, _) = compile_shard_to_elf(38, &funcs, &[1], &ctx, true, None).unwrap();
+        let w_sl = extract_text(&elf_sl);
+        let eor_w24 = w_sl.iter().filter(|&&w| (w & 0xFFFF_FFE0) == 0x4A18_0F00).count();
+        assert!(eor_w24 <= 1, "BZ1a self-loop: expected <= 1 entry w24 GE decode (0 on backedge), got {eor_w24}");
+
+        // BZ1b: chained same-predicate compare (`CMP; LDRGT; CMPGT; STRGT`) emits 0 `mrs x24, NZCV`.
+        let (elf_ch, _) = compile_shard_to_elf(39, &funcs, &[2], &ctx, true, None).unwrap();
+        let w_ch = extract_text(&elf_ch);
+        let mrs_ch = w_ch.iter().filter(|&&w| w == 0xD53B_4218).count();
+        assert_eq!(mrs_ch, 0, "BZ1b: expected 0 `mrs x24, NZCV` for chained GT compare+store, got {mrs_ch}");
+
+        // BZ2: multi-block Yaz0-style outer loop streams BOTH `STRB [r0], #1` sites via `strb w*, [x7], #1`.
+        let (elf_sw, _) = compile_shard_to_elf(40, &funcs, &[3], &ctx, true, None).unwrap();
+        let w_sw = extract_text(&elf_sw);
+        // Post-index `strb wRt, [xRn], #1`: `0x3800_1400` with imm9=1, bits[31:21]=00111000000, bits[11:10]=01
+        let strb_post1 = w_sw.iter().filter(|&&w| (w & 0xFFFF_FC00) == 0x3800_1400).count();
+        assert_eq!(strb_post1, 2, "BZ2: expected 2 streaming `strb [ptr], #1` sites (match + literal), got {strb_post1}");
+
+        // BZ3: register-heavy loop borrows `w24` as a promoted GPR with 0 `mrs/msr NZCV`!
+        let (elf_w24, _) = compile_shard_to_elf(41, &funcs, &[4], &ctx, true, None).unwrap();
+        let w_w24 = extract_text(&elf_w24);
+        let mrs_w24 = w_w24.iter().filter(|&&w| w == 0xD53B_4218 || w == 0xD51B_4218).count();
+        assert_eq!(mrs_w24, 0, "BZ3: expected 0 mrs/msr NZCV when borrowing w24, got {mrs_w24}");
+        // Verify x24 is saved in prologue (`stp`/`str` with rt=24 or rt2=24) because it holds a promoted GPR.
+        let uses_x24_save = w_w24.iter().any(|&w| {
+            ((w & 0xFFC0_03E0) == 0xF900_03E0 && (w & 31) == 24)
+                || ((w & 0xFE40_03E0) == 0xA900_03E0 && ((w & 31) == 24 || ((w >> 10) & 31) == 24))
+                || ((w & 0xFFC0_03E0) == 0xA980_03E0 && ((w & 31) == 24 || ((w >> 10) & 31) == 24))
+        });
+        assert!(uses_x24_save, "BZ3: expected prologue to save borrowed callee-saved x24");
+    }
 }

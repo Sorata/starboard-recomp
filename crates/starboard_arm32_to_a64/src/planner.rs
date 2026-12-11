@@ -218,6 +218,30 @@ pub fn plan_function_resources(
     external_access: &HashMap<u32, ExternalAccess>,
     fast_abi: bool,
 ) -> FunctionPlan {
+    plan_function_resources_ex(
+        func,
+        uses_flags,
+        vfp_mode,
+        program_info,
+        block_entry_hooks,
+        function_entries,
+        external_access,
+        fast_abi,
+        false,
+    )
+}
+
+pub fn plan_function_resources_ex(
+    func: &IrFunction,
+    uses_flags: bool,
+    vfp_mode: u8,
+    program_info: Option<&AsmProgramInfo>,
+    block_entry_hooks: bool,
+    function_entries: &HashSet<u32>,
+    external_access: &HashMap<u32, ExternalAccess>,
+    fast_abi: bool,
+    allow_borrow_w24: bool,
+) -> FunctionPlan {
     let mut needs_guest = false;
     let mut needs_mem_reads = false;
     let mut needs_mem_writes = false;
@@ -919,6 +943,13 @@ pub fn plan_function_resources(
             if !needs_mem_reads { pool.push(19); }
             if !needs_guest { pool.push(23); }
             if !needs_mem_writes { pool.push(22); }
+            // BZ3: In register-starved loop leaves (`total_call_sites == 0 && has_loops`) whose
+            // block live-in and return flags are dead, offer `w24` LAST in `pool` (e.g. `#2 0x0010C474`
+            // Yaz0, `#4 0x001F9A24` DSP — pairs with x23 for zero extra prologue/epilogue insns!).
+            // Never borrow in non-leaf or non-loop functions (avoids call-site spills & icache bloat).
+            if uses_flags && allow_borrow_w24 && has_loops {
+                pool.push(24);
+            }
         }
     } else {
         pool.push(19);
@@ -926,6 +957,9 @@ pub fn plan_function_resources(
         if !uses_flags { pool.push(24); }
         pool.extend_from_slice(&[25, 26, 27, 28]);
         if !needs_memory { pool.push(22); }
+        if total_call_sites == 0 && uses_flags && allow_borrow_w24 && has_loops {
+            pool.push(24);
+        }
     }
 
     // BJ1a + BY2: In non-loop functions, count effective FPSCR guard sites after
