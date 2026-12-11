@@ -300,6 +300,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     pub fn emit_check_call_return(&mut self, return_pc: u32, abnormal_lbl: Option<LabelId>) {
         // AV4: Under fast_abi, all fast functions and C++ flow boundaries guarantee x0[31:8] == 0,
         // eliminating `and x9, x0, #0xFFFF_FFFF_0000_00FF` on every BL/BLX call site.
+        // CF1: Route unmatched call returns through `epi_abn_lbl` so abnormal `Returned(0)`
+        // exits are normalized to `Branch(1)` and never leak `w0 == 0` with `pc != entry_lr`.
         let cmp_reg = if self.fast_abi {
             0u32
         } else {
@@ -317,7 +319,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().movk_x(10, hi, 48);
         }
         self.hot().cmp_x(cmp_reg, 10);
-        let tgt = abnormal_lbl.unwrap_or(self.epi_raw_lbl);
+        let tgt = match abnormal_lbl {
+            Some(lbl) => lbl,
+            None => {
+                self.epi_abn_reached = true;
+                self.epi_abn_lbl
+            }
+        };
         self.emit_cold_b(CC_NE, tgt);
     }
 
@@ -542,6 +550,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                 }
 
+                // AZ3 + CF1: Callees in `returns_entry_lr` guarantee `flow.pc == return_pc`
+                // whenever `flow.kind == 0` (`w0 == 0`). When `!skip_ret_pc_check`, abnormal exits
+                // route through `epi_abn_lbl` so a callee's non-matching `Returned(0)` becomes `Branch(1)`.
+                let skip_ret_pc_check = self.fast_abi
+                    && !self.ctx.cfg.block_entry_hooks
+                    && is_fast_call
+                    && self.ctx.program_info.map_or(false, |p| p.returns_entry_lr.contains(&target));
+
                 let kept_gprs = match flush_gprs {
                     Some(m) => self.written_promoted_gprs & !m,
                     None => 0,
@@ -562,7 +578,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if kept_vfp != 0 {
                         self.emit_flush_vfp_subset_to(kept_vfp, false, true);
                     }
-                    self.scratch.cold.b_lbl(self.epi_raw_lbl);
+                    if skip_ret_pc_check {
+                        self.scratch.cold.b_lbl(self.epi_raw_lbl);
+                    } else {
+                        self.epi_abn_reached = true;
+                        self.scratch.cold.b_lbl(self.epi_abn_lbl);
+                    }
                     Some(lbl)
                 } else {
                     None
@@ -571,12 +592,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if !is_fast_call && self.fast_abi {
                     self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
                 }
-                // AZ3: Callees provably never modifying r14 and returning only via BX/MOV pc, lr
-                // always produce flow.pc == return_pc whenever flow.kind == 0 (w0 == 0).
-                let skip_ret_pc_check = self.fast_abi
-                    && !self.ctx.cfg.block_entry_hooks
-                    && is_fast_call
-                    && self.ctx.program_info.map_or(false, |p| p.returns_entry_lr.contains(&target));
                 if skip_ret_pc_check {
                     let tgt = abn_lbl.unwrap_or(self.epi_raw_lbl);
                     self.emit_cold_cbnz(0, 0, tgt);
@@ -1082,8 +1097,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 self.emit_flush_flags(false);
             }
+            let mut ind_ret_checked = false;
             if self.fast_indirect {
-                self.emit_inline_fast_indirect_call();
+                ind_ret_checked = self.emit_inline_fast_indirect_call(return_pc);
             } else {
                 let sym_name = if self.ctx.cfg.lean_stats {
                     MANGLED_INDIRECT
@@ -1102,7 +1118,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
                 }
             }
-            self.emit_check_call_return(return_pc, None);
+            if !ind_ret_checked {
+                self.emit_check_call_return(return_pc, None);
+            }
             if !self.fast_abi {
                 self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
             }
@@ -1380,11 +1398,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         })
     }
 
-    /// BP1: Inline the 2-way `gSm3dlAotFastEntryCache` probe with a dedicated per-site `blr x16`
+    /// BP1 + CF1: Inline the 2-way `gSm3dlAotFastEntryCache` probe with a dedicated per-site `blr x16`
     /// so every virtual/function-pointer callsite gets its own hardware BTB slot instead of
     /// thrashing the single shared `br x16` inside `sm3dl_afast_indirect`.
+    /// When `all_compiled_returns_entry_lr` holds, the hot main-entry `blr x16` checks `cbnz w0`
+    /// directly and returns `true` (moving the full `return_pc` check into `.cold` `miss_lbl`).
     /// Input: `w3` = guest target PC (`x3[63:32] == 0`). Output: `x0` = fast-ABI return, `w4` = blocks_rem.
-    fn emit_inline_fast_indirect_call(&mut self) {
+    fn emit_inline_fast_indirect_call(&mut self, return_pc: u32) -> bool {
         let sym_fcache = self.intern_sym("gSm3dlAotFastEntryCache");
         let sym_ind = self.intern_sym("sm3dl_afast_indirect");
         let miss_lbl = self.new_label();
@@ -1408,15 +1428,46 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hot().cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
         self.emit_cold_b(CC_NE, miss_lbl);
         self.emit_cold_cbz(0, 11, miss_lbl);
-        self.hot().and_w_imm(0, 11, 1);
-        self.hot().and_w_imm(11, 11, 0xFFFF_FFFE);
-        self.hot().add_x_sxtw(16, 10, 11, 0);
-        self.hot().blr(16);
-        self.hot().bind(done_lbl);
+        let fast_ret_chk = self.fast_abi
+            && !self.ctx.cfg.block_entry_hooks
+            && self.ctx.program_info.map_or(false, |p| p.all_compiled_returns_entry_lr);
+        if fast_ret_chk {
+            self.hot().and_w_imm(0, 11, 1);
+            self.emit_cold_cbnz(0, 0, miss_lbl);
+            self.hot().add_x_sxtw(16, 10, 11, 0);
+            self.hot().blr(16);
+            self.emit_cold_cbnz(0, 0, self.epi_raw_lbl);
+            self.hot().bind(done_lbl);
 
-        self.scratch.cold.bind(miss_lbl);
-        self.scratch.cold.bl_sym(sym_ind);
-        self.scratch.cold.b_lbl(done_lbl);
+            self.scratch.cold.bind(miss_lbl);
+            self.scratch.cold.bl_sym(sym_ind);
+            let lo = return_pc & 0xFFFF;
+            let hi = (return_pc >> 16) & 0xFFFF;
+            if hi == 0 {
+                self.scratch.cold.movz_x(10, lo, 32);
+            } else if lo == 0 {
+                self.scratch.cold.movz_x(10, hi, 48);
+            } else {
+                self.scratch.cold.movz_x(10, lo, 32);
+                self.scratch.cold.movk_x(10, hi, 48);
+            }
+            self.scratch.cold.cmp_x(0, 10);
+            self.epi_abn_reached = true;
+            self.emit_cold_b_to_cold(CC_NE, self.epi_abn_lbl);
+            self.scratch.cold.b_lbl(done_lbl);
+            true
+        } else {
+            self.hot().and_w_imm(0, 11, 1);
+            self.hot().and_w_imm(11, 11, 0xFFFF_FFFE);
+            self.hot().add_x_sxtw(16, 10, 11, 0);
+            self.hot().blr(16);
+            self.hot().bind(done_lbl);
+
+            self.scratch.cold.bind(miss_lbl);
+            self.scratch.cold.bl_sym(sym_ind);
+            self.scratch.cold.b_lbl(done_lbl);
+            false
+        }
     }
 
     /// BT2 + CA3: Exact `(live_gprs, live_vfp)` bitmasks at `return_pc` after a direct/indirect call.
@@ -1471,8 +1522,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.emit_flush_flags(false);
         }
         self.x3_gen_valid = false;
+        let mut ind_ret_checked = false;
         if self.fast_indirect {
-            self.emit_inline_fast_indirect_call();
+            ind_ret_checked = self.emit_inline_fast_indirect_call(return_pc);
         } else {
             let sym_name = if self.ctx.cfg.lean_stats {
                 MANGLED_INDIRECT
@@ -1491,7 +1543,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
             }
         }
-        self.emit_check_call_return(return_pc, None);
+        if !ind_ret_checked {
+            self.emit_check_call_return(return_pc, None);
+        }
         if !self.fast_abi {
             self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
         }

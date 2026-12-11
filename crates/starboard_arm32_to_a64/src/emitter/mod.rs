@@ -3416,6 +3416,7 @@ pub(crate) enum SwarReadLoop {
         r_v2: u8,
         signed: bool,
         b1_pc: u32,
+        zero_pc: u32,
         mismatch_pc: u32,
         cmp_swap: bool,
         exits_need_stream_ptrs: bool,
@@ -3553,6 +3554,7 @@ pub struct FnEmitter<'a, 'b> {
     pub epi_nf_lbl: LabelId,
     pub epi_ret_lbl: LabelId,
     pub epi_ret_nf_lbl: LabelId,
+    pub epi_abn_lbl: LabelId,
     pub epi_raw_lbl: LabelId,
     pub vfp_slow_lbl: LabelId,
     pub vfp_slow_raw_lbl: LabelId,
@@ -3579,6 +3581,7 @@ pub struct FnEmitter<'a, 'b> {
     pub epi_nf_reached: bool,
     pub epi_ret_reached: bool,
     pub epi_ret_nf_reached: bool,
+    pub epi_abn_reached: bool,
     pub tail_flag_reached: BTreeSet<u32>,
     pub tail_ind_flag_reached: bool,
     pub cur_block_pc: u32,
@@ -4887,6 +4890,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                                             r_v2,
                                                             signed: s1,
                                                             b1_pc,
+                                                            zero_pc,
                                                             mismatch_pc,
                                                             cmp_swap,
                                                             exits_need_stream_ptrs,
@@ -4995,6 +4999,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let epi_nf_lbl = obj.new_label();
         let epi_ret_lbl = obj.new_label();
         let epi_ret_nf_lbl = obj.new_label();
+        let epi_abn_lbl = obj.new_label();
         let epi_raw_lbl = obj.new_label();
         let vfp_slow_lbl = obj.new_label();
         let vfp_slow_raw_lbl = obj.new_label();
@@ -5198,6 +5203,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             epi_nf_lbl,
             epi_ret_lbl,
             epi_ret_nf_lbl,
+            epi_abn_lbl,
             epi_raw_lbl,
             vfp_slow_lbl,
             vfp_slow_raw_lbl,
@@ -5222,6 +5228,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             epi_nf_reached: false,
             epi_ret_reached: false,
             epi_ret_nf_reached: false,
+            epi_abn_reached: false,
             tail_flag_reached: BTreeSet::new(),
             tail_ind_flag_reached: false,
             cur_block_pc: 0,
@@ -5531,13 +5538,87 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mismatch_lbl = self.branch_target_label(mismatch_pc);
         let match_lbl = self.branch_target_label(match_pc);
 
+        // CF3a: Check if `mismatch_pc` is a simple 2-insn `MOV Rd, #imm; BX/MOV pc, lr` return block
+        // so the ~85% byte-0 mismatch path can fall through inline with zero taken branches!
+        let inline_mm: Option<(IrInsn, IrInsn)> = if !self.flags_dirty_in_block
+            && !self.hw_ft_in_blocks.contains(&mismatch_pc)
+        {
+            self.block_order.get(&mismatch_pc).and_then(|&mi| {
+                let mb = &self.func.blocks[mi];
+                if mb.insns.len() == 2
+                    && mb.successors.len() == 1
+                    && mb.successors[0].kind == EdgeKind::Return
+                {
+                    let m0 = mb.insns[0];
+                    let m1 = mb.insns[1];
+                    let mov_ok = (m0.raw & 0xFFFF_0000) == 0xE3A0_0000
+                        && ((m0.raw >> 12) & 0xF) < 13;
+                    let ret_ok = matches!(m1.raw, 0xE12F_FF1E | 0xE1A0_F00E);
+                    if mov_ok && ret_ok {
+                        Some((m0, m1))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        // CF3a: Check if `match_pc` (`B1`) is `CMP r_v, #0; BEQ zero_pc` falling into a SWAR loop `b2_pc`
+        // so we can test `cbz v_reg, zero_lbl` BEFORE seeding `x5/x15/w16/w17` (skips all 8 seed insns
+        // on `"" == ""` and decouples byte-0 match's `cbz` branch predictor from SWAR/scalar!).
+        let inline_b1: Option<(u32, u32, u32)> = if !self.hw_ft_in_blocks.contains(&match_pc) {
+            self.block_order.get(&match_pc).and_then(|&bi1| {
+                let b1 = &self.func.blocks[bi1];
+                if b1.insns.len() != 2 {
+                    return None;
+                }
+                let j0 = b1.insns[0].raw;
+                let j1 = b1.insns[1].raw;
+                if (j0 & 0xFFF0_FFFF) != 0xE350_0000 || (j1 & 0xFF00_0000) != 0x0A00_0000 {
+                    return None;
+                }
+                let rn0 = ((j0 >> 16) & 0xF) as u8;
+                let v_reg = if rn0 == r_v0 {
+                    dst0
+                } else if rn0 == r_v1 {
+                    dst1
+                } else {
+                    return None;
+                };
+                let zero_pc = branch_target(b1.insns[1].pc, j1);
+                let b2_pc = b1
+                    .successors
+                    .iter()
+                    .find(|e| e.kind == EdgeKind::Fallthrough)
+                    .and_then(|e| e.target)?;
+                if zero_pc != b2_pc
+                    && self.block_pcs.contains(&zero_pc)
+                    && self.block_pcs.contains(&b2_pc)
+                    && self.swar_read_loops.contains_key(&b2_pc)
+                    && !self.hw_ft_in_blocks.contains(&zero_pc)
+                    && !self.hw_ft_in_blocks.contains(&b2_pc)
+                    && self.block_live_in.get(&zero_pc).copied().unwrap_or(0xF) == 0
+                    && self.block_live_in.get(&b2_pc).copied().unwrap_or(0xF) == 0
+                {
+                    Some((v_reg, zero_pc, b2_pc))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
         self.stream_seeded = [true, true];
         self.clear_recent();
         self.hw_nzcv_valid = false;
         self.hw_nz_valid = false;
         self.nzcv_in_hw_only = false;
 
-        // Hot path: issue both page-table loads in parallel, deferring stream seeding past BNE.
+        // Hot path: issue both page-table loads in parallel, deferring stream seeding past compare.
         self.hot().lsr_w_imm(9, h0, 12);
         self.hot().lsr_w_imm(10, h1, 12);
         self.hot().ldr_x_reg_lsl3(11, rt, 9);
@@ -5557,9 +5638,33 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         self.hot().add_w_imm(h1, h1, 1);
         self.hot().cmp_w(cmp_lhs, cmp_rhs);
-        self.hot().b_cond_lbl(CC_NE, mismatch_lbl);
+        if let Some((mm_mov, mm_ret)) = inline_mm {
+            let match_seed_lbl = self.new_label();
+            self.hot().b_cond_lbl(CC_EQ, match_seed_lbl);
+            // ~85% fast byte-0 mismatch: zero taken branches from entry to `ret`!
+            self.hot().cbz_lbl(0, 4, mismatch_lbl);
+            self.hot().sub_w_imm(4, 4, 1);
+            self.emit_non_control(mm_mov.raw, mm_mov.pc);
+            let lr_w = self.reg_or_load(9, 14, mm_ret.pc);
+            self.emit_return_flow_reg(0, lr_w);
+            self.hot().bind(match_seed_lbl);
+            self.clear_recent();
+        } else {
+            self.hot().b_cond_lbl(CC_NE, mismatch_lbl);
+        }
 
-        // Byte 0 matched: seed `(ptr0, off0)` and `(ptr1, off1)` from the already-loaded `x11`/`x12`.
+        // Byte 0 matched: optionally check `B1` (`v == 0`) BEFORE seeding streams.
+        let post_seed_pc = if let Some((v_reg, zero_pc, b2_pc)) = inline_b1 {
+            let zero_lbl = self.branch_target_label(zero_pc);
+            self.hot().cbz_lbl(0, 4, match_lbl);
+            self.hot().sub_w_imm(4, 4, 1);
+            self.hot().cbz_lbl(0, v_reg, zero_lbl);
+            b2_pc
+        } else {
+            match_pc
+        };
+
+        // Seed `(ptr0, off0)` and `(ptr1, off1)` from the already-loaded `x11`/`x12`.
         // CA4: `h0`/`h1` are already incremented by 1; `add ptr, page, h, uxtw` equals `page + (h-1) + 1`
         // for all non-wrapping addresses, and on wrap (`h == 0`, `h-1 == 0xFFFFFFFF`) `off == 0` forces
         // cold reseed before any dereference of `ptr`.
@@ -5571,7 +5676,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hot().and_w_imm(off1, 10, 0xFFF);
         self.hot().add_x_uxtw(ptr1, 12, h1, 0);
         self.hot().sub_w_imm(off1, off1, 4095);
-        self.emit_goto_or_branch(match_pc);
+        self.emit_goto_or_branch(post_seed_pc);
 
         // Cold slow path: exact fault ordering; `Rd8` poisons `w16 = w17 = 0x2000` so the
         // match target cleanly reseeds streams without touching `x11`/`x12`.
@@ -5621,6 +5726,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 r_v2,
                 signed,
                 b1_pc,
+                zero_pc,
                 mismatch_pc,
                 cmp_swap,
                 exits_need_stream_ptrs,
@@ -5631,20 +5737,37 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let h_s1 = self.plan.reg_map[r_s1 as usize].unwrap() as u32;
                 let ptr_p0 = if p0_slot == 0 { 15u32 } else { 5u32 };
 
-                // CA4: `min(-w16, -w17) = -max(w16, w17)` saves 1 insn & handles `0x2000` poison identically.
+                // CF3c: 4-insn entry guard (`w16 <= -8 && w17 <= -8 && w4 >= 16`; handles `0x2000`
+                // poison identically since `0x2000 + 8 > 0`) + immediate first 8-byte probe so short
+                // identifier strings (<= 9 bytes) skip full loop-bound computation!
+                self.hot().cmn_w_imm(16, 8);
+                self.hot().ccmn_w_imm(17, 8, 0, CC_LE);
+                self.hot().ccmp_w_imm(4, 16, 0, CC_LE);
+                self.hot().b_cond_lbl(CC_LO, byte_loop);
+
+                self.hot().orr_x_imm(13, XZR, 0x0101_0101_0101_0101u64);
+                self.hot().orr_x_imm(14, XZR, 0x8080_8080_8080_8080u64);
+                self.hot().ldr_x(9, 15, 0);
+                self.hot().ldr_x(10, 5, 0);
+                self.hot().eor_x(11, 9, 10);
+                self.hot().sub_x(12, 9, 13);
+                self.hot().bic_x(12, 12, 9);
+                self.hot().and_x(12, 12, 14);
+                self.hot().orr_x(11, 11, 12);
+                self.hot().mov_x(1, XZR);
+                self.hot().cbnz_lbl(1, 11, swar_found);
+
+                // First 8 bytes matched with no NUL: compute full loop bound `x0` and continue at `x1 = 8`.
                 self.hot().cmp_w(16, 17);
                 self.hot().csel_w(9, 16, 17, CC_GT);
                 self.hot().lsr_w_imm(11, 4, 1);
                 self.hot().neg_w(9, 9);
                 self.hot().cmp_w(9, 11);
                 self.hot().csel_w(9, 9, 11, CC_LT);
-                self.hot().cmp_w_imm(9, 8);
-                self.hot().b_cond_lbl(CC_LT, byte_loop);
-
                 self.hot().and_w_imm(0, 9, !7u32);
-                self.hot().orr_x_imm(13, XZR, 0x0101_0101_0101_0101u64);
-                self.hot().orr_x_imm(14, XZR, 0x8080_8080_8080_8080u64);
-                self.hot().mov_x(1, XZR);
+                self.hot().movz_x(1, 8, 0);
+                self.hot().cmp_x(1, 0);
+                self.hot().b_cond_lbl(CC_HS, swar_commit);
 
                 self.hot().bind(swar_loop);
                 self.hot().ldr_x_reg(9, 15, 1);
@@ -5660,8 +5783,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().b_cond_lbl(CC_LO, swar_loop);
                 self.hot().b_lbl(swar_commit);
 
-                // BS2: Direct exit on mismatch or null byte — extracts the exact byte from x9/x10
-                // without re-loading from memory or bouncing through scalar page-boundary checks.
+                // BS2 + CF3c: Direct exit on mismatch or null byte — extracts the exact byte from
+                // x9/x10 without re-loading from memory; when `v1 == v2`, the triggering byte is
+                // provably NUL (`0`), jumping straight to `zero_pc` without bouncing through B1's `cbz`.
                 self.hot().bind(swar_found);
                 self.hot().rbit_x(11, 11);
                 self.hot().clz_x(11, 11);
@@ -5697,16 +5821,38 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().cmp_w(dst_v1, dst_v2);
                 }
                 let b1_lbl = self.branch_target_label(b1_pc);
-                self.hot().b_cond_lbl(CC_EQ, b1_lbl);
-                if self.uses_flags
-                    && self.block_live_in.get(&mismatch_pc).copied().unwrap_or(0xF) != 0
-                {
-                    self.hot().mrs_nzcv(24);
-                    self.touched_w24 = true;
-                    self.flags_dirty_in_block = true;
-                }
                 let mm_lbl = self.branch_target_label(mismatch_pc);
-                self.hot().b_lbl(mm_lbl);
+                let mm_needs_flags = self.uses_flags
+                    && self.block_live_in.get(&mismatch_pc).copied().unwrap_or(0xF) != 0;
+                let direct_zero_ok = self.block_pcs.contains(&zero_pc)
+                    && !self.hw_ft_in_blocks.contains(&zero_pc)
+                    && (!self.uses_flags
+                        || self.block_live_in.get(&zero_pc).copied().unwrap_or(0xF) == 0);
+                if direct_zero_ok {
+                    let zero_lbl = self.branch_target_label(zero_pc);
+                    if mm_needs_flags {
+                        let eq_lbl = self.new_label();
+                        self.hot().b_cond_lbl(CC_EQ, eq_lbl);
+                        self.hot().mrs_nzcv(24);
+                        self.touched_w24 = true;
+                        self.flags_dirty_in_block = true;
+                        self.hot().b_lbl(mm_lbl);
+                        self.hot().bind(eq_lbl);
+                    } else {
+                        self.hot().b_cond_lbl(CC_NE, mm_lbl);
+                    }
+                    self.hot().cbz_lbl(0, 4, b1_lbl);
+                    self.hot().sub_w_imm(4, 4, 1);
+                    self.hot().b_lbl(zero_lbl);
+                } else {
+                    self.hot().b_cond_lbl(CC_EQ, b1_lbl);
+                    if mm_needs_flags {
+                        self.hot().mrs_nzcv(24);
+                        self.touched_w24 = true;
+                        self.flags_dirty_in_block = true;
+                    }
+                    self.hot().b_lbl(mm_lbl);
+                }
 
                 self.hot().bind(swar_commit);
                 self.hot().add_x(15, 15, 1);
@@ -5809,6 +5955,223 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         self.hot().bind(byte_loop);
         self.clear_recent();
+    }
+
+    /// CF2: Branchless if-conversion of signed `(a * x) / 2^k` and `x / 2^k` CFG diamonds:
+    /// `CMP r_x, #0; BGE/BLT` splitting into two single-exit blocks converging at `join_pc`
+    /// (`[shared insn]; RSB r_d, r_x, #0; [MUL r_d, r_m, r_d;] ASR r_d, r_d, #k; RSB r_d, r_d, #0`
+    /// vs `[shared insn]; [MUL r_d, r_m, r_x;] ASR r_d, r_d, #k`), eliminating 50%-entropy sign
+    /// branch mispredicts (e.g. `#3 0x001F9A24` DSP reverb inner loop) while preserving exact
+    /// `blocks_rem` (`w4`) parity via `cbz w4, cold_arm_blim; sub w4, w4, #1`.
+    fn try_emit_sign_mul_asr_diamond(
+        &mut self,
+        block: &IrBlock,
+        cmp_insn: IrInsn,
+        br_insn: IrInsn,
+    ) -> bool {
+        if (cmp_insn.raw & 0xFFF0_FFFF) != 0xE350_0000 {
+            return false;
+        }
+        let r_x = ((cmp_insn.raw >> 16) & 0xF) as u8;
+        if r_x >= 15 {
+            return false;
+        }
+        let br_hi = br_insn.raw >> 24;
+        if br_hi != 0xAA && br_hi != 0xBA {
+            return false;
+        }
+        let alt_pc = branch_target(br_insn.pc, br_insn.raw);
+        let ft_pc = br_insn.pc.wrapping_add(4);
+        let (neg_pc, pos_pc) = if br_hi == 0xAA {
+            (ft_pc, alt_pc)
+        } else {
+            (alt_pc, ft_pc)
+        };
+        if neg_pc == pos_pc
+            || neg_pc == block.pc
+            || pos_pc == block.pc
+            || self.hw_ft_in_blocks.contains(&neg_pc)
+            || self.hw_ft_in_blocks.contains(&pos_pc)
+        {
+            return false;
+        }
+        let (Some(&neg_bi), Some(&pos_bi)) =
+            (self.block_order.get(&neg_pc), self.block_order.get(&pos_pc))
+        else {
+            return false;
+        };
+        let neg_blk = &self.func.blocks[neg_bi];
+        let pos_blk = &self.func.blocks[pos_bi];
+        let single_exit = |blk: &IrBlock| -> Option<u32> {
+            if blk.successors.len() != 1 {
+                return None;
+            }
+            let e = &blk.successors[0];
+            if matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough) {
+                e.target
+            } else {
+                None
+            }
+        };
+        let (Some(j_neg), Some(j_pos)) = (single_exit(neg_blk), single_exit(pos_blk)) else {
+            return false;
+        };
+        if j_neg != j_pos
+            || !self.block_pcs.contains(&j_neg)
+            || self.hw_ft_in_blocks.contains(&j_neg)
+            || self.block_live_in.get(&j_neg).copied().unwrap_or(0xF) != 0
+        {
+            return false;
+        }
+        let join_pc = j_neg;
+
+        fn strip_uncond_b(insns: &[IrInsn]) -> &[IrInsn] {
+            if insns
+                .last()
+                .map_or(false, |i| (i.raw >> 24) == 0xEA)
+            {
+                &insns[..insns.len() - 1]
+            } else {
+                insns
+            }
+        }
+        let mut neg_s = strip_uncond_b(&neg_blk.insns);
+        let mut pos_s = strip_uncond_b(&pos_blk.insns);
+        let mut shared_insn: Option<IrInsn> = None;
+        if let (Some(&ni0), Some(&pi0)) = (neg_s.first(), pos_s.first()) {
+            if ni0.raw == pi0.raw && (ni0.raw >> 28) == 0xE {
+                let eff = instruction_effects_raw(ni0.raw);
+                let (igr, igw, _, _, imt) = crate::program_info::insn_gpr_vfp_rw(ni0.raw);
+                if !imt
+                    && eff.flag_writes == 0
+                    && eff.flag_reads == 0
+                    && (igr & (1 << 15)) == 0
+                    && (igw & ((1 << 15) | (1 << 13) | (1 << r_x))) == 0
+                {
+                    shared_insn = Some(ni0);
+                    neg_s = &neg_s[1..];
+                    pos_s = &pos_s[1..];
+                }
+            }
+        }
+
+        // Match either `(a * x) / 2^k` (4 neg + 2 pos) or `x / 2^k` (3 neg + 1 pos).
+        let (r_d, opt_rm, shift_k, mul_pc) = if neg_s.len() == 4 && pos_s.len() == 2 {
+            let n0 = neg_s[0].raw;
+            let n1 = neg_s[1].raw;
+            let n2 = neg_s[2].raw;
+            let n3 = neg_s[3].raw;
+            let p0 = pos_s[0].raw;
+            let p1 = pos_s[1].raw;
+            if (n0 & 0xFFFF_0FFF) != (0xE260_0000 | ((r_x as u32) << 16)) {
+                return false;
+            }
+            let rd = ((n0 >> 12) & 0xF) as u8;
+            if rd >= 15 || rd == 13 {
+                return false;
+            }
+            if (n1 & 0xFFFF_F0F0) != (0xE000_0090 | ((rd as u32) << 16)) {
+                return false;
+            }
+            let n1_rs = ((n1 >> 8) & 0xF) as u8;
+            let n1_rm = (n1 & 0xF) as u8;
+            let r_m = if n1_rs == rd {
+                n1_rm
+            } else if n1_rm == rd {
+                n1_rs
+            } else {
+                return false;
+            };
+            if r_m >= 15 || r_m == rd || r_m == r_x {
+                return false;
+            }
+            let k = (n2 >> 7) & 31;
+            if k == 0
+                || n2 != (0xE1A0_0040 | ((rd as u32) << 12) | (k << 7) | (rd as u32))
+                || n3 != (0xE260_0000 | ((rd as u32) << 16) | ((rd as u32) << 12))
+                || p1 != n2
+            {
+                return false;
+            }
+            if (p0 & 0xFFFF_F0F0) != (0xE000_0090 | ((rd as u32) << 16)) {
+                return false;
+            }
+            let p0_rs = ((p0 >> 8) & 0xF) as u8;
+            let p0_rm = (p0 & 0xF) as u8;
+            if !((p0_rs == r_m && p0_rm == r_x) || (p0_rs == r_x && p0_rm == r_m)) {
+                return false;
+            }
+            (rd, Some(r_m), k, neg_s[1].pc)
+        } else if neg_s.len() == 3 && pos_s.len() == 1 {
+            let n0 = neg_s[0].raw;
+            let n1 = neg_s[1].raw;
+            let n2 = neg_s[2].raw;
+            let p0 = pos_s[0].raw;
+            if (n0 & 0xFFFF_0FFF) != (0xE260_0000 | ((r_x as u32) << 16)) {
+                return false;
+            }
+            let rd = ((n0 >> 12) & 0xF) as u8;
+            if rd >= 15 || rd == 13 {
+                return false;
+            }
+            let k = (n1 >> 7) & 31;
+            if k == 0
+                || n1 != (0xE1A0_0040 | ((rd as u32) << 12) | (k << 7) | (rd as u32))
+                || n2 != (0xE260_0000 | ((rd as u32) << 16) | ((rd as u32) << 12))
+                || p0 != (0xE1A0_0040 | ((rd as u32) << 12) | (k << 7) | (r_x as u32))
+            {
+                return false;
+            }
+            (rd, None, k, neg_s[1].pc)
+        } else {
+            return false;
+        };
+
+        // Emit exact `blocks_rem` (`w4`) decrement for the fused arm block, routing `w4 == 0`
+        // to the exact arm block (`neg_lbl` or `pos_lbl`) in `.cold` so `BlockLimit` is bit-exact!
+        let cold_arm_blim = self.new_label();
+        let neg_lbl = self.blk_label(neg_pc);
+        let pos_lbl = self.blk_label(pos_pc);
+        self.emit_cold_cbz(0, 4, cold_arm_blim);
+        self.hot().sub_w_imm(4, 4, 1);
+
+        self.scratch.cold.bind(cold_arm_blim);
+        let cold_rx = if let Some(h) = self.plan.reg_map[r_x as usize] {
+            h as u32
+        } else {
+            self.scratch.cold.ldr_w(9, 21, OFF_STATE_R + (r_x as u32) * 4);
+            9
+        };
+        self.scratch.cold.tst_w_imm(cold_rx, 0x8000_0000);
+        self.emit_cold_b_to_cold(CC_NE, neg_lbl);
+        self.scratch.cold.b_lbl(pos_lbl);
+
+        if let Some(sh) = shared_insn {
+            self.emit_non_control(sh.raw, sh.pc);
+        }
+
+        let x_reg = self.reg_or_load(9, r_x, cmp_insn.pc);
+        let dst_reg = self.dst_reg(11, r_d);
+        if let Some(r_m) = opt_rm {
+            let m_reg = self.reg_or_load(12, r_m, mul_pc);
+            self.hot().cmp_w_imm(x_reg, 0);
+            self.hot().csneg_w(10, x_reg, x_reg, CC_PL);
+            self.hot().mul_w(dst_reg, m_reg, 10);
+            self.hot().asr_w_imm(dst_reg, dst_reg, shift_k);
+            self.hot().csneg_w(dst_reg, dst_reg, dst_reg, CC_PL);
+        } else {
+            self.hot().cmp_w_imm(x_reg, 0);
+            self.hot().csneg_w(10, x_reg, x_reg, CC_PL);
+            self.hot().asr_w_imm(dst_reg, 10, shift_k);
+            self.hot().csneg_w(dst_reg, dst_reg, dst_reg, CC_PL);
+        }
+        self.commit_dst(dst_reg, r_d);
+        self.hw_nzcv_valid = false;
+        self.hw_nz_valid = false;
+        self.nzcv_in_hw_only = false;
+        self.hw_cond_test = None;
+        self.emit_goto_or_branch(join_pc);
+        true
     }
 
     /// BZ1a: Short-circuit predicated compare/flag-setter + matching/inverse conditional branch
@@ -10017,6 +10380,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         continue;
                     }
                 }
+                // CF2: Branchless if-conversion of signed `(a * x) / 2^k` / `x / 2^k` CFG diamonds
+                // (`CMP r_x, #0; BGE/BLT` -> `[shared insn]; RSB #0; [MUL;] ASR #k; RSB #0` vs
+                // `[shared insn]; [MUL;] ASR #k`), eliminating 50%-entropy PCM sign branch mispredicts.
+                if n_body < n_insns
+                    && bi + 1 == n_body
+                    && !self.ctx.cfg.block_entry_hooks
+                    && self.small_function
+                    && self.in_cond_depth == 0
+                    && self.try_emit_sign_mul_asr_diamond(block, insn, insns[n_body])
+                {
+                    bi = n_insns + 1;
+                    break;
+                }
                 // AF3 + BK + BL3: Compare/test [+ ARM32 NOP(s)] + conditional branch/return fusion
                 if n_body < n_insns
                     && (bi + 1 == n_body
@@ -10373,6 +10749,68 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             (self.saved_regs_base_off + ((final_saved_regs.len() + final_saved_d.len()) as u32) * 8 + 15) & !15
         };
 
+        let gpr_flush_all = self.flush_promoted_gpr_items(self.written_promoted_gprs);
+        let vfp_flush_all = self.flush_promoted_vfp_items(self.written_promoted_vfp);
+        let gpr_flush_ret = self.flush_promoted_gpr_items(self.written_promoted_gprs & self.return_live_gprs);
+        let vfp_flush_ret = self.flush_promoted_vfp_items(self.written_promoted_vfp & self.return_live_vfp);
+        let has_split_ret = (self.epi_ret_reached || self.epi_ret_nf_reached)
+            && (gpr_flush_ret.len() < gpr_flush_all.len() || vfp_flush_ret.len() < vfp_flush_all.len());
+
+        // CF3b: On zero-frame leaf functions with tiny return flush (`<= 2` store/stp ops + `ret`),
+        // inline `b epi_ret_nf` directly in `body` (0 bytes larger for bare `ret`, eliminates extra
+        // unconditional branch on multi-exit leaves like `#1 0x00292308`).
+        if zero_frame_leaf && !self.ctx.cfg.sample_profile && self.fast_abi {
+            let mut inl_ret = ColdBuf::with_capacity(4);
+            Self::emit_paired_gpr_ops(
+                &mut inl_ret,
+                if has_split_ret { &gpr_flush_ret } else { &gpr_flush_all },
+                false,
+            );
+            Self::emit_paired_vfp_ops(
+                &mut inl_ret,
+                if has_split_ret { &vfp_flush_ret } else { &vfp_flush_all },
+                false,
+            );
+            inl_ret.ret();
+            if inl_ret.ops.len() <= 3 {
+                let ret_nf_only = !self.uses_flags
+                    || (!self.epi_ret_reached && (has_split_ret || !self.epi_reached));
+                let is_inlineable_ret = |op: ColdOp| -> bool {
+                    matches!(
+                        op,
+                        ColdOp::BLbl(l)
+                            if l == self.epi_ret_nf_lbl
+                                || (ret_nf_only && l == self.epi_ret_lbl)
+                                || (!has_split_ret
+                                    && (l == self.epi_nf_lbl
+                                        || (ret_nf_only && l == self.epi_lbl)))
+                    )
+                };
+                let last_idx = self.scratch.body.ops.len().saturating_sub(1);
+                let count = self
+                    .scratch
+                    .body
+                    .ops
+                    .iter()
+                    .enumerate()
+                    .filter(|&(idx, &op)| idx < last_idx && is_inlineable_ret(op))
+                    .count();
+                if count > 0 && (inl_ret.ops.len() == 1 || count <= 4) {
+                    let mut new_ops = Vec::with_capacity(
+                        self.scratch.body.ops.len() + count * (inl_ret.ops.len() - 1),
+                    );
+                    for (idx, &op) in self.scratch.body.ops.iter().enumerate() {
+                        if idx < last_idx && is_inlineable_ret(op) {
+                            new_ops.extend_from_slice(&inl_ret.ops);
+                        } else {
+                            new_ops.push(op);
+                        }
+                    }
+                    self.scratch.body.ops = new_ops;
+                }
+            }
+        }
+
         // AO1: Check exact upper-bound displacements BEFORE writing a single byte to `self.obj`.
         // `tiny_function` (`tbz`/`tbnz`, ±32 KB) only branches within `body`.
         // `small_function` (`b.cond`/`cbz`/`cbnz`/`adr`, ±1 MB) only branches within
@@ -10573,13 +11011,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
-        let gpr_flush_all = self.flush_promoted_gpr_items(self.written_promoted_gprs);
-        let vfp_flush_all = self.flush_promoted_vfp_items(self.written_promoted_vfp);
-        let gpr_flush_ret = self.flush_promoted_gpr_items(self.written_promoted_gprs & self.return_live_gprs);
-        let vfp_flush_ret = self.flush_promoted_vfp_items(self.written_promoted_vfp & self.return_live_vfp);
-        let has_split_ret = (self.epi_ret_reached || self.epi_ret_nf_reached)
-            && (gpr_flush_ret.len() < gpr_flush_all.len() || vfp_flush_ret.len() < vfp_flush_all.len());
-
         // Flush hot body (popping redundant trailing `b epi` if it falls right into epilogue!)
         if let Some(&ColdOp::BLbl(last_lbl)) = self.scratch.body.ops.last() {
             let pop_ok = if has_split_ret {
@@ -10636,6 +11067,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             self.obj.ret();
 
+            // CF1: Cold abnormal call-return normalizer (`Returned(0)` -> `Branch(1)`) so no
+            // abnormal callee exit ever leaks `w0 == 0` with `pc != entry_lr`.
+            if self.epi_abn_reached {
+                self.obj.bind(self.epi_abn_lbl);
+                self.obj.cbnz_lbl(0, 0, self.epi_raw_lbl);
+                self.obj.orr_x_imm(0, 0, 1);
+                self.obj.b_lbl(self.epi_raw_lbl);
+            }
+
             // Cold full-flush epilogue for Fault / SVC / BlockLimit / non-return exits
             if self.uses_flags && self.epi_reached {
                 self.obj.bind(self.epi_lbl);
@@ -10686,6 +11126,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 Self::emit_restore_frame(self.obj, &save_pairs, fs, omit_fp_lr);
             }
             self.obj.ret();
+
+            if self.epi_abn_reached {
+                self.obj.bind(self.epi_abn_lbl);
+                self.obj.cbnz_lbl(0, 0, self.epi_raw_lbl);
+                self.obj.orr_x_imm(0, 0, 1);
+                self.obj.b_lbl(self.epi_raw_lbl);
+            }
         }
 
         // Flush cold stubs

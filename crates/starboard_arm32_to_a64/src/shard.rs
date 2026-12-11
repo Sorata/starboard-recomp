@@ -4697,11 +4697,12 @@ mod tests {
             w_ok.iter().any(|&w| (w & 0xFF00_001F) == 0x3500_0000),
             "AZ3: caller_ok must emit 1-insn `cbnz w0` for returns_entry_lr callee"
         );
-        // AZ3 negative: caller_bad MUST emit full `cmp x0, x10` (0xEB0A_001F), NOT `cbnz w0`!
+        // AZ3 + CF1 negative: caller_bad MUST emit full `cmp x0, x10` (0xEB0A_001F), and any
+        // `cbnz w0` in caller_bad belongs solely to cold `epi_abn_lbl` (`cbnz w0; orr x0, x0, #1`).
         assert!(w_bad.contains(&0xEB0A_001F), "AZ3 negative: caller_bad must emit full `cmp x0, x10`");
         assert!(
-            !w_bad.iter().any(|&w| (w & 0xFF00_001F) == 0x3500_0000),
-            "AZ3 negative: caller_bad must NOT emit `cbnz w0` for non-returns_entry_lr callee"
+            w_bad.windows(2).all(|win| (win[0] & 0xFF00_001F) != 0x3500_0000 || win[1] == 0xB240_0000),
+            "AZ3+CF1 negative: caller_bad must NOT emit hot `cbnz w0` call-return check"
         );
     }
 
@@ -10939,8 +10940,8 @@ mod tests {
             "CB1: may_throw callee must still preserve r4 and sp"
         );
         assert!(
-            !pinfo.returns_entry_lr.contains(&pc_ind),
-            "CB2 neg: callee with indirect BLX must NOT be in returns_entry_lr"
+            pinfo.returns_entry_lr.contains(&pc_ind),
+            "CF1: verified stack-saved LR callee with indirect BLX now qualifies for returns_entry_lr via epi_abn_lbl"
         );
 
         // CB4 planner check: r5 promoted via adjacent-pair matching r4!
@@ -11792,5 +11793,298 @@ mod tests {
         let (elf_lit, _) = compile_shard_to_elf(61, &funcs, &[4], &ctx, true, None).unwrap();
         let w_lit = extract_text(&elf_lit);
         assert_eq!(count_mrs(&w_lit), 0, "CE3a: folded literal LDRNE must preserve HW NZCV with 0 `mrs`");
+    }
+
+    #[test]
+    fn test_batch_cf_universal_ret_lr_sign_diamond_and_streq() {
+        // CF1a: Callee with `push {r4, lr}; blx r3; pop {r4, pc}` IS in `returns_entry_lr`,
+        // emits cold `epi_abn_lbl` (`cbnz w0; orr x0, x0, #1`), and its caller uses 1-insn `cbnz w0`!
+        // CF1b: Negative callee with indirect tail-branch `bx r3` is NOT in `returns_entry_lr`.
+        // CF2: Signed `(a * x) / 2^7` diamond (`#3 0x001F9A24` pattern) -> branchless 2x `csneg` (`cneg`).
+        // CF3: `#1 0x00292308` `str_eq` -> inline fallthrough mismatch return + 4-insn `cmn/ccmn/ccmp` SWAR guard.
+        let pc_ind_callee = 0x0031_0000u32;
+        let pc_caller = 0x0031_0100u32;
+        let pc_tail_bad = 0x0031_0200u32;
+        let pc_diamond = 0x0031_0300u32;
+        let pc_streq = 0x0031_0400u32;
+
+        let f_ind_callee = IrFunction {
+            name: "fn_cf_ind_callee".into(),
+            symbol: "ExecuteFunction_00310000".into(),
+            entry: pc_ind_callee,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_ind_callee,
+                    end_pc: pc_ind_callee + 8,
+                    insns: vec![
+                        IrInsn { pc: pc_ind_callee, raw: 0xE92D_4010 }, // push {r4, lr}
+                        IrInsn { pc: pc_ind_callee + 4, raw: 0xE12F_FF33 }, // blx r3
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::IndirectCall, site: pc_ind_callee + 4, target: None, has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: pc_ind_callee + 4, target: Some(pc_ind_callee + 8), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_ind_callee + 8,
+                    end_pc: pc_ind_callee + 12,
+                    insns: vec![IrInsn { pc: pc_ind_callee + 8, raw: 0xE8BD_8010 }], // pop {r4, pc}
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_ind_callee + 8, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![pc_ind_callee + 8],
+            dispatch_entries: vec![pc_ind_callee, pc_ind_callee + 8],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        let bl_off = (((pc_ind_callee as i32) - ((pc_caller + 4) as i32) - 8) >> 2) as u32 & 0x00FF_FFFF;
+        let f_caller = IrFunction {
+            name: "fn_cf_caller".into(),
+            symbol: "ExecuteFunction_00310100".into(),
+            entry: pc_caller,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_caller,
+                    end_pc: pc_caller + 8,
+                    insns: vec![
+                        IrInsn { pc: pc_caller, raw: 0xE92D_4010 }, // push {r4, lr}
+                        IrInsn { pc: pc_caller + 4, raw: 0xEB00_0000 | bl_off }, // bl f_ind_callee
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: pc_caller + 4, target: Some(pc_ind_callee), has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: pc_caller + 4, target: Some(pc_caller + 8), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_caller + 8,
+                    end_pc: pc_caller + 12,
+                    insns: vec![IrInsn { pc: pc_caller + 8, raw: 0xE8BD_8010 }], // pop {r4, pc}
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_caller + 8, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![pc_caller + 8],
+            dispatch_entries: vec![pc_caller, pc_caller + 8],
+            direct_calls: vec![(pc_caller + 4, pc_ind_callee)],
+            can_be_indirect_target: true,
+        };
+
+        let f_tail_bad = IrFunction {
+            name: "fn_cf_tail_bad".into(),
+            symbol: "ExecuteFunction_00310200".into(),
+            entry: pc_tail_bad,
+            blocks: vec![IrBlock {
+                pc: pc_tail_bad,
+                end_pc: pc_tail_bad + 4,
+                insns: vec![IrInsn { pc: pc_tail_bad, raw: 0xE12F_FF13 }], // bx r3 (indirect tail)
+                successors: vec![IrEdge { kind: EdgeKind::IndirectBranch, site: pc_tail_bad, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_tail_bad],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // CF2: Exact `#3 0x001F9A24` sign-diamond (`CMP r3, #0; BGE pos` -> shared LDR + RSB/MUL/ASR/RSB vs MUL/ASR)
+        let f_diamond = IrFunction {
+            name: "fn_cf_diamond".into(),
+            symbol: "ExecuteFunction_00310300".into(),
+            entry: pc_diamond,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_diamond,
+                    end_pc: pc_diamond + 12,
+                    insns: vec![
+                        IrInsn { pc: pc_diamond, raw: 0xE591_3000 }, // ldr r3, [r1]
+                        IrInsn { pc: pc_diamond + 4, raw: 0xE353_0000 }, // cmp r3, #0
+                        IrInsn { pc: pc_diamond + 8, raw: 0xAA00_0005 }, // bge +20 -> pc_diamond + 0x24
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Fallthrough, site: pc_diamond + 8, target: Some(pc_diamond + 0x0C), has_cond: true },
+                        IrEdge { kind: EdgeKind::Branch, site: pc_diamond + 8, target: Some(pc_diamond + 0x24), has_cond: true },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_diamond + 0x0C,
+                    end_pc: pc_diamond + 0x24,
+                    insns: vec![
+                        IrInsn { pc: pc_diamond + 0x0C, raw: 0xE590_A044 }, // ldr r10, [r0, #68]
+                        IrInsn { pc: pc_diamond + 0x10, raw: 0xE263_C000 }, // rsb r12, r3, #0
+                        IrInsn { pc: pc_diamond + 0x14, raw: 0xE00C_0C9A }, // mul r12, r10, r12
+                        IrInsn { pc: pc_diamond + 0x18, raw: 0xE1A0_C3CC }, // asr r12, r12, #7
+                        IrInsn { pc: pc_diamond + 0x1C, raw: 0xE26C_C000 }, // rsb r12, r12, #0
+                        IrInsn { pc: pc_diamond + 0x20, raw: 0xEA00_0002 }, // b pc_diamond + 0x30
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Branch, site: pc_diamond + 0x20, target: Some(pc_diamond + 0x30), has_cond: false }],
+                },
+                IrBlock {
+                    pc: pc_diamond + 0x24,
+                    end_pc: pc_diamond + 0x30,
+                    insns: vec![
+                        IrInsn { pc: pc_diamond + 0x24, raw: 0xE590_A044 }, // ldr r10, [r0, #68]
+                        IrInsn { pc: pc_diamond + 0x28, raw: 0xE00C_039A }, // mul r12, r10, r3
+                        IrInsn { pc: pc_diamond + 0x2C, raw: 0xE1A0_C3CC }, // asr r12, r12, #7
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: pc_diamond + 0x2C, target: Some(pc_diamond + 0x30), has_cond: false }],
+                },
+                IrBlock {
+                    pc: pc_diamond + 0x30,
+                    end_pc: pc_diamond + 0x38,
+                    insns: vec![
+                        IrInsn { pc: pc_diamond + 0x30, raw: 0xE1A0_000C }, // mov r0, r12
+                        IrInsn { pc: pc_diamond + 0x34, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_diamond + 0x34, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_diamond],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // CF3: Exact `#1 0x00292308` `str_eq`
+        let f_streq = IrFunction {
+            name: "fn_cf_streq".into(),
+            symbol: "ExecuteFunction_00310400".into(),
+            entry: pc_streq,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_streq,
+                    end_pc: pc_streq + 0x10,
+                    insns: vec![
+                        IrInsn { pc: pc_streq + 0x00, raw: 0xE0D1_30D1 }, // ldrsb r3, [r1], #1
+                        IrInsn { pc: pc_streq + 0x04, raw: 0xE0D0_20D1 }, // ldrsb r2, [r0], #1
+                        IrInsn { pc: pc_streq + 0x08, raw: 0xE152_0003 }, // cmp r2, r3
+                        IrInsn { pc: pc_streq + 0x0C, raw: 0x1A00_0005 }, // bne pc_streq + 0x28
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Fallthrough, site: pc_streq + 0x0C, target: Some(pc_streq + 0x10), has_cond: true },
+                        IrEdge { kind: EdgeKind::Branch, site: pc_streq + 0x0C, target: Some(pc_streq + 0x28), has_cond: true },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_streq + 0x10,
+                    end_pc: pc_streq + 0x18,
+                    insns: vec![
+                        IrInsn { pc: pc_streq + 0x10, raw: 0xE352_0000 }, // cmp r2, #0
+                        IrInsn { pc: pc_streq + 0x14, raw: 0x0A00_0005 }, // beq pc_streq + 0x30
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Fallthrough, site: pc_streq + 0x14, target: Some(pc_streq + 0x18), has_cond: true },
+                        IrEdge { kind: EdgeKind::Branch, site: pc_streq + 0x14, target: Some(pc_streq + 0x30), has_cond: true },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_streq + 0x18,
+                    end_pc: pc_streq + 0x28,
+                    insns: vec![
+                        IrInsn { pc: pc_streq + 0x18, raw: 0xE0D0_20D1 }, // ldrsb r2, [r0], #1
+                        IrInsn { pc: pc_streq + 0x1C, raw: 0xE0D1_30D1 }, // ldrsb r3, [r1], #1
+                        IrInsn { pc: pc_streq + 0x20, raw: 0xE152_0003 }, // cmp r2, r3
+                        IrInsn { pc: pc_streq + 0x24, raw: 0x0AFF_FFF9 }, // beq pc_streq + 0x10
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Fallthrough, site: pc_streq + 0x24, target: Some(pc_streq + 0x28), has_cond: true },
+                        IrEdge { kind: EdgeKind::Branch, site: pc_streq + 0x24, target: Some(pc_streq + 0x10), has_cond: true },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_streq + 0x28,
+                    end_pc: pc_streq + 0x30,
+                    insns: vec![
+                        IrInsn { pc: pc_streq + 0x28, raw: 0xE3A0_0000 }, // mov r0, #0
+                        IrInsn { pc: pc_streq + 0x2C, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_streq + 0x2C, target: None, has_cond: false }],
+                },
+                IrBlock {
+                    pc: pc_streq + 0x30,
+                    end_pc: pc_streq + 0x38,
+                    insns: vec![
+                        IrInsn { pc: pc_streq + 0x30, raw: 0xE3A0_0001 }, // mov r0, #1
+                        IrInsn { pc: pc_streq + 0x34, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_streq + 0x34, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_streq],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        let funcs = vec![f_ind_callee, f_caller, f_tail_bad, f_diamond, f_streq];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let cflags = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+
+        assert!(pinfo.returns_entry_lr.contains(&pc_ind_callee), "CF1: stack-LR BLX callee must be in returns_entry_lr");
+        assert!(pinfo.returns_entry_lr.contains(&pc_caller), "CF1: stack-LR caller must be in returns_entry_lr");
+        assert!(!pinfo.returns_entry_lr.contains(&pc_tail_bad), "CF1 neg: indirect tail BX r3 must NOT be in returns_entry_lr");
+        assert!(!pinfo.all_compiled_returns_entry_lr, "CF1: all_compiled_returns_entry_lr must be false when tail_bad is present");
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cflags),
+            program_info: Some(&pinfo),
+        };
+        let extract_text = |elf: &[u8]| -> Vec<u32> {
+            let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+            let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+            let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+            let mut out = Vec::new();
+            for s in 0..shnum {
+                let off = shoff + s * shentsize;
+                let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+                let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+                if sh_type == 1 && (sh_flags & 4) != 0 {
+                    let s_off = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                    let s_sz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                    for c in elf[s_off..s_off + s_sz].chunks_exact(4) {
+                        out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                }
+            }
+            out
+        };
+
+        // CF1: `f_caller` calls `f_ind_callee` with 1-insn `cbnz w0` and 0 `cmp x0, x10`!
+        let (elf_caller, _) = compile_shard_to_elf(62, &funcs, &[1], &ctx, true, None).unwrap();
+        let w_caller = extract_text(&elf_caller);
+        assert!(!w_caller.contains(&0xEB0A_001F), "CF1: caller of stack-LR BLX callee must NOT emit `cmp x0, x10`");
+        assert!(w_caller.iter().any(|&w| (w & 0xFF00_001F) == 0x3500_0000), "CF1: caller must emit `cbnz w0`");
+
+        // CF1: `f_ind_callee` emits cold `epi_abn_lbl` (`cbnz w0; orr x0, x0, #1`)!
+        let (elf_ind, _) = compile_shard_to_elf(63, &funcs, &[0], &ctx, true, None).unwrap();
+        let w_ind = extract_text(&elf_ind);
+        assert!(
+            w_ind.windows(2).any(|win| (win[0] & 0xFF00_001F) == 0x3500_0000 && win[1] == 0xB240_0000),
+            "CF1: BLX callee must emit cold `cbnz w0; orr x0, x0, #1` normalizer"
+        );
+
+        // CF2: `f_diamond` emits 2 `csneg` (`0x5A80_0400` mask `0xFFE0_0C00`)!
+        let (elf_dia, _) = compile_shard_to_elf(64, &funcs, &[3], &ctx, true, None).unwrap();
+        let w_dia = extract_text(&elf_dia);
+        let n_csneg = w_dia.iter().filter(|&&w| (w & 0xFFE0_0C00) == 0x5A80_0400).count();
+        assert!(n_csneg >= 2, "CF2: sign-mul-asr diamond must emit >= 2 `csneg` (`cneg`), got {n_csneg}");
+
+        // CF3: `f_streq` emits inline `ret` (0xD65F_03C0) >= 2 times AND `ccmn w17, #8, #0, le`!
+        let (elf_str, _) = compile_shard_to_elf(65, &funcs, &[4], &ctx, true, None).unwrap();
+        let w_str = extract_text(&elf_str);
+        let n_ret = w_str.iter().filter(|&&w| w == 0xD65F_03C0).count();
+        assert!(n_ret >= 2, "CF3b: zero-frame leaf `str_eq` must inline `ret` on fast mismatch path, got {n_ret}");
+        let has_ccmn = w_str.iter().any(|&w| (w & 0xFFE0_0C10) == 0x3A40_0800);
+        assert!(has_ccmn, "CF3c: SWAR strcmp must emit 4-insn `cmn/ccmn/ccmp` entry guard");
     }
 }

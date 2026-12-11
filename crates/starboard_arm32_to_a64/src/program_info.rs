@@ -54,10 +54,13 @@ pub struct AsmProgramInfo {
     /// AZ2: Fast-ABI entries that have >= 1 extra dispatch (resume) entry != `func.entry`
     /// and therefore inspect `w0` (`is_resume`) in their prologue.
     pub has_resume_entries: HashSet<u32>,
-    /// AZ3 + CB2: Compiled entries provably guaranteed to produce `Sm3dlWholeAotFlowKind::Returned`
+    /// AZ3 + CB2 + CF1: Compiled entries provably guaranteed to produce `Sm3dlWholeAotFlowKind::Returned`
     /// (kind == 0) ONLY with `pc == entry_lr` (either never modifying `lr` or verified stack-saved
-    /// `PUSH/STR lr` -> `POP/LDR pc` with no indirect/unknown callees). Direct `BL` callers check `cbnz w0`.
+    /// `PUSH/STR lr` -> `POP/LDR pc` with `epi_abn_lbl` guarding abnormal call exits). Direct `BL`
+    /// callers check `cbnz w0`.
     pub returns_entry_lr: HashSet<u32>,
+    /// CF1: True iff every compiled fast-ABI main entry in `asm_entries` is in `returns_entry_lr`.
+    pub all_compiled_returns_entry_lr: bool,
     /// BY2: True if any `can_be_indirect_target` compiled function (or any external entry not
     /// proven VFP-free in `external_access`) may modify VFP `FPSCR` control bits (`VMSR FPSCR`).
     pub any_indirect_writes_fpscr: bool,
@@ -1322,14 +1325,17 @@ pub fn compute_asm_program_info_with_ext(
         may_throw[fi] = mt;
         writes_fpscr[fi] = wf;
         has_ind_transfer[fi] = ind_xfer;
-        let stack_lr_cand = stack_ret_lr[fi] && local_no_unknown[fi];
+        // CF1: `epi_abn_lbl` converts any abnormal `Returned(0)` exit from a callee (e.g. BLX,
+        // external call, or non-returns_entry_lr BL) into `Branch(1)`, so verified stack-saved LR
+        // functions (`stack_ret_lr[fi]`) only depend on their direct tail-call targets (`stack_tail_deps[fi]`).
+        let stack_lr_cand = stack_ret_lr[fi];
         ret_lr_ok[fi] = lr_ok || push_pop_lr_ok || stack_lr_cand;
         for &ti in &cset {
             callers[ti].push(fi);
         }
         all_callees[fi] = cset;
         if stack_lr_cand && !lr_ok && !push_pop_lr_ok {
-            for &ti in &all_callees[fi] {
+            for &ti in &stack_tail_deps[fi] {
                 ret_lr_tail_callers[ti].push(fi);
             }
         } else if lr_ok {
@@ -1417,6 +1423,8 @@ pub fn compute_asm_program_info_with_ext(
             returns_entry_lr.insert(f.entry);
         }
     }
+    let all_compiled_returns_entry_lr =
+        !asm_entries.is_empty() && asm_entries.iter().all(|e| returns_entry_lr.contains(e));
 
     // BJ3 + CB1: Greatest fixed-point for callee-saved GPR (`r4..r11, sp` = `0x2FF0`) and VFP
     // (`s16..s31`) preservation.
@@ -1595,6 +1603,7 @@ pub fn compute_asm_program_info_with_ext(
         asm_entries,
         has_resume_entries,
         returns_entry_lr,
+        all_compiled_returns_entry_lr,
         any_indirect_writes_fpscr,
         any_return_fpscr_nzcv_live,
     }
@@ -1777,7 +1786,7 @@ fn analyze_stack_preserved_regs(
         }
     }
 
-    let check_epilogue = |insns: &[crate::ir::IrInsn], is_ret: bool| -> Option<(usize, u16, u32, bool)> {
+    let check_epilogue = |insns: &[crate::ir::IrInsn], is_ret: bool, is_fallthrough_tail: bool| -> Option<(usize, u16, u32, bool)> {
         let n_i = insns.len();
         if n_i == 0 {
             return None;
@@ -1798,6 +1807,12 @@ fn analyze_stack_preserved_regs(
             } else {
                 return None;
             }
+        } else if is_fallthrough_tail {
+            // CF1: Unconditional fallthrough into adjacent callee (`POP {..., lr}; [MOV/NOP]; <callee>`).
+            if cond != 0xE {
+                return None;
+            }
+            ret_via_lr = true;
         } else {
             // Tail branch `B{cond} target`
             if (tr & 0x0F00_0000) != 0x0A00_0000 {
@@ -1809,12 +1824,12 @@ fn analyze_stack_preserved_regs(
         let mut epi_ops: [u32; 6] = [0; 6];
         let mut epi_len = 0usize;
         let mut p = end_pos;
-        // CB1: Allow up to 2 pure scratch ALU ops (same cond, writing only r0..r3/r12, no sp
-        // read/write, no memory write, no PC write, no flag write if cond != 0xE) between
-        // POP/ADD sp and BX lr / B tail (e.g. `POP {r4, lr}; MOV r0, #0; B tail`).
+        // CB1 + CF1: Allow up to 3 trailing scratch ALU / non-SP STR ops (same cond, not reading/
+        // writing sp, not writing r4..r11/lr/pc/VFP, no flag write if cond != 0xE) between
+        // POP/ADD sp and BX lr / B tail / fallthrough tail (e.g. `POP {r4..r6, lr}; MOV r0, r0; STR r1, [r0, #44]; BX lr`).
         if ret_via_lr {
             let mut scratch_skipped = 0usize;
-            while p > 0 && scratch_skipped < 2 {
+            while p > 0 && scratch_skipped < 3 {
                 let r = insns[p - 1].raw;
                 if ((r >> 28) & 0xF) != cond {
                     break;
@@ -1832,9 +1847,14 @@ fn analyze_stack_preserved_regs(
                     && !matches!(r & 0x0FFF_FFF0, 0x012F_FF10 | 0x012F_FF30)
                     && !(((r >> 12) & 0xF) == 15 && !matches!((r >> 21) & 0xF, 0x8..=0xB)))
                     || (top == 1 && (r & 0x0200_0010) == 0x0200_0010 && ((r >> 12) & 0xF) != 15);
-                if is_pure_alu
+                let is_non_sp_str = top == 1
+                    && (r & 0x0200_0010) != 0x0200_0010
+                    && (r & (1 << 20)) == 0
+                    && ((r >> 16) & 0xF) != 13
+                    && ((r >> 12) & 0xF) != 15;
+                if (is_pure_alu || is_non_sp_str)
                     && !imt
-                    && !insn_may_write_memory(r)
+                    && (is_non_sp_str || !insn_may_write_memory(r))
                     && (igr & (1 << 13)) == 0
                     && (igw & 0x6FF0) == 0
                     && ivw == 0
@@ -1935,7 +1955,7 @@ fn analyze_stack_preserved_regs(
             return empty();
         }
         let mut blk_ret = false;
-        let mut blk_ext_tail: Option<usize> = None;
+        let mut blk_ext_tail: Option<(usize, bool)> = None;
         for e in &blk.successors {
             match e.kind {
                 EdgeKind::Return => blk_ret = true,
@@ -1944,12 +1964,15 @@ fn analyze_stack_preserved_regs(
                         return empty();
                     };
                     if !block_pcs.contains(&t) {
-                        if e.kind == EdgeKind::Branch && !external_entries.contains(&t) {
+                        if matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough)
+                            && !external_entries.contains(&t)
+                        {
                             if let Some(&ti) = entry_to_idx.get(&t) {
-                                if blk_ext_tail.is_some() && blk_ext_tail != Some(ti) {
+                                let is_ft = e.kind == EdgeKind::Fallthrough;
+                                if blk_ext_tail.is_some() && blk_ext_tail != Some((ti, is_ft)) {
                                     return empty();
                                 }
-                                blk_ext_tail = Some(ti);
+                                blk_ext_tail = Some((ti, is_ft));
                                 continue;
                             }
                         }
@@ -1966,14 +1989,15 @@ fn analyze_stack_preserved_regs(
         let mut end_i = blk.insns.len();
         if blk_ret || blk_ext_tail.is_some() {
             has_exit = true;
-            let Some((epi_start, rg, rv, rlr)) = check_epilogue(&blk.insns, blk_ret) else {
+            let is_ft_tail = blk_ext_tail.map_or(false, |(_, ft)| ft);
+            let Some((epi_start, rg, rv, rlr)) = check_epilogue(&blk.insns, blk_ret, is_ft_tail) else {
                 return empty();
             };
             end_i = epi_start;
             g_ok &= rg;
             v_ok &= rv;
             lr_ok &= rlr;
-            if let Some(ti) = blk_ext_tail {
+            if let Some((ti, _)) = blk_ext_tail {
                 if !tail_deps.contains(&ti) {
                     tail_deps.push(ti);
                 }
