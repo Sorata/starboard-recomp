@@ -2904,7 +2904,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if self.force_branch_returns {
                         self.hot().orr_x_imm(0, 0, 1);
                     }
-                    self.hot().mov_x(1, XZR);
+                    if !(self.fast_abi && self.omit_cpp_wrapper) {
+                        self.hot().mov_x(1, XZR);
+                    }
                     self.hot().b_lbl(re);
                 } else {
                     self.hot().bind(done_lbl);
@@ -2979,7 +2981,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if self.force_branch_returns {
                         self.scratch.cold.orr_x_imm(0, 0, 1);
                     }
-                    self.scratch.cold.mov_x(1, XZR);
+                    if !(self.fast_abi && self.omit_cpp_wrapper) {
+                        self.scratch.cold.mov_x(1, XZR);
+                    }
                     self.scratch.cold.b_lbl(re);
                 } else {
                     if had_w8 {

@@ -297,7 +297,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.b_lbl(self.epi_raw_lbl);
     }
 
-    pub fn emit_check_call_return(&mut self, return_pc: u32, abnormal_lbl: Option<LabelId>) {
+    pub fn emit_check_call_return(
+        &mut self,
+        return_pc: u32,
+        abnormal_lbl: Option<LabelId>,
+        may_be_zero_ret: bool,
+    ) {
+        // CH1: Expand compact `x0 == 0` normal leaf return (`pc == state.r[14]`) when calling
+        // a compiled fast-ABI function without `skip_ret_pc_check`.
+        if may_be_zero_ret && self.fast_abi && self.omit_cpp_wrapper {
+            let got_x0 = self.new_label();
+            self.hot().cbnz_lbl(1, 0, got_x0);
+            self.hot().ldr_w(9, 21, OFF_STATE_R + 14 * 4);
+            self.hot().lsl_x_imm(0, 9, 32);
+            self.hot().bind(got_x0);
+        }
         // AV4: Under fast_abi, all fast functions and C++ flow boundaries guarantee x0[31:8] == 0,
         // eliminating `and x9, x0, #0xFFFF_FFFF_0000_00FF` on every BL/BLX call site.
         // CF1: Route unmatched call returns through `epi_abn_lbl` so abnormal `Returned(0)`
@@ -598,7 +612,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let tgt = abn_lbl.unwrap_or(self.epi_raw_lbl);
                     self.emit_cold_cbnz(0, 0, tgt);
                 } else {
-                    self.emit_check_call_return(return_pc, abn_lbl);
+                    self.emit_check_call_return(return_pc, abn_lbl, is_fast_call);
                 }
                 if !self.fast_abi {
                     self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
@@ -1005,8 +1019,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hw_nz_valid = false;
                     self.hw_cond_test = None;
                     self.clear_recent();
-                    let lr_w = self.reg_or_load(9, 14, pc);
-                    self.emit_return_flow_reg(0, lr_w);
+                    self.emit_return_lr_fast(pc);
                     self.hot().bind(skip);
                     self.clear_recent();
                     self.emit_goto_or_branch(ft_pc);
@@ -1019,8 +1032,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.begin_cond(raw, false)
             };
             if rm == 14 {
-                let lr_w = self.reg_or_load(9, 14, pc);
-                self.emit_return_flow_reg(0, lr_w);
+                self.emit_return_lr_fast(pc);
             } else if self.force_branch_returns {
                 self.emit_load_guest_reg(9, rm, pc);
                 self.emit_return_flow_reg(1, 9);
@@ -1128,7 +1140,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
             if !ind_ret_checked {
-                self.emit_check_call_return(return_pc, None);
+                self.emit_check_call_return(return_pc, None, self.fast_indirect);
             }
             if !self.fast_abi {
                 self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
@@ -1242,8 +1254,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.emit_operand2(raw, pc, dst, None);
                 self.emit_indirect_call_w14(pc, cond, return_pc);
             } else if is_link_return {
-                let lr_w = self.reg_or_load(9, 14, pc);
-                self.emit_return_flow_reg(0, lr_w);
+                self.emit_return_lr_fast(pc);
             } else if self.force_branch_returns {
                 self.emit_operand2(raw, pc, 9, None);
                 self.emit_return_flow_reg(1, 9);
@@ -1453,6 +1464,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
             self.scratch.cold.bind(miss_lbl);
             self.scratch.cold.bl_sym(sym_ind);
+            if self.omit_cpp_wrapper {
+                let got_x0 = self.new_label();
+                self.scratch.cold.cbnz_lbl(1, 0, got_x0);
+                self.scratch.cold.ldr_w(9, 21, OFF_STATE_R + 14 * 4);
+                self.scratch.cold.lsl_x_imm(0, 9, 32);
+                self.scratch.cold.bind(got_x0);
+            }
             let lo = return_pc & 0xFFFF;
             let hi = (return_pc >> 16) & 0xFFFF;
             if hi == 0 {
@@ -1556,7 +1574,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
         if !ind_ret_checked {
-            self.emit_check_call_return(return_pc, None);
+            self.emit_check_call_return(return_pc, None, self.fast_indirect);
         }
         if !self.fast_abi {
             self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
@@ -2163,16 +2181,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.clear_recent();
                 self.emit_goto_or_branch(ft_pc);
                 self.scratch.cold.bind(ret_lbl);
-                if let Some(hr) = self.plan.reg_map[14] {
-                    self.scratch.cold.lsl_x_imm(0, hr as u32, 32);
+                if self.can_emit_fast_zero_lr_ret() {
+                    self.scratch.cold.mov_x(0, XZR);
                 } else {
-                    self.scratch.cold.ldr_w(9, 21, OFF_STATE_R + 14 * 4);
-                    self.scratch.cold.lsl_x_imm(0, 9, 32);
+                    if let Some(hr) = self.plan.reg_map[14] {
+                        self.scratch.cold.lsl_x_imm(0, hr as u32, 32);
+                    } else {
+                        self.scratch.cold.ldr_w(9, 21, OFF_STATE_R + 14 * 4);
+                        self.scratch.cold.lsl_x_imm(0, 9, 32);
+                    }
+                    if self.force_branch_returns {
+                        self.scratch.cold.orr_x_imm(0, 0, 1);
+                    }
+                    if !(self.fast_abi && self.omit_cpp_wrapper) {
+                        self.scratch.cold.mov_x(1, XZR);
+                    }
                 }
-                if self.force_branch_returns {
-                    self.scratch.cold.orr_x_imm(0, 0, 1);
-                }
-                self.scratch.cold.mov_x(1, XZR);
                 self.epi_nf_reached = true;
                 self.scratch.cold.b_lbl(self.epi_nf_lbl);
                 return true;

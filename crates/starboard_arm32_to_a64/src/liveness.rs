@@ -487,7 +487,10 @@ fn block_last_is_ldr_pc_sp(blk: &IrBlock) -> bool {
 
 #[inline]
 fn block_last_is_bx_reg(blk: &IrBlock) -> bool {
-    blk.insns.last().map_or(false, |i| (i.raw & 0x0FFF_FFF0) == 0x012F_FF10)
+    blk.insns.last().map_or(false, |i| {
+        (i.raw & 0x0FFF_FFF0) == 0x012F_FF10
+            || ((i.raw & 0x0FFF_FFF0) == 0x01A0_F000 && (i.raw & 0xF) < 15)
+    })
 }
 
 /// BX4: Detects ARMCC inline-table return helpers (`ADD rX, lr, op2; [POP {..}]; BX rX`,

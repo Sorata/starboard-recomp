@@ -1306,7 +1306,6 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.mov_w(9, 3);
         b.movz_x(0, 1, 0);
         b.orr_x_lsl(0, 0, 9, 32);
-        b.mov_x(1, XZR);
         b.ret();
         b.cfi_endproc();
         b.end_sym_size(sym);
@@ -1317,7 +1316,9 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         let run_call_entry = b.new_label();
         let do_blr = b.new_label();
         let miss = b.new_label();
+        let done_zero_x1 = b.new_label();
         let done = b.new_label();
+        let got_x0 = b.new_label();
         b.align(4);
         let sym = b.define_func_sym("sm3dl_afast_run_loop", true);
         b.cfi_startproc();
@@ -1353,13 +1354,18 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.cset_w(0, CC_NE);
         b.bind(do_blr);
         b.blr(16);
+        // CH1: Expand compact `x0 == 0` normal leaf return (`pc == state.r[14]`) before loop dispatch.
+        b.cbnz_lbl(1, 0, got_x0);
+        b.ldr_w(3, 21, OFF_STATE_R + 14 * 4);
+        b.lsl_x_imm(0, 3, 32);
+        b.bind(got_x0);
         b.and_w_imm(9, 0, 0xFF);
         b.cmp_w_imm(9, 1);
         b.b_cond_lbl(CC_HI, done);
-        b.cbz_lbl(0, 4, done);
+        b.cbz_lbl(0, 4, done_zero_x1);
         b.lsr_x_imm(3, 0, 32);
         b.cmp_w(3, 26);
-        b.b_cond_lbl(CC_EQ, done);
+        b.b_cond_lbl(CC_EQ, done_zero_x1);
         if let Some(s) = sp {
             emit_sp_inc(b, s.counts, 13, 9, 10);
         }
@@ -1373,7 +1379,7 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.csel_x(11, 11, 12, CC_EQ);
         b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
         b.b_cond_lbl(CC_NE, miss);
-        b.cbz_lbl(0, 11, done);
+        b.cbz_lbl(0, 11, done_zero_x1);
         b.and_w_imm(0, 11, 1);
         b.and_w_imm(11, 11, 0xFFFF_FFFE);
         b.add_x_sxtw(16, 10, 11, 0);
@@ -1387,6 +1393,8 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.ldp_x(0, 1, SP, 64);
         b.ldp_w(3, 4, SP, 80);
         b.cbnz_lbl(1, 11, run_call_entry);
+        b.bind(done_zero_x1);
+        b.mov_x(1, XZR);
         b.bind(done);
         if let Some(s) = sp {
             b.adrp_sym(9, s.pc);
@@ -1434,6 +1442,15 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.cset_w(0, CC_NE);
         b.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
         b.blr(16);
+        // CH1: Expand compact `x0 == 0` normal leaf return and zero `x1` for `kind <= 1`.
+        let got_x0 = b.new_label();
+        b.cbnz_lbl(1, 0, got_x0);
+        b.ldr_w(9, 21, OFF_STATE_R + 14 * 4);
+        b.lsl_x_imm(0, 9, 32);
+        b.bind(got_x0);
+        b.and_w_imm(9, 0, 0xFF);
+        b.cmp_w_imm(9, 1);
+        b.csel_x(1, XZR, 1, CC_LS);
         b.str_w(4, 20, OFF_CTX_BLOCKS_REM);
         b.ldr_x(23, SP, 48);
         b.ldp_x(21, 22, SP, 32);

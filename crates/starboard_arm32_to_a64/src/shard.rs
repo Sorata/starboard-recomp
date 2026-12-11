@@ -4795,7 +4795,7 @@ mod tests {
         let cbz_x7 = w1.iter().filter(|&&w| (w & 0xFF00_001F) == 0xB400_0007).count();
         assert_eq!(grp_lookups, 1, "BA1: actor_tick_a RMW chain must share 1 write-group lookup");
         assert_eq!(read_lookups, 0, "BA1: actor_tick_a RMW chain must eliminate flat_read lookup");
-        assert_eq!(cbz_x7, 1, "BA1: coalesced CLoad seed + STR use must emit 1 downstream `cbz x7`");
+        assert_eq!(cbz_x7, 0, "CH2: RMW cold chain continuation eliminates hot `cbz x7` on downstream uses");
 
         // BA3 check: `ba23_dsp` must emit `mul w9, w9, w10` (0x1B0A_7D29) for SMLAxy,
         // `smull x9, w<rm>, w10` ((w & 0xFFFF_FC1F) == 0x9B2A_7C09) for SMLAWy & SMULWy (>= 2),
@@ -12390,5 +12390,226 @@ mod tests {
         let w_ldrd = extract_text(&elf_ldrd);
         let n_ldur_x3 = w_ldrd.iter().filter(|&&w| w == 0xF85E_02C3).count();
         assert_eq!(n_ldur_x3, 2, "CG2: LDRD-only post-call block must NOT reload `ldur x3, [x22, #-0x20]`, got {n_ldur_x3}");
+    }
+
+    #[test]
+    fn test_batch_ch_fast_normal_ret_frameless_rmw_and_mov_pc_liveness() {
+        // CH1a: Frameless leaf (`r14` untouched): `ADD r0, r0, #1; BX lr` must return via `mov x0, xzr`
+        // (0xAA1F_03E0) with ZERO `ldr w9, [x21, #0x38]` (0xB940_3AA9), ZERO `lsl x0, x9, #32`
+        // (0xD360_7D20), and ZERO `mov x1, xzr` (0xAA1F_03E1) in hot return path.
+        let enc_bl = |site: u32, target: u32| -> u32 {
+            0xEB00_0000 | ((target.wrapping_sub(site.wrapping_add(8)) >> 2) & 0x00FF_FFFF)
+        };
+        let pc_leaf = 0x001E_0000u32;
+        let f_leaf = IrFunction {
+            name: "fn_ch_leaf".into(),
+            symbol: "ExecuteFunction_001e0000".into(),
+            entry: pc_leaf,
+            can_be_indirect_target: true,
+            direct_calls: vec![],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_leaf],
+            blocks: vec![IrBlock {
+                pc: pc_leaf,
+                end_pc: pc_leaf + 8,
+                insns: vec![
+                    IrInsn { pc: pc_leaf, raw: 0xE280_0001 },     // ADD r0, r0, #1
+                    IrInsn { pc: pc_leaf + 4, raw: 0xE12F_FF1E }, // BX lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_leaf + 4, target: None, has_cond: false }],
+            }],
+        };
+
+        // CH1b: General non-frameless function with `PUSH {r4, lr}; BL f_leaf; POP {r4, pc}`:
+        // must drop `mov x1, xzr` on `POP {..., pc}` (`kind == 0`) under `fast_abi && omit_cpp_wrapper`.
+        let pc_pop = 0x001E_0100u32;
+        let f_pop = IrFunction {
+            name: "fn_ch_pop".into(),
+            symbol: "ExecuteFunction_001e0100".into(),
+            entry: pc_pop,
+            can_be_indirect_target: false,
+            direct_calls: vec![(pc_pop + 8, pc_leaf)],
+            resume_entries: vec![pc_pop + 12],
+            dispatch_entries: vec![pc_pop, pc_pop + 12],
+            blocks: vec![
+                IrBlock {
+                    pc: pc_pop,
+                    end_pc: pc_pop + 12,
+                    insns: vec![
+                        IrInsn { pc: pc_pop, raw: 0xE92D_4010 },     // PUSH {r4, lr}
+                        IrInsn { pc: pc_pop + 4, raw: 0xE1A0_4000 }, // MOV r4, r0
+                        IrInsn { pc: pc_pop + 8, raw: enc_bl(pc_pop + 8, pc_leaf) },
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: pc_pop + 8, target: Some(pc_leaf), has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: pc_pop + 8, target: Some(pc_pop + 12), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_pop + 12,
+                    end_pc: pc_pop + 20,
+                    insns: vec![
+                        IrInsn { pc: pc_pop + 12, raw: 0xE080_0004 }, // ADD r0, r0, r4
+                        IrInsn { pc: pc_pop + 16, raw: 0xE8BD_8010 }, // POP {r4, pc}
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_pop + 16, target: None, has_cond: false }],
+                },
+            ],
+        };
+
+        // CH2: Frameless multi-store RMW chain: `LDR r1, [r0, #0x10]; ADD r2, r1, #1; STR r2, [r0, #0x10]; STR r1, [r0, #0x14]; BX lr`
+        // Must emit:
+        // - 0 `cbz x7` ((w & 0xFF00_001F) == 0xB400_0007)
+        // - 1 write-group lookup (`ldr x7, [x22, x10, lsl #3]` = 0xF86A_7AC7)
+        // - 1 coalesced write-gen update (`ldur x10, [x22, #-0x20]` = 0xF85E_02CA) with `adds x10, x10, #2` (0xB100_094A)!
+        // - 1 `mov x0, xzr` (0xAA1F_03E0) for CH1 fast leaf return!
+        let pc_rmw = 0x001E_0200u32;
+        let f_rmw = IrFunction {
+            name: "fn_ch_rmw".into(),
+            symbol: "ExecuteFunction_001e0200".into(),
+            entry: pc_rmw,
+            can_be_indirect_target: true,
+            direct_calls: vec![],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_rmw],
+            blocks: vec![IrBlock {
+                pc: pc_rmw,
+                end_pc: pc_rmw + 20,
+                insns: vec![
+                    IrInsn { pc: pc_rmw, raw: 0xE590_1010 },      // LDR r1, [r0, #0x10]
+                    IrInsn { pc: pc_rmw + 4, raw: 0xE281_2001 },  // ADD r2, r1, #1
+                    IrInsn { pc: pc_rmw + 8, raw: 0xE580_2010 },  // STR r2, [r0, #0x10]
+                    IrInsn { pc: pc_rmw + 12, raw: 0xE580_1014 }, // STR r1, [r0, #0x14]
+                    IrInsn { pc: pc_rmw + 16, raw: 0xE12F_FF1E }, // BX lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_rmw + 16, target: None, has_cond: false }],
+            }],
+        };
+
+        // CH3: Indirect tail via `MOV pc, r3` (0xE1A0_F003) must NOT poison interprocedural VFP/flag liveness
+        // to `ALL_GPR_VFP_REGS` when no indirect target reads VFP/flags.
+        let pc_movpc = 0x001E_0300u32;
+        let f_movpc = IrFunction {
+            name: "fn_ch_movpc".into(),
+            symbol: "ExecuteFunction_001e0300".into(),
+            entry: pc_movpc,
+            can_be_indirect_target: false,
+            direct_calls: vec![],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_movpc],
+            blocks: vec![IrBlock {
+                pc: pc_movpc,
+                end_pc: pc_movpc + 8,
+                insns: vec![
+                    IrInsn { pc: pc_movpc, raw: 0xE283_3004 },     // ADD r3, r3, #4
+                    IrInsn { pc: pc_movpc + 4, raw: 0xE1A0_F003 }, // MOV pc, r3
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::IndirectBranch, site: pc_movpc + 4, target: None, has_cond: false }],
+            }],
+        };
+
+        // Caller of `f_movpc` to verify VFP return liveness stays 0 across `BL f_movpc` -> `BX lr`.
+        let pc_caller = 0x001E_0400u32;
+        let f_caller = IrFunction {
+            name: "fn_ch_caller".into(),
+            symbol: "ExecuteFunction_001e0400".into(),
+            entry: pc_caller,
+            can_be_indirect_target: true,
+            direct_calls: vec![(pc_caller + 4, pc_movpc)],
+            resume_entries: vec![pc_caller + 8],
+            dispatch_entries: vec![pc_caller, pc_caller + 8],
+            blocks: vec![
+                IrBlock {
+                    pc: pc_caller,
+                    end_pc: pc_caller + 8,
+                    insns: vec![
+                        IrInsn { pc: pc_caller, raw: 0xE92D_4010 }, // PUSH {r4, lr}
+                        IrInsn { pc: pc_caller + 4, raw: enc_bl(pc_caller + 4, pc_movpc) },
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, site: pc_caller + 4, target: Some(pc_movpc), has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: pc_caller + 4, target: Some(pc_caller + 8), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_caller + 8,
+                    end_pc: pc_caller + 12,
+                    insns: vec![IrInsn { pc: pc_caller + 8, raw: 0xE8BD_8010 }], // POP {r4, pc}
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_caller + 8, target: None, has_cond: false }],
+                },
+            ],
+        };
+
+        let funcs = vec![f_leaf, f_pop, f_rmw, f_movpc, f_caller];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+
+        // CH3 assertion: `f_movpc` entry_reads must be 0 flags (no static FLAG_NZCV poison from `MOV pc, r3`),
+        // and `f_rmw` (indirect target not called by uncalled root `f_pop`) return_live_vfp stays 0!
+        assert_eq!(cf.entry_reads[&pc_movpc], 0, "CH3: MOV pc, r3 must not poison entry_reads flags");
+        assert_eq!(cf.return_live_vfp[&pc_rmw], 0, "CH3: MOV pc, r3 must not poison indirect VFP liveness");
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let extract_text = |elf: &[u8]| -> Vec<u32> {
+            let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+            let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+            let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+            let mut out = Vec::new();
+            for s in 0..shnum {
+                let off = shoff + s * shentsize;
+                let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+                let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+                if sh_type == 1 && (sh_flags & 4) != 0 {
+                    let s_off = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                    let s_sz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                    for c in elf[s_off..s_off + s_sz].chunks_exact(4) {
+                        out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                }
+            }
+            out
+        };
+
+        // CH1a: `f_leaf` returns via `mov x0, xzr` (0xAA1F_03E0) with 0 `ldr w9, [x21, #0x38]` & 0 `lsl x0, x9, #32`.
+        let (elf_leaf, _) = compile_shard_to_elf(68, &funcs, &[0], &ctx, true, None).unwrap();
+        let w_leaf = extract_text(&elf_leaf);
+        assert!(w_leaf.contains(&0xAA1F_03E0), "CH1a: r14-untouched leaf must return via `mov x0, xzr`");
+        assert!(!w_leaf.contains(&0xB940_3AA9), "CH1a: r14-untouched leaf must not load `[x21, #0x38]`");
+        assert!(!w_leaf.contains(&0xD360_7D20), "CH1a: r14-untouched leaf must not emit `lsl x0, x9, #32`");
+
+        // CH1b: `f_pop` drops `mov x1, xzr` (0xAA1F_03E1) right after `lsl x0, x0, #32` (0xD360_7C00)
+        // on `POP {r4, pc}` hot & cold return paths!
+        let (elf_pop, _) = compile_shard_to_elf(69, &funcs, &[1], &ctx, true, None).unwrap();
+        let w_pop = extract_text(&elf_pop);
+        let lsl_pos = w_pop.iter().position(|&w| w == 0xD360_7C00).expect("CH1b: POP {r4, pc} must emit lsl x0, x0, #32");
+        assert_ne!(w_pop.get(lsl_pos + 1).copied(), Some(0xAA1F_03E1), "CH1b: POP {{r4, pc}} must drop `mov x1, xzr`");
+
+        // CH2: `f_rmw` multi-store RMW chain emits 0 `cbz x7`, 1 write-group lookup, 1 coalesced `adds x10, x10, #2`,
+        // and `mov x0, xzr`!
+        let (elf_rmw, _) = compile_shard_to_elf(70, &funcs, &[2], &ctx, true, None).unwrap();
+        let w_rmw = extract_text(&elf_rmw);
+        let n_cbz_x7 = w_rmw.iter().filter(|&&w| (w & 0xFF00_001F) == 0xB400_0007).count();
+        let n_grp = w_rmw.iter().filter(|&&w| w == 0xF86A_7AC7).count();
+        let n_gen_ld = w_rmw.iter().filter(|&&w| w == 0xF85E_02CA).count();
+        assert_eq!(n_cbz_x7, 0, "CH2: multi-store RMW must emit 0 `cbz x7`, got {n_cbz_x7}");
+        assert_eq!(n_grp, 1, "CH2: multi-store RMW must share 1 write-group lookup, got {n_grp}");
+        assert_eq!(n_gen_ld, 1, "CH2: multi-store RMW must coalesce write-gen update to 1, got {n_gen_ld}");
+        assert!(w_rmw.contains(&0xB100_094A), "CH2: 2-store RMW must emit `adds x10, x10, #2`");
+        assert!(w_rmw.contains(&0xAA1F_03E0), "CH1+CH2: RMW leaf must return via `mov x0, xzr`");
     }
 }

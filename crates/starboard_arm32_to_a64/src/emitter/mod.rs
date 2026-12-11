@@ -5658,8 +5658,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().cbz_lbl(0, 4, mismatch_lbl);
             self.hot().sub_w_imm(4, 4, 1);
             self.emit_non_control(mm_mov.raw, mm_mov.pc);
-            let lr_w = self.reg_or_load(9, 14, mm_ret.pc);
-            self.emit_return_flow_reg(0, lr_w);
+            self.emit_return_lr_fast(mm_ret.pc);
             self.hot().bind(match_seed_lbl);
             self.clear_recent();
         } else {
@@ -8807,6 +8806,32 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
     }
 
+    #[inline]
+    pub fn can_emit_fast_zero_lr_ret(&self) -> bool {
+        self.fast_abi
+            && self.omit_cpp_wrapper
+            && !self.force_branch_returns
+            && !self.ctx.cfg.block_entry_hooks
+            && (self.plan.reg_map[14].is_none() || (self.written_promoted_gprs & (1 << 14)) == 0)
+    }
+
+    #[inline]
+    pub fn emit_return_lr_fast(&mut self, pc: u32) {
+        if self.can_emit_fast_zero_lr_ret() {
+            let epi = self.return_epilogue_label(0);
+            if self.is_nf_epilogue(epi) && self.in_cond_depth == 0 {
+                self.nzcv_in_hw_only = false;
+                self.hw_nzcv_valid = false;
+                self.hw_nz_valid = false;
+            }
+            self.hot().mov_x(0, XZR);
+            self.hot().b_lbl(epi);
+        } else {
+            let lr_w = self.reg_or_load(9, 14, pc);
+            self.emit_return_flow_reg(0, lr_w);
+        }
+    }
+
     pub fn emit_return_flow_imm(&mut self, kind: u32, pc_val: u32, detail: u32) {
         let kind = if kind == 0 && self.force_branch_returns { 1 } else { kind };
         let epi = self.return_epilogue_label(kind);
@@ -8823,7 +8848,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().orr_x_lsl(0, 0, 9, 32);
         }
         if detail == 0 {
-            self.hot().mov_x(1, XZR);
+            if !(kind <= 1 && self.fast_abi && self.omit_cpp_wrapper) {
+                self.hot().mov_x(1, XZR);
+            }
         } else {
             self.hot().load_u32(1, detail);
         }
@@ -8850,7 +8877,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().movz_x(0, kind, 0);
             self.hot().orr_x_lsl(0, 0, xpc, 32);
         }
-        self.hot().mov_x(1, XZR);
+        if !(kind <= 1 && self.fast_abi && self.omit_cpp_wrapper) {
+            self.hot().mov_x(1, XZR);
+        }
         self.hot().b_lbl(epi);
     }
 
