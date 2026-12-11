@@ -34,7 +34,7 @@ fn print_usage() {
          \x20 ninja-progress <LOG_FILE> -- <CMD> [ARGS...]       Run Ninja with concise live progress\n\
          \x20 check-menu-defaults [FILE]                         Static check settings menu off-values\n\
          \x20 check-pica-shaders [PATHS...]                      Verify PICA shader inventory hashes\n\
-         \x20 check-legacy-names [REPO_DIR]                      Verify 0 legacy pre-B41 tokens outside LICENSES/\n\
+         \x20 check-legacy-names [REPO_DIR]                      Verify 0 legacy project names outside LICENSES/\n\
          \x20 console-log-summary <LOGDIR>                       Summarize Switch perf.txt + deko3d.txt\n\
          \x20 soak-summary <LOGDIR> [LABEL]                      Summarize long soak perf/deko3d/hang\n\
          \x20 abcycle-summary <LOGDIR|PERF> [FIELD ...]          Summarize config/ab_cycle comparisons\n\

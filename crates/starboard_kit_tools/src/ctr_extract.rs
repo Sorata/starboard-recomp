@@ -320,7 +320,7 @@ fn cia_first_content(file: &mut File, file_size: u64) -> Result<(u64, u64), Stri
     let content_type = u16_be(&chunk_buf, 6);
     let size = u64_be(&chunk_buf, 8);
     if (content_type & 1) != 0 {
-        return Err("this .cia is encrypted; the kit needs a decrypted dump (see kit/README.md)".into());
+        return Err("this .cia is encrypted; a decrypted dump is needed (the port's README says how to make one)".into());
     }
     if size == 0 || content_offset + size > file_size || size > content_size {
         return Err("the .cia is shorter than its first content".into());
@@ -727,7 +727,7 @@ pub fn check_only_dump(dump: &Path, supported_path: &Path) -> Result<String, Str
         };
         let layout = find_title_layout(&mut r).map_err(|e| {
             format!(
-                "cannot read {}: {e}\n(the kit needs a decrypted .3ds, .cci, .cia or .cxi; see kit/README.md)",
+                "cannot read {}: {e}\n(a decrypted .3ds, .cci, .cia or .cxi is needed; the port's README says how to make one)",
                 dump.display()
             )
         })?;
@@ -957,7 +957,7 @@ pub fn extract_dump_with_versions(
             };
             extract_from_window(&mut r, out).map_err(|e| {
                 format!(
-                    "cannot read {}: {e}\n(the kit needs a decrypted .3ds, .cci, .cia or .cxi; see kit/README.md)",
+                    "cannot read {}: {e}\n(a decrypted .3ds, .cci, .cia or .cxi is needed; the port's README says how to make one)",
                     dump.display()
                 )
             })
