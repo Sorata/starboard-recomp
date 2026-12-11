@@ -5030,8 +5030,33 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if blk.successors.is_empty() {
                     rexits[bi] = ALL_GPR_VFP_REGS;
                 } else {
+                    let has_internal_resume = blk.successors.iter().any(|e| {
+                        e.kind == EdgeKind::Resume
+                            && e.target.map_or(false, |t| block_order.contains_key(&t))
+                    });
                     for e in &blk.successors {
                         if e.kind == EdgeKind::DirectCall {
+                            if has_internal_resume {
+                                if let Some(t) = e.target {
+                                    if let Some(sm) =
+                                        ctx.program_info.and_then(|p| p.callee_summaries.get(&t))
+                                    {
+                                        if !sm.may_throw {
+                                            rexits[bi] |= (sm.gpr_reads as u64)
+                                                | ((sm.vfp_reads as u64) << 16);
+                                            continue;
+                                        }
+                                    } else if let Some(ext) = ctx.external_access.get(&t) {
+                                        rexits[bi] |= (ext.in_gpr_mask as u64)
+                                            | if ext.touches_vfp {
+                                                0xFFFF_FFFFu64 << 16
+                                            } else {
+                                                0
+                                            };
+                                        continue;
+                                    }
+                                }
+                            }
                             rexits[bi] = ALL_GPR_VFP_REGS;
                         } else if let Some(&si) = e.target.and_then(|t| block_order.get(&t)) {
                             if !rsuccs[bi].contains(&si) {
@@ -5522,15 +5547,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hot().b_cond_lbl(CC_NE, mismatch_lbl);
 
         // Byte 0 matched: seed `(ptr0, off0)` and `(ptr1, off1)` from the already-loaded `x11`/`x12`.
+        // CA4: `h0`/`h1` are already incremented by 1; `add ptr, page, h, uxtw` equals `page + (h-1) + 1`
+        // for all non-wrapping addresses, and on wrap (`h == 0`, `h-1 == 0xFFFFFFFF`) `off == 0` forces
+        // cold reseed before any dereference of `ptr`.
         self.hot().sub_w_imm(9, h0, 1);
         self.hot().and_w_imm(off0, 9, 0xFFF);
-        self.hot().add_x_uxtw(ptr0, 11, 9, 0);
-        self.hot().add_x_imm(ptr0, ptr0, 1);
+        self.hot().add_x_uxtw(ptr0, 11, h0, 0);
         self.hot().sub_w_imm(off0, off0, 4095);
         self.hot().sub_w_imm(10, h1, 1);
         self.hot().and_w_imm(off1, 10, 0xFFF);
-        self.hot().add_x_uxtw(ptr1, 12, 10, 0);
-        self.hot().add_x_imm(ptr1, ptr1, 1);
+        self.hot().add_x_uxtw(ptr1, 12, h1, 0);
         self.hot().sub_w_imm(off1, off1, 4095);
         self.emit_goto_or_branch(match_pc);
 
@@ -5592,11 +5618,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let h_s1 = self.plan.reg_map[r_s1 as usize].unwrap() as u32;
                 let ptr_p0 = if p0_slot == 0 { 15u32 } else { 5u32 };
 
-                self.hot().neg_w(9, 16);
-                self.hot().neg_w(10, 17);
+                // CA4: `min(-w16, -w17) = -max(w16, w17)` saves 1 insn & handles `0x2000` poison identically.
+                self.hot().cmp_w(16, 17);
+                self.hot().csel_w(9, 16, 17, CC_GT);
                 self.hot().lsr_w_imm(11, 4, 1);
-                self.hot().cmp_w(9, 10);
-                self.hot().csel_w(9, 9, 10, CC_LT);
+                self.hot().neg_w(9, 9);
                 self.hot().cmp_w(9, 11);
                 self.hot().csel_w(9, 9, 11, CC_LT);
                 self.hot().cmp_w_imm(9, 8);
@@ -7899,8 +7925,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hw_nzcv_valid = false;
             self.hw_nz_valid = false;
         }
-        let xpc = if wpc_reg == 3 {
-            self.hot().mov_w(9, 3);
+        let xpc = if wpc_reg == 3 || (kind != 0 && wpc_reg == 0) {
+            self.hot().mov_w(9, wpc_reg);
             9
         } else {
             wpc_reg

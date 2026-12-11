@@ -10372,4 +10372,291 @@ mod tests {
         });
         assert!(uses_x24_save, "BZ3: expected prologue to save borrowed callee-saved x24");
     }
+
+    #[test]
+    fn test_batch_ca_promoted_lr_cond_bl_vfp_leaf() {
+        let mk_edge = |kind, target, site, has_cond| IrEdge { kind, target, site, has_cond };
+        // CA1: Leaf with promoted LR returns directly via promoted host register (no `mov w9, w_lr`).
+        let pc_lr = 0x0028_0000u32;
+        let f_lr = IrFunction {
+            name: "fn_ca1_promoted_lr".into(),
+            entry: pc_lr,
+            symbol: "ExecuteFunction_00280000".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_lr,
+                    end_pc: pc_lr + 20,
+                    insns: vec![
+                        IrInsn { pc: pc_lr + 0, raw: 0xE590_1000 },  // ldr r1, [r0]
+                        IrInsn { pc: pc_lr + 4, raw: 0xE081_100E },  // add r1, r1, lr
+                        IrInsn { pc: pc_lr + 8, raw: 0xE580_1000 },  // str r1, [r0]
+                        IrInsn { pc: pc_lr + 12, raw: 0xE252_2001 }, // subs r2, r2, #1
+                        IrInsn { pc: pc_lr + 16, raw: 0x1AFF_FFFA }, // bne pc_lr
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_lr), pc_lr + 16, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_lr + 20), pc_lr + 16, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_lr + 20,
+                    end_pc: pc_lr + 24,
+                    insns: vec![IrInsn { pc: pc_lr + 20, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_lr + 20, false)],
+                },
+            ],
+            resume_entries: vec![pc_lr + 20],
+            dispatch_entries: vec![pc_lr, pc_lr + 20],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // CA3: Conditional `BLNE` to a pure callee that does not read/write flags or touch r4:
+        // must NOT flush/reload NZCV (`0` `mrs x24, NZCV`) or spill r4 across the conditional BL.
+        let pc_pure = 0x0028_0100u32;
+        let f_pure = IrFunction {
+            name: "fn_ca3_pure_callee".into(),
+            entry: pc_pure,
+            symbol: "ExecuteFunction_00280100".into(),
+            blocks: vec![IrBlock {
+                pc: pc_pure,
+                end_pc: pc_pure + 28,
+                insns: vec![
+                    IrInsn { pc: pc_pure + 0, raw: 0xE590_1000 },  // ldr r1, [r0]
+                    IrInsn { pc: pc_pure + 4, raw: 0xE281_1001 },  // add r1, r1, #1
+                    IrInsn { pc: pc_pure + 8, raw: 0xE580_1000 },  // str r1, [r0]
+                    IrInsn { pc: pc_pure + 12, raw: 0xE590_2004 }, // ldr r2, [r0, #4]
+                    IrInsn { pc: pc_pure + 16, raw: 0xE082_2001 }, // add r2, r2, r1
+                    IrInsn { pc: pc_pure + 20, raw: 0xE580_2004 }, // str r2, [r0, #4]
+                    IrInsn { pc: pc_pure + 24, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![mk_edge(EdgeKind::Return, None, pc_pure + 24, false)],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_pure],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+        let pc_cbl = 0x0028_0200u32;
+        let blne_raw = 0x1B00_0000u32
+            | ((((pc_pure as i32) - ((pc_cbl + 8 + 8) as i32)) >> 2) as u32 & 0x00FF_FFFF);
+        let f_cbl = IrFunction {
+            name: "fn_ca3_cond_bl".into(),
+            entry: pc_cbl,
+            symbol: "ExecuteFunction_00280200".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_cbl,
+                    end_pc: pc_cbl + 12,
+                    insns: vec![
+                        IrInsn { pc: pc_cbl + 0, raw: 0xE92D_4010 }, // push {r4, lr}
+                        IrInsn { pc: pc_cbl + 4, raw: 0xE350_0000 }, // cmp r0, #0
+                        IrInsn { pc: pc_cbl + 8, raw: blne_raw },    // blne fn_ca3_pure_callee
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::DirectCall, Some(pc_pure), pc_cbl + 8, true),
+                        mk_edge(EdgeKind::Resume, Some(pc_cbl + 12), pc_cbl + 8, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_cbl + 12,
+                    end_pc: pc_cbl + 20,
+                    insns: vec![
+                        IrInsn { pc: pc_cbl + 12, raw: 0xE1A0_0004 }, // mov r0, r4
+                        IrInsn { pc: pc_cbl + 16, raw: 0xE8BD_8010 }, // pop {r4, pc}
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_cbl + 16, false)],
+                },
+            ],
+            resume_entries: vec![pc_cbl + 12],
+            dispatch_entries: vec![pc_cbl, pc_cbl + 12],
+            direct_calls: vec![(pc_cbl + 8, pc_pure)],
+            can_be_indirect_target: false,
+        };
+
+        // CA5: 3-float VFP leaf (`VLDMIA r1, {s0-s2}; VLDMIA r2, {s3-s5}; VSUB s0..s2; VSTMIA r0, {s0-s2}; BX lr`)
+        // MUST be inlined in a loop caller, and MUST NOT be inlined in a non-loop caller.
+        let pc_vec = 0x0028_0300u32;
+        let f_vec = IrFunction {
+            name: "fn_ca5_vec3_sub".into(),
+            entry: pc_vec,
+            symbol: "ExecuteFunction_00280300".into(),
+            blocks: vec![IrBlock {
+                pc: pc_vec,
+                end_pc: pc_vec + 28,
+                insns: vec![
+                    IrInsn { pc: pc_vec + 0, raw: 0xEC91_0A03 },  // vldmia r1, {s0-s2}
+                    IrInsn { pc: pc_vec + 4, raw: 0xECD2_1A03 },  // vldmia r2, {s3-s5}
+                    IrInsn { pc: pc_vec + 8, raw: 0xEE30_0A61 },  // vsub.f32 s0, s0, s3
+                    IrInsn { pc: pc_vec + 12, raw: 0xEE70_0A42 }, // vsub.f32 s1, s1, s4
+                    IrInsn { pc: pc_vec + 16, raw: 0xEE31_1A62 }, // vsub.f32 s2, s2, s5
+                    IrInsn { pc: pc_vec + 20, raw: 0xEC80_0A03 }, // vstmia r0, {s0-s2}
+                    IrInsn { pc: pc_vec + 24, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![mk_edge(EdgeKind::Return, None, pc_vec + 24, false)],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_vec],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+        let pc_vloop = 0x0028_0400u32;
+        let bl_vec_loop = 0xEB00_0000u32
+            | ((((pc_vec as i32) - ((pc_vloop + 4 + 8) as i32)) >> 2) as u32 & 0x00FF_FFFF);
+        let f_vloop = IrFunction {
+            name: "fn_ca5_vec_loop".into(),
+            entry: pc_vloop,
+            symbol: "ExecuteFunction_00280400".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_vloop,
+                    end_pc: pc_vloop + 4,
+                    insns: vec![IrInsn { pc: pc_vloop, raw: 0xE92D_4010 }], // push {r4, lr}
+                    successors: vec![mk_edge(EdgeKind::Fallthrough, Some(pc_vloop + 4), pc_vloop, false)],
+                },
+                IrBlock {
+                    pc: pc_vloop + 4,
+                    end_pc: pc_vloop + 8,
+                    insns: vec![IrInsn { pc: pc_vloop + 4, raw: bl_vec_loop }], // bl vec3_sub
+                    successors: vec![
+                        mk_edge(EdgeKind::DirectCall, Some(pc_vec), pc_vloop + 4, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_vloop + 8), pc_vloop + 4, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_vloop + 8,
+                    end_pc: pc_vloop + 16,
+                    insns: vec![
+                        IrInsn { pc: pc_vloop + 8, raw: 0xE254_4001 },  // subs r4, r4, #1
+                        IrInsn { pc: pc_vloop + 12, raw: 0x1AFF_FFFC }, // bne pc_vloop + 4
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_vloop + 4), pc_vloop + 12, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_vloop + 16), pc_vloop + 12, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_vloop + 16,
+                    end_pc: pc_vloop + 20,
+                    insns: vec![IrInsn { pc: pc_vloop + 16, raw: 0xE8BD_8010 }], // pop {r4, pc}
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_vloop + 16, false)],
+                },
+            ],
+            resume_entries: vec![pc_vloop + 8],
+            dispatch_entries: vec![pc_vloop, pc_vloop + 8],
+            direct_calls: vec![(pc_vloop + 4, pc_vec)],
+            can_be_indirect_target: false,
+        };
+        let pc_vnoloop = 0x0028_0500u32;
+        let bl_vec_noloop = 0xEB00_0000u32
+            | ((((pc_vec as i32) - ((pc_vnoloop + 4 + 8) as i32)) >> 2) as u32 & 0x00FF_FFFF);
+        let f_vnoloop = IrFunction {
+            name: "fn_ca5_vec_noloop".into(),
+            entry: pc_vnoloop,
+            symbol: "ExecuteFunction_00280500".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_vnoloop,
+                    end_pc: pc_vnoloop + 8,
+                    insns: vec![
+                        IrInsn { pc: pc_vnoloop + 0, raw: 0xE92D_4010 }, // push {r4, lr}
+                        IrInsn { pc: pc_vnoloop + 4, raw: bl_vec_noloop }, // bl vec3_sub
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::DirectCall, Some(pc_vec), pc_vnoloop + 4, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_vnoloop + 8), pc_vnoloop + 4, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_vnoloop + 8,
+                    end_pc: pc_vnoloop + 12,
+                    insns: vec![IrInsn { pc: pc_vnoloop + 8, raw: 0xE8BD_8010 }], // pop {r4, pc}
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_vnoloop + 8, false)],
+                },
+            ],
+            resume_entries: vec![pc_vnoloop + 8],
+            dispatch_entries: vec![pc_vnoloop, pc_vnoloop + 8],
+            direct_calls: vec![(pc_vnoloop + 4, pc_vec)],
+            can_be_indirect_target: false,
+        };
+
+        // CA4: `decode_arm_word` must not panic in debug mode when `rd == 15` on data processing.
+        let _ = starboard_arm32::decode_arm_word(0xE1A0_F00E); // mov pc, lr
+
+        let funcs = vec![f_lr, f_pure, f_cbl, f_vec, f_vloop, f_vnoloop];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+
+        assert!(
+            pinfo.inline_leaves.contains_key(&pc_vec),
+            "CA5: vec3_sub leaf must be classified as inlineable"
+        );
+        assert_eq!(
+            pinfo.inline_leaves[&pc_vec].guarded_vfp_count, 3,
+            "CA5: vec3_sub should record 3 guarded VFP ops"
+        );
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let extract_text = |elf: &[u8]| -> Vec<u32> {
+            let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+            let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+            let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+            let mut out = Vec::new();
+            for s in 0..shnum {
+                let off = shoff + s * shentsize;
+                let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+                let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+                if sh_type == 1 && (sh_flags & 4) != 0 {
+                    let s_off = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                    let s_sz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                    for c in elf[s_off..s_off + s_sz].chunks_exact(4) {
+                        out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                }
+            }
+            out
+        };
+
+        // CA1: promoted-LR leaf uses promoted host reg directly for BX lr (0 `mov w9, w25..w28`).
+        let (elf_lr, _) = compile_shard_to_elf(42, &funcs, &[0], &ctx, true, None).unwrap();
+        let w_lr = extract_text(&elf_lr);
+        let mov_w9_from_cs = w_lr
+            .iter()
+            .filter(|&&w| (w & 0xFFE0_FFFF) == 0x2A00_03E9 && (((w >> 16) & 31) >= 25))
+            .count();
+        assert_eq!(mov_w9_from_cs, 0, "CA1: expected 0 `mov w9, w25..w28` copies on promoted-LR return, got {mov_w9_from_cs}");
+
+        // CA3: conditional BLNE to pure callee emits 0 `mrs/msr NZCV`.
+        let (elf_cbl, _) = compile_shard_to_elf(43, &funcs, &[2], &ctx, true, None).unwrap();
+        let w_cbl = extract_text(&elf_cbl);
+        let mrs_cbl = w_cbl.iter().filter(|&&w| w == 0xD53B_4218 || w == 0xD51B_4218).count();
+        assert_eq!(mrs_cbl, 0, "CA3: expected 0 mrs/msr NZCV for conditional BLNE to pure callee, got {mrs_cbl}");
+
+        // CA5: loop caller inlines `vec3_sub` (has `fsub s*, s*, s*`, 0 direct BL relocs to vec3_sub);
+        // non-loop caller keeps the BL call (0 `fsub s*, s*, s*`).
+        let (elf_vl, _) = compile_shard_to_elf(44, &funcs, &[4], &ctx, true, None).unwrap();
+        let w_vl = extract_text(&elf_vl);
+        let fsub_vl = w_vl.iter().filter(|&&w| (w & 0xFFE0_FC00) == 0x1E20_3800).count();
+        assert!(fsub_vl >= 3, "CA5: loop caller must inline vec3_sub (expected >= 3 fsub s, got {fsub_vl})");
+
+        let (elf_vnl, _) = compile_shard_to_elf(45, &funcs, &[5], &ctx, true, None).unwrap();
+        let w_vnl = extract_text(&elf_vnl);
+        let fsub_vnl = w_vnl.iter().filter(|&&w| (w & 0xFFE0_FC00) == 0x1E20_3800).count();
+        assert_eq!(fsub_vnl, 0, "CA5: non-loop caller must not bloat by inlining 3-memop VFP leaf, got {fsub_vnl} fsub");
+    }
 }

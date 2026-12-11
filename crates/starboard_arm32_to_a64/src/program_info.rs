@@ -19,6 +19,7 @@ pub struct InlineLeafInfo {
     pub reads_mem: bool,
     pub writes_mem: bool,
     pub uses_vfp: bool,
+    pub guarded_vfp_count: u32,
     pub reads_flags: bool,
     pub writes_flags: bool,
     pub gpr_writes: u16,
@@ -536,6 +537,7 @@ fn classify_inline_leaf(func: &IrFunction, external_entries: &HashSet<u32>) -> O
     let mut reads_mem = false;
     let mut writes_mem = false;
     let mut uses_vfp = false;
+    let mut guarded_vfp_count = 0u32;
     let mut reads_flags = false;
     let mut writes_flags = false;
     let mut gpr_writes = 0u16;
@@ -883,6 +885,77 @@ fn classify_inline_leaf(func: &IrFunction, external_entries: &HashSet<u32>) -> O
                         }
                         continue;
                     }
+                    // CA5: Single-precision non-SP VLDMIA/VSTMIA (e.g. Vec3f::sub/add/scale 0x0027CB64).
+                    if matches!(raw & 0x0F90_0F00, 0x0C80_0A00 | 0x0C90_0A00) {
+                        let rn = ((raw >> 16) & 0xF) as usize;
+                        let wb = (raw & (1 << 21)) != 0;
+                        let is_ld = (raw & (1 << 20)) != 0;
+                        let words = (raw & 0xFF) as usize;
+                        let first = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
+                        if rn == 15 || (rn == 13 && wb) || words == 0 || words > 8 || first + words > 32 {
+                            return None;
+                        }
+                        uses_vfp = true;
+                        gpr_counts[rn] += if wb { 2 } else { 1 };
+                        for lane in first..first + words {
+                            vfp_counts[lane] += 1;
+                        }
+                        if is_ld {
+                            reads_mem = true;
+                            mem_entries.push((0, rn as u8));
+                        } else {
+                            writes_mem = true;
+                            write_rns.push(rn as u8);
+                            mem_entries.push((1, rn as u8));
+                        }
+                        continue;
+                    }
+                    // CA5: Single-precision VFP arithmetic (VABS/VNEG/VSQRT/VCVT/VMLA/VMLS/VMUL/VADD/VSUB/VDIV),
+                    // excluding VCMP/VMRS/VMSR which touch FPSCR flags or control bits.
+                    if (raw & 0x0F00_0F10) == 0x0E00_0A00 {
+                        let dst = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
+                        let right = (((raw & 0xF) * 2) + ((raw >> 5) & 1)) as usize;
+                        let unary = raw & 0x0FBF_0FD0;
+                        if matches!(
+                            unary,
+                            0x0EB0_0AC0 // VABS
+                                | 0x0EB1_0A40 // VNEG
+                                | 0x0EB1_0AC0 // VSQRT
+                                | 0x0EB8_0AC0 // VCVT.F32.S32
+                                | 0x0EB8_0A40 // VCVT.F32.U32
+                                | 0x0EBC_0AC0 // VCVT.U32.F32
+                                | 0x0EBD_0AC0 // VCVT.S32.F32
+                        ) {
+                            uses_vfp = true;
+                            if !matches!(unary, 0x0EB0_0AC0 | 0x0EB1_0A40) {
+                                guarded_vfp_count += 1;
+                            }
+                            vfp_counts[dst] += 1;
+                            vfp_counts[right] += 1;
+                            continue;
+                        }
+                        let ternary = raw & 0x0FB0_0F50;
+                        if matches!(
+                            ternary,
+                            0x0E00_0A00 // VMLA
+                                | 0x0E00_0A40 // VMLS
+                                | 0x0E10_0A40 // VNMLA
+                                | 0x0E10_0A00 // VNMLS
+                                | 0x0E20_0A00 // VMUL
+                                | 0x0E20_0A40 // VNMUL
+                                | 0x0E30_0A00 // VADD
+                                | 0x0E30_0A40 // VSUB
+                                | 0x0E80_0A00 // VDIV
+                        ) {
+                            let left = ((((raw >> 16) & 0xF) * 2) + ((raw >> 7) & 1)) as usize;
+                            uses_vfp = true;
+                            guarded_vfp_count += 1;
+                            vfp_counts[dst] += 1;
+                            vfp_counts[left] += 1;
+                            vfp_counts[right] += 1;
+                            continue;
+                        }
+                    }
                     return None;
                 }
                 _ => return None,
@@ -910,6 +983,7 @@ fn classify_inline_leaf(func: &IrFunction, external_entries: &HashSet<u32>) -> O
         reads_mem,
         writes_mem,
         uses_vfp,
+        guarded_vfp_count,
         reads_flags,
         writes_flags,
         gpr_writes,

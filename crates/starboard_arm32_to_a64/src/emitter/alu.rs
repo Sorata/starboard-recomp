@@ -440,6 +440,38 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         Some(CondToken { skip, saved: None })
     }
 
+    /// CA3: Conditional branch wrapper when outgoing flags are dead on BOTH taken and not-taken
+    /// paths (e.g. `CMP r0, #0; BLNE foo` with `live_after == 0` and `!callee_reads_flags`),
+    /// avoiding a redundant `mrs x24, NZCV` before `b.<inv_cond> skip`.
+    pub fn begin_cond_dead_flags(&mut self, raw: u32) -> Option<CondToken> {
+        let cond = (raw >> 28) & 0xF;
+        if cond == 0xE {
+            return None;
+        }
+        if cond < 0xE
+            && self.uses_flags
+            && !self.ctx.cfg.block_entry_hooks
+            && self.nzcv_in_hw_only
+            && self.hw_nzcv_valid
+        {
+            self.clear_mem_caches();
+            self.w8_has_fpscr_bad = false;
+            if !self.hoist_x3_gen {
+                self.x3_gen_valid = false;
+            }
+            let skip = self.new_label();
+            self.scratch.body.b_cond_lbl(invert_cond(cond), skip);
+            self.nzcv_in_hw_only = false;
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+            self.hw_cond_test = None;
+            self.clear_recent();
+            self.in_cond_depth += 1;
+            return Some(CondToken { skip, saved: None });
+        }
+        self.begin_cond(raw, false)
+    }
+
     pub fn end_cond(&mut self, token: Option<CondToken>) {
         let Some(tok) = token else { return };
         self.in_cond_depth -= 1;

@@ -351,7 +351,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                 }
 
-                let skip = self.begin_cond(raw, false);
+                let live_after = self.block_live_in.get(&return_pc).copied().unwrap_or(0xF);
+                let dead_flags_cond_bl = cond < 0xE
+                    && live_after == 0
+                    && !self.ctx.cfg.block_entry_hooks
+                    && self.ctx.function_symbols.contains_key(&target)
+                    && !self.callee_reads_flags(target);
+                let skip = if dead_flags_cond_bl {
+                    self.begin_cond_dead_flags(raw)
+                } else {
+                    self.begin_cond(raw, false)
+                };
                 self.x3_gen_valid = false;
                 if !self.ctx.cfg.lean_stats {
                     self.hot().ldr_x(9, 20, OFF_CTX_STATS);
@@ -383,7 +393,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let mut csvfp_mask = 0u32;
                 for &(l, _) in &self.csvfp_items { csvfp_mask |= 1 << l; }
 
-                if cond == 0xE && !self.ctx.cfg.block_entry_hooks {
+                if cond != 0xF && !self.ctx.cfg.block_entry_hooks {
                     if self.ctx.function_symbols.contains_key(&target) {
                         if let Some(sm) = self.ctx.program_info.and_then(|p| p.callee_summaries.get(&target)) {
                             if !sm.writes_fpscr_mode {
@@ -475,8 +485,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                 }
 
-                let live_after = self.block_live_in.get(&return_pc).copied().unwrap_or(0xF);
-                let skip_pre_flags = cond == 0xE
+                let skip_pre_flags = cond != 0xF
                     && !self.ctx.cfg.block_entry_hooks
                     && (!self.flags_dirty_in_block
                         || (ext_no_in_flags && live_after == 0)
@@ -618,7 +627,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                 }
 
-                let skip_post_flags = cond == 0xE
+                let skip_post_flags = cond != 0xF
                     && !self.ctx.cfg.block_entry_hooks
                     && (ext_flags_preserved
                         || live_after == 0
@@ -971,8 +980,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hw_nz_valid = false;
                     self.hw_cond_test = None;
                     self.clear_recent();
-                    self.emit_load_guest_reg(9, 14, pc);
-                    self.emit_return_flow_reg(0, 9);
+                    let lr_w = self.reg_or_load(9, 14, pc);
+                    self.emit_return_flow_reg(0, lr_w);
                     self.hot().bind(skip);
                     self.clear_recent();
                     self.emit_goto_or_branch(ft_pc);
@@ -980,10 +989,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
             let skip = self.begin_cond(raw, false);
-            self.emit_load_guest_reg(9, rm, pc);
             if rm == 14 {
-                self.emit_return_flow_reg(0, 9);
+                let lr_w = self.reg_or_load(9, 14, pc);
+                self.emit_return_flow_reg(0, lr_w);
             } else {
+                self.emit_load_guest_reg(9, rm, pc);
                 // BN4: Skip pre-tail flag flush when interprocedural liveness proves no indirect
                 // tail target reads incoming flags and this function's return flags are dead.
                 let ind_tail_flags_dead = self.fast_abi
@@ -1185,8 +1195,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.emit_operand2(raw, pc, dst, None);
                 self.emit_indirect_call_w14(pc, cond, return_pc);
             } else if is_link_return {
-                self.emit_operand2(raw, pc, 9, None);
-                self.emit_return_flow_reg(0, 9);
+                let lr_w = self.reg_or_load(9, 14, pc);
+                self.emit_return_flow_reg(0, lr_w);
             } else {
                 self.emit_operand2(raw, pc, 9, None);
                 let nf = self.uses_flags
@@ -1303,9 +1313,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.b_lbl(done_lbl);
     }
 
-    /// BT2: Exact `(live_gprs, live_vfp)` bitmasks at `return_pc` after an unconditional call.
+    /// BT2 + CA3: Exact `(live_gprs, live_vfp)` bitmasks at `return_pc` after a direct/indirect call.
     fn post_call_live_masks(&self, cond: u32, return_pc: u32) -> (u16, u32) {
-        if cond == 0xE
+        if cond != 0xF
             && self.fast_abi
             && !self.ctx.cfg.block_entry_hooks
             && !self.has_pc_switches
@@ -1517,6 +1527,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         || (lraw & 0xFFE0_0FFF) == 0xE480_0004)
                 {
                     let consumed = self.try_emit_coalesced_mem_run(l_insns, li, n_non_ctrl);
+                    if consumed > 0 {
+                        li += consumed;
+                        continue;
+                    }
+                }
+                if li + 1 < n_non_ctrl
+                    && self.ctx.cfg.vfp_mode != 0
+                    && self.plan.needs_guest
+                    && matches!(crate::emitter::vfp::vfp_coalesce_kind(lraw), 1 | 2)
+                {
+                    let consumed = self.try_emit_coalesced_vfp_run(l_insns, li, n_non_ctrl);
                     if consumed > 0 {
                         li += consumed;
                         continue;

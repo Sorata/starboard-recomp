@@ -3147,6 +3147,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else {
                     self.emit_write_gen_update(fp_reg, count as u32, done_lbl, true);
                 }
+                self.clear_recent();
                 let pre_wb_rc = self.rcache;
                 let pre_wb_wc = self.wcache;
                 let pre_wb_wc_stamped = self.wcache_gen_stamped;

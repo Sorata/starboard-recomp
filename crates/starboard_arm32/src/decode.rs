@@ -273,7 +273,7 @@ impl DecodedArm {
                         1u16 << ((raw >> 12) & 15)
                     } else if (raw & 0x60) == 0x40 {
                         let rd = (raw >> 12) & 15;
-                        (1u16 << rd) | (1u16 << (rd + 1))
+                        (1u16 << rd) | if rd < 15 { 1u16 << (rd + 1) } else { 0 }
                     } else {
                         0
                     };

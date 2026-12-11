@@ -195,7 +195,10 @@ pub fn should_inline_bl(
     if (lf.reads_flags || lf.writes_flags) && !caller_uses_flags {
         return false;
     }
-    if inlined_budget_used + lf.body_insns > 160 {
+    let budget_cost = lf.body_insns
+        + (lf.guarded_vfp_count as usize) * 4
+        + if lf.uses_vfp { lf.mem_ops * 3 } else { 0 };
+    if inlined_budget_used + budget_cost > 160 {
         return false;
     }
     let n_blks = lf.blocks.len();
@@ -800,10 +803,20 @@ pub fn plan_function_resources_ex(
                         ) {
                             let lf = leaf.unwrap();
                             inlined_bl_targets.insert(blk.pc, target);
-                            inlined_budget_used += lf.body_insns;
+                            inlined_budget_used += lf.body_insns
+                                + (lf.guarded_vfp_count as usize) * 4
+                                + if lf.uses_vfp { lf.mem_ops * 3 } else { 0 };
                             fn_written_gprs |= lf.gpr_writes;
                             fn_written_vfp |= lf.vfp_writes;
-                            if lf.uses_vfp { needs_guest = true; }
+                            if lf.uses_vfp {
+                                needs_guest = true;
+                                if vfp_mode != 0 && lf.guarded_vfp_count > 0 {
+                                    guarded_vfp_count += lf.guarded_vfp_count;
+                                    if in_loop {
+                                        loop_guarded_vfp_count += lf.guarded_vfp_count;
+                                    }
+                                }
+                            }
                             if lf.reads_mem {
                                 needs_mem_reads = true;
                                 read_weight += w;
@@ -837,7 +850,7 @@ pub fn plan_function_resources_ex(
                         blk_has_non_inlined_call = true;
                         total_call_sites += 1;
                         total_call_weight += w;
-                        let bl_preserves_fpscr = cond_bl == 0xE
+                        let bl_preserves_fpscr = cond_bl != 0xF
                             && !block_entry_hooks
                             && (program_info
                                 .and_then(|pi| pi.callee_summaries.get(&target))
@@ -855,7 +868,7 @@ pub fn plan_function_resources_ex(
                         let mut gpr_reload = 0x7FFFu16;
                         let mut vfp_flush = 0xFFFF_FFFFu32;
                         let mut vfp_reload = 0xFFFF_FFFFu32;
-                        if cond_bl == 0xE && !block_entry_hooks {
+                        if cond_bl != 0xF && !block_entry_hooks {
                             if let Some(sm) = program_info.and_then(|pi| pi.callee_summaries.get(&target)) {
                                 if !sm.may_throw {
                                     gpr_touch = sm.gpr_reads | sm.gpr_writes;
@@ -1010,6 +1023,13 @@ pub fn plan_function_resources_ex(
                     guards += 1;
                 }
                 i += 1;
+            }
+            if let Some(&inl_tgt) = inlined_bl_targets.get(&blk.pc) {
+                if let Some(lf) = program_info.and_then(|pi| pi.inline_leaves.get(&inl_tgt)) {
+                    if lf.guarded_vfp_count > 0 {
+                        guards += 1;
+                    }
+                }
             }
         }
         guards
