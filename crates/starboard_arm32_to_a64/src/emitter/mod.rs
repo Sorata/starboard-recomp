@@ -434,8 +434,10 @@ fn is_store_insn(raw: u32) -> bool {
         2 => (raw & 0x0210_0000) == 0,
         // VSTR / VSTM / VPUSH (coproc 10/11, bit25=0, bit20=0)
         3 => (raw & 0x0210_0E00) == 0x0000_0A00,
-        // STRH (op=1), STRD (op=3), STREX* / SWP* (bit24=1); excludes MUL and LDRD
-        _ => (raw & 0x0210_0090) == 0x0000_0090 && ((raw & 0x20) != 0 || (raw & 0x0100_0000) != 0),
+        // CG2: STRH (op=1, 0xB0), STRD (op=3, 0xF0), STREX* / SWP* (bit24=1 & bits[6:5]==00, 0x90);
+        // excludes MUL/MLA (bit24=0) and pre-indexed LDRD (op=2, 0xD0, bit24=1)!
+        _ => (raw & 0x0210_0090) == 0x0000_0090
+            && ((raw & 0x20) != 0 || (raw & 0x0100_0060) == 0x0100_0000),
     }
 }
 
@@ -3458,6 +3460,10 @@ pub struct FnEmitter<'a, 'b> {
     // Derived ABI flags
     pub fast_abi: bool,
     pub fast_indirect: bool,
+    /// CG1c: True for compiled fast-ABI functions not statically verified in `returns_entry_lr`:
+    /// emits `FlowKind::Branch (1)` instead of `FlowKind::Returned (0)` and disables tail-jumps
+    /// so every compiled main entry universally satisfies `w0 == 0 => pc == entry_lr`.
+    pub force_branch_returns: bool,
     pub omit_cpp_wrapper: bool,
     pub small_function: bool,
     pub tiny_function: bool,
@@ -5120,6 +5126,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             crate::liveness::compute_dead_fpscr_nzcv_after_vmrs(func, any_ret_fpscr_live)
         };
 
+        let force_branch_returns = fast_abi
+            && !ctx.cfg.block_entry_hooks
+            && ctx
+                .program_info
+                .map_or(false, |p| !p.returns_entry_lr.contains(&func.entry));
+
         Self {
             func,
             ctx,
@@ -5127,6 +5139,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             scratch,
             fast_abi,
             fast_indirect,
+            force_branch_returns,
             omit_cpp_wrapper,
             small_function,
             tiny_function,
@@ -8795,6 +8808,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     }
 
     pub fn emit_return_flow_imm(&mut self, kind: u32, pc_val: u32, detail: u32) {
+        let kind = if kind == 0 && self.force_branch_returns { 1 } else { kind };
         let epi = self.return_epilogue_label(kind);
         if self.is_nf_epilogue(epi) && self.in_cond_depth == 0 {
             self.nzcv_in_hw_only = false;
@@ -8817,6 +8831,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     }
 
     pub fn emit_return_flow_reg(&mut self, kind: u32, wpc_reg: u32) {
+        let kind = if kind == 0 && self.force_branch_returns { 1 } else { kind };
         let epi = self.return_epilogue_label(kind);
         if self.is_nf_epilogue(epi) && self.in_cond_depth == 0 {
             self.nzcv_in_hw_only = false;
@@ -8858,6 +8873,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let mut lo = 0u8;
             let reads_map = self.ctx.callee_flags.map(|cf| &cf.entry_reads);
             let ret_flags = if self.return_flags_dead { 0u8 } else { 0xFu8 };
+            let use_ind_flags = self.fast_abi && !self.ctx.cfg.block_entry_hooks;
+            let has_internal_resume = block
+                .successors
+                .iter()
+                .any(|e| e.kind == EdgeKind::Resume && e.target.map_or(false, |t| self.block_pcs.contains(&t)));
+            let is_bx_reg = block.insns.last().map_or(false, |i| {
+                let r = i.raw;
+                (r >> 28) != 0xF && (r & 0x0FFF_FFF0) == 0x012F_FF10
+            });
             for e in &block.successors {
                 if let Some(t) = e.target {
                     if self.block_pcs.contains(&t) {
@@ -8877,12 +8901,28 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         lo = 0xF;
                         break;
                     }
-                    EdgeKind::Branch => {
+                    EdgeKind::IndirectCall if use_ind_flags && has_internal_resume => {
+                        if let Some(cf) = self.ctx.callee_flags {
+                            lo |= cf.indirect_call_flags;
+                            continue;
+                        }
+                        lo = 0xF;
+                        break;
+                    }
+                    EdgeKind::Branch | EdgeKind::Fallthrough => {
                         if let (Some(t), Some(rm)) = (e.target, reads_map) {
                             if let Some(&cf) = rm.get(&t) {
                                 lo |= cf | ret_flags;
                                 continue;
                             }
+                        }
+                        lo = 0xF;
+                        break;
+                    }
+                    EdgeKind::IndirectBranch if use_ind_flags && is_bx_reg => {
+                        if let Some(cf) = self.ctx.callee_flags {
+                            lo |= cf.indirect_tail_flags | ret_flags;
+                            continue;
                         }
                         lo = 0xF;
                         break;
@@ -8898,12 +8938,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let n = block.insns.len();
         let mut live_before = vec![0u8; n];
         let mut live = live_out;
-        let inlined_bl = self.plan.inlined_bl_targets.contains_key(&block.pc);
+        let inlined_leaf = self
+            .plan
+            .inlined_bl_targets
+            .get(&block.pc)
+            .and_then(|t| self.ctx.program_info.and_then(|p| p.inline_leaves.get(t)));
         for i in (0..n).rev() {
-            if inlined_bl && i == n - 1 {
-                live = 0xF;
-                live_before[i] = live;
-                continue;
+            if i == n - 1 {
+                if let Some(leaf) = inlined_leaf {
+                    if leaf.reads_flags {
+                        live = 0xF;
+                    } else if leaf.writes_flags {
+                        live = 0;
+                    }
+                    live_before[i] = live;
+                    continue;
+                }
             }
             let eff = instruction_effects_raw(block.insns[i].raw);
             if eff.predicated {
@@ -11350,7 +11400,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.obj.b_cond_lbl(CC_NE, ti_miss);
                 self.obj.cbz_lbl(0, 11, ti_miss);
                 self.obj.and_w_imm(0, 11, 1);
-                self.obj.and_w_imm(11, 11, 0xFFFF_FFFE);
+                self.obj.cbnz_lbl(0, 0, ti_miss);
                 self.obj.add_x_sxtw(16, 10, 11, 0);
                 self.obj.br(16);
                 self.obj.bind(ti_miss);

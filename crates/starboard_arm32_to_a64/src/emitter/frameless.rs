@@ -2119,19 +2119,36 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             LeafTerm::RetLr => {
                 leaf_load_reg(self.obj, state_reg, &cache_map, last_reg, 9, 14);
                 self.obj.lsl_x_imm(0, 9, 32);
+                if self.force_branch_returns {
+                    self.obj.orr_x_imm(0, 0, 1);
+                }
                 self.obj.mov_x(1, XZR);
                 self.obj.ret();
             }
             LeafTerm::DirectTail(target) => {
                 debug_assert!(self.omit_cpp_wrapper);
-                let tgt = self.scratch.intern_sym(self.obj, &fast_execute_symbol(target));
-                if self.ctx.program_info.map_or(true, |p| p.has_resume_entries.contains(&target)) {
-                    self.obj.mov_w(0, WZR);
+                if self.force_branch_returns {
+                    self.obj.load_u32(9, target);
+                    self.obj.movz_x(0, 1, 0);
+                    self.obj.orr_x_lsl(0, 0, 9, 32);
+                    self.obj.mov_x(1, XZR);
+                    self.obj.ret();
+                } else {
+                    let tgt = self.scratch.intern_sym(self.obj, &fast_execute_symbol(target));
+                    if self.ctx.program_info.map_or(true, |p| p.has_resume_entries.contains(&target)) {
+                        self.obj.mov_w(0, WZR);
+                    }
+                    self.obj.b_sym(tgt);
                 }
-                self.obj.b_sym(tgt);
             }
             LeafTerm::TailIndirect(term_rm) => {
-                if self.omit_cpp_wrapper && self.fast_indirect {
+                if self.force_branch_returns {
+                    leaf_load_reg(self.obj, state_reg, &cache_map, last_reg, 9, term_rm);
+                    self.obj.movz_x(0, 1, 0);
+                    self.obj.orr_x_lsl(0, 0, 9, 32);
+                    self.obj.mov_x(1, XZR);
+                    self.obj.ret();
+                } else if self.omit_cpp_wrapper && self.fast_indirect {
                     let tgt = self.scratch.intern_sym(self.obj, "sm3dl_afast_tail_indirect");
                     leaf_load_reg(self.obj, state_reg, &cache_map, last_reg, 3, term_rm);
                     self.obj.b_sym(tgt);

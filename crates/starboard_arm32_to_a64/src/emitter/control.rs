@@ -106,7 +106,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             let lbl = self.branch_target_label(target);
             self.hot().b_lbl(lbl);
-        } else if self.ctx.function_symbols.contains_key(&target) {
+        } else if !self.force_branch_returns && self.ctx.function_symbols.contains_key(&target) {
             let nf = self.uses_flags
                 && !self.ctx.cfg.block_entry_hooks
                 && (!self.flags_dirty_in_block || !self.callee_needs_flags(target));
@@ -550,13 +550,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                 }
 
-                // AZ3 + CF1: Callees in `returns_entry_lr` guarantee `flow.pc == return_pc`
-                // whenever `flow.kind == 0` (`w0 == 0`). When `!skip_ret_pc_check`, abnormal exits
-                // route through `epi_abn_lbl` so a callee's non-matching `Returned(0)` becomes `Branch(1)`.
+                // AZ3 + CF1 + CG1: Every compiled fast-ABI main entry in `asm_entries` guarantees
+                // `flow.pc == return_pc` whenever `flow.kind == 0` (`w0 == 0`).
                 let skip_ret_pc_check = self.fast_abi
                     && !self.ctx.cfg.block_entry_hooks
                     && is_fast_call
-                    && self.ctx.program_info.map_or(false, |p| p.returns_entry_lr.contains(&target));
+                    && self
+                        .ctx
+                        .program_info
+                        .map_or(false, |p| p.all_compiled_returns_entry_lr || p.returns_entry_lr.contains(&target));
 
                 let kept_gprs = match flush_gprs {
                     Some(m) => self.written_promoted_gprs & !m,
@@ -878,7 +880,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.emit_goto_or_branch(ft_pc);
                 return;
             }
-            if self.small_function && self.ctx.function_symbols.contains_key(&target) && cond < 0xE {
+            if !self.force_branch_returns
+                && self.small_function
+                && self.ctx.function_symbols.contains_key(&target)
+                && cond < 0xE
+            {
                 let ft_pc = pc.wrapping_add(4);
                 let nf = self.uses_flags
                     && !self.ctx.cfg.block_entry_hooks
@@ -1015,6 +1021,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if rm == 14 {
                 let lr_w = self.reg_or_load(9, 14, pc);
                 self.emit_return_flow_reg(0, lr_w);
+            } else if self.force_branch_returns {
+                self.emit_load_guest_reg(9, rm, pc);
+                self.emit_return_flow_reg(1, 9);
             } else {
                 self.emit_load_guest_reg(9, rm, pc);
                 // BN4: Skip pre-tail flag flush when interprocedural liveness proves no indirect
@@ -1235,6 +1244,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else if is_link_return {
                 let lr_w = self.reg_or_load(9, 14, pc);
                 self.emit_return_flow_reg(0, lr_w);
+            } else if self.force_branch_returns {
+                self.emit_operand2(raw, pc, 9, None);
+                self.emit_return_flow_reg(1, 9);
             } else {
                 self.emit_operand2(raw, pc, 9, None);
                 let nf = self.uses_flags
@@ -2157,6 +2169,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.scratch.cold.ldr_w(9, 21, OFF_STATE_R + 14 * 4);
                     self.scratch.cold.lsl_x_imm(0, 9, 32);
                 }
+                if self.force_branch_returns {
+                    self.scratch.cold.orr_x_imm(0, 0, 1);
+                }
                 self.scratch.cold.mov_x(1, XZR);
                 self.epi_nf_reached = true;
                 self.scratch.cold.b_lbl(self.epi_nf_lbl);
@@ -2169,7 +2184,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let in_func = self.block_pcs.contains(&target);
         if !in_func {
             // BK2: Compiled external tail-call `B.EQ`/`B.NE` (or `CMP #0; B.HI/B.LS`) when flags are dead.
-            if !matches!(eff_tcond, 0 | 1)
+            if self.force_branch_returns
+                || !matches!(eff_tcond, 0 | 1)
                 || !ft_dead
                 || !self.ctx.function_symbols.contains_key(&target)
                 || (self.uses_flags && self.callee_needs_flags(target))

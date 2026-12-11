@@ -1276,14 +1276,15 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.b_cond_lbl(CC_NE, miss);
         b.cbz_lbl(0, 11, branch_ret);
         b.and_w_imm(0, 11, 1);
-        b.and_w_imm(11, 11, 0xFFFF_FFFE);
+        b.cbnz_lbl(0, 0, branch_ret);
         b.add_x_sxtw(16, 10, 11, 0);
         b.br(16);
         b.bind(dispatch);
         b.ldr_w(12, 11, 4);
         b.ldr_x(16, 11, 8);
         b.cmp_w(12, 3);
-        b.cset_w(0, CC_NE);
+        b.b_cond_lbl(CC_NE, branch_ret);
+        b.mov_w(0, WZR);
         b.br(16);
         b.bind(miss);
         b.cfi_remember_state();

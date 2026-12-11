@@ -5897,6 +5897,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         if let Some(re) = ret_epi {
             self.hot().lsl_x_imm(0, 0, 32);
+            if self.force_branch_returns {
+                self.hot().orr_x_imm(0, 0, 1);
+            }
             self.hot().mov_x(1, XZR);
             self.hot().b_lbl(re);
         } else {
@@ -5965,6 +5968,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if let Some(re) = ret_epi {
             self.scratch.cold.mov_w(9, 0);
             self.scratch.cold.lsl_x_imm(0, 9, 32);
+            if self.force_branch_returns {
+                self.scratch.cold.orr_x_imm(0, 0, 1);
+            }
             self.scratch.cold.mov_x(1, XZR);
             self.scratch.cold.b_lbl(re);
         } else {

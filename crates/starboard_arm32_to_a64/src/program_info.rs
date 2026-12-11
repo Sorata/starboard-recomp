@@ -1058,8 +1058,13 @@ pub fn compute_asm_program_info_with_ext(
         let sp_info = analyze_stack_preserved_regs(func, external_entries, &entry_to_idx);
         stack_pres_g[fi] = sp_info.gprs;
         stack_pres_v[fi] = sp_info.vfp;
-        stack_ret_lr[fi] = sp_info.returns_entry_lr;
-        stack_tail_deps[fi] = sp_info.tail_deps;
+        let lr_info = verify_returns_entry_lr(func, external_entries, &entry_to_idx);
+        stack_ret_lr[fi] = sp_info.returns_entry_lr || lr_info.verified;
+        stack_tail_deps[fi] = if lr_info.verified && !sp_info.returns_entry_lr {
+            lr_info.tail_deps
+        } else {
+            sp_info.tail_deps
+        };
 
         let mut gr = 0u16;
         let mut gw = 0u16;
@@ -1217,9 +1222,9 @@ pub fn compute_asm_program_info_with_ext(
                         }
                     }
                     EdgeKind::Svc => {
-                        // CTR kernel SVCs preserve VFP FPSCR control bits (never taint `wf`).
+                        // CTR kernel SVCs preserve VFP FPSCR control bits (never taint `wf`)
+                        // and never modify guest r14 (nor return FlowKind::Returned).
                         mt = true;
-                        lr_ok = false;
                         push_pop_lr_ok = false;
                     }
                     EdgeKind::IndirectCall | EdgeKind::IndirectBranch => {
@@ -1407,8 +1412,14 @@ pub fn compute_asm_program_info_with_ext(
         }
     }
 
-    // AZ3: Greatest fixed point for `returns_entry_lr` across direct tail-call chains.
-    let mut bad_lr: Vec<usize> = (0..n).filter(|&i| !ret_lr_ok[i]).collect();
+    // CG1: With universal fast-ABI `force_branch_returns` enforcement on unverified functions
+    // and `sm3dl_afast_tail_indirect` sub-entry rejection, every compiled fast-ABI main entry in
+    // `asm_entries` guarantees `w0 == 0 => pc == entry_lr`. Direct tail calls to other compiled
+    // entries never violate `returns_entry_lr`; only tail calls to non-asm non-verified entries
+    // can taint callers in the static fixed point.
+    let mut bad_lr: Vec<usize> = (0..n)
+        .filter(|&i| !ret_lr_ok[i] && !asm_entries.contains(&functions[i].entry))
+        .collect();
     while let Some(cur) = bad_lr.pop() {
         for &caller in &ret_lr_tail_callers[cur] {
             if ret_lr_ok[caller] {
@@ -1423,8 +1434,9 @@ pub fn compute_asm_program_info_with_ext(
             returns_entry_lr.insert(f.entry);
         }
     }
-    let all_compiled_returns_entry_lr =
-        !asm_entries.is_empty() && asm_entries.iter().all(|e| returns_entry_lr.contains(e));
+    // CG1: Every compiled fast-ABI main entry in `asm_entries` satisfies `w0 == 0 => pc == entry_lr`
+    // (either statically proven in `returns_entry_lr`, or enforced via `force_branch_returns`).
+    let all_compiled_returns_entry_lr = !asm_entries.is_empty();
 
     // BJ3 + CB1: Greatest fixed-point for callee-saved GPR (`r4..r11, sp` = `0x2FF0`) and VFP
     // (`s16..s31`) preservation.
@@ -2144,6 +2156,766 @@ fn analyze_stack_preserved_regs(
         gprs: g_ok | (1u16 << 13),
         vfp: v_ok,
         returns_entry_lr: lr_ok,
+        tail_deps,
+    }
+}
+
+struct LrVerifyInfo {
+    verified: bool,
+    tail_deps: Vec<usize>,
+}
+
+/// CG1a: Forward dataflow verifier proving that every normal return (`FlowKind::Returned`)
+/// of `func` transfers control to the `r14` (`lr`) value present at `func.entry` (assuming
+/// compiled tail targets satisfy the same invariant). Handles pure leaves, CTR SVC wrappers,
+/// multi-step prologues, shrink-wrapped prologues (`Vec3::normalize`, `memcpy`, DSP reverb),
+/// post-`POP {..., lr}` tail work, `STR/LDR lr, [sp, #imm]`, and direct/fallthrough/indirect
+/// tail calls.
+fn verify_returns_entry_lr(
+    func: &IrFunction,
+    external_entries: &HashSet<u32>,
+    entry_to_idx: &HashMap<u32, usize>,
+) -> LrVerifyInfo {
+    let fail = || LrVerifyInfo {
+        verified: false,
+        tail_deps: Vec::new(),
+    };
+    if external_entries.contains(&func.entry) || func.blocks.is_empty() {
+        return fail();
+    }
+    let nb = func.blocks.len();
+    let mut pc_to_bi: HashMap<u32, usize> = HashMap::with_capacity(nb);
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        pc_to_bi.insert(blk.pc, bi);
+    }
+    let Some(&entry_bi) = pc_to_bi.get(&func.entry) else {
+        return fail();
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LrState {
+        InReg { sp_delta: i32 },
+        OnStack { sp_delta: i32, lr_off: i32, lr_in_reg: bool },
+        Top,
+    }
+    fn join(a: LrState, b: LrState) -> LrState {
+        if a == b {
+            return a;
+        }
+        match (a, b) {
+            (
+                LrState::OnStack { sp_delta: d1, lr_off: o1, lr_in_reg: r1 },
+                LrState::OnStack { sp_delta: d2, lr_off: o2, lr_in_reg: r2 },
+            ) if d1 == d2 && o1 == o2 => LrState::OnStack {
+                sp_delta: d1,
+                lr_off: o1,
+                lr_in_reg: r1 && r2,
+            },
+            _ => LrState::Top,
+        }
+    }
+    fn has_lr_in_reg(st: LrState) -> bool {
+        matches!(st, LrState::InReg { .. } | LrState::OnStack { lr_in_reg: true, .. })
+    }
+    fn kill_stack_slot(st: LrState) -> LrState {
+        match st {
+            LrState::OnStack { sp_delta, lr_in_reg: true, .. } => LrState::InReg { sp_delta },
+            LrState::OnStack { lr_in_reg: false, .. } => LrState::Top,
+            other => other,
+        }
+    }
+    fn kill_lr_reg(st: LrState) -> LrState {
+        match st {
+            LrState::InReg { .. } => LrState::Top,
+            LrState::OnStack { sp_delta, lr_off, .. } => {
+                LrState::OnStack { sp_delta, lr_off, lr_in_reg: false }
+            }
+            LrState::Top => LrState::Top,
+        }
+    }
+    fn check_sp_read_against_lr(raw: u32, sp_delta: i32, lr_off: i32) -> bool {
+        let cond = (raw >> 28) & 0xF;
+        if cond == 0xF {
+            return false;
+        }
+        let overlaps = |lo: i32, hi: i32| hi > lr_off && lo < lr_off + 4;
+        let top = (raw >> 26) & 3;
+        match top {
+            0 => {
+                if (raw & 0x0FFF_0FFF) == 0x01A0_000D {
+                    !overlaps(sp_delta, sp_delta + 1)
+                } else if (raw & 0x0FEF_0000) == 0x028D_0000 {
+                    let imm = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2) as i32;
+                    let addr = sp_delta.wrapping_add(imm);
+                    !overlaps(addr, addr + 1)
+                } else if (raw & 0x0FEF_0000) == 0x024D_0000 {
+                    let imm = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2) as i32;
+                    let addr = sp_delta.wrapping_sub(imm);
+                    !overlaps(addr, addr + 1)
+                } else if ((raw & 0x0200_0000) != 0 || (raw & 0x90) != 0x90)
+                    && (raw & 0x0190_0000) != 0x0100_0000
+                    && matches!((raw >> 21) & 0xF, 0x8..=0xB)
+                {
+                    true
+                } else if (raw & 0x0E00_0090) == 0x0000_0090
+                    && (raw & 0x60) != 0
+                    && (raw & 0x0180_00F0) != 0x0180_0090
+                {
+                    let rn = (raw >> 16) & 0xF;
+                    let op = (raw >> 5) & 3;
+                    let enc_load = (raw & (1 << 20)) != 0;
+                    let is_store = !enc_load && op != 2;
+                    if is_store && rn == 13 {
+                        if (raw & (1 << 22)) != 0 && (raw & (1 << 24)) != 0 {
+                            let mag = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
+                            let off = if (raw & (1 << 23)) != 0 { mag } else { -mag };
+                            let sz = if op == 3 { 8 } else { 2 };
+                            !overlaps(sp_delta + off, sp_delta + off + sz)
+                        } else {
+                            false
+                        }
+                    } else {
+                        rn == 13
+                    }
+                } else {
+                    false
+                }
+            }
+            1 => {
+                if (raw & 0x0200_0010) == 0x0200_0010 {
+                    false
+                } else {
+                    let rn = (raw >> 16) & 0xF;
+                    let is_load = (raw & (1 << 20)) != 0;
+                    if !is_load && rn == 13 {
+                        if (raw & (1 << 25)) == 0 && (raw & (1 << 24)) != 0 {
+                            let mag = (raw & 0xFFF) as i32;
+                            let off = if (raw & (1 << 23)) != 0 { mag } else { -mag };
+                            let sz = if (raw & (1 << 22)) != 0 { 1 } else { 4 };
+                            !overlaps(sp_delta + off, sp_delta + off + sz)
+                        } else {
+                            false
+                        }
+                    } else {
+                        is_load && rn == 13
+                    }
+                }
+            }
+            2 => {
+                if (raw & 0x0200_0000) == 0 && ((raw >> 16) & 0xF) == 13 {
+                    if (raw & (1 << 20)) != 0 {
+                        true
+                    } else if (raw & (1 << 21)) == 0 {
+                        // Non-writeback STM{IA/IB/DA/DB} sp, {regs}
+                        let cnt = (raw & 0xFFFF).count_ones() as i32;
+                        let p = (raw & (1 << 24)) != 0;
+                        let u = (raw & (1 << 23)) != 0;
+                        let lo = match (p, u) {
+                            (false, true) => sp_delta,
+                            (true, true) => sp_delta + 4,
+                            (false, false) => sp_delta - cnt * 4 + 4,
+                            (true, false) => sp_delta - cnt * 4,
+                        };
+                        !overlaps(lo, lo + cnt * 4)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => {
+                if (raw & 0x0F30_0E00) == 0x0D10_0A00 {
+                    true
+                } else if (raw & 0x0F30_0E00) == 0x0D00_0A00 && ((raw >> 16) & 0xF) == 13 {
+                    let mag = ((raw & 0xFF) * 4) as i32;
+                    let off = if (raw & (1 << 23)) != 0 { mag } else { -mag };
+                    let sz = if (raw & (1 << 8)) != 0 { 8 } else { 4 };
+                    !overlaps(sp_delta + off, sp_delta + off + sz)
+                } else if (raw & 0x0E00_0E00) == 0x0C00_0A00 {
+                    if (raw & (1 << 20)) != 0 {
+                        true
+                    } else if ((raw >> 16) & 0xF) == 13 && (raw & 0x0FB0_0E00) == 0x0C80_0A00 {
+                        // Non-writeback VSTMIA sp, {...}
+                        let words = (raw & 0xFF) as i32;
+                        !overlaps(sp_delta, sp_delta + words * 4)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+        }
+    }
+    fn step_insn(st: LrState, raw: u32, is_call_or_ctrl_term: bool) -> LrState {
+        if st == LrState::Top {
+            return LrState::Top;
+        }
+        let cond = (raw >> 28) & 0xF;
+        if cond == 0xF {
+            // Unconditional space: PLD/PLI/CLREX/DMB/DSB/ISB do not modify SP or LR or stack.
+            if (raw & 0xFD70_F000) == 0xF550_F000
+                || raw == 0xF57F_F01F
+                || (raw & 0xFFFF_FFF0) == 0xF57F_F040
+                || (raw & 0xFFFF_FFF0) == 0xF57F_F050
+                || (raw & 0xFFFF_FFF0) == 0xF57F_F060
+            {
+                return st;
+            }
+            return LrState::Top;
+        }
+        // SVC never modifies sp, lr, or saved stack slots.
+        if (raw & 0x0F00_0000) == 0x0F00_0000 {
+            return st;
+        }
+        if cond == 0xE {
+            // PUSH {regs} (STMDB sp!, {regs}, pc=0, sp=0)
+            if (raw & 0xFFFF_A000) == 0xE92D_0000 && (raw & 0xFFFF) != 0 {
+                let rmask = raw & 0xFFFF;
+                let cnt = rmask.count_ones() as i32;
+                let bytes = cnt * 4;
+                return match st {
+                    LrState::InReg { sp_delta } => {
+                        let new_sp = sp_delta - bytes;
+                        if (rmask & (1 << 14)) != 0 {
+                            let below = (rmask & ((1 << 14) - 1)).count_ones() as i32;
+                            LrState::OnStack {
+                                sp_delta: new_sp,
+                                lr_off: new_sp + below * 4,
+                                lr_in_reg: true,
+                            }
+                        } else {
+                            LrState::InReg { sp_delta: new_sp }
+                        }
+                    }
+                    LrState::OnStack { sp_delta, lr_off, lr_in_reg } => {
+                        let new_sp = sp_delta - bytes;
+                        if sp_delta <= lr_off {
+                            LrState::OnStack { sp_delta: new_sp, lr_off, lr_in_reg }
+                        } else if lr_in_reg && (rmask & (1 << 14)) != 0 {
+                            let below = (rmask & ((1 << 14) - 1)).count_ones() as i32;
+                            LrState::OnStack {
+                                sp_delta: new_sp,
+                                lr_off: new_sp + below * 4,
+                                lr_in_reg: true,
+                            }
+                        } else if lr_in_reg {
+                            LrState::InReg { sp_delta: new_sp }
+                        } else {
+                            LrState::Top
+                        }
+                    }
+                    LrState::Top => LrState::Top,
+                };
+            }
+            // STR Rt, [sp, #-imm]! (pre-indexed decrement writeback, imm >= 4)
+            if (raw & 0xFFFF_0000) == 0xE52D_0000 && (raw & 0xFFF) >= 4 {
+                let rt = (raw >> 12) & 0xF;
+                let imm = (raw & 0xFFF) as i32;
+                return match st {
+                    LrState::InReg { sp_delta } => {
+                        let new_sp = sp_delta - imm;
+                        if rt == 14 {
+                            LrState::OnStack { sp_delta: new_sp, lr_off: new_sp, lr_in_reg: true }
+                        } else {
+                            LrState::InReg { sp_delta: new_sp }
+                        }
+                    }
+                    LrState::OnStack { sp_delta, lr_off, lr_in_reg } => {
+                        let new_sp = sp_delta - imm;
+                        if sp_delta <= lr_off {
+                            LrState::OnStack { sp_delta: new_sp, lr_off, lr_in_reg }
+                        } else if lr_in_reg && rt == 14 {
+                            LrState::OnStack { sp_delta: new_sp, lr_off: new_sp, lr_in_reg: true }
+                        } else if lr_in_reg {
+                            LrState::InReg { sp_delta: new_sp }
+                        } else {
+                            LrState::Top
+                        }
+                    }
+                    LrState::Top => LrState::Top,
+                };
+            }
+            // VPUSH {s/d...}
+            if (raw & 0xFFBF_0E00) == 0xED2D_0A00 {
+                let words = (raw & 0xFF) as i32;
+                if words > 0 {
+                    let bytes = words * 4;
+                    return match st {
+                        LrState::InReg { sp_delta } => LrState::InReg { sp_delta: sp_delta - bytes },
+                        LrState::OnStack { sp_delta, lr_off, lr_in_reg } => {
+                            let new_sp = sp_delta - bytes;
+                            if sp_delta <= lr_off {
+                                LrState::OnStack { sp_delta: new_sp, lr_off, lr_in_reg }
+                            } else if lr_in_reg {
+                                LrState::InReg { sp_delta: new_sp }
+                            } else {
+                                LrState::Top
+                            }
+                        }
+                        LrState::Top => LrState::Top,
+                    };
+                }
+                return LrState::Top;
+            }
+            // SUB sp, sp, #imm
+            if (raw & 0xFFFF_F000) == 0xE24D_D000 {
+                let imm = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2) as i32;
+                return match st {
+                    LrState::InReg { sp_delta } => LrState::InReg { sp_delta: sp_delta - imm },
+                    LrState::OnStack { sp_delta, lr_off, lr_in_reg } => {
+                        LrState::OnStack { sp_delta: sp_delta - imm, lr_off, lr_in_reg }
+                    }
+                    LrState::Top => LrState::Top,
+                };
+            }
+            // ADD sp, sp, #imm
+            if (raw & 0xFFFF_F000) == 0xE28D_D000 {
+                let imm = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2) as i32;
+                return match st {
+                    LrState::InReg { sp_delta } => LrState::InReg { sp_delta: sp_delta + imm },
+                    LrState::OnStack { sp_delta, lr_off, lr_in_reg } => {
+                        let new_sp = sp_delta + imm;
+                        if new_sp <= lr_off {
+                            LrState::OnStack { sp_delta: new_sp, lr_off, lr_in_reg }
+                        } else if lr_in_reg {
+                            LrState::InReg { sp_delta: new_sp }
+                        } else {
+                            LrState::Top
+                        }
+                    }
+                    LrState::Top => LrState::Top,
+                };
+            }
+            // POP {regs} without pc (LDMIA sp!, {regs}, pc=0, sp=0)
+            if (raw & 0xFFFF_A000) == 0xE8BD_0000 && (raw & 0xFFFF) != 0 {
+                let rmask = raw & 0xFFFF;
+                let cnt = rmask.count_ones() as i32;
+                let bytes = cnt * 4;
+                let pops_lr = (rmask & (1 << 14)) != 0;
+                return match st {
+                    LrState::InReg { sp_delta } => {
+                        if pops_lr { LrState::Top } else { LrState::InReg { sp_delta: sp_delta + bytes } }
+                    }
+                    LrState::OnStack { sp_delta, lr_off, lr_in_reg } => {
+                        let new_sp = sp_delta + bytes;
+                        let new_lr = if pops_lr {
+                            let below = (rmask & ((1 << 14) - 1)).count_ones() as i32;
+                            sp_delta + below * 4 == lr_off
+                        } else {
+                            lr_in_reg
+                        };
+                        if new_sp <= lr_off {
+                            LrState::OnStack { sp_delta: new_sp, lr_off, lr_in_reg: new_lr }
+                        } else if new_lr {
+                            LrState::InReg { sp_delta: new_sp }
+                        } else {
+                            LrState::Top
+                        }
+                    }
+                    LrState::Top => LrState::Top,
+                };
+            }
+            // LDR Rt, [sp], #imm (post-indexed increment, rt != pc, rt != sp, imm >= 4)
+            if (raw & 0xFFFF_0000) == 0xE49D_0000 && (raw & 0xFFF) >= 4 {
+                let rt = (raw >> 12) & 0xF;
+                if rt != 13 && rt != 15 {
+                    let imm = (raw & 0xFFF) as i32;
+                    return match st {
+                        LrState::InReg { sp_delta } => {
+                            if rt == 14 { LrState::Top } else { LrState::InReg { sp_delta: sp_delta + imm } }
+                        }
+                        LrState::OnStack { sp_delta, lr_off, lr_in_reg } => {
+                            let new_sp = sp_delta + imm;
+                            let new_lr = if rt == 14 { sp_delta == lr_off } else { lr_in_reg };
+                            if new_sp <= lr_off {
+                                LrState::OnStack { sp_delta: new_sp, lr_off, lr_in_reg: new_lr }
+                            } else if new_lr {
+                                LrState::InReg { sp_delta: new_sp }
+                            } else {
+                                LrState::Top
+                            }
+                        }
+                        LrState::Top => LrState::Top,
+                    };
+                }
+            }
+            // VPOP {s/d...}
+            if (raw & 0xFFBF_0E00) == 0xECBD_0A00 {
+                let words = (raw & 0xFF) as i32;
+                if words > 0 {
+                    let bytes = words * 4;
+                    return match st {
+                        LrState::InReg { sp_delta } => LrState::InReg { sp_delta: sp_delta + bytes },
+                        LrState::OnStack { sp_delta, lr_off, lr_in_reg } => {
+                            let new_sp = sp_delta + bytes;
+                            if new_sp <= lr_off {
+                                LrState::OnStack { sp_delta: new_sp, lr_off, lr_in_reg }
+                            } else if lr_in_reg {
+                                LrState::InReg { sp_delta: new_sp }
+                            } else {
+                                LrState::Top
+                            }
+                        }
+                        LrState::Top => LrState::Top,
+                    };
+                }
+                return LrState::Top;
+            }
+            // STR lr, [sp, #imm] (unsigned positive offset)
+            if (raw & 0xFFFF_F000) == 0xE58D_E000 {
+                let imm = (raw & 0xFFF) as i32;
+                if let LrState::InReg { sp_delta } = st {
+                    return LrState::OnStack {
+                        sp_delta,
+                        lr_off: sp_delta + imm,
+                        lr_in_reg: true,
+                    };
+                }
+            }
+            // LDR lr, [sp, #imm] (unsigned positive offset)
+            if (raw & 0xFFFF_F000) == 0xE59D_E000 {
+                let imm = (raw & 0xFFF) as i32;
+                if let LrState::OnStack { sp_delta, lr_off, .. } = st {
+                    return LrState::OnStack {
+                        sp_delta,
+                        lr_off,
+                        lr_in_reg: sp_delta + imm == lr_off,
+                    };
+                }
+            }
+        }
+
+        let (igr, igw, _, _, _) = insn_gpr_vfp_rw(raw);
+        if (igw & (1 << 13)) != 0 {
+            return LrState::Top;
+        }
+        let mut cur = st;
+        if let LrState::OnStack { sp_delta, lr_off, .. } = cur {
+            if (igr & (1 << 13)) != 0 && !check_sp_read_against_lr(raw, sp_delta, lr_off) {
+                cur = kill_stack_slot(cur);
+            }
+        }
+        if (igw & (1 << 14)) != 0 || is_call_or_ctrl_term {
+            // Check if this instruction writes lr (or is a call, which overwrites lr)
+            if (igw & (1 << 14)) != 0 {
+                cur = kill_lr_reg(cur);
+            }
+        }
+        if !is_call_or_ctrl_term {
+            // Reject any non-terminal instruction that writes PC directly (except branches/switches handled as term).
+            let top = (raw >> 26) & 3;
+            let writes_pc = (raw & 0x0E10_8000) == 0x0810_8000
+                || (raw & 0x0C10_F000) == 0x0410_F000
+                || (top == 0 && ((raw >> 12) & 0xF) == 15 && !matches!((raw >> 21) & 0xF, 0x8..=0xB));
+            if writes_pc {
+                return LrState::Top;
+            }
+        }
+        cur
+    }
+
+    // Forward dataflow over reachable blocks
+    let mut in_state: Vec<Option<LrState>> = vec![None; nb];
+    in_state[entry_bi] = Some(LrState::InReg { sp_delta: 0 });
+    let mut work: Vec<usize> = vec![entry_bi];
+    let mut in_work = vec![false; nb];
+    in_work[entry_bi] = true;
+
+    let mut tail_deps: Vec<usize> = Vec::new();
+    let mut has_return_or_tail = false;
+
+    while let Some(bi) = work.pop() {
+        in_work[bi] = false;
+        let blk = &func.blocks[bi];
+        let mut st = in_state[bi].unwrap();
+        if blk.insns.is_empty() {
+            continue;
+        }
+        let n_insns = blk.insns.len();
+        let has_ret = blk.successors.iter().any(|e| e.kind == EdgeKind::Return);
+        let has_ind_br = blk.successors.iter().any(|e| e.kind == EdgeKind::IndirectBranch);
+        let has_call = blk
+            .successors
+            .iter()
+            .any(|e| matches!(e.kind, EdgeKind::DirectCall | EdgeKind::IndirectCall));
+        let has_switch = blk.successors.iter().any(|e| e.kind == EdgeKind::SwitchCase);
+        let has_ext_br = blk.successors.iter().any(|e| {
+            e.kind == EdgeKind::Branch && e.target.map_or(true, |t| !pc_to_bi.contains_key(&t))
+        });
+        let term_is_ctrl = has_ret || has_ind_br || has_call || has_switch || has_ext_br
+            || blk.successors.iter().any(|e| e.kind == EdgeKind::Branch);
+
+        let body_len = if term_is_ctrl { n_insns - 1 } else { n_insns };
+        let term_raw = blk.insns[n_insns - 1].raw;
+        let term_cond = (term_raw >> 28) & 0xF;
+        // Find the suffix after the last flag-writing instruction in the block:
+        // across `[cond_region_start .. body_len]`, `term_cond` is invariant, so
+        // ARMCC-interleaved conditional epilogue insns (`addeq sp; vldr; vpopeq; ldreq pc`)
+        // execute strictly on the taken path (and inverse-cond insns strictly on fallthrough).
+        let cond_region_start = if term_is_ctrl && !has_call && term_cond < 0xE {
+            let mut s = body_len;
+            while s > 0 && instruction_effects_raw(blk.insns[s - 1].raw).flag_writes == 0 {
+                s -= 1;
+            }
+            s
+        } else {
+            body_len
+        };
+        for insn in &blk.insns[..cond_region_start] {
+            st = step_insn(st, insn.raw, false);
+        }
+        let mut fallthrough_base_st = st;
+        let mut taken_st = st;
+        for insn in &blk.insns[cond_region_start..body_len] {
+            let icond = (insn.raw >> 28) & 0xF;
+            if icond == term_cond {
+                taken_st = step_insn(taken_st, (insn.raw & 0x0FFF_FFFF) | 0xE000_0000, false);
+            } else if icond == (term_cond ^ 1) {
+                fallthrough_base_st =
+                    step_insn(fallthrough_base_st, (insn.raw & 0x0FFF_FFFF) | 0xE000_0000, false);
+            } else {
+                taken_st = step_insn(taken_st, insn.raw, false);
+                fallthrough_base_st = step_insn(fallthrough_base_st, insn.raw, false);
+            }
+        }
+
+        // State right before terminator (taken_st for taken edges, post_term_st for fallthrough/resume)
+        let pre_term_st = taken_st;
+        let post_term_st = if !term_is_ctrl {
+            fallthrough_base_st
+        } else if has_call {
+            // Calls overwrite r14; if OnStack with sp_delta <= lr_off, stack slot survives!
+            let s0 = match fallthrough_base_st {
+                LrState::OnStack { sp_delta, lr_off, .. } if sp_delta <= lr_off => {
+                    LrState::OnStack { sp_delta, lr_off, lr_in_reg: false }
+                }
+                _ => LrState::Top,
+            };
+            // Conditional call (cond < 0xE) may also skip the call -> join with fallthrough_base_st
+            if term_cond < 0xE {
+                join(s0, fallthrough_base_st)
+            } else {
+                s0
+            }
+        } else {
+            // For conditional return/branch, fallthrough skipped the cond_suffix and terminator!
+            fallthrough_base_st
+        };
+
+        for e in &blk.successors {
+            match e.kind {
+                EdgeKind::Return => {
+                    has_return_or_tail = true;
+                    let cond = (term_raw >> 28) & 0xF;
+                    if cond == 0xF {
+                        return fail();
+                    }
+                    let ok = if matches!(term_raw & 0x0FFF_FFFF, 0x012F_FF1E | 0x01A0_F00E) {
+                        has_lr_in_reg(pre_term_st)
+                    } else if (term_raw & 0x0FFF_A000) == 0x08BD_8000 {
+                        // POP{cond} {..., pc}
+                        if let LrState::OnStack { sp_delta, lr_off, .. } = pre_term_st {
+                            let rmask = term_raw & 0xFFFF;
+                            let below = (rmask & ((1 << 15) - 1)).count_ones() as i32;
+                            sp_delta + below * 4 == lr_off
+                        } else {
+                            false
+                        }
+                    } else if (term_raw & 0x0FFF_F000) == 0x049D_F000 && (term_raw & 0xFFF) >= 4 {
+                        // LDR{cond} pc, [sp], #imm
+                        matches!(pre_term_st, LrState::OnStack { sp_delta, lr_off, .. } if sp_delta == lr_off)
+                    } else if (term_raw & 0x0FFF_F000) == 0x059D_F000 {
+                        // LDR{cond} pc, [sp, #imm]
+                        let imm = (term_raw & 0xFFF) as i32;
+                        matches!(pre_term_st, LrState::OnStack { sp_delta, lr_off, .. } if sp_delta + imm == lr_off)
+                    } else {
+                        false
+                    };
+                    if !ok {
+                        return fail();
+                    }
+                }
+                EdgeKind::IndirectBranch => {
+                    // BX Rm / MOV pc, Rm tail jump with r14 == entry_lr, OR `LDR{cond} pc, [sp], #imm`
+                    // (which discovery tags as IndirectBranch) popping verified `lr_off`.
+                    let cond = (term_raw >> 28) & 0xF;
+                    let is_bx = cond != 0xF && (term_raw & 0x0FFF_FFF0) == 0x012F_FF10;
+                    let is_mov_pc = cond != 0xF && (term_raw & 0x0FFF_FFF0) == 0x01A0_F000;
+                    let is_ldr_pc_pop = cond != 0xF
+                        && (term_raw & 0x0FFF_F000) == 0x049D_F000
+                        && (term_raw & 0xFFF) >= 4;
+                    let ok = if is_ldr_pc_pop {
+                        matches!(pre_term_st, LrState::OnStack { sp_delta, lr_off, .. } if sp_delta == lr_off)
+                    } else {
+                        (is_bx || is_mov_pc) && has_lr_in_reg(pre_term_st)
+                    };
+                    if !ok {
+                        return fail();
+                    }
+                    has_return_or_tail = true;
+                }
+                EdgeKind::Branch | EdgeKind::Fallthrough | EdgeKind::Resume | EdgeKind::SwitchCase => {
+                    let Some(t) = e.target else {
+                        // Unknown branch target -> emitter emits FlowKind::Branch(1), never Returned(0).
+                        continue;
+                    };
+                    if let Some(&tbi) = pc_to_bi.get(&t) {
+                        let edge_st = if e.kind == EdgeKind::Resume || e.kind == EdgeKind::Fallthrough {
+                            post_term_st
+                        } else {
+                            pre_term_st
+                        };
+                        let next_st = match in_state[tbi] {
+                            None => edge_st,
+                            Some(old) => join(old, edge_st),
+                        };
+                        if in_state[tbi] != Some(next_st) {
+                            in_state[tbi] = Some(next_st);
+                            if !in_work[tbi] {
+                                in_work[tbi] = true;
+                                work.push(tbi);
+                            }
+                        }
+                    } else if matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough) {
+                        // External tail branch/fallthrough
+                        if external_entries.contains(&t) {
+                            // External target emits FlowKind::Branch(1), never Returned(0).
+                            continue;
+                        }
+                        if let Some(&ti) = entry_to_idx.get(&t) {
+                            // Compiled tail-call target: must have r14 == entry_lr!
+                            let tail_st = if e.kind == EdgeKind::Fallthrough {
+                                post_term_st
+                            } else {
+                                pre_term_st
+                            };
+                            if !has_lr_in_reg(tail_st) {
+                                return fail();
+                            }
+                            if !tail_deps.contains(&ti) {
+                                tail_deps.push(ti);
+                            }
+                            has_return_or_tail = true;
+                        }
+                        // Non-compiled target emits FlowKind::Branch(1), never Returned(0).
+                    }
+                }
+                EdgeKind::DirectCall | EdgeKind::IndirectCall | EdgeKind::Svc | EdgeKind::Unknown => {}
+                _ => return fail(),
+            }
+        }
+    }
+
+    // Re-verify all Return / external-tail exits after fixed point converged!
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        let Some(mut st) = in_state[bi] else {
+            continue;
+        };
+        if blk.insns.is_empty() {
+            continue;
+        }
+        let n_insns = blk.insns.len();
+        let has_ret = blk.successors.iter().any(|e| e.kind == EdgeKind::Return);
+        let has_ind_br = blk.successors.iter().any(|e| e.kind == EdgeKind::IndirectBranch);
+        let has_call = blk
+            .successors
+            .iter()
+            .any(|e| matches!(e.kind, EdgeKind::DirectCall | EdgeKind::IndirectCall));
+        let has_switch = blk.successors.iter().any(|e| e.kind == EdgeKind::SwitchCase);
+        let has_ext_br = blk.successors.iter().any(|e| {
+            e.kind == EdgeKind::Branch && e.target.map_or(true, |t| !pc_to_bi.contains_key(&t))
+        });
+        let term_is_ctrl = has_ret || has_ind_br || has_call || has_switch || has_ext_br
+            || blk.successors.iter().any(|e| e.kind == EdgeKind::Branch);
+        let body_len = if term_is_ctrl { n_insns - 1 } else { n_insns };
+        let term_raw = blk.insns[n_insns - 1].raw;
+        let term_cond = (term_raw >> 28) & 0xF;
+        let cond_region_start = if term_is_ctrl && !has_call && term_cond < 0xE {
+            let mut s = body_len;
+            while s > 0 && instruction_effects_raw(blk.insns[s - 1].raw).flag_writes == 0 {
+                s -= 1;
+            }
+            s
+        } else {
+            body_len
+        };
+        for insn in &blk.insns[..cond_region_start] {
+            st = step_insn(st, insn.raw, false);
+        }
+        let mut fallthrough_st = st;
+        let mut taken_st = st;
+        for insn in &blk.insns[cond_region_start..body_len] {
+            let icond = (insn.raw >> 28) & 0xF;
+            if icond == term_cond {
+                taken_st = step_insn(taken_st, (insn.raw & 0x0FFF_FFFF) | 0xE000_0000, false);
+            } else if icond == (term_cond ^ 1) {
+                fallthrough_st =
+                    step_insn(fallthrough_st, (insn.raw & 0x0FFF_FFFF) | 0xE000_0000, false);
+            } else {
+                taken_st = step_insn(taken_st, insn.raw, false);
+                fallthrough_st = step_insn(fallthrough_st, insn.raw, false);
+            }
+        }
+        for e in &blk.successors {
+            match e.kind {
+                EdgeKind::Return => {
+                    let ok = if matches!(term_raw & 0x0FFF_FFFF, 0x012F_FF1E | 0x01A0_F00E) {
+                        has_lr_in_reg(taken_st)
+                    } else if (term_raw & 0x0FFF_A000) == 0x08BD_8000 {
+                        if let LrState::OnStack { sp_delta, lr_off, .. } = taken_st {
+                            let rmask = term_raw & 0xFFFF;
+                            let below = (rmask & ((1 << 15) - 1)).count_ones() as i32;
+                            sp_delta + below * 4 == lr_off
+                        } else {
+                            false
+                        }
+                    } else if (term_raw & 0x0FFF_F000) == 0x049D_F000 && (term_raw & 0xFFF) >= 4 {
+                        matches!(taken_st, LrState::OnStack { sp_delta, lr_off, .. } if sp_delta == lr_off)
+                    } else if (term_raw & 0x0FFF_F000) == 0x059D_F000 {
+                        let imm = (term_raw & 0xFFF) as i32;
+                        matches!(taken_st, LrState::OnStack { sp_delta, lr_off, .. } if sp_delta + imm == lr_off)
+                    } else {
+                        false
+                    };
+                    if !ok {
+                        return fail();
+                    }
+                }
+                EdgeKind::IndirectBranch => {
+                    let cond = (term_raw >> 28) & 0xF;
+                    let is_ldr_pc_pop = cond != 0xF
+                        && (term_raw & 0x0FFF_F000) == 0x049D_F000
+                        && (term_raw & 0xFFF) >= 4;
+                    let ok = if is_ldr_pc_pop {
+                        matches!(taken_st, LrState::OnStack { sp_delta, lr_off, .. } if sp_delta == lr_off)
+                    } else {
+                        has_lr_in_reg(taken_st)
+                    };
+                    if !ok {
+                        return fail();
+                    }
+                }
+                EdgeKind::Branch | EdgeKind::Fallthrough => {
+                    if let Some(t) = e.target {
+                        let check_st = if e.kind == EdgeKind::Fallthrough { fallthrough_st } else { taken_st };
+                        if !pc_to_bi.contains_key(&t)
+                            && !external_entries.contains(&t)
+                            && entry_to_idx.contains_key(&t)
+                            && !has_lr_in_reg(check_st)
+                        {
+                            return fail();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    LrVerifyInfo {
+        verified: has_return_or_tail,
         tail_deps,
     }
 }

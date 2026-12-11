@@ -2397,7 +2397,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 || self.plan.reg_map[(rd + 1) as usize].is_some()
             {
                 let d0 = self.dst_reg(0, rd);
-                let d1 = self.dst_reg(9, rd + 1);
+                let d1 = self.dst_reg(if addr_w == 14 || writeback { 9 } else { 14 }, rd + 1);
                 self.emit_fast_read64_pair(pc, addr_w, d0, d1, seed_rcache);
                 self.commit_dst(d0, rd);
                 self.commit_dst(d1, rd + 1);
@@ -2901,6 +2901,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 if let Some(re) = ret_epi {
                     self.hot().lsl_x_imm(0, 0, 32);
+                    if self.force_branch_returns {
+                        self.hot().orr_x_imm(0, 0, 1);
+                    }
                     self.hot().mov_x(1, XZR);
                     self.hot().b_lbl(re);
                 } else {
@@ -2973,6 +2976,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if let Some(re) = ret_epi {
                     self.scratch.cold.mov_w(9, 0);
                     self.scratch.cold.lsl_x_imm(0, 9, 32);
+                    if self.force_branch_returns {
+                        self.scratch.cold.orr_x_imm(0, 0, 1);
+                    }
                     self.scratch.cold.mov_x(1, XZR);
                     self.scratch.cold.b_lbl(re);
                 } else {
