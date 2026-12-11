@@ -2,6 +2,7 @@
 name = "starboard_kit_tools"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-or-later"
 description = "Zero-dependency Rust build-kit & Switch toolchain utilities (check-elf, patch-unwind, runtime-fingerprint, generated-digest, process-manifest, extract-dump, ninja-progress)"
 
 [dependencies]
