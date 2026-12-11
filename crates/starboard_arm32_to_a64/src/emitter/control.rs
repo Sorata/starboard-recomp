@@ -1059,7 +1059,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let ind_call_flags_dead = self.fast_abi
                 && self.ctx.callee_flags.map_or(false, |cf| cf.indirect_call_flags == 0)
                 && self.block_live_in.get(&return_pc).copied().unwrap_or(0xF) == 0;
-            if cond == 0xE
+            if cond != 0xF
                 && !self.ctx.cfg.block_entry_hooks
                 && (!self.flags_dirty_in_block || ind_call_flags_dead)
             {
@@ -1100,10 +1100,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_r, true);
             Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_r, true);
             self.clear_recent();
-            if cond == 0xE
+            if cond != 0xF
                 && !self.ctx.cfg.block_entry_hooks
                 && (self.block_live_in.get(&return_pc).copied().unwrap_or(0xF) == 0
-                    || self.clean_passthrough.contains(&return_pc))
+                    || (cond == 0xE && self.clean_passthrough.contains(&return_pc)))
             {
                 self.hw_nzcv_valid = false;
                 self.hw_nz_valid = false;
@@ -1112,7 +1112,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 self.emit_reload_flags(false);
             }
-            let ind_fpscr_preserved = cond == 0xE
+            let ind_fpscr_preserved = cond != 0xF
                 && !self.ctx.cfg.block_entry_hooks
                 && self.ctx.program_info.map_or(false, |p| !p.any_indirect_writes_fpscr);
             if !ind_fpscr_preserved {
@@ -1353,7 +1353,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let ind_call_flags_dead = self.fast_abi
             && self.ctx.callee_flags.map_or(false, |cf| cf.indirect_call_flags == 0)
             && self.block_live_in.get(&return_pc).copied().unwrap_or(0xF) == 0;
-        if cond == 0xE
+        if cond != 0xF
             && !self.ctx.cfg.block_entry_hooks
             && (!self.flags_dirty_in_block || ind_call_flags_dead)
         {
@@ -1395,10 +1395,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_r, true);
         Self::emit_paired_vfp_ops(&mut self.scratch.body, &vfp_r, true);
         self.clear_recent();
-        if cond == 0xE
+        if cond != 0xF
             && !self.ctx.cfg.block_entry_hooks
             && (self.block_live_in.get(&return_pc).copied().unwrap_or(0xF) == 0
-                || self.clean_passthrough.contains(&return_pc))
+                || (cond == 0xE && self.clean_passthrough.contains(&return_pc)))
         {
             self.hw_nzcv_valid = false;
             self.hw_nz_valid = false;
@@ -1407,7 +1407,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else {
             self.emit_reload_flags(false);
         }
-        let ind_fpscr_preserved = cond == 0xE
+        let ind_fpscr_preserved = cond != 0xF
             && !self.ctx.cfg.block_entry_hooks
             && self.ctx.program_info.map_or(false, |p| !p.any_indirect_writes_fpscr);
         if !ind_fpscr_preserved {

@@ -38,8 +38,8 @@ pub struct CalleeSummary {
     pub vfp_writes: u32,
     pub may_throw: bool,
     pub writes_fpscr_mode: bool,
-    /// BJ3: Callee-saved GPRs (`r4..r11`, subset of `0x0FF0`) guaranteed identical on normal
-    /// return (`x0 == return_pc`) via verified stack `PUSH`/`POP` frame or untouched+transitive
+    /// BJ3 + CB1: Callee-saved GPRs (`r4..r11, sp`, subset of `0x2FF0`) guaranteed identical on
+    /// normal return (`x0 == return_pc`) via verified stack `PUSH`/`POP` frame or untouched+transitive
     /// preservation — even when `may_throw == true`.
     pub preserved_gprs: u16,
     /// BJ3: Callee-saved VFP lanes (`s16..s31`, subset of `0xFFFF_0000`) guaranteed identical
@@ -54,9 +54,9 @@ pub struct AsmProgramInfo {
     /// AZ2: Fast-ABI entries that have >= 1 extra dispatch (resume) entry != `func.entry`
     /// and therefore inspect `w0` (`is_resume`) in their prologue.
     pub has_resume_entries: HashSet<u32>,
-    /// AZ3: Compiled entries provably guaranteed never to modify `r14` (`lr`) and to produce
-    /// `Sm3dlWholeAotFlowKind::Returned` (kind == 0) ONLY via `BX{cond} lr` / `MOV{cond} pc, lr`
-    /// (or a direct tail-call chain of such functions). Direct `BL` callers can check `cbnz w0`.
+    /// AZ3 + CB2: Compiled entries provably guaranteed to produce `Sm3dlWholeAotFlowKind::Returned`
+    /// (kind == 0) ONLY with `pc == entry_lr` (either never modifying `lr` or verified stack-saved
+    /// `PUSH/STR lr` -> `POP/LDR pc` with no indirect/unknown callees). Direct `BL` callers check `cbnz w0`.
     pub returns_entry_lr: HashSet<u32>,
     /// BY2: True if any `can_be_indirect_target` compiled function (or any external entry not
     /// proven VFP-free in `external_access`) may modify VFP `FPSCR` control bits (`VMSR FPSCR`).
@@ -1037,6 +1037,7 @@ pub fn compute_asm_program_info_with_ext(
     let mut all_callees: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut stack_pres_g = vec![0u16; n];
     let mut stack_pres_v = vec![0u32; n];
+    let mut stack_ret_lr = vec![false; n];
     let mut stack_tail_deps: Vec<Vec<usize>> = vec![Vec::new(); n];
 
     for (fi, func) in functions.iter().enumerate() {
@@ -1046,11 +1047,11 @@ pub fn compute_asm_program_info_with_ext(
         if func.effective_dispatch_entries().iter().any(|&e| e != func.entry) {
             has_resume_entries.insert(func.entry);
         }
-        let (sp_g, sp_v, sp_tails) =
-            analyze_stack_preserved_regs(func, external_entries, &entry_to_idx);
-        stack_pres_g[fi] = sp_g;
-        stack_pres_v[fi] = sp_v;
-        stack_tail_deps[fi] = sp_tails;
+        let sp_info = analyze_stack_preserved_regs(func, external_entries, &entry_to_idx);
+        stack_pres_g[fi] = sp_info.gprs;
+        stack_pres_v[fi] = sp_info.vfp;
+        stack_ret_lr[fi] = sp_info.returns_entry_lr;
+        stack_tail_deps[fi] = sp_info.tail_deps;
 
         let mut gr = 0u16;
         let mut gw = 0u16;
@@ -1316,12 +1317,17 @@ pub fn compute_asm_program_info_with_ext(
         may_throw[fi] = mt;
         writes_fpscr[fi] = wf;
         has_ind_transfer[fi] = ind_xfer;
-        ret_lr_ok[fi] = lr_ok || push_pop_lr_ok;
+        let stack_lr_cand = stack_ret_lr[fi] && local_no_unknown[fi];
+        ret_lr_ok[fi] = lr_ok || push_pop_lr_ok || stack_lr_cand;
         for &ti in &cset {
             callers[ti].push(fi);
         }
         all_callees[fi] = cset;
-        if lr_ok {
+        if stack_lr_cand && !lr_ok && !push_pop_lr_ok {
+            for &ti in &all_callees[fi] {
+                ret_lr_tail_callers[ti].push(fi);
+            }
+        } else if lr_ok {
             for ti in lr_tails {
                 ret_lr_tail_callers[ti].push(fi);
             }
@@ -1407,17 +1413,18 @@ pub fn compute_asm_program_info_with_ext(
         }
     }
 
-    // BJ3: Greatest fixed-point for callee-saved GPR (`r4..r11`) and VFP (`s16..s31`) preservation.
+    // BJ3 + CB1: Greatest fixed-point for callee-saved GPR (`r4..r11, sp` = `0x2FF0`) and VFP
+    // (`s16..s31`) preservation.
     // A register is preserved by `fi` if EITHER:
     //   1. `fi` strictly stack-saves & restores it (`stack_pres_*[fi]`) AND all tail-callees preserve it, OR
-    //   2. `fi` has no unknown/indirect calls (`local_no_unknown[fi]`), does not write it locally or via
-    //      known external calls, AND all direct/tail callees preserve it.
+    //   2. `fi` has no unknown/indirect calls (`local_no_unknown[fi]`), does not write it locally or
+    //      via known external calls, AND all direct/tail callees preserve it.
     let mut pres_g = vec![0u16; n];
     let mut pres_v = vec![0u32; n];
     for (fi, f) in functions.iter().enumerate() {
         if !external_entries.contains(&f.entry) && !f.blocks.is_empty() {
             let unt_g = if local_no_unknown[fi] {
-                0x0FF0 & !local_gpr_w[fi] & !local_ext_clobber_g[fi]
+                0x2FF0 & !local_gpr_w[fi] & !local_ext_clobber_g[fi]
             } else {
                 0
             };
@@ -1445,7 +1452,7 @@ pub fn compute_asm_program_info_with_ext(
             }
             let (mut from_unt_g, mut from_unt_v) = if local_no_unknown[fi] {
                 (
-                    0x0FF0 & !local_gpr_w[fi] & !local_ext_clobber_g[fi],
+                    0x2FF0 & !local_gpr_w[fi] & !local_ext_clobber_g[fi],
                     0xFFFF_0000 & !local_vfp_w[fi] & !local_ext_clobber_v[fi],
                 )
             } else {
@@ -1497,30 +1504,44 @@ pub fn compute_asm_program_info_with_ext(
     }
 }
 
-/// BJ3: Strict static stack-frame verifier returning `(stack_pres_gprs, stack_pres_vfp, tail_deps)`.
-/// Proves that `r4..r11` / `s16..s31` bits are saved in the entry prologue to fixed `sp_entry`-relative
-/// stack slots, never modified via `[sp]` stores or escaping saved-area pointers, and restored from
-/// those exact stack slots on every return or direct tail-call exit (with `sp` balanced back to 0).
+struct StackPreservedInfo {
+    gprs: u16,
+    vfp: u32,
+    returns_entry_lr: bool,
+    tail_deps: Vec<usize>,
+}
+
+/// BJ3 + CB1 + CB2: Strict static stack-frame verifier returning `StackPreservedInfo`.
+/// Proves that `r4..r11` / `s16..s31` / `lr` slots are saved in the entry prologue to fixed
+/// `sp_entry`-relative stack slots, never modified via `[sp]` stores or escaping saved-area
+/// pointers, and restored from those exact stack slots on every return or direct tail-call exit
+/// (with `sp` balanced back to 0).
 fn analyze_stack_preserved_regs(
     func: &IrFunction,
     external_entries: &HashSet<u32>,
     entry_to_idx: &HashMap<u32, usize>,
-) -> (u16, u32, Vec<usize>) {
+) -> StackPreservedInfo {
+    let empty = || StackPreservedInfo {
+        gprs: 0,
+        vfp: 0,
+        returns_entry_lr: false,
+        tail_deps: Vec::new(),
+    };
     if external_entries.contains(&func.entry) || func.blocks.is_empty() {
-        return (0, 0, Vec::new());
+        return empty();
     }
     let entry_reentered = func
         .blocks
         .iter()
         .any(|b| b.successors.iter().any(|e| e.target == Some(func.entry)));
     if entry_reentered {
-        return (0, 0, Vec::new());
+        return empty();
     }
     let Some(entry_blk) = func.blocks.iter().find(|b| b.pc == func.entry) else {
-        return (0, 0, Vec::new());
+        return empty();
     };
     if entry_blk.insns.is_empty() {
-        return (0, 0, Vec::new());
+        return empty();
     }
     let block_pcs: HashSet<u32> = func.blocks.iter().map(|b| b.pc).collect();
 
@@ -1528,9 +1549,11 @@ fn analyze_stack_preserved_regs(
     // and optional SUB sp, sp, #imm, recording exact `sp_entry`-relative slot offsets.
     let mut sp_delta: i32 = 0;
     let mut g_slots: [Option<i32>; 12] = [None; 12];
+    let mut lr_slot: Option<i32> = None;
     let mut v_slots: [Option<i32>; 32] = [None; 32];
-    let mut saw_push = false;
+    let mut push_count = 0u8;
     let mut saw_vpush = false;
+    let mut g_written_before_push = 0u16;
     let mut v_written_before_vpush = 0u32;
     let mut pro_end = 0usize;
 
@@ -1539,37 +1562,51 @@ fn analyze_stack_preserved_regs(
         if (raw >> 28) != 0xE {
             break;
         }
-        // Unconditional PUSH {regs} (`STMDB sp!, {regs}` with sp=0, pc=0)
-        if !saw_push && (raw & 0xFFFF_A000) == 0xE92D_0000 && (raw & 0xFFFF) != 0 {
+        // Unconditional PUSH {regs} (`STMDB sp!, {regs}` with sp=0, pc=0; allow up to 2 pushes)
+        if push_count < 2 && (raw & 0xFFFF_A000) == 0xE92D_0000 && (raw & 0xFFFF) != 0 {
             let rmask = raw & 0xFFFF;
             let cnt = rmask.count_ones() as i32;
             sp_delta -= cnt * 4;
             let mut off = sp_delta;
             for r in 0..16usize {
                 if (rmask & (1u32 << r)) != 0 {
-                    if (4..=11).contains(&r) {
+                    if (4..=11).contains(&r)
+                        && g_slots[r].is_none()
+                        && (g_written_before_push & (1u16 << r)) == 0
+                    {
                         g_slots[r] = Some(off);
+                    } else if r == 14
+                        && lr_slot.is_none()
+                        && (g_written_before_push & (1u16 << 14)) == 0
+                    {
+                        lr_slot = Some(off);
                     }
                     off += 4;
                 }
             }
-            saw_push = true;
+            push_count += 1;
             pro_end = ii + 1;
             continue;
         }
-        // Unconditional single-reg `STR r4..r11, [sp, #-4]!`
-        if !saw_push && (raw & 0xFFFF_0FFF) == 0xE52D_0004 {
+        // Unconditional single-reg `STR r4..r11/lr, [sp, #-4]!`
+        if push_count == 0 && (raw & 0xFFFF_0FFF) == 0xE52D_0004 {
             let rt = ((raw >> 12) & 0xF) as usize;
-            if (4..=11).contains(&rt) {
+            if (4..=11).contains(&rt) && (g_written_before_push & (1u16 << rt)) == 0 {
                 sp_delta -= 4;
                 g_slots[rt] = Some(sp_delta);
-                saw_push = true;
+                push_count = 1;
+                pro_end = ii + 1;
+                continue;
+            } else if rt == 14 && (g_written_before_push & (1u16 << 14)) == 0 {
+                sp_delta -= 4;
+                lr_slot = Some(sp_delta);
+                push_count = 1;
                 pro_end = ii + 1;
                 continue;
             }
         }
         // Unconditional `VPUSH {s/d...}` (`ED2D_0A00` / `ED2D_0B00`)
-        if saw_push && !saw_vpush && (raw & 0xFFBF_0E00) == 0xED2D_0A00 {
+        if push_count > 0 && !saw_vpush && (raw & 0xFFBF_0E00) == 0xED2D_0A00 {
             let is_dbl = (raw & (1 << 8)) != 0;
             let hb = (raw & (1 << 22)) != 0;
             let words = (raw & 0xFF) as usize;
@@ -1610,7 +1647,12 @@ fn analyze_stack_preserved_regs(
         {
             break;
         }
+        g_written_before_push |= igw;
         v_written_before_vpush |= ivw;
+    }
+
+    if sp_delta == 0 {
+        return empty();
     }
 
     let mut g_ok = 0u16;
@@ -1623,6 +1665,11 @@ fn analyze_stack_preserved_regs(
             g_hi = g_hi.max(off + 4);
         }
     }
+    let mut lr_ok = lr_slot.is_some();
+    let (lr_lo, lr_hi) = match lr_slot {
+        Some(off) => (off, off + 4),
+        None => (i32::MAX, i32::MIN),
+    };
     let mut v_ok = 0u32;
     let mut v_lo = i32::MAX;
     let mut v_hi = i32::MIN;
@@ -1633,11 +1680,8 @@ fn analyze_stack_preserved_regs(
             v_hi = v_hi.max(off + 4);
         }
     }
-    if g_ok == 0 && v_ok == 0 {
-        return (0, 0, Vec::new());
-    }
 
-    let check_epilogue = |insns: &[crate::ir::IrInsn], is_ret: bool| -> Option<(usize, u16, u32)> {
+    let check_epilogue = |insns: &[crate::ir::IrInsn], is_ret: bool| -> Option<(usize, u16, u32, bool)> {
         let n_i = insns.len();
         if n_i == 0 {
             return None;
@@ -1648,9 +1692,11 @@ fn analyze_stack_preserved_regs(
             return None;
         }
         let mut end_pos = n_i;
+        let mut ret_via_lr = false;
         if is_ret {
             if matches!(tr & 0x0FFF_FFFF, 0x012F_FF1E | 0x01A0_F00E) {
                 end_pos -= 1;
+                ret_via_lr = true;
             } else if (tr & 0x0FFF_A000) == 0x08BD_8000 || (tr & 0x0FFF_FFFF) == 0x049D_F004 {
                 // POP {..., pc} or LDR pc, [sp], #4 is itself an SP op
             } else {
@@ -1662,17 +1708,60 @@ fn analyze_stack_preserved_regs(
                 return None;
             }
             end_pos -= 1;
+            ret_via_lr = true;
         }
-        let mut epi_ops: [u32; 5] = [0; 5];
+        let mut epi_ops: [u32; 6] = [0; 6];
         let mut epi_len = 0usize;
         let mut p = end_pos;
-        while p > 0 && epi_len < 5 {
+        // CB1: Allow up to 2 pure scratch ALU ops (same cond, writing only r0..r3/r12, no sp
+        // read/write, no memory write, no PC write, no flag write if cond != 0xE) between
+        // POP/ADD sp and BX lr / B tail (e.g. `POP {r4, lr}; MOV r0, #0; B tail`).
+        if ret_via_lr {
+            let mut scratch_skipped = 0usize;
+            while p > 0 && scratch_skipped < 2 {
+                let r = insns[p - 1].raw;
+                if ((r >> 28) & 0xF) != cond {
+                    break;
+                }
+                if (r & 0x0FFF_A000) == 0x08BD_0000
+                    || (r & 0x0FFF_0FFF) == 0x049D_0004
+                    || (r & 0x0FBF_0E00) == 0x0CBD_0A00
+                    || (r & 0x0FFF_F000) == 0x028D_D000
+                {
+                    break;
+                }
+                let top = (r >> 26) & 3;
+                let (igr, igw, _, ivw, imt) = insn_gpr_vfp_rw(r);
+                let is_pure_alu = (top == 0
+                    && !matches!(r & 0x0FFF_FFF0, 0x012F_FF10 | 0x012F_FF30)
+                    && !(((r >> 12) & 0xF) == 15 && !matches!((r >> 21) & 0xF, 0x8..=0xB)))
+                    || (top == 1 && (r & 0x0200_0010) == 0x0200_0010 && ((r >> 12) & 0xF) != 15);
+                if is_pure_alu
+                    && !imt
+                    && !insn_may_write_memory(r)
+                    && (igr & (1 << 13)) == 0
+                    && (igw & 0x6FF0) == 0
+                    && ivw == 0
+                    && (cond == 0xE || instruction_effects_raw(r).flag_writes == 0)
+                {
+                    p -= 1;
+                    scratch_skipped += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        while p > 0 && epi_len < 6 {
             let r = insns[p - 1].raw;
             if ((r >> 28) & 0xF) != cond {
                 break;
             }
+            let is_pop_pc = (r & 0x0FFF_A000) == 0x08BD_8000 || (r & 0x0FFF_FFFF) == 0x049D_F004;
+            if is_pop_pc && (epi_len > 0 || ret_via_lr) {
+                break;
+            }
             if (r & 0x0FFF_A000) == 0x08BD_0000
-                || (r & 0x0FFF_A000) == 0x08BD_8000
+                || is_pop_pc
                 || (r & 0x0FFF_0FFF) == 0x049D_0004
                 || (r & 0x0FBF_0E00) == 0x0CBD_0A00
                 || (r & 0x0FFF_F000) == 0x028D_D000
@@ -1687,6 +1776,8 @@ fn analyze_stack_preserved_regs(
         let mut cur_sp = sp_delta;
         let mut rest_g = 0u16;
         let mut rest_v = 0u32;
+        let mut rest_lr = false;
+        let mut rest_pc = false;
         for r in epi_ops[..epi_len].iter().rev().copied() {
             if (r & 0x0FFF_F000) == 0x028D_D000 {
                 let imm = (r & 0xFF).rotate_right(((r >> 8) & 0xF) * 2) as i32;
@@ -1710,6 +1801,10 @@ fn analyze_stack_preserved_regs(
                 let rt = ((r >> 12) & 0xF) as usize;
                 if (4..=11).contains(&rt) && g_slots[rt] == Some(cur_sp) {
                     rest_g |= 1u16 << rt;
+                } else if rt == 14 {
+                    rest_lr = lr_slot == Some(cur_sp);
+                } else if rt == 15 {
+                    rest_pc = lr_slot == Some(cur_sp);
                 }
                 cur_sp += 4;
             } else if (r & 0x0FFF_A000) == 0x08BD_0000 || (r & 0x0FFF_A000) == 0x08BD_8000 {
@@ -1719,6 +1814,10 @@ fn analyze_stack_preserved_regs(
                     if (rmask & (1u32 << reg)) != 0 {
                         if (4..=11).contains(&reg) && g_slots[reg] == Some(off) {
                             rest_g |= 1u16 << reg;
+                        } else if reg == 14 {
+                            rest_lr = lr_slot == Some(off);
+                        } else if reg == 15 {
+                            rest_pc = lr_slot == Some(off);
                         }
                         off += 4;
                     }
@@ -1729,14 +1828,15 @@ fn analyze_stack_preserved_regs(
         if cur_sp != 0 {
             return None;
         }
-        Some((p, rest_g, rest_v))
+        let epi_lr_ok = if ret_via_lr { rest_lr } else { rest_pc };
+        Some((p, rest_g, rest_v, epi_lr_ok))
     };
 
     let mut has_exit = false;
     let mut tail_deps: Vec<usize> = Vec::new();
     for blk in &func.blocks {
         if blk.successors.is_empty() {
-            return (0, 0, Vec::new());
+            return empty();
         }
         let mut blk_ret = false;
         let mut blk_ext_tail: Option<usize> = None;
@@ -1745,37 +1845,38 @@ fn analyze_stack_preserved_regs(
                 EdgeKind::Return => blk_ret = true,
                 EdgeKind::Branch | EdgeKind::Fallthrough | EdgeKind::Resume | EdgeKind::SwitchCase => {
                     let Some(t) = e.target else {
-                        return (0, 0, Vec::new());
+                        return empty();
                     };
                     if !block_pcs.contains(&t) {
                         if e.kind == EdgeKind::Branch && !external_entries.contains(&t) {
                             if let Some(&ti) = entry_to_idx.get(&t) {
                                 if blk_ext_tail.is_some() && blk_ext_tail != Some(ti) {
-                                    return (0, 0, Vec::new());
+                                    return empty();
                                 }
                                 blk_ext_tail = Some(ti);
                                 continue;
                             }
                         }
-                        return (0, 0, Vec::new());
+                        return empty();
                     }
                 }
                 EdgeKind::DirectCall | EdgeKind::IndirectCall => {}
-                _ => return (0, 0, Vec::new()),
+                _ => return empty(),
             }
         }
         if blk_ret && blk_ext_tail.is_some() {
-            return (0, 0, Vec::new());
+            return empty();
         }
         let mut end_i = blk.insns.len();
         if blk_ret || blk_ext_tail.is_some() {
             has_exit = true;
-            let Some((epi_start, rg, rv)) = check_epilogue(&blk.insns, blk_ret) else {
-                return (0, 0, Vec::new());
+            let Some((epi_start, rg, rv, rlr)) = check_epilogue(&blk.insns, blk_ret) else {
+                return empty();
             };
             end_i = epi_start;
             g_ok &= rg;
             v_ok &= rv;
+            lr_ok &= rlr;
             if let Some(ti) = blk_ext_tail {
                 if !tail_deps.contains(&ti) {
                     tail_deps.push(ti);
@@ -1784,13 +1885,13 @@ fn analyze_stack_preserved_regs(
         }
         let start_i = if blk.pc == func.entry { pro_end } else { 0 };
         if start_i > end_i {
-            return (0, 0, Vec::new());
+            return empty();
         }
         for insn in &blk.insns[start_i..end_i] {
             let raw = insn.raw;
             let (igr, igw, _, _, _) = insn_gpr_vfp_rw(raw);
             if (igw & (1 << 13)) != 0 {
-                return (0, 0, Vec::new());
+                return empty();
             }
             if (igr & (1 << 13)) == 0 {
                 continue;
@@ -1799,7 +1900,8 @@ fn analyze_stack_preserved_regs(
             if cond == 0xF {
                 g_ok = 0;
                 v_ok = 0;
-                break;
+                lr_ok = false;
+                continue;
             }
             let top = (raw >> 26) & 3;
             let mut kill_range = |lo: i32, hi: i32| {
@@ -1809,19 +1911,19 @@ fn analyze_stack_preserved_regs(
                 if v_ok != 0 && hi > v_lo && lo < v_hi {
                     v_ok = 0;
                 }
+                if lr_ok && hi > lr_lo && lo < lr_hi {
+                    lr_ok = false;
+                }
             };
             match top {
                 0 => {
                     if (raw & 0x0FFF_0FFF) == 0x01A0_000D {
-                        // MOV rd, sp -> address is sp_delta
                         kill_range(sp_delta, sp_delta + 1);
                     } else if (raw & 0x0FEF_0000) == 0x028D_0000 {
-                        // ADD{S} rd, sp, #imm
                         let imm = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2) as i32;
                         let addr = sp_delta.wrapping_add(imm);
                         kill_range(addr, addr + 1);
                     } else if (raw & 0x0FEF_0000) == 0x024D_0000 {
-                        // SUB{S} rd, sp, #imm
                         let imm = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2) as i32;
                         let addr = sp_delta.wrapping_sub(imm);
                         kill_range(addr, addr + 1);
@@ -1846,20 +1948,24 @@ fn analyze_stack_preserved_regs(
                             } else {
                                 g_ok = 0;
                                 v_ok = 0;
+                                lr_ok = false;
                             }
                         } else if rn != 13 {
                             g_ok = 0;
                             v_ok = 0;
+                            lr_ok = false;
                         }
                     } else {
                         g_ok = 0;
                         v_ok = 0;
+                        lr_ok = false;
                     }
                 }
                 1 => {
                     if (raw & 0x0200_0010) == 0x0200_0010 {
                         g_ok = 0;
                         v_ok = 0;
+                        lr_ok = false;
                     } else {
                         let rn = (raw >> 16) & 0xF;
                         let is_load = (raw & (1 << 20)) != 0;
@@ -1871,18 +1977,20 @@ fn analyze_stack_preserved_regs(
                             } else {
                                 g_ok = 0;
                                 v_ok = 0;
+                                lr_ok = false;
                             }
                         } else if !is_load || rn != 13 {
                             g_ok = 0;
                             v_ok = 0;
+                            lr_ok = false;
                         }
                     }
                 }
                 2 => {
-                    // LDM sp without writeback is safe; STM sp or anything else clears
                     if !((raw & 0x0200_0000) == 0 && (raw & (1 << 20)) != 0 && ((raw >> 16) & 0xF) == 13) {
                         g_ok = 0;
                         v_ok = 0;
+                        lr_ok = false;
                     }
                 }
                 _ => {
@@ -1896,27 +2004,28 @@ fn analyze_stack_preserved_regs(
                         } else {
                             g_ok = 0;
                             v_ok = 0;
+                            lr_ok = false;
                         }
                     } else if (raw & 0x0E00_0E00) == 0x0C00_0A00 && (raw & (1 << 20)) != 0 {
                         // VLDM from [sp] without writeback
                     } else {
                         g_ok = 0;
                         v_ok = 0;
+                        lr_ok = false;
                     }
                 }
             }
-            if g_ok == 0 && v_ok == 0 {
-                return (0, 0, Vec::new());
-            }
-        }
-        if g_ok == 0 && v_ok == 0 {
-            return (0, 0, Vec::new());
         }
     }
     if !has_exit {
-        return (0, 0, Vec::new());
+        return empty();
     }
-    (g_ok, v_ok, tail_deps)
+    StackPreservedInfo {
+        gprs: g_ok | (1u16 << 13),
+        vfp: v_ok,
+        returns_entry_lr: lr_ok,
+        tail_deps,
+    }
 }
 
 /// BB3: Conservative check for whether an ARM32 instruction can write guest memory.

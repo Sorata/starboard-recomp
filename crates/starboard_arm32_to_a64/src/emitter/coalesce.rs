@@ -3546,57 +3546,68 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if k + 1 < count {
                     let (_, off1, reg1) = run[k + 1];
                     let rel1 = (off1 - rel_base) as i32;
-                    if rel1 == rel0 + 4 {
+                    if rel1 == rel0 + 4 || (rel1 == rel0 - 4 && reg1 != reg0) {
+                        let asc = rel1 == rel0 + 4;
+                        let (lo_rel, r_lo, r_hi, i_lo, i_hi) = if asc {
+                            (rel0, reg0, reg1, k, k + 1)
+                        } else {
+                            (rel1, reg1, reg0, k + 1, k)
+                        };
                         if is_vfp {
-                            let d0 = vfp_map[reg0 as usize].map_or(0u32, |s| s as u32);
-                            let d1 = vfp_map[reg1 as usize].map_or(1u32, |s| s as u32);
+                            let d0 = vfp_map[r_lo as usize].map_or(0u32, |s| s as u32);
+                            let d1 = vfp_map[r_hi as usize].map_or(1u32, |s| s as u32);
                             if d0 != d1 {
-                                out.ldp_s(d0, d1, base_ptr, rel0);
-                                if vfp_map[reg0 as usize].is_none()
-                                    && vfp_map[reg1 as usize].is_none()
-                                    && reg1 == reg0 + 1
+                                out.ldp_s(d0, d1, base_ptr, lo_rel);
+                                if vfp_map[r_lo as usize].is_none()
+                                    && vfp_map[r_hi as usize].is_none()
+                                    && r_hi == r_lo + 1
                                 {
-                                    out.stp_s(0, 1, 23, (OFF_GUEST_VFP + (reg0 as u32) * 4) as i32);
+                                    out.stp_s(0, 1, 23, (OFF_GUEST_VFP + (r_lo as u32) * 4) as i32);
                                 } else {
-                                    if vfp_map[reg0 as usize].is_none() {
-                                        out.str_s(0, 23, OFF_GUEST_VFP + (reg0 as u32) * 4);
+                                    if vfp_map[r_lo as usize].is_none() {
+                                        out.str_s(0, 23, OFF_GUEST_VFP + (r_lo as u32) * 4);
                                     }
-                                    if vfp_map[reg1 as usize].is_none() {
-                                        out.str_s(1, 23, OFF_GUEST_VFP + (reg1 as u32) * 4);
+                                    if vfp_map[r_hi as usize].is_none() {
+                                        out.str_s(1, 23, OFF_GUEST_VFP + (r_hi as u32) * 4);
                                     }
                                 }
                                 paired = true;
                             }
                         } else {
-                            let s0 = if keep_w14_idx == Some(k) {
+                            let s0 = if keep_w14_idx == Some(i_lo) {
                                 14u32
-                            } else if keep_w0_idx == Some(k) {
+                            } else if keep_w0_idx == Some(i_lo) {
                                 0u32
                             } else {
                                 9u32
                             };
-                            let s1 = if keep_w14_idx == Some(k + 1) {
+                            let s1 = if keep_w14_idx == Some(i_hi) {
                                 14u32
-                            } else if keep_w0_idx == Some(k + 1) {
+                            } else if keep_w0_idx == Some(i_hi) {
                                 0u32
                             } else {
                                 10u32
                             };
-                            let d0 = reg_map[reg0 as usize].map_or(s0, |h| h as u32);
-                            let d1 = reg_map[reg1 as usize].map_or(s1, |h| h as u32);
+                            let d0 = reg_map[r_lo as usize].map_or(s0, |h| h as u32);
+                            let d1 = reg_map[r_hi as usize].map_or(s1, |h| h as u32);
                             if d0 != d1 {
-                                out.ldp_w(d0, d1, base_ptr, rel0);
-                                if reg_map[reg0 as usize].is_none()
-                                    && reg_map[reg1 as usize].is_none()
-                                    && reg1 == reg0 + 1
+                                out.ldp_w(d0, d1, base_ptr, lo_rel);
+                                if reg_map[r_lo as usize].is_none()
+                                    && reg_map[r_hi as usize].is_none()
+                                    && r_hi == r_lo + 1
                                 {
-                                    out.stp_w(s0, s1, 21, (OFF_STATE_R + (reg0 as u32) * 4) as i32);
+                                    out.stp_w(s0, s1, 21, (OFF_STATE_R + (r_lo as u32) * 4) as i32);
+                                } else if reg_map[r_lo as usize].is_none()
+                                    && reg_map[r_hi as usize].is_none()
+                                    && r_lo == r_hi + 1
+                                {
+                                    out.stp_w(s1, s0, 21, (OFF_STATE_R + (r_hi as u32) * 4) as i32);
                                 } else {
-                                    if reg_map[reg0 as usize].is_none() {
-                                        out.str_w(s0, 21, OFF_STATE_R + (reg0 as u32) * 4);
+                                    if reg_map[r_lo as usize].is_none() {
+                                        out.str_w(s0, 21, OFF_STATE_R + (r_lo as u32) * 4);
                                     }
-                                    if reg_map[reg1 as usize].is_none() {
-                                        out.str_w(s1, 21, OFF_STATE_R + (reg1 as u32) * 4);
+                                    if reg_map[r_hi as usize].is_none() {
+                                        out.str_w(s1, 21, OFF_STATE_R + (r_hi as u32) * 4);
                                     }
                                 }
                                 paired = true;
@@ -4021,60 +4032,76 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 continue;
             }
-            if k + 1 < count && (run[k + 1].1 - store_rel_base) == rel0 + 4 {
-                let reg1 = run[k + 1].2;
+            if k + 1 < count
+                && ((run[k + 1].1 - store_rel_base) == rel0 + 4
+                    || (run[k + 1].1 - store_rel_base) == rel0 - 4)
+            {
+                let rel1 = (run[k + 1].1 - store_rel_base) as i32;
+                let (lo_rel, r_lo, r_hi) = if rel1 == rel0 + 4 {
+                    (rel0, reg0, run[k + 1].2)
+                } else {
+                    (rel1, run[k + 1].2, reg0)
+                };
                 if is_vfp {
-                    if vfp_map[reg0 as usize].is_none()
-                        && vfp_map[reg1 as usize].is_none()
-                        && reg1 == reg0 + 1
+                    if vfp_map[r_lo as usize].is_none()
+                        && vfp_map[r_hi as usize].is_none()
+                        && r_hi == r_lo + 1
                     {
-                        self.hot().ldp_s(0, 1, 23, (OFF_GUEST_VFP + (reg0 as u32) * 4) as i32);
-                        self.hot().stp_s(0, 1, base_ptr, rel0);
+                        self.hot().ldp_s(0, 1, 23, (OFF_GUEST_VFP + (r_lo as u32) * 4) as i32);
+                        self.hot().stp_s(0, 1, base_ptr, lo_rel);
                     } else {
-                        let s0 = if let Some(s) = vfp_map[reg0 as usize] {
+                        let s0 = if let Some(s) = vfp_map[r_lo as usize] {
                             s as u32
                         } else {
-                            self.hot().ldr_s(0, 23, OFF_GUEST_VFP + (reg0 as u32) * 4);
+                            self.hot().ldr_s(0, 23, OFF_GUEST_VFP + (r_lo as u32) * 4);
                             0
                         };
-                        let s1 = if reg1 == reg0 {
+                        let s1 = if r_hi == r_lo {
                             s0
-                        } else if let Some(s) = vfp_map[reg1 as usize] {
+                        } else if let Some(s) = vfp_map[r_hi as usize] {
                             s as u32
                         } else {
-                            self.hot().ldr_s(1, 23, OFF_GUEST_VFP + (reg1 as u32) * 4);
+                            self.hot().ldr_s(1, 23, OFF_GUEST_VFP + (r_hi as u32) * 4);
                             1
                         };
-                        self.hot().stp_s(s0, s1, base_ptr, rel0);
+                        self.hot().stp_s(s0, s1, base_ptr, lo_rel);
                     }
-                } else if reg_map[reg0 as usize].is_none()
-                    && reg_map[reg1 as usize].is_none()
-                    && reg1 == reg0 + 1
-                    && live_recent(reg0).is_none()
-                    && live_recent(reg1).is_none()
+                } else if reg_map[r_lo as usize].is_none()
+                    && reg_map[r_hi as usize].is_none()
+                    && r_hi == r_lo + 1
+                    && live_recent(r_lo).is_none()
+                    && live_recent(r_hi).is_none()
                 {
-                    self.hot().ldp_w(9, 10, 21, (OFF_STATE_R + (reg0 as u32) * 4) as i32);
-                    self.hot().stp_w(9, 10, base_ptr, rel0);
+                    self.hot().ldp_w(9, 10, 21, (OFF_STATE_R + (r_lo as u32) * 4) as i32);
+                    self.hot().stp_w(9, 10, base_ptr, lo_rel);
+                } else if reg_map[r_lo as usize].is_none()
+                    && reg_map[r_hi as usize].is_none()
+                    && r_lo == r_hi + 1
+                    && live_recent(r_lo).is_none()
+                    && live_recent(r_hi).is_none()
+                {
+                    self.hot().ldp_w(10, 9, 21, (OFF_STATE_R + (r_hi as u32) * 4) as i32);
+                    self.hot().stp_w(9, 10, base_ptr, lo_rel);
                 } else {
-                    let s0 = if let Some(h) = reg_map[reg0 as usize] {
+                    let s0 = if let Some(h) = reg_map[r_lo as usize] {
                         h as u32
-                    } else if let Some(lr) = live_recent(reg0) {
+                    } else if let Some(lr) = live_recent(r_lo) {
                         lr
                     } else {
-                        self.hot().ldr_w(9, 21, OFF_STATE_R + (reg0 as u32) * 4);
+                        self.hot().ldr_w(9, 21, OFF_STATE_R + (r_lo as u32) * 4);
                         9
                     };
-                    let s1 = if reg1 == reg0 {
+                    let s1 = if r_hi == r_lo {
                         s0
-                    } else if let Some(h) = reg_map[reg1 as usize] {
+                    } else if let Some(h) = reg_map[r_hi as usize] {
                         h as u32
-                    } else if let Some(lr) = live_recent(reg1) {
+                    } else if let Some(lr) = live_recent(r_hi) {
                         lr
                     } else {
-                        self.hot().ldr_w(10, 21, OFF_STATE_R + (reg1 as u32) * 4);
+                        self.hot().ldr_w(10, 21, OFF_STATE_R + (r_hi as u32) * 4);
                         10
                     };
-                    self.hot().stp_w(s0, s1, base_ptr, rel0);
+                    self.hot().stp_w(s0, s1, base_ptr, lo_rel);
                 }
                 k += 2;
             } else {

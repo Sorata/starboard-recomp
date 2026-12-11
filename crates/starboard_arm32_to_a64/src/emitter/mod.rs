@@ -6148,10 +6148,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         true
     }
 
-    /// BJ2: Fuse trailing predicated op(s) `insns[bi..n_body]` (1..=4 non-flag-writing,
-    /// non-control ops sharing `pcond == tcond` or `pcond == invert_cond(tcond)`) directly with
-    /// terminal conditional in-function `B<tcond> target`, eliminating `mrs x24, NZCV` + `tst w24`
-    /// + a second conditional branch (e.g. `#11 0x0025065C`: `cmp; ldreq; beq`).
+    /// BJ2 + CB3: Fuse trailing predicated op(s) `insns[bi..n_body]` (1..=6 non-flag-writing,
+    /// non-control ops predicated on `tcond` and/or `invert_cond(tcond)`) directly with terminal
+    /// conditional in-function `B<tcond> target`, splitting mixed predicates into mutually exclusive
+    /// diamond arms under a single branch with zero `mrs x24, NZCV` when flags are dead and full
+    /// same-base load/store coalescing inside each arm (e.g. `#4 0x0010AED4` `_printf_core`).
     fn try_emit_fused_pred_branch(
         &mut self,
         block: &IrBlock,
@@ -6164,7 +6165,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return false;
         }
         let count = n_body.saturating_sub(start);
-        if count == 0 || count > 4 {
+        if count == 0 || count > 6 {
             return false;
         }
         let term = insns[n_body];
@@ -6179,80 +6180,84 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if !self.block_pcs.contains(&target) {
             return false;
         }
-        let pcond = (insns[start].raw >> 28) & 0xF;
-        if pcond != tcond && pcond != invert_cond(tcond) {
-            return false;
-        }
-        let same_cond = pcond == tcond;
+        let inv_cond = invert_cond(tcond);
 
-        let mut op_count = 0usize;
+        let vfp_mode = self.ctx.cfg.vfp_mode;
         let mut has_non_branchless = false;
+        let mut taken_insns: Vec<(u32, IrInsn)> = Vec::with_capacity(count);
+        let mut ft_insns: Vec<(u32, IrInsn)> = Vec::with_capacity(count);
+        let mut ft_preserve_caches = true;
+        let mut ft_preserve_w8 = true;
+        let mut ft_gw = 0u16;
         for j in start..n_body {
             let r = insns[j].raw;
             if crate::emitter::alu::is_prefetch(r) || (r & 0x0FFF_FFFF) == 0x0320_F000 {
                 continue;
             }
-            if !cond_run_op_ok(r, pcond) || cond_run_writes_flags(r) || cond_run_reads_other_flags(r) {
+            let c = (r >> 28) & 0xF;
+            if c != tcond && c != inv_cond {
                 return false;
             }
-            op_count += 1;
+            if !cond_run_op_ok(r, c) || cond_run_writes_flags(r) || cond_run_reads_other_flags(r) {
+                return false;
+            }
             if !is_branchless_pred_op(r) {
                 has_non_branchless = true;
             }
+            let uncond = IrInsn {
+                pc: insns[j].pc,
+                raw: (r & 0x0FFF_FFFF) | 0xE000_0000,
+            };
+            if c == tcond {
+                taken_insns.push((r, uncond));
+            } else {
+                if !cond_body_preserves_caches(r) {
+                    ft_preserve_caches = false;
+                } else {
+                    ft_gw |= crate::program_info::insn_gpr_vfp_rw(r).1;
+                }
+                if !cond_body_preserves_w8(r, vfp_mode) {
+                    ft_preserve_w8 = false;
+                }
+                ft_insns.push((r, uncond));
+            }
         }
-        if op_count == 0 {
+        if taken_insns.is_empty() && ft_insns.is_empty() {
             return false;
         }
         // For a single branchless op with same_cond and valid HW NZCV (e.g. `MOVEQ; BEQ`),
         // `csel + b.eq` is already a single branch with zero `mrs`.
-        if same_cond && op_count == 1 && !has_non_branchless && self.hw_nzcv_valid {
+        if ft_insns.is_empty() && taken_insns.len() == 1 && !has_non_branchless && self.hw_nzcv_valid {
             return false;
         }
 
-        let vfp_mode = self.ctx.cfg.vfp_mode;
-        let mut all_preserve_caches = true;
-        let mut all_preserve_w8 = true;
-        let mut all_gw = 0u16;
-        let mut uncond_insns: Vec<(usize, IrInsn)> = Vec::with_capacity(op_count);
-        for j in start..n_body {
-            let r = insns[j].raw;
-            if crate::emitter::alu::is_prefetch(r) || (r & 0x0FFF_FFFF) == 0x0320_F000 {
-                continue;
-            }
-            if !cond_body_preserves_caches(r) {
-                all_preserve_caches = false;
-            } else {
-                all_gw |= crate::program_info::insn_gpr_vfp_rw(r).1;
-            }
-            if !cond_body_preserves_w8(r, vfp_mode) {
-                all_preserve_w8 = false;
-            }
-            uncond_insns.push((
-                j,
-                IrInsn {
-                    pc: insns[j].pc,
-                    raw: (r & 0x0FFF_FFFF) | 0xE000_0000,
-                },
-            ));
+        while *u5_stepped_to < start {
+            self.known_u5_regs = step_known_u5(self.known_u5_regs, insns[*u5_stepped_to].raw);
+            *u5_stepped_to += 1;
         }
 
         let ft_pc = term.pc.wrapping_add(4);
         let ft_dead = self.block_live_in.get(&ft_pc).copied().unwrap_or(0xF) == 0;
         let tgt_dead = self.block_live_in.get(&target).copied().unwrap_or(0xF) == 0;
         let tgt_lbl = self.branch_target_label(target);
-        let skip_lbl = if same_cond { Some(self.new_label()) } else { None };
-        let br_cond = if same_cond { invert_cond(tcond) } else { tcond };
-        let br_lbl = if let Some(sl) = skip_lbl { sl } else { tgt_lbl };
+        let has_taken = !taken_insns.is_empty();
+        let has_ft = !ft_insns.is_empty();
 
-        let lazy_mrs = self.nzcv_in_hw_only
-            && ((same_cond && ft_dead && !tgt_dead) || (!same_cond && !ft_dead && tgt_dead));
+        let ft_arm_lbl = if has_taken { Some(self.new_label()) } else { None };
+        let br_cond = if has_taken { inv_cond } else { tcond };
+        let br_lbl = if let Some(fl) = ft_arm_lbl { fl } else { tgt_lbl };
+
+        let lazy_mrs_inline = self.nzcv_in_hw_only
+            && ((has_taken && ft_dead && !tgt_dead) || (!has_taken && !ft_dead && tgt_dead));
+        let lazy_mrs_ft_arm = self.nzcv_in_hw_only && has_taken && has_ft && !ft_dead && tgt_dead;
         if self.nzcv_in_hw_only {
-            if !lazy_mrs && (!ft_dead || !tgt_dead) {
+            if !lazy_mrs_inline && !lazy_mrs_ft_arm && (!ft_dead || !tgt_dead) {
                 self.emit_materialize_nzcv();
             }
             self.scratch.body.b_cond_lbl(br_cond, br_lbl);
-            if lazy_mrs {
-                self.emit_materialize_nzcv();
+            if lazy_mrs_inline {
+                self.scratch.body.mrs_nzcv(24);
+                self.touched_w24 = true;
             }
             self.nzcv_in_hw_only = false;
             self.hw_nzcv_valid = false;
@@ -6284,51 +6289,73 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let pre_wc_stamped = self.wcache_gen_stamped;
         let pre_w8 = self.w8_has_fpscr_bad;
         let pre_x3 = self.x3_gen_valid;
+        let pre_u5 = self.known_u5_regs;
 
-        self.in_cond_depth += 1;
-        let uncond_only: Vec<IrInsn> = uncond_insns.iter().map(|&(_, ins)| ins).collect();
-        let mut ui = 0usize;
-        while ui < uncond_only.len() {
-            let orig_j = uncond_insns[ui].0;
-            while *u5_stepped_to < orig_j {
-                self.known_u5_regs = step_known_u5(self.known_u5_regs, insns[*u5_stepped_to].raw);
-                *u5_stepped_to += 1;
-            }
-            let uraw = uncond_only[ui].raw;
-            if self.plan.needs_mem_reads
-                && self.plan.needs_mem_writes
-                && ui + 1 < uncond_only.len()
-                && ((uraw & 0xFFD0_0000) == 0xE890_0000 || (uraw & 0xFF90_0E00) == 0xEC90_0A00)
-            {
-                let consumed = self.try_emit_coalesced_block_copy_in_cond(&uncond_only, ui, uncond_only.len());
-                if consumed > 0 {
-                    ui += consumed;
-                    continue;
+        let emit_arm = |this: &mut Self, arm: &[(u32, IrInsn)]| {
+            this.in_cond_depth += 1;
+            let arm_only: Vec<IrInsn> = arm.iter().map(|&(_, ins)| ins).collect();
+            let mut ui = 0usize;
+            while ui < arm_only.len() {
+                let uraw = arm_only[ui].raw;
+                if this.plan.needs_mem_reads
+                    && this.plan.needs_mem_writes
+                    && ui + 1 < arm_only.len()
+                    && ((uraw & 0xFFD0_0000) == 0xE890_0000 || (uraw & 0xFF90_0E00) == 0xEC90_0A00)
+                {
+                    let consumed = this.try_emit_coalesced_block_copy_in_cond(&arm_only, ui, arm_only.len());
+                    if consumed > 0 {
+                        for k in ui..ui + consumed {
+                            this.known_u5_regs = step_known_u5(this.known_u5_regs, arm[k].0);
+                        }
+                        ui += consumed;
+                        continue;
+                    }
                 }
+                if this.needs_memory_reg && ui + 1 < arm_only.len() {
+                    let consumed = this.try_emit_coalesced_mem_run(&arm_only, ui, arm_only.len());
+                    if consumed > 0 {
+                        for k in ui..ui + consumed {
+                            this.known_u5_regs = step_known_u5(this.known_u5_regs, arm[k].0);
+                        }
+                        ui += consumed;
+                        continue;
+                    }
+                }
+                this.emit_non_control(uraw, arm_only[ui].pc);
+                this.known_u5_regs = step_known_u5(this.known_u5_regs, arm[ui].0);
+                ui += 1;
             }
-            self.emit_non_control(uraw, uncond_only[ui].pc);
-            ui += 1;
-        }
-        self.in_cond_depth -= 1;
+            this.in_cond_depth -= 1;
+        };
 
-        if let Some(sl) = skip_lbl {
+        if let Some(fl) = ft_arm_lbl {
+            emit_arm(self, &taken_insns);
             self.hot().b_lbl(tgt_lbl);
-            self.hot().bind(sl);
-            // BS4a: On `same_cond` (`LDREQ; BEQ tgt`), the fallthrough path at `skip_lbl` NEVER
-            // executed `uncond_only`, so all caches, `w8`, and `x3` survive identically from entry!
+            self.hot().bind(fl);
+            // BS4a + CB3: On `fl` (fallthrough arm), `taken_insns` NEVER executed, so all caches,
+            // `w8`, `x3`, and `known_u5_regs` survive identically from pre-branch entry!
             self.rcache = pre_rc;
             self.wcache = pre_wc;
             self.wcache_gen_stamped = pre_wc_stamped;
             self.w8_has_fpscr_bad = pre_w8;
             self.x3_gen_valid = pre_x3;
+            self.known_u5_regs = pre_u5;
             self.clear_recent();
-            self.emit_goto_or_branch(ft_pc);
-            return true;
+            if lazy_mrs_ft_arm {
+                self.scratch.body.mrs_nzcv(24);
+                self.touched_w24 = true;
+            }
+            if !has_ft {
+                self.emit_goto_or_branch(ft_pc);
+                return true;
+            }
         }
+
+        emit_arm(self, &ft_insns);
         self.emit_goto_or_branch(ft_pc);
 
         self.clear_recent();
-        if !all_preserve_caches {
+        if !ft_preserve_caches {
             self.clear_mem_caches();
         } else {
             if self.rcache != pre_rc {
@@ -6340,15 +6367,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 self.wcache_gen_stamped = pre_wc_stamped;
             }
-            if all_gw != 0 {
+            if ft_gw != 0 {
                 for r in 0..15u8 {
-                    if (all_gw & (1u16 << r)) != 0 {
+                    if (ft_gw & (1u16 << r)) != 0 {
                         self.invalidate_rcache_reg(r);
                     }
                 }
             }
         }
-        self.w8_has_fpscr_bad = pre_w8 && all_preserve_w8 && self.w8_has_fpscr_bad;
+        self.w8_has_fpscr_bad = pre_w8 && ft_preserve_w8 && self.w8_has_fpscr_bad;
         self.x3_gen_valid = pre_x3 && self.x3_gen_valid;
         true
     }
@@ -6543,6 +6570,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 && ((uraw & 0xFFD0_0000) == 0xE890_0000 || (uraw & 0xFF90_0E00) == 0xEC90_0A00)
             {
                 let consumed = self.try_emit_coalesced_block_copy_in_cond(&uncond_only, ui, uncond_only.len());
+                if consumed > 0 {
+                    ui += consumed;
+                    continue;
+                }
+            }
+            if self.needs_memory_reg && ui + 1 < uncond_only.len() {
+                let consumed = self.try_emit_coalesced_mem_run(&uncond_only, ui, uncond_only.len());
                 if consumed > 0 {
                     ui += consumed;
                     continue;

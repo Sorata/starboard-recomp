@@ -1209,6 +1209,43 @@ pub fn plan_function_resources_ex(
             .copied()
             .filter(|&h| rtab_reg != Some(h))
             .collect();
+        // CB4: Adjacent-pair zero-call-cost callee-saved promotion into remaining free
+        // `avail_pool_regs` slots (reserving 1 slot if `use_fpscr_cache`). When a hot loop GPR `r`
+        // just missed `gpr_min_count` due to an in-loop call, promoting `r` alongside its already-
+        // selected even/odd partner `r ^ 1` pairs into a single `stp`/`ldp` at every call site!
+        let cb4_pool_cap = avail_pool_regs.len().saturating_sub(if use_fpscr_cache { 1 } else { 0 });
+        if cs_count == 0 && !selected_gprs.is_empty() && selected_gprs.len() < cb4_pool_cap {
+            let mut pair_cands: Vec<(u32, u32, usize)> = (0..15)
+                .filter(|&r| {
+                    if selected_gprs.contains(&r)
+                        || is_call_temp_gpr(r)
+                        || loop_counts[r] < 8
+                    {
+                        return false;
+                    }
+                    let p = r ^ 1;
+                    if p >= 15 || !selected_gprs.contains(&p) {
+                        return false;
+                    }
+                    if reg_cs_reload_w[r] != reg_cs_reload_w[p] {
+                        return false;
+                    }
+                    let r_wr = (fn_written_gprs & (1 << r)) != 0;
+                    if r_wr {
+                        (fn_written_gprs & (1 << p)) != 0
+                            && reg_cs_flush_w[r] == reg_cs_flush_w[p]
+                    } else {
+                        true
+                    }
+                })
+                .map(|r| (loop_counts[r], counts[r], r))
+                .collect();
+            pair_cands.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+            let slots_left = cb4_pool_cap - selected_gprs.len();
+            for &(_, _, r) in pair_cands.iter().take(slots_left) {
+                selected_gprs.push(r);
+            }
+        }
         if cs_count == 0 {
             for (&r, &h) in selected_gprs.iter().zip(avail_pool_regs.iter()) {
                 reg_map[r] = Some(h);

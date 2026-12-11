@@ -2437,7 +2437,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.clear_mem_caches();
         }
 
-        let compute_addr_w = |this: &mut Self| -> u32 {
+        let compute_addr_w = |this: &mut Self, omit_wb: bool| -> u32 {
             if pre_add_sp > 0 {
                 debug_assert!(
                     load && add_offset && !pre_index && writeback && rn == 13
@@ -2460,13 +2460,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 13
             } else if add_offset && !pre_index {
                 let base = this.reg_or_load(13, rn, pc);
-                if base != 13 {
+                if writeback && !omit_wb {
+                    this.hot().add_w_imm(14, base, byte_count);
+                }
+                // CB5a: Keep promoted base register directly as `addr_w`, skipping `mov w13, h`
+                // on `LDMIA`/`STMIA` (all promoted regs are disjoint from read/write probe temps).
+                if base != 13 && this.plan.reg_map[rn as usize] != Some(base as u8) {
                     this.hot().mov_w(13, base);
+                    13
+                } else {
+                    base
                 }
-                if writeback {
-                    this.hot().add_w_imm(14, 13, byte_count);
-                }
-                13
             } else {
                 let base = this.reg_or_load(9, rn, pc);
                 if add_offset {
@@ -2591,7 +2595,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                 }
                 let cache_hit_path = reuse_rcache || reuse_wcache;
-                let sink_wb_inplace = cache_hit_path && self.plan.reg_map[rn as usize].is_some();
+                let sink_wb_inplace = self.plan.reg_map[rn as usize].is_some()
+                    && (reg_mask & (1 << rn)) == 0
+                    && (cache_hit_path || (pre_add_sp == 0 && add_offset && !pre_index));
                 let addr_w = if cache_hit_path {
                     if writeback && !sink_wb_inplace {
                         let rn_delta = if pre_add_sp > 0 { pre_add_sp + byte_count } else { byte_count };
@@ -2604,7 +2610,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     13
                 } else {
-                    compute_addr_w(self)
+                    compute_addr_w(self, sink_wb_inplace)
                 };
                 let post_rcache_off = if !writeback {
                     start_off
@@ -2893,7 +2899,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
                 self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
                 if writeback {
-                    if let Some(h) = self.plan.reg_map[rn as usize] {
+                    if sink_wb_inplace && !cache_hit_path {
+                        let h = self.plan.reg_map[rn as usize].unwrap() as u32;
+                        self.scratch.cold.add_w_imm(h, h, byte_count);
+                    } else if let Some(h) = self.plan.reg_map[rn as usize] {
                         self.scratch.cold.mov_w(h as u32, 14);
                     } else {
                         self.scratch.cold.str_w(14, 21, OFF_STATE_R + (rn as u32) * 4);
@@ -2955,7 +2964,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                     }
                 }
-                let sink_wb_inplace = reuse_wcache && self.plan.reg_map[rn as usize].is_some();
+                let sink_wb_inplace = self.plan.reg_map[rn as usize].is_some()
+                    && (reg_mask & (1 << rn)) == 0
+                    && (reuse_wcache || (post_sub_sp == 0 && add_offset && !pre_index));
                 let addr_w = if reuse_wcache {
                     if writeback && !sink_wb_inplace {
                         let base = self.reg_or_load(14, rn, pc);
@@ -2967,7 +2978,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     13
                 } else {
-                    compute_addr_w(self)
+                    compute_addr_w(self, sink_wb_inplace)
                 };
                 let post_wcache_off = if post_sub_sp > 0 {
                     post_sub_sp as i32
@@ -3217,7 +3228,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             return;
         }
-        let addr_w = compute_addr_w(self);
+        let addr_w = compute_addr_w(self, false);
 
         // Empty reg_mask fallback (count == 0)
         self.w8_has_fpscr_bad = false;
