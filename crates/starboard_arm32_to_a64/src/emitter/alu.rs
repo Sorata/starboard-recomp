@@ -1306,6 +1306,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         } else {
                             (None, None)
                         };
+                        let pre_wc_stamped = self.wcache_gen_stamped;
                         let dst = self.dst_reg(12, rd);
                         if setflags {
                             if uncond_ow {
@@ -1323,6 +1324,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                         if let Some(wc) = shifted_wc {
                             self.wcache = Some(wc);
+                            self.wcache_gen_stamped = pre_wc_stamped;
                         }
                     }
                     0x4 => {
@@ -1345,6 +1347,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         } else {
                             (None, None)
                         };
+                        let pre_wc_stamped = self.wcache_gen_stamped;
                         let dst = self.dst_reg(12, rd);
                         if setflags {
                             if uncond_ow {
@@ -1362,6 +1365,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                         if let Some(wc) = shifted_wc {
                             self.wcache = Some(wc);
+                            self.wcache_gen_stamped = pre_wc_stamped;
                         }
                     }
                     0xA => {

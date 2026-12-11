@@ -548,6 +548,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 debug_assert!(self.needs_memory_reg);
                 let saved_rc = self.rcache;
                 let saved_wc = self.wcache;
+                let saved_wc_stamped = self.wcache_gen_stamped;
                 let had_w8 = self.w8_has_fpscr_bad;
                 let load = is_vpop || is_vldm;
                 let writeback = is_vpush || is_vpop || (raw & (1 << 21)) != 0;
@@ -737,6 +738,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if self.in_cond_depth == 0 {
                         self.rcache = saved_rc;
                         self.wcache = saved_wc;
+                        self.wcache_gen_stamped = saved_wc_stamped;
                         if post_shift != 0 {
                             self.shift_caches_on_rn_delta(rn, post_shift);
                         }
@@ -917,15 +919,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if writeback {
                         self.emit_store_guest_reg(upd_w, rn);
                     }
-                    self.emit_write_gen_update(fp_reg, words as u32, done_lbl, true);
+                    if reuse_wcache {
+                        self.emit_wcache_hit_write_gen_update(fp_reg, words as u32, done_lbl, true);
+                    } else {
+                        self.emit_write_gen_update(fp_reg, words as u32, done_lbl, true);
+                    }
+                    let post_wc_stamped = self.wcache_gen_stamped;
                     if self.in_cond_depth == 0 {
                         self.rcache = saved_rc;
                         self.wcache = saved_wc;
+                        self.wcache_gen_stamped = if reuse_wcache { post_wc_stamped } else { saved_wc_stamped };
                         if post_shift != 0 {
                             self.shift_caches_on_rn_delta(rn, post_shift);
                         }
                         if seed_wcache {
                             self.wcache = Some((rn, post_cache_off));
+                            self.wcache_gen_stamped = true;
                         } else if seed_rcache_from_vstm {
                             self.rcache = Some((rn, post_cache_off));
                         }

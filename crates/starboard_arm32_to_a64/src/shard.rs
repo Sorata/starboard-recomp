@@ -8963,4 +8963,225 @@ mod tests {
             "BT3: frameless leaf must prune dead-at-return r2 store to `[x21, #8]`"
         );
     }
+
+    #[test]
+    fn test_batch_bu_wcache_gen_coalesce_promoted_recent_and_copy_wcache() {
+        let mk_edge = |kind: EdgeKind, target: Option<u32>, site: u32, has_cond: bool| IrEdge {
+            kind,
+            target,
+            site,
+            has_cond,
+        };
+        let to_words = |elf: &[u8]| -> Vec<u32> {
+            elf.chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+
+        // 1. BU1: Multi-store block hitting same `wcache` page + second block inheriting `wcache`.
+        let pc_bu1 = 0x0024_0000u32;
+        let f_bu1 = IrFunction {
+            name: "fn_bu1".into(),
+            entry: pc_bu1,
+            symbol: "ExecuteFunction_00240000".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_bu1,
+                    end_pc: pc_bu1 + 0x1C,
+                    insns: vec![
+                        IrInsn { pc: pc_bu1,        raw: 0xE584_0000 }, // str r0, [r4, #0]
+                        IrInsn { pc: pc_bu1 + 0x04, raw: 0xE280_0001 }, // add r0, r0, #1
+                        IrInsn { pc: pc_bu1 + 0x08, raw: 0xE584_0004 }, // str r0, [r4, #4]
+                        IrInsn { pc: pc_bu1 + 0x0C, raw: 0xE280_0001 }, // add r0, r0, #1
+                        IrInsn { pc: pc_bu1 + 0x10, raw: 0xE584_0008 }, // str r0, [r4, #8]
+                        IrInsn { pc: pc_bu1 + 0x14, raw: 0xE351_0000 }, // cmp r1, #0
+                        IrInsn { pc: pc_bu1 + 0x18, raw: 0x0A00_0002 }, // beq pc_bu1 + 0x28
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_bu1 + 0x28), pc_bu1 + 0x18, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_bu1 + 0x1C), pc_bu1 + 0x18, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_bu1 + 0x1C,
+                    end_pc: pc_bu1 + 0x28,
+                    insns: vec![
+                        IrInsn { pc: pc_bu1 + 0x1C, raw: 0xE584_000C }, // str r0, [r4, #12]
+                        IrInsn { pc: pc_bu1 + 0x20, raw: 0xE280_0001 }, // add r0, r0, #1
+                        IrInsn { pc: pc_bu1 + 0x24, raw: 0xE584_0010 }, // str r0, [r4, #16]
+                    ],
+                    successors: vec![mk_edge(
+                        EdgeKind::Fallthrough,
+                        Some(pc_bu1 + 0x28),
+                        pc_bu1 + 0x24,
+                        false,
+                    )],
+                },
+                IrBlock {
+                    pc: pc_bu1 + 0x28,
+                    end_pc: pc_bu1 + 0x2C,
+                    insns: vec![IrInsn { pc: pc_bu1 + 0x28, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_bu1 + 0x28, false)],
+                },
+            ],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_bu1],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // 2. BU2: Promoted host reg aliased in `recent_gpr` for unpromoted `r2` (`mov r6, r2`,
+        //    then `add r0, r2, #0x18; add r1, r2, #0x0c` while `r6` is heavily used & promoted
+        //    and `r2` stays unpromoted -> 0 redundant `mov w9, w<promoted>`).
+        let pc_bu2 = 0x0024_0100u32;
+        let f_bu2 = IrFunction {
+            name: "fn_bu2".into(),
+            entry: pc_bu2,
+            symbol: "ExecuteFunction_00240100".into(),
+            blocks: vec![IrBlock {
+                pc: pc_bu2,
+                end_pc: pc_bu2 + 0x34,
+                insns: vec![
+                    IrInsn { pc: pc_bu2,        raw: 0xE1A0_6002 }, // mov r6, r2
+                    IrInsn { pc: pc_bu2 + 0x04, raw: 0xE282_0018 }, // add r0, r2, #0x18
+                    IrInsn { pc: pc_bu2 + 0x08, raw: 0xE282_100C }, // add r1, r2, #0x0c
+                    IrInsn { pc: pc_bu2 + 0x0C, raw: 0xE086_0000 }, // add r0, r6, r0
+                    IrInsn { pc: pc_bu2 + 0x10, raw: 0xE086_1001 }, // add r1, r6, r1
+                    IrInsn { pc: pc_bu2 + 0x14, raw: 0xE084_0005 }, // add r0, r4, r5
+                    IrInsn { pc: pc_bu2 + 0x18, raw: 0xE087_1008 }, // add r1, r7, r8
+                    IrInsn { pc: pc_bu2 + 0x1C, raw: 0xE089_000A }, // add r0, r9, r10
+                    IrInsn { pc: pc_bu2 + 0x20, raw: 0xE084_0005 }, // add r0, r4, r5
+                    IrInsn { pc: pc_bu2 + 0x24, raw: 0xE087_1008 }, // add r1, r7, r8
+                    IrInsn { pc: pc_bu2 + 0x28, raw: 0xE089_000A }, // add r0, r9, r10
+                    IrInsn { pc: pc_bu2 + 0x2C, raw: 0xE086_0001 }, // add r0, r6, r1
+                    IrInsn { pc: pc_bu2 + 0x30, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![mk_edge(EdgeKind::Return, None, pc_bu2 + 0x30, false)],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_bu2],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // 3. BU3: 12-byte LDR+STR copy seeds `wcache` on `r0`, so trailing `str r3, [r0, #12]`
+        //    and `str r3, [r0, #16]` hit `wcache` AND skip redundant write-gen updates via BU1!
+        let pc_bu3 = 0x0024_0200u32;
+        let f_bu3 = IrFunction {
+            name: "fn_bu3".into(),
+            entry: pc_bu3,
+            symbol: "ExecuteFunction_00240200".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_bu3,
+                    end_pc: pc_bu3 + 0x08,
+                    insns: vec![
+                        IrInsn { pc: pc_bu3,        raw: 0xE350_0000 }, // cmp r0, #0
+                        IrInsn { pc: pc_bu3 + 0x04, raw: 0x0A00_0009 }, // beq pc_bu3 + 0x30
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_bu3 + 0x30), pc_bu3 + 0x04, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_bu3 + 0x08), pc_bu3 + 0x04, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_bu3 + 0x08,
+                    end_pc: pc_bu3 + 0x30,
+                    insns: vec![
+                        IrInsn { pc: pc_bu3 + 0x08, raw: 0xE591_2000 }, // ldr r2, [r1, #0]
+                        IrInsn { pc: pc_bu3 + 0x0C, raw: 0xE580_2000 }, // str r2, [r0, #0]
+                        IrInsn { pc: pc_bu3 + 0x10, raw: 0xE591_2004 }, // ldr r2, [r1, #4]
+                        IrInsn { pc: pc_bu3 + 0x14, raw: 0xE580_2004 }, // str r2, [r0, #4]
+                        IrInsn { pc: pc_bu3 + 0x18, raw: 0xE591_2008 }, // ldr r2, [r1, #8]
+                        IrInsn { pc: pc_bu3 + 0x1C, raw: 0xE580_2008 }, // str r2, [r0, #8]
+                        IrInsn { pc: pc_bu3 + 0x20, raw: 0xE282_2001 }, // add r2, r2, #1
+                        IrInsn { pc: pc_bu3 + 0x24, raw: 0xE580_200C }, // str r2, [r0, #12]
+                        IrInsn { pc: pc_bu3 + 0x28, raw: 0xE282_2001 }, // add r2, r2, #1
+                        IrInsn { pc: pc_bu3 + 0x2C, raw: 0xE580_2010 }, // str r2, [r0, #16]
+                    ],
+                    successors: vec![mk_edge(
+                        EdgeKind::Fallthrough,
+                        Some(pc_bu3 + 0x30),
+                        pc_bu3 + 0x2C,
+                        false,
+                    )],
+                },
+                IrBlock {
+                    pc: pc_bu3 + 0x30,
+                    end_pc: pc_bu3 + 0x34,
+                    insns: vec![IrInsn { pc: pc_bu3 + 0x30, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_bu3 + 0x30, false)],
+                },
+            ],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_bu3],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        let funcs = vec![f_bu1, f_bu2, f_bu3];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+
+        // BU1 check: 5 stores across 2 blocks -> hot body has 1 write-page resolve (`lsr w11, w*, #20`,
+        // proving block 1 inherited `wcache`) and exactly 2 `stur x3, [x22, #-32]` (`0xF81E_02C3`),
+        // 1 in block 0 (skipping 2 hits) and 1 in block 1 (re-stamped after block boundary, skipping 1 hit)!
+        let (elf_bu1, _) = compile_shard_to_elf(30, &funcs, &[0], &ctx, true, None).unwrap();
+        let w_bu1 = to_words(&elf_bu1);
+        let ret_bu1 = w_bu1.iter().position(|&w| w == 0xD65F_03C0).expect("BU1: expected ret");
+        let gen_stores_bu1 = w_bu1[..ret_bu1].iter().filter(|&&w| w == 0xF81E_02C3).count();
+        assert_eq!(
+            gen_stores_bu1, 2,
+            "BU1: expected exactly 2 write_generation stores across 2 blocks (5 stores total), found {gen_stores_bu1}"
+        );
+        // `lsr w11, w<rn>, #20` = `ubfm w11, w<rn>, #20, #31` = `0x5314_7C0B | (rn << 5)`
+        let wp_resolves_bu1 = w_bu1[..ret_bu1]
+            .iter()
+            .filter(|&&w| (w & 0xFFFF_FC1F) == 0x5314_7C0B)
+            .count();
+        assert_eq!(
+            wp_resolves_bu1, 1,
+            "BU1: expected 1 write-page resolve (block 1 must inherit wcache from block 0), found {wp_resolves_bu1}"
+        );
+
+        // BU2 check: zero `mov w9, w<reg>` (`orr w9, wzr, w<reg>` = `0x2A00_03E9 | (rm << 16)`) before `add #0x18` / `add #0x0c`.
+        let (elf_bu2, _) = compile_shard_to_elf(31, &funcs, &[1], &ctx, true, None).unwrap();
+        let w_bu2 = to_words(&elf_bu2);
+        let ret_bu2 = w_bu2.iter().position(|&w| w == 0xD65F_03C0).expect("BU2: expected ret");
+        let mov_w9 = w_bu2[..ret_bu2]
+            .iter()
+            .filter(|&&w| (w & 0xFFE0_FFFF) == 0x2A00_03E9)
+            .count();
+        assert_eq!(
+            mov_w9, 0,
+            "BU2: promoted-host recent_gpr must skip `mov w9, w<promoted>`, found {mov_w9}"
+        );
+
+        // BU3 check: 12B copy + 2 trailing stores to `[r0, #12]` and `[r0, #16]` -> hot body has
+        // 1 write-page resolve and exactly 1 `stur x3, [x22, #-32]`!
+        let (elf_bu3, _) = compile_shard_to_elf(32, &funcs, &[2], &ctx, true, None).unwrap();
+        let w_bu3 = to_words(&elf_bu3);
+        let ret_bu3 = w_bu3.iter().position(|&w| w == 0xD65F_03C0).expect("BU3: expected ret");
+        let gen_stores_bu3 = w_bu3[..ret_bu3].iter().filter(|&&w| w == 0xF81E_02C3).count();
+        assert_eq!(
+            gen_stores_bu3, 1,
+            "BU3: expected 12B copy to seed wcache + coalesce write_gen for trailing stores (1 total), found {gen_stores_bu3}"
+        );
+    }
 }

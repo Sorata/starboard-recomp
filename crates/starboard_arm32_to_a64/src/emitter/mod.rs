@@ -3579,7 +3579,10 @@ pub struct FnEmitter<'a, 'b> {
     pub rcache: Option<(u8, i32)>,
     pub rcache_seed_pcs: HashSet<u32>,
     pub wcache: Option<(u8, i32)>,
+    pub wcache_gen_stamped: bool,
     pub wcache_seed_pcs: HashSet<u32>,
+    /// BU2: Bitmask of AArch64 host GPRs currently assigned as promoted guest regs in `plan.reg_map`.
+    pub promoted_host_mask: u32,
     /// BR2 + BS4b: Per-block `pc -> (alias_rn, extra_off)` overrides from `MOV`/`ADD`/`SUB #imm`.
     pub cache_alias_base: HashMap<u32, (u8, i32)>,
     pub nz_only_hw_pcs: HashSet<u32>,
@@ -4967,6 +4970,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
+        let mut promoted_host_mask = 0u32;
+        for h in plan.reg_map.iter().flatten() {
+            if *h < 29 {
+                promoted_host_mask |= 1u32 << *h;
+            }
+        }
+
         Self {
             func,
             ctx,
@@ -5077,7 +5087,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             rcache: None,
             rcache_seed_pcs: HashSet::new(),
             wcache: None,
+            wcache_gen_stamped: false,
             wcache_seed_pcs: HashSet::new(),
+            promoted_host_mask,
             cache_alias_base: HashMap::new(),
             nz_only_hw_pcs: HashSet::new(),
             nz_ephemeral_hw_pcs: HashSet::new(),
@@ -5581,6 +5593,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         let pre_rc = self.rcache;
         let pre_wc = self.wcache;
+        let pre_wc_stamped = self.wcache_gen_stamped;
         let pre_w8 = self.w8_has_fpscr_bad;
         let pre_x3 = self.x3_gen_valid;
 
@@ -5617,6 +5630,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             // executed `uncond_only`, so all caches, `w8`, and `x3` survive identically from entry!
             self.rcache = pre_rc;
             self.wcache = pre_wc;
+            self.wcache_gen_stamped = pre_wc_stamped;
             self.w8_has_fpscr_bad = pre_w8;
             self.x3_gen_valid = pre_x3;
             self.clear_recent();
@@ -5634,6 +5648,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             if self.wcache != pre_wc {
                 self.wcache = None;
+                self.wcache_gen_stamped = false;
+            } else {
+                self.wcache_gen_stamped = pre_wc_stamped;
             }
             if all_gw != 0 {
                 for r in 0..15u8 {
@@ -6247,6 +6264,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if let Some((rn, _)) = self.wcache {
             if rn == index {
                 self.wcache = None;
+                self.wcache_gen_stamped = false;
             }
         }
     }
@@ -6254,6 +6272,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     pub fn clear_mem_caches(&mut self) {
         self.rcache = None;
         self.wcache = None;
+        self.wcache_gen_stamped = false;
     }
 
     /// Shift both `rcache` and `wcache` across an unconditional `rn += signed_imm`
@@ -6268,9 +6287,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if let Some((wc_rn, wc_off)) = self.wcache {
             if wc_rn == rn {
                 let noff = wc_off - signed_imm;
-                self.wcache = if (-4095..=4095).contains(&noff) { Some((rn, noff)) } else { None };
+                if (-4095..=4095).contains(&noff) {
+                    self.wcache = Some((rn, noff));
+                } else {
+                    self.wcache = None;
+                    self.wcache_gen_stamped = false;
+                }
             }
         }
+    }
+
+    #[inline]
+    pub fn is_promoted_host_gpr(&self, h: u8) -> bool {
+        h < 29 && (self.promoted_host_mask & (1u32 << h)) != 0
     }
 
     pub fn emit_load_guest_reg(&mut self, wreg: u32, index: u8, pc: u32) {
@@ -6321,7 +6350,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 return h as u32;
             }
             let prev = self.recent_gpr[index as usize];
-            if prev == 0 || prev == 14 {
+            if prev == 0 || prev == 14 || self.is_promoted_host_gpr(prev) {
                 return prev as u32;
             }
             if prev != 0xFF {
@@ -6343,8 +6372,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 return h as u32;
             }
             let prev = self.recent_gpr[index as usize];
-            if prev == 14 {
-                return 14;
+            if prev == 14 || self.is_promoted_host_gpr(prev) {
+                return prev as u32;
             }
             if prev != 0xFF {
                 if prev as u32 != scratch_w {
@@ -6366,7 +6395,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 return h as u32;
             }
             let prev = self.recent_gpr[index as usize];
-            if prev == 0 || prev == 14 || prev == 12 {
+            if prev == 0 || prev == 14 || prev == 12 || self.is_promoted_host_gpr(prev) {
                 return prev as u32;
             }
             if prev != 0xFF {
@@ -7610,6 +7639,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             };
             let mut wc_locked = false;
             let mut wc_needs_fwd_poison = false;
+            self.wcache_gen_stamped = false;
             self.wcache = if use_fn_wcache {
                 if let Some(&lk) = active_wc_locked.get(&bpc) {
                     wc_locked = true;
@@ -7692,6 +7722,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let is_sw_block = !wc_locked && self.stream_write_blocks.contains_key(&bpc);
             if is_sw_block {
                 self.wcache = None;
+                self.wcache_gen_stamped = false;
             }
             let (wc_seeds, wc_claimed) = if wc_locked || is_sw_block {
                 (HashSet::new(), None)

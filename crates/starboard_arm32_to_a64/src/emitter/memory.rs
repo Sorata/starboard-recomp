@@ -124,6 +124,33 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.b_lbl(resume_lbl);
     }
 
+    /// BU1: Emit `write_generation` update for a `wcache` hit (`fp_reg == fp_c`).
+    /// When an earlier unconditional store in the same basic block already stamped this exact
+    /// `wcache` page (and no host call/SVC/LDREX/exit intervened), skip the redundant `add/stur/str/cbz`
+    /// + cold wrap stub completely (100% sound for both `RangeWriteGeneration` and `LDREX`/`STREX`).
+    pub fn emit_wcache_hit_write_gen_update(
+        &mut self,
+        fp_reg: u32,
+        count: u32,
+        resume_lbl: LabelId,
+        emit_resume: bool,
+    ) {
+        if self.wcache_gen_stamped {
+            if emit_resume {
+                self.hot().bind(resume_lbl);
+            }
+            return;
+        }
+        if !self.x3_gen_valid {
+            self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+            self.x3_gen_valid = true;
+        }
+        self.emit_write_gen_update(fp_reg, count, resume_lbl, emit_resume);
+        if self.in_cond_depth == 0 {
+            self.wcache_gen_stamped = true;
+        }
+    }
+
     /// Append a cold call to a shard memory helper (handling hi16 trampolines & cs wrappers).
     pub fn append_shard_mem_call(&mut self, sh: ShardHelper, pc: u32, emit_cs_save: bool) {
         let lo16 = pc & 0xFFFF;
@@ -639,11 +666,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
         }
-        if !self.x3_gen_valid {
-            self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
-            self.x3_gen_valid = true;
-        }
-        self.emit_write_gen_update(fp_c, 1, done_lbl, true);
+        self.emit_wcache_hit_write_gen_update(fp_c, 1, done_lbl, true);
         if let Some(r_w14) = saved_w14 {
             self.recent_gpr[r_w14] = 14;
         }
@@ -824,11 +847,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
         }
-        if !self.x3_gen_valid {
-            self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
-            self.x3_gen_valid = true;
-        }
-        self.emit_write_gen_update(fp_c, 1, done_lbl, true);
+        self.emit_wcache_hit_write_gen_update(fp_c, 1, done_lbl, true);
         self.clear_recent();
         if let Some(r_w14) = saved_w14 {
             self.recent_gpr[r_w14] = 14;
@@ -1036,6 +1055,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             self.emit_write_gen_update(fp_reg, 1, done_lbl, true);
             self.wcache = Some(s);
+            self.wcache_gen_stamped = self.in_cond_depth == 0;
         } else {
             if let Some(sr) = src_s {
                 self.hot().str_s_uxtw(sr, ptr_reg, 10);
@@ -1143,6 +1163,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             self.emit_write_gen_update(fp_reg, 1, done_lbl, true);
             self.wcache = Some(s);
+            self.wcache_gen_stamped = self.in_cond_depth == 0;
         } else {
             self.hot().str_x_uxtw(2, ptr_reg, 10);
             self.emit_write_gen_update(fp_reg, 1, done_lbl, true);
@@ -1575,13 +1596,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if load {
                     let saved_rc = self.rcache;
                     let saved_wc = self.wcache;
+                    let saved_wc_stamped = self.wcache_gen_stamped;
                     let dst_w = self.dst_reg(0, rd);
                     if self.try_emit_cached_read(size, pc, rn, access_off, dst_w, None, false) {
                         self.commit_dst(dst_w, rd);
-                        let wc_after_rd = if let Some((w_rn, _)) = saved_wc {
-                            if w_rn == rd { None } else { saved_wc }
+                        let (wc_after_rd, wc_stamped_after) = if let Some((w_rn, _)) = saved_wc {
+                            if w_rn == rd { (None, false) } else { (saved_wc, saved_wc_stamped) }
                         } else {
-                            None
+                            (None, false)
                         };
                         if imm != 0 {
                             if let Some(h) = self.plan.reg_map[rn as usize] {
@@ -1603,6 +1625,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                         self.rcache = saved_rc;
                         self.wcache = wc_after_rd;
+                        self.wcache_gen_stamped = wc_stamped_after;
                         self.shift_caches_on_rn_delta(rn, signed_imm);
                         return;
                     }
@@ -1615,6 +1638,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.reg_or_load_ro(2, rd, pc)
                     };
                     if self.try_emit_cached_write(size, pc, rn, access_off, src_w, None) {
+                        let post_wc_stamped = self.wcache_gen_stamped;
                         if imm != 0 {
                             if let Some(h) = self.plan.reg_map[rn as usize] {
                                 let h = h as u32;
@@ -1635,6 +1659,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                         self.rcache = saved_rc;
                         self.wcache = saved_wc;
+                        self.wcache_gen_stamped = post_wc_stamped;
                         self.shift_caches_on_rn_delta(rn, signed_imm);
                         return;
                     }
@@ -1889,11 +1914,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 if let Some(wc) = postinc_wcache_shift {
                     self.wcache = Some(wc);
+                    self.wcache_gen_stamped = self.in_cond_depth == 0;
                 }
             } else if writeback {
+                let post_wc_stamped = self.wcache_gen_stamped;
                 self.emit_store_guest_reg(14, rn);
                 if let Some(wc) = postinc_wcache_shift {
                     self.wcache = Some(wc);
+                    self.wcache_gen_stamped = post_wc_stamped;
                 }
             }
         }
@@ -2068,6 +2096,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if load {
                     let saved_rc = self.rcache;
                     let saved_wc = self.wcache;
+                    let saved_wc_stamped = self.wcache_gen_stamped;
                     let hit = if dbl {
                         if self.try_emit_cached_read(8, pc, rn, access_off, 0, None, false) {
                             self.emit_store_guest_reg(0, rd);
@@ -2089,10 +2118,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                     };
                     if hit {
-                        let wc_after_rd = if let Some((w_rn, _)) = saved_wc {
-                            if w_rn == rd || (dbl && w_rn == rd + 1) { None } else { saved_wc }
+                        let (wc_after_rd, wc_stamped_after) = if let Some((w_rn, _)) = saved_wc {
+                            if w_rn == rd || (dbl && w_rn == rd + 1) { (None, false) } else { (saved_wc, saved_wc_stamped) }
                         } else {
-                            None
+                            (None, false)
                         };
                         if imm != 0 {
                             if let Some(h) = self.plan.reg_map[rn as usize] {
@@ -2114,6 +2143,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                         self.rcache = saved_rc;
                         self.wcache = wc_after_rd;
+                        self.wcache_gen_stamped = wc_stamped_after;
                         self.shift_caches_on_rn_delta(rn, signed_imm);
                         return;
                     }
@@ -2149,6 +2179,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         false
                     };
                     if hit {
+                        let post_wc_stamped = self.wcache_gen_stamped;
                         if imm != 0 {
                             if let Some(h) = self.plan.reg_map[rn as usize] {
                                 let h = h as u32;
@@ -2169,6 +2200,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                         self.rcache = saved_rc;
                         self.wcache = saved_wc;
+                        self.wcache_gen_stamped = post_wc_stamped;
                         self.shift_caches_on_rn_delta(rn, signed_imm);
                         return;
                     }
@@ -2354,14 +2386,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             if let Some(wc) = postinc_wcache_shift {
                 self.wcache = Some(wc);
+                self.wcache_gen_stamped = self.in_cond_depth == 0;
             }
         } else if writeback {
+            let post_wc_stamped = self.wcache_gen_stamped;
             self.emit_store_guest_reg(14, rn);
             if let Some(rc) = postinc_rcache_shift {
                 self.rcache = Some(rc);
             }
             if let Some(wc) = postinc_wcache_shift {
                 self.wcache = Some(wc);
+                self.wcache_gen_stamped = post_wc_stamped;
             }
         }
     }
@@ -2758,6 +2793,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 let pre_wb_rc = self.rcache;
                 let pre_wb_wc = self.wcache;
+                let pre_wb_wc_stamped = self.wcache_gen_stamped;
                 if writeback {
                     if sink_wb_inplace {
                         let rn_delta = if pre_add_sp > 0 { pre_add_sp + byte_count } else { byte_count };
@@ -2776,6 +2812,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else if self.in_cond_depth == 0 {
                     self.rcache = pre_wb_rc;
                     self.wcache = pre_wb_wc;
+                    self.wcache_gen_stamped = pre_wb_wc_stamped;
                     if writeback {
                         let rn_shift = if pre_add_sp > 0 {
                             (pre_add_sp + byte_count) as i32
@@ -3103,9 +3140,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         i += 1;
                     }
                 }
-                self.emit_write_gen_update(fp_reg, count as u32, done_lbl, true);
+                if reuse_wcache {
+                    self.emit_wcache_hit_write_gen_update(fp_reg, count as u32, done_lbl, true);
+                } else {
+                    self.emit_write_gen_update(fp_reg, count as u32, done_lbl, true);
+                }
                 let pre_wb_rc = self.rcache;
                 let pre_wb_wc = self.wcache;
+                let pre_wb_wc_stamped = self.wcache_gen_stamped;
                 if writeback {
                     if sink_wb_inplace {
                         let h = self.plan.reg_map[rn as usize].unwrap() as u32;
@@ -3121,6 +3163,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if self.in_cond_depth == 0 {
                     self.rcache = pre_wb_rc;
                     self.wcache = pre_wb_wc;
+                    self.wcache_gen_stamped = pre_wb_wc_stamped;
                     if writeback {
                         let rn_shift = if post_sub_sp > 0 {
                             -((byte_count + post_sub_sp) as i32)
@@ -3133,6 +3176,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     if seed_wcache {
                         self.wcache = Some((rn, post_wcache_off));
+                        self.wcache_gen_stamped = true;
                     } else if seed_rcache_from_stm {
                         self.rcache = Some((rn, post_wcache_off));
                     }
