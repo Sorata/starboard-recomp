@@ -1902,7 +1902,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let skip = if cond == 0xE {
             None
         } else {
-            self.begin_cond(raw, cond_body_preserves_nzcv(raw))
+            self.begin_cond(raw, cond_body_preserves_nzcv(raw) || self.is_folded_literal_load(raw, pc))
         };
 
         let op26 = (raw >> 26) & 3;

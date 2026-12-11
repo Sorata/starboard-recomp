@@ -952,7 +952,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.emit_goto_or_branch(ft_pc);
                 return;
             }
-            let skip = self.begin_cond(raw, false);
+            let skip = if self.terminal_outgoing_flags_dead(block) {
+                self.begin_cond_dead_flags(raw)
+            } else {
+                self.begin_cond(raw, false)
+            };
             self.emit_direct_branch(target);
             self.end_cond(skip);
             self.emit_goto_or_branch(pc.wrapping_add(4));
@@ -988,7 +992,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     return;
                 }
             }
-            let skip = self.begin_cond(raw, false);
+            let skip = if self.terminal_outgoing_flags_dead(block) {
+                self.begin_cond_dead_flags(raw)
+            } else {
+                self.begin_cond(raw, false)
+            };
             if rm == 14 {
                 let lr_w = self.reg_or_load(9, 14, pc);
                 self.emit_return_flow_reg(0, lr_w);
@@ -1026,7 +1034,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if (raw & 0x0FFF_FFF0) == 0x012F_FF30 {
             let rm = (raw & 0xF) as u8;
             let return_pc = pc.wrapping_add(4);
-            let skip = self.begin_cond(raw, false);
+            let skip = if self.terminal_outgoing_flags_dead(block) {
+                self.begin_cond_dead_flags(raw)
+            } else {
+                self.begin_cond(raw, false)
+            };
             if self.fast_indirect {
                 self.x3_gen_valid = false;
                 let rm_w = self.reg_or_load(3, rm, pc);
@@ -1132,7 +1144,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if (raw & 0x0C00_0000) == 0 && ((raw >> 21) & 0xF) == 0x4 && ((raw >> 12) & 0xF) == 15 {
             let rn = ((raw >> 16) & 0xF) as u8;
             let indirect_call = block.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall);
-            let skip = self.begin_cond(raw, false);
+            let skip = if self.terminal_outgoing_flags_dead(block) {
+                self.begin_cond_dead_flags(raw)
+            } else {
+                self.begin_cond(raw, false)
+            };
             if !indirect_call && self.try_emit_direct_add_pc_switch(raw, pc) {
                 self.end_cond(skip);
                 if cond != 0xE {
@@ -1176,7 +1192,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 && (raw & (1 << 20)) == 0
                 && block.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall)
                 && block.successors.iter().any(|e| e.kind == EdgeKind::Resume && e.target.is_some());
-            let skip = self.begin_cond(raw, false);
+            let skip = if self.terminal_outgoing_flags_dead(block) {
+                self.begin_cond_dead_flags(raw)
+            } else {
+                self.begin_cond(raw, false)
+            };
             if indirect_call {
                 let return_pc = block
                     .successors
@@ -1224,6 +1244,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         // LDM ..., {..., pc}
         if (raw & 0x0E00_0000) == 0x0800_0000 && (raw & (1 << 20)) != 0 && (raw & (1 << 15)) != 0 {
+            if cond < 0xE
+                && self.uses_flags
+                && self.in_cond_depth == 0
+                && self.hw_nzcv_valid
+                && self.nzcv_in_hw_only
+                && self.terminal_outgoing_flags_dead(block)
+            {
+                self.nzcv_in_hw_only = false;
+                if !self.dirty_in.get(&self.cur_block_pc).copied().unwrap_or(true)
+                    && !self.touched_w24
+                {
+                    self.flags_dirty_in_block = false;
+                }
+            }
             self.emit_non_control(raw, pc);
             if cond != 0xE {
                 self.emit_goto_or_branch(pc.wrapping_add(4));
@@ -1233,7 +1267,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         // LDR pc, ...
         if (raw & 0x0C00_0000) == 0x0400_0000 && ((raw >> 12) & 0xF) == 15 {
-            let skip = self.begin_cond(raw, false);
+            let skip = if self.terminal_outgoing_flags_dead(block) {
+                self.begin_cond_dead_flags(raw)
+            } else {
+                self.begin_cond(raw, false)
+            };
             if !self.try_emit_direct_ldr_pc_switch(raw, pc) {
                 self.emit_single_memory(raw, pc, true);
             }
@@ -1268,10 +1306,78 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return;
         }
 
-        // Ordinary non-control terminal falling through
+        // Ordinary non-control terminal falling through (CE3b: apply CC2 dead-flag HW NZCV
+        // consumption + drop dead HW-only NZCV before falling through to `ft`!).
+        let ft = block
+            .successors
+            .iter()
+            .find(|e| e.kind == EdgeKind::Fallthrough)
+            .unwrap()
+            .target
+            .unwrap();
+        if cond < 0xE
+            && self.uses_flags
+            && !self.ctx.cfg.block_entry_hooks
+            && self.in_cond_depth == 0
+            && self.hw_nzcv_valid
+            && self.nzcv_in_hw_only
+            && crate::emitter::cond_run_op_ok(raw, cond)
+            && !crate::emitter::cond_run_writes_flags(raw)
+            && !crate::emitter::cond_run_reads_other_flags(raw)
+            && !crate::emitter::is_branchless_pred_op(raw)
+            && self.live_after_by_pc.get(&pc).copied().unwrap_or(0xF) == 0
+        {
+            self.nzcv_in_hw_only = false;
+            if !self.dirty_in.get(&self.cur_block_pc).copied().unwrap_or(true)
+                && !self.touched_w24
+            {
+                self.flags_dirty_in_block = false;
+            }
+        }
         self.emit_non_control(raw, pc);
-        let ft = block.successors.iter().find(|e| e.kind == EdgeKind::Fallthrough).unwrap().target.unwrap();
+        if self.nzcv_in_hw_only
+            && !self.ctx.cfg.block_entry_hooks
+            && self.block_live_in.get(&ft).copied().unwrap_or(0xF) == 0
+        {
+            self.nzcv_in_hw_only = false;
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+        }
         self.emit_goto_or_branch(ft);
+    }
+
+    /// CE3b: True iff CPSR NZCV flags are provably dead along EVERY outgoing edge of `block`.
+    fn terminal_outgoing_flags_dead(&self, block: &IrBlock) -> bool {
+        if self.ctx.cfg.block_entry_hooks || !self.small_function || block.successors.is_empty() {
+            return false;
+        }
+        block.successors.iter().all(|e| match e.kind {
+            EdgeKind::Fallthrough | EdgeKind::Branch | EdgeKind::Resume => e
+                .target
+                .is_some_and(|t| self.block_live_in.get(&t).copied().unwrap_or(0xF) == 0),
+            EdgeKind::Return => self.return_flags_dead,
+            EdgeKind::IndirectCall => {
+                self.fast_abi
+                    && self
+                        .ctx
+                        .callee_flags
+                        .is_some_and(|cf| cf.indirect_call_flags == 0)
+            }
+            EdgeKind::IndirectBranch => {
+                self.fast_abi
+                    && self.return_flags_dead
+                    && self
+                        .ctx
+                        .callee_flags
+                        .is_some_and(|cf| cf.indirect_tail_flags == 0)
+            }
+            EdgeKind::Call => e.target.is_some_and(|t| {
+                self.ctx
+                    .callee_flags
+                    .is_some_and(|cf| cf.entry_live.get(&t).copied().unwrap_or(0xF) == 0)
+            }),
+            _ => false,
+        })
     }
 
     /// BP1: Inline the 2-way `gSm3dlAotFastEntryCache` probe with a dedicated per-site `blr x16`
@@ -1430,14 +1536,35 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         self.hot().load_u32(9, return_pc);
         self.emit_store_guest_reg(9, 14);
-        self.emit_materialize_nzcv();
-        self.hw_nzcv_valid = false;
-        self.hw_nz_valid = false;
-        self.clear_mem_caches();
-        self.known_u5_regs = 0;
 
         let l_blocks = &leaf.blocks;
         let n_lb = l_blocks.len();
+        // CE1: Exact backward flag liveness over `leaf.blocks` seeded with `ret_flags_live`.
+        let ret_flags_live = if self.ctx.cfg.block_entry_hooks {
+            crate::liveness::FLAG_NZCV
+        } else {
+            self.block_live_in
+                .get(&return_pc)
+                .copied()
+                .unwrap_or(crate::liveness::FLAG_NZCV)
+        };
+        let leaf_liv = crate::liveness::compute_inline_leaf_liveness(l_blocks, ret_flags_live);
+        let entry_flags_live = leaf_liv
+            .block_live_in
+            .get(&l_blocks[0].pc)
+            .copied()
+            .unwrap_or(crate::liveness::FLAG_NZCV);
+        if !self.ctx.cfg.block_entry_hooks && entry_flags_live == 0 {
+            self.nzcv_in_hw_only = false;
+        } else {
+            self.emit_materialize_nzcv();
+        }
+        self.hw_nzcv_valid = false;
+        self.hw_nz_valid = false;
+        self.hw_cond_test = None;
+        self.clear_mem_caches();
+        self.known_u5_regs = 0;
+
         let inl_done_lbl = self.new_label();
         let mut need_done_lbl = false;
         let mut lb_labels: HashMap<u32, LabelId> = HashMap::with_capacity(n_lb);
@@ -1472,13 +1599,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
+        // Temporarily swap caller liveness tables with `leaf_liv` so `flags_needed`,
+        // `try_emit_pred_ccmp_chain`, `try_emit_pred_if_else`, `try_emit_cond_run`, and CC2
+        // see exact per-PC liveness inside the inlined leaf.
+        let saved_req = std::mem::replace(&mut self.required_flags_by_pc, leaf_liv.required_by_pc);
+        let saved_live_after = std::mem::replace(&mut self.live_after_by_pc, leaf_liv.live_after_by_pc);
+        let saved_blk_in = std::mem::replace(&mut self.block_live_in, leaf_liv.block_live_in);
+        let saved_blk_out = std::mem::replace(&mut self.block_live_out, leaf_liv.block_live_out);
+        let saved_cur_bpc = self.cur_block_pc;
+
         for (lb_idx, lb) in l_blocks.iter().enumerate() {
             let lb_pc = lb.pc;
+            self.cur_block_pc = lb_pc;
             let next_lb_pc = l_blocks.get(lb_idx + 1).map(|b| b.pc);
             self.flags_dirty_in_block = inl_dirty_in[&lb_pc];
             self.hw_nzcv_valid = false;
             self.hw_nz_valid = false;
             self.nzcv_in_hw_only = false;
+            self.hw_cond_test = None;
             self.clear_mem_caches();
             self.known_u5_regs = 0;
             self.w8_has_fpscr_bad = false;
@@ -1517,7 +1655,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 l_insns.len()
             };
             let mut li = 0usize;
+            let mut u5_stepped_to = 0usize;
             while li < n_non_ctrl {
+                while u5_stepped_to < li {
+                    self.known_u5_regs =
+                        crate::emitter::step_known_u5(self.known_u5_regs, l_insns[u5_stepped_to].raw);
+                    u5_stepped_to += 1;
+                }
                 let linsn = l_insns[li];
                 let lraw = linsn.raw;
                 if li + 1 < n_non_ctrl
@@ -1543,6 +1687,63 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         continue;
                     }
                 }
+                // CE1: AV2 complementary predicated DP pair (`MOVEQ #1; MOVNE #0 -> cset`)
+                if li + 1 < n_non_ctrl
+                    && (lraw >> 28) < 0xE
+                    && ((lraw >> 26) & 3) == 0
+                    && self.try_emit_complementary_pred_dp_pair(
+                        lraw,
+                        linsn.pc,
+                        l_insns[li + 1].raw,
+                        l_insns[li + 1].pc,
+                    )
+                {
+                    li += 2;
+                    continue;
+                }
+                // CE1 + CE2b: Predicated `CMPNE`/`CMPEQ` chain -> branchless `ccmp`
+                if (lraw >> 28) <= 1 {
+                    let consumed =
+                        self.try_emit_pred_ccmp_chain(l_insns, li, n_non_ctrl, &mut u5_stepped_to);
+                    if consumed > 0 {
+                        li += consumed;
+                        continue;
+                    }
+                }
+                // CE1 + CD4a: Non-terminal predicated if-then-else diamond (e.g. `0x28a998`)
+                if (lraw >> 28) < 0xE && li + 1 < n_non_ctrl {
+                    let consumed =
+                        self.try_emit_pred_if_else(l_insns, li, n_non_ctrl, &mut u5_stepped_to);
+                    if consumed > 0 {
+                        li += consumed;
+                        continue;
+                    }
+                }
+                // CE1 + BF4/BX6: Same-predicate run fusion
+                if (lraw >> 28) < 0xE && li + 1 < n_non_ctrl {
+                    let consumed =
+                        self.try_emit_cond_run(l_insns, li, n_non_ctrl, &mut u5_stepped_to);
+                    if consumed > 0 {
+                        li += consumed;
+                        continue;
+                    }
+                }
+                // CE1 + CC2: Single predicated non-branchless op with dead outgoing flags (`0x105150`)
+                let lcond = (lraw >> 28) & 0xF;
+                if lcond < 0xE
+                    && self.uses_flags
+                    && !self.ctx.cfg.block_entry_hooks
+                    && self.in_cond_depth == 0
+                    && self.hw_nzcv_valid
+                    && self.nzcv_in_hw_only
+                    && crate::emitter::cond_run_op_ok(lraw, lcond)
+                    && !crate::emitter::cond_run_writes_flags(lraw)
+                    && !crate::emitter::cond_run_reads_other_flags(lraw)
+                    && !crate::emitter::is_branchless_pred_op(lraw)
+                    && self.live_after_by_pc.get(&linsn.pc).copied().unwrap_or(0xF) == 0
+                {
+                    self.nzcv_in_hw_only = false;
+                }
                 self.emit_non_control(lraw, linsn.pc);
                 if self.uses_flags
                     && !self.flags_dirty_in_block
@@ -1559,41 +1760,75 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
             if is_ret_term {
                 if tcond == 0xE {
-                    self.emit_materialize_nzcv();
+                    if ret_flags_live != 0 {
+                        self.emit_materialize_nzcv();
+                    } else {
+                        self.nzcv_in_hw_only = false;
+                        self.hw_nzcv_valid = false;
+                        self.hw_nz_valid = false;
+                    }
                     if lb_idx + 1 < n_lb {
                         need_done_lbl = true;
                         self.hot().b_lbl(inl_done_lbl);
                     }
                 } else {
                     need_done_lbl = true;
-                    self.emit_inl_cond_branch(tcond, inl_done_lbl);
                     let ft_pc = term.pc.wrapping_add(4);
+                    let ft_live = self.block_live_in.get(&ft_pc).copied().unwrap_or(0xF);
+                    self.emit_inl_cond_branch(tcond, inl_done_lbl, ret_flags_live != 0 || ft_live != 0);
                     if next_lb_pc != Some(ft_pc) {
                         self.hot().b_lbl(lb_labels[&ft_pc]);
                     }
                 }
             } else if is_br_term {
                 let btarg = branch_target(term.pc, traw);
+                let bt_live = self.block_live_in.get(&btarg).copied().unwrap_or(0xF);
                 if tcond == 0xE {
-                    self.emit_materialize_nzcv();
+                    if bt_live != 0 {
+                        self.emit_materialize_nzcv();
+                    } else {
+                        self.nzcv_in_hw_only = false;
+                        self.hw_nzcv_valid = false;
+                        self.hw_nz_valid = false;
+                    }
                     if next_lb_pc != Some(btarg) {
                         self.hot().b_lbl(lb_labels[&btarg]);
                     }
                 } else {
-                    self.emit_inl_cond_branch(tcond, lb_labels[&btarg]);
                     let ft_pc = term.pc.wrapping_add(4);
+                    let ft_live = self.block_live_in.get(&ft_pc).copied().unwrap_or(0xF);
+                    self.emit_inl_cond_branch(tcond, lb_labels[&btarg], bt_live != 0 || ft_live != 0);
                     if next_lb_pc != Some(ft_pc) {
                         self.hot().b_lbl(lb_labels[&ft_pc]);
                     }
                 }
             } else {
-                self.emit_materialize_nzcv();
-                let ft_pc = lb.successors.iter().find(|e| e.kind == EdgeKind::Fallthrough).unwrap().target.unwrap();
+                let ft_pc = lb
+                    .successors
+                    .iter()
+                    .find(|e| e.kind == EdgeKind::Fallthrough)
+                    .unwrap()
+                    .target
+                    .unwrap();
+                let ft_live = self.block_live_in.get(&ft_pc).copied().unwrap_or(0xF);
+                if ft_live != 0 {
+                    self.emit_materialize_nzcv();
+                } else {
+                    self.nzcv_in_hw_only = false;
+                    self.hw_nzcv_valid = false;
+                    self.hw_nz_valid = false;
+                }
                 if next_lb_pc != Some(ft_pc) {
                     self.hot().b_lbl(lb_labels[&ft_pc]);
                 }
             }
         }
+
+        self.required_flags_by_pc = saved_req;
+        self.live_after_by_pc = saved_live_after;
+        self.block_live_in = saved_blk_in;
+        self.block_live_out = saved_blk_out;
+        self.cur_block_pc = saved_cur_bpc;
 
         if need_done_lbl {
             self.hot().bind(inl_done_lbl);
@@ -1610,8 +1845,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.emit_goto_or_branch(return_pc);
     }
 
-    fn emit_inl_cond_branch(&mut self, tcond: u32, tgt_lbl: LabelId) {
-        self.emit_materialize_nzcv();
+    fn emit_inl_cond_branch(&mut self, tcond: u32, tgt_lbl: LabelId, need_mat: bool) {
+        if need_mat {
+            self.emit_materialize_nzcv();
+        } else if self.hw_nzcv_valid || (self.hw_nz_valid && matches!(tcond, 0 | 1 | 4 | 5)) {
+            self.nzcv_in_hw_only = false;
+        } else {
+            self.emit_materialize_nzcv();
+        }
         if self.hw_nzcv_valid {
             self.hot().b_cond_lbl(tcond, tgt_lbl);
         } else if self.hw_nz_valid && matches!(tcond, 0 | 1 | 4 | 5) {

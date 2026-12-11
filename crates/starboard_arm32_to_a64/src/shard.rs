@@ -5911,8 +5911,8 @@ mod tests {
                 end_pc: pc2 + 0x14,
                 insns: vec![
                     IrInsn { pc: pc2 + 0x00, raw: 0xE150_0001 }, // cmp r0, r1
-                    IrInsn { pc: pc2 + 0x04, raw: 0xE592_3000 }, // ldr r3, [r2] (materializes w24, clobbers HW NZCV)
-                    IrInsn { pc: pc2 + 0x08, raw: 0xA1A0_0003 }, // movge r0, r3
+                    IrInsn { pc: pc2 + 0x04, raw: 0xE592_0000 }, // ldr r0, [r2] (clobbers r0 & HW NZCV, materializes w24)
+                    IrInsn { pc: pc2 + 0x08, raw: 0xA1A0_3000 }, // movge r3, r0
                     IrInsn { pc: pc2 + 0x0C, raw: 0xB1A0_1002 }, // movlt r1, r2 (reuses HW Z from GE test!)
                     IrInsn { pc: pc2 + 0x10, raw: 0xE12F_FF1E }, // bx lr
                 ],
@@ -11562,5 +11562,235 @@ mod tests {
         let (elf_cd4, _) = compile_shard_to_elf(57, &funcs, &[4], &ctx, true, None).unwrap();
         let w_cd4 = extract_text(&elf_cd4);
         assert_eq!(count_mrs(&w_cd4), 0, "CD4: non-terminal predicated diamond must emit 0 `mrs`");
+    }
+
+    #[test]
+    fn test_batch_ce_inline_leaf_ccmp_chain_folded_lit_and_mid_sink() {
+        use crate::liveness::compute_interprocedural_flags_with_ext;
+        use crate::program_info::compute_asm_program_info_with_ext;
+
+        // CE1 + CE2b: Inlined leaf (`CMP r0, #6; CMPNE r0, #9; MOVEQ r0, #1; MOVNE r0, #0; BX lr`)
+        // called from a caller whose resume block kills flags -> 0 `mrs`, emits `ccmp` + `cset`!
+        let pc_leaf = 0x002F_2000u32;
+        let f_leaf = IrFunction {
+            name: "fn_ce_leaf".into(),
+            symbol: "ExecuteFunction_002F2000".into(),
+            entry: pc_leaf,
+            blocks: vec![IrBlock {
+                pc: pc_leaf,
+                end_pc: pc_leaf + 0x14,
+                insns: vec![
+                    IrInsn { pc: pc_leaf + 0x00, raw: 0xE350_0006 }, // cmp r0, #6
+                    IrInsn { pc: pc_leaf + 0x04, raw: 0x1350_0009 }, // cmpne r0, #9
+                    IrInsn { pc: pc_leaf + 0x08, raw: 0x03A0_0001 }, // moveq r0, #1
+                    IrInsn { pc: pc_leaf + 0x0C, raw: 0x13A0_0000 }, // movne r0, #0
+                    IrInsn { pc: pc_leaf + 0x10, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_leaf + 0x10, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![pc_leaf],
+            dispatch_entries: vec![pc_leaf],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        let pc_caller = 0x002F_2100u32;
+        let f_caller = IrFunction {
+            name: "fn_ce_caller".into(),
+            symbol: "ExecuteFunction_002F2100".into(),
+            entry: pc_caller,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_caller,
+                    end_pc: pc_caller + 0x08,
+                    insns: vec![
+                        IrInsn { pc: pc_caller + 0x00, raw: 0xE351_0000 }, // cmp r1, #0 (makes caller uses_flags=true; dead across leaf!)
+                        IrInsn { pc: pc_caller + 0x04, raw: 0xEBFF_FFBD }, // bl 0x002F2000
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Call, site: pc_caller + 0x04, target: Some(pc_leaf), has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: pc_caller + 0x04, target: Some(pc_caller + 0x08), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_caller + 0x08,
+                    end_pc: pc_caller + 0x10,
+                    insns: vec![
+                        IrInsn { pc: pc_caller + 0x08, raw: 0xE280_0001 }, // add r0, r0, #1
+                        IrInsn { pc: pc_caller + 0x0C, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_caller + 0x0C, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![pc_caller, pc_caller + 0x08],
+            dispatch_entries: vec![pc_caller, pc_caller + 0x08],
+            direct_calls: vec![(pc_caller + 0x04, pc_leaf)],
+            can_be_indirect_target: false,
+        };
+
+        // CE2a: Multi-CMPNE chain with imm > 31 (`CMP r0, #1; CMPNE r0, #0x21; CMPNE r0, #3; BNE tgt`)
+        // AND `CMP; ADDNE; CMPNE; BLT` (prev_is_cmp_or_subs + pcond == NE)!
+        let pc_ccmp = 0x002F_2200u32;
+        let f_ccmp = IrFunction {
+            name: "fn_ce_ccmp".into(),
+            symbol: "ExecuteFunction_002F2200".into(),
+            entry: pc_ccmp,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_ccmp,
+                    end_pc: pc_ccmp + 0x10,
+                    insns: vec![
+                        IrInsn { pc: pc_ccmp + 0x00, raw: 0xE350_0001 }, // cmp r0, #1
+                        IrInsn { pc: pc_ccmp + 0x04, raw: 0x1350_0021 }, // cmpne r0, #0x21 (>31!)
+                        IrInsn { pc: pc_ccmp + 0x08, raw: 0x1350_0003 }, // cmpne r0, #3
+                        IrInsn { pc: pc_ccmp + 0x0C, raw: 0x1A00_0001 }, // bne +0x18
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: pc_ccmp + 0x0C, target: Some(pc_ccmp + 0x18), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: pc_ccmp + 0x0C, target: Some(pc_ccmp + 0x10), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_ccmp + 0x10,
+                    end_pc: pc_ccmp + 0x18,
+                    insns: vec![
+                        IrInsn { pc: pc_ccmp + 0x10, raw: 0xE3A0_0001 }, // mov r0, #1
+                        IrInsn { pc: pc_ccmp + 0x14, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_ccmp + 0x14, target: None, has_cond: false }],
+                },
+                IrBlock {
+                    pc: pc_ccmp + 0x18,
+                    end_pc: pc_ccmp + 0x20,
+                    insns: vec![
+                        IrInsn { pc: pc_ccmp + 0x18, raw: 0xE3A0_0000 }, // mov r0, #0
+                        IrInsn { pc: pc_ccmp + 0x1C, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_ccmp + 0x1C, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![pc_ccmp],
+            dispatch_entries: vec![pc_ccmp],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // CE4: Mid-block `CMP r0, #1; STR r2, [r1, #4]; MOVNE r2, #7; ADD r0, r2, #1; BX lr` -> 0 `mrs`!
+        let pc_mid = 0x002F_2300u32;
+        let f_mid = IrFunction {
+            name: "fn_ce_mid".into(),
+            symbol: "ExecuteFunction_002F2300".into(),
+            entry: pc_mid,
+            blocks: vec![IrBlock {
+                pc: pc_mid,
+                end_pc: pc_mid + 0x14,
+                insns: vec![
+                    IrInsn { pc: pc_mid + 0x00, raw: 0xE350_0001 }, // cmp r0, #1
+                    IrInsn { pc: pc_mid + 0x04, raw: 0xE581_2004 }, // str r2, [r1, #4] (does not touch r0!)
+                    IrInsn { pc: pc_mid + 0x08, raw: 0x13A0_2007 }, // movne r2, #7
+                    IrInsn { pc: pc_mid + 0x0C, raw: 0xE282_0001 }, // add r0, r2, #1
+                    IrInsn { pc: pc_mid + 0x10, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_mid + 0x10, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![pc_mid],
+            dispatch_entries: vec![pc_mid],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // CE3a: Folded literal `LDRNE r1, [pc, #8]` preserves HW NZCV into `MOVNE r2, #1` -> 0 `mrs`!
+        let pc_lit = 0x002F_2400u32;
+        let f_lit = IrFunction {
+            name: "fn_ce_lit".into(),
+            symbol: "ExecuteFunction_002F2400".into(),
+            entry: pc_lit,
+            blocks: vec![IrBlock {
+                pc: pc_lit,
+                end_pc: pc_lit + 0x10,
+                insns: vec![
+                    IrInsn { pc: pc_lit + 0x00, raw: 0xE350_0000 }, // cmp r0, #0
+                    IrInsn { pc: pc_lit + 0x04, raw: 0x159F_1004 }, // ldrne r1, [pc, #4] (-> pc_lit + 0x10)
+                    IrInsn { pc: pc_lit + 0x08, raw: 0x1281_0001 }, // addne r0, r1, #1
+                    IrInsn { pc: pc_lit + 0x0C, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_lit + 0x0C, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![pc_lit],
+            dispatch_entries: vec![pc_lit],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        let funcs = vec![f_leaf, f_caller, f_ccmp, f_mid, f_lit];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let lit_bytes = 0x00B4_CCCDu32.to_le_bytes();
+        let lit_img = crate::ir::LiteralImage::new(pc_lit + 0x10, &lit_bytes);
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: Some(&lit_img),
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let extract_text = |elf: &[u8]| -> Vec<u32> {
+            let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+            let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+            let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+            let mut out = Vec::new();
+            for s in 0..shnum {
+                let off = shoff + s * shentsize;
+                let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+                let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+                if sh_type == 1 && (sh_flags & 4) != 0 {
+                    let s_off = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                    let s_sz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                    for c in elf[s_off..s_off + s_sz].chunks_exact(4) {
+                        out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                }
+            }
+            out
+        };
+        let count_mrs = |words: &[u32]| words.iter().filter(|&&w| (w & 0xFFFF_FFE0) == 0xD53B_4200).count();
+        let count_ccmp = |words: &[u32]| {
+            words
+                .iter()
+                .filter(|&&w| (w & 0xFFE0_0C10) == 0x7A40_0000 || (w & 0xFFE0_0C10) == 0x7A40_0800)
+                .count()
+        };
+
+        // CE1 + CE2b: caller inlines `f_leaf`, emits `ccmp` + `cset` and 0 `mrs`!
+        let (elf_caller, _) = compile_shard_to_elf(58, &funcs, &[1], &ctx, true, None).unwrap();
+        let w_caller = extract_text(&elf_caller);
+        assert_eq!(count_mrs(&w_caller), 0, "CE1+CE2b: inlined leaf CMP+CMPNE+MOVEQ+MOVNE must emit 0 `mrs`");
+        assert!(count_ccmp(&w_caller) >= 1, "CE1+CE2b: inlined leaf must emit `ccmp`");
+
+        // CE2a: multi-CMPNE with imm > 31 emits 2 `ccmp` and 0 `mrs`!
+        let (elf_ccmp, _) = compile_shard_to_elf(59, &funcs, &[2], &ctx, true, None).unwrap();
+        let w_ccmp = extract_text(&elf_ccmp);
+        assert_eq!(count_mrs(&w_ccmp), 0, "CE2a: multi-CMPNE chain must emit 0 `mrs`");
+        assert!(count_ccmp(&w_ccmp) >= 2, "CE2a: multi-CMPNE chain must emit 2 `ccmp` instructions");
+
+        // CE4: mid-block CMP sunk past STR emits 0 `mrs`!
+        let (elf_mid, _) = compile_shard_to_elf(60, &funcs, &[3], &ctx, true, None).unwrap();
+        let w_mid = extract_text(&elf_mid);
+        assert_eq!(count_mrs(&w_mid), 0, "CE4: mid-block deferred CMP across STR must emit 0 `mrs`");
+
+        // CE3a: folded literal LDRNE preserves HW NZCV into ADDNE -> 0 `mrs`!
+        let (elf_lit, _) = compile_shard_to_elf(61, &funcs, &[4], &ctx, true, None).unwrap();
+        let w_lit = extract_text(&elf_lit);
+        assert_eq!(count_mrs(&w_lit), 0, "CE3a: folded literal LDRNE must preserve HW NZCV with 0 `mrs`");
     }
 }

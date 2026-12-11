@@ -2450,6 +2450,107 @@ pub fn analyze_function_liveness(
     }
 }
 
+/// CE1: Exact backward flag liveness for an inlined leaf function (`leaf.blocks`), seeded with
+/// `ret_flags_live` (the caller's `block_live_in[return_pc]`, or `FLAG_NZCV` under entry hooks) on
+/// every `EdgeKind::Return`.
+pub fn compute_inline_leaf_liveness(blocks: &[IrBlock], ret_flags_live: u8) -> FunctionLiveness {
+    let n = blocks.len();
+    let mut pc_to_idx: HashMap<u32, usize> = HashMap::with_capacity(n);
+    for (i, blk) in blocks.iter().enumerate() {
+        pc_to_idx.insert(blk.pc, i);
+    }
+    let mut gens = vec![0u8; n];
+    let mut nkills = vec![FLAG_NZCV; n];
+    let mut exits = vec![0u8; n];
+    let mut succ_idxs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut effs_list: Vec<Vec<InsnEffects>> = Vec::with_capacity(n);
+
+    for (bi, blk) in blocks.iter().enumerate() {
+        let mut effs = Vec::with_capacity(blk.insns.len());
+        let mut g = 0u8;
+        let mut nk = FLAG_NZCV;
+        for insn in &blk.insns {
+            let eff = instruction_effects_raw(insn.raw);
+            g |= eff.flag_reads & nk;
+            if !eff.predicated {
+                nk &= !eff.flag_kills;
+            }
+            effs.push(eff);
+        }
+        gens[bi] = g;
+        nkills[bi] = nk;
+        effs_list.push(effs);
+
+        let mut ef = 0u8;
+        for edge in &blk.successors {
+            if edge.kind == EdgeKind::Return {
+                ef |= ret_flags_live;
+            } else if let Some(t) = edge.target {
+                if let Some(&si) = pc_to_idx.get(&t) {
+                    succ_idxs[bi].push(si);
+                } else {
+                    ef = FLAG_NZCV;
+                }
+            } else {
+                ef = FLAG_NZCV;
+            }
+        }
+        exits[bi] = ef;
+    }
+
+    let mut live_in = vec![0u8; n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in (0..n).rev() {
+            let mut out = exits[bi];
+            for &s in &succ_idxs[bi] {
+                out |= live_in[s];
+            }
+            let lv = (out & nkills[bi]) | gens[bi];
+            if lv != live_in[bi] {
+                live_in[bi] = lv;
+                changed = true;
+            }
+        }
+    }
+
+    let mut required_by_pc = HashMap::new();
+    let mut live_after_by_pc = HashMap::new();
+    let mut block_live_out = HashMap::with_capacity(n);
+    let mut block_live_in = HashMap::with_capacity(n);
+    let mut promoted_gprs = 0u16;
+    let mut promoted_flags = 0u8;
+    for (bi, blk) in blocks.iter().enumerate() {
+        let mut live = exits[bi];
+        for &s in &succ_idxs[bi] {
+            live |= live_in[s];
+        }
+        block_live_out.insert(blk.pc, live);
+        block_live_in.insert(blk.pc, live_in[bi]);
+        for (insn, eff) in blk.insns.iter().zip(effs_list[bi].iter()).rev() {
+            required_by_pc.insert(insn.pc, eff.flag_writes & live);
+            live_after_by_pc.insert(insn.pc, live);
+            if eff.predicated {
+                live |= eff.flag_reads;
+            } else {
+                live = (live & !eff.flag_kills) | eff.flag_reads;
+            }
+            promoted_gprs |= eff.gpr_reads | eff.gpr_writes;
+            promoted_flags |= eff.flag_reads | eff.flag_writes;
+        }
+    }
+
+    FunctionLiveness {
+        promoted_gprs,
+        promoted_flags,
+        required_by_pc,
+        live_after_by_pc,
+        block_live_in,
+        block_live_out,
+    }
+}
+
 /// Exact port of `find_self_killing_flag_blocks`.
 pub fn find_self_killing_flag_blocks(
     func: &IrFunction,
