@@ -103,6 +103,17 @@ pub fn resolve_game_config(path: Option<&Path>) -> Result<StarboardGameConfig, S
     }
 }
 
+/// Copies only a file's bytes. `fs::copy` on macOS also copies extended
+/// attributes (such as the download quarantine flag), which a later copy to the
+/// FAT-formatted SD card turns into a `._` file beside the NRO.
+fn copy_file_contents(src: &Path, dst: &Path) -> std::io::Result<u64> {
+    let mut reader = fs::File::open(src)?;
+    let mut writer = fs::File::create(dst)?;
+    let copied = std::io::copy(&mut reader, &mut writer)?;
+    writer.sync_all()?;
+    Ok(copied)
+}
+
 /// Validate a Switch NRO file (`NRO0` magic at +0x10 and valid header size) and
 /// optionally extract its NACP display version string if an `ASET` section is present.
 pub fn inspect_nro_file(path: &Path) -> Result<Option<String>, String> {
@@ -339,7 +350,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     if let Some(ref nro) = opts.nro_path {
         let dest = sm3dl_dir.join(&game_cfg.nro_name);
         if fs::canonicalize(nro).ok() != fs::canonicalize(&dest).ok() {
-            fs::copy(nro, &dest).map_err(|e| format!("copy {}: {e}", game_cfg.nro_name))?;
+            copy_file_contents(nro, &dest).map_err(|e| format!("copy {}: {e}", game_cfg.nro_name))?;
         }
         nro_copied = true;
     }
