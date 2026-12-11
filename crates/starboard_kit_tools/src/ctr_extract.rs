@@ -594,11 +594,31 @@ pub fn load_supported_versions(path: &Path) -> Result<Vec<SupportedVersion>, Str
     parse_supported_versions_str(&text, &path.display().to_string())
 }
 
+/// The program ID in an ExHeader (start of its access control info, 0x200).
+pub fn program_id_from_exheader(exheader: &[u8]) -> Option<u64> {
+    let bytes: [u8; 8] = exheader.get(0x200..0x208)?.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+/// What a non-game program ID names (its high 32 bits), or `None` for a game
+/// application (`0004_0000`). Updates and DLC are the usual wrong file.
+pub fn non_game_title_kind(program_id: u64) -> Option<&'static str> {
+    match (program_id >> 32) as u32 {
+        0x0004_0000 => None,
+        0x0004_000E => Some("an update package"),
+        0x0004_008C => Some("downloadable content (DLC)"),
+        0x0004_0002 => Some("a demo"),
+        0x0004_0001 => Some("a Download Play child"),
+        _ => Some("not a game application"),
+    }
+}
+
 fn verify_supported(
     supported: &[SupportedVersion],
     code_hash: &str,
     exheader_hash: &str,
     regions: &str,
+    program_id: Option<u64>,
 ) -> Result<String, String> {
     if let Some(v) = supported
         .iter()
@@ -606,14 +626,24 @@ fn verify_supported(
     {
         return Ok(v.name.clone());
     }
+    let sup_names: Vec<&str> = supported.iter().map(|v| v.name.as_str()).collect();
+    if let Some(id) = program_id {
+        if let Some(kind) = non_game_title_kind(id) {
+            return Err(format!(
+                "this file is {kind} (title {id:016X}), not the game itself: use a dump of the game \
+                 cartridge or of the installed game;\nsupported: {}",
+                sup_names.join("; ")
+            ));
+        }
+    }
     let which = if regions.is_empty() {
         "this release".to_string()
     } else {
         format!("the release for {regions}")
     };
-    let sup_names: Vec<&str> = supported.iter().map(|v| v.name.as_str()).collect();
+    let title = program_id.map(|id| format!(", title {id:016X}")).unwrap_or_default();
     Err(format!(
-        "this copy of the game is {which}, which is not supported yet (code.bin sha256 {code_hash});\nsupported: {}",
+        "this copy of the game is {which}{title}, which is not supported yet (code.bin sha256 {code_hash});\nsupported: {}",
         sup_names.join("; ")
     ))
 }
@@ -687,7 +717,7 @@ pub fn check_only_dump(dump: &Path, supported_path: &Path) -> Result<String, Str
         ));
     }
     let supported = load_supported_versions(supported_path)?;
-    let (code_hash, exheader_hash, regions) = if dump.is_dir() {
+    let (code_hash, exheader_hash, regions, program_id) = if dump.is_dir() {
         for req in ["code.bin", "exheader.bin", "romfs.bin"] {
             if !dump.join(req).is_file() {
                 return Err(format!("{} has no {req}", dump.display()));
@@ -707,6 +737,7 @@ pub fn check_only_dump(dump: &Path, supported_path: &Path) -> Result<String, Str
             sha256_file(&dump.join("code.bin"))?,
             sha256_file(&dump.join("exheader.bin"))?,
             regions,
+            fs::read(dump.join("exheader.bin")).ok().as_deref().and_then(program_id_from_exheader),
         )
     } else {
         let mut f = File::open(dump).map_err(|e| format!("open {}: {e}", dump.display()))?;
@@ -760,9 +791,9 @@ pub fn check_only_dump(dump: &Path, supported_path: &Path) -> Result<String, Str
         let icon_bytes = icon_bytes.ok_or("the dump has no ExeFS icon file (exefs/icon)")?;
         check_icon_smdh(&icon_bytes)?;
         let regions = release_regions_from_smdh(&icon_bytes);
-        (sha256_hex(&code), sha256_hex(&exheader), regions)
+        (sha256_hex(&code), sha256_hex(&exheader), regions, program_id_from_exheader(&exheader))
     };
-    let name = verify_supported(&supported, &code_hash, &exheader_hash, &regions)?;
+    let name = verify_supported(&supported, &code_hash, &exheader_hash, &regions, program_id)?;
     println!("dump check ok: {name}");
     Ok(name)
 }
@@ -850,7 +881,7 @@ fn try_reuse_extraction(
         return None;
     }
     let name = match supported {
-        Some(list) => verify_supported(list, s_code, s_exh, "").ok()?,
+        Some(list) => verify_supported(list, s_code, s_exh, "", None).ok()?,
         None => "any-title".to_string(),
     };
     if sha256_file(&out.join("code.bin")).ok()? != s_code {
@@ -975,7 +1006,13 @@ pub fn extract_dump_with_versions(
         .map(|b| release_regions_from_smdh(&b))
         .unwrap_or_default();
     let name = match supported {
-        Some(list) => match verify_supported(list, &code_hash, &exheader_hash, &regions) {
+        Some(list) => match verify_supported(
+            list,
+            &code_hash,
+            &exheader_hash,
+            &regions,
+            fs::read(out.join("exheader.bin")).ok().as_deref().and_then(program_id_from_exheader),
+        ) {
             Ok(n) => n,
             Err(e) => {
                 let _ = fs::remove_dir_all(out);
@@ -1001,4 +1038,54 @@ pub fn extract_dump_with_versions(
     let _ = fs::write(out.join(".extract-stamp.rust"), stamp.as_bytes());
     println!("dump: {name}, title '{title}'");
     Ok(())
+}
+
+#[cfg(test)]
+mod dump_message_tests {
+    use super::*;
+
+    fn supported() -> Vec<SupportedVersion> {
+        vec![SupportedVersion {
+            name: "Europe, v0 (CTR-P-AREP, title 0004000000053F00)".into(),
+            code_sha256: "aa".repeat(32),
+            exheader_sha256: "bb".repeat(32),
+        }]
+    }
+
+    #[test]
+    fn program_id_is_read_from_the_exheader() {
+        let mut exheader = vec![0u8; 0x400];
+        exheader[0x200..0x208].copy_from_slice(&0x0004_0000_0005_3F00u64.to_le_bytes());
+        assert_eq!(program_id_from_exheader(&exheader), Some(0x0004_0000_0005_3F00));
+        assert_eq!(program_id_from_exheader(&exheader[..0x204]), None);
+    }
+
+    #[test]
+    fn non_game_titles_are_named() {
+        assert_eq!(non_game_title_kind(0x0004_0000_0005_3F00), None);
+        assert_eq!(non_game_title_kind(0x0004_000E_0005_3F00), Some("an update package"));
+        assert_eq!(non_game_title_kind(0x0004_008C_0005_3F00), Some("downloadable content (DLC)"));
+        assert_eq!(non_game_title_kind(0x0004_0002_0005_3F00), Some("a demo"));
+        assert_eq!(non_game_title_kind(0x0004_0130_0000_1002), Some("not a game application"));
+    }
+
+    #[test]
+    fn unsupported_messages_say_what_the_file_is() {
+        let list = supported();
+        let ok = verify_supported(&list, &"aa".repeat(32), &"bb".repeat(32), "Europe", None);
+        assert_eq!(ok.unwrap(), list[0].name);
+
+        let update = verify_supported(&list, &"cc".repeat(32), &"dd".repeat(32), "Europe", Some(0x0004_000E_0005_3F00))
+            .unwrap_err();
+        assert!(update.contains("an update package (title 0004000E00053F00)"), "{update}");
+        assert!(update.contains("not the game itself"), "{update}");
+
+        let other_game = verify_supported(&list, &"cc".repeat(32), &"dd".repeat(32), "USA", Some(0x0004_0000_0007_6400))
+            .unwrap_err();
+        assert!(other_game.contains("the release for USA, title 0004000000076400"), "{other_game}");
+        assert!(other_game.contains("supported: Europe, v0"), "{other_game}");
+
+        let unknown = verify_supported(&list, &"cc".repeat(32), &"dd".repeat(32), "", None).unwrap_err();
+        assert!(unknown.starts_with("this copy of the game is this release, which is not supported yet"), "{unknown}");
+    }
 }
