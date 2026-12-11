@@ -95,4 +95,95 @@ mod tests {
         let csv = render_inventory_csv(&prog, "ctr_synth");
         assert!(csv.contains("0x00100040"));
     }
+
+    #[test]
+    fn discovers_bx_two_phase_roots_noreturn_bl_ldr_lr_and_add_pc_table() {
+        let base = 0x0010_0000u32;
+        let mut code = vec![0u8; 0x2000];
+        let mut put = |off: usize, w: u32| {
+            code[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        };
+        // 0x100000 (ctr_entry): loads literal 0x00100088 (which collides mid-block inside
+        // .rodata-reached 0x100080!), calls noreturn helper 0x100020 (with literal pool at +4),
+        // and calls 0x100040 (which sets lr via `ldr lr, [pc, #imm]` before `bx r3`).
+        put(0x00, 0xE59F_C010); // ldr r12, [pc, #0x10] -> 0x100018 (scalar 0x00100088!)
+        put(0x04, 0xEB00_0005); // bl 0x100020
+        put(0x08, 0xEB00_000C); // bl 0x100040
+        put(0x0C, 0xEB00_0023); // bl 0x1000A0 (ADD pc, pc, r0, lsl #2 table)
+        put(0x10, 0xEF00_0003); // svc #0x03 (ExitProcess)
+        put(0x14, 0xE12F_FF1E); // bx lr
+        put(0x18, 0x0010_0088); // literal word colliding mid-block inside 0x100080!
+
+        // 0x100020: calls 0x100034 (svc #0x3c) via BL immediately followed by literal pool at 0x10002C
+        put(0x20, 0xE59F_0004); // ldr r0, [pc, #4] -> 0x10002C
+        put(0x24, 0xE350_0000); // cmp r0, #0
+        put(0x28, 0xEB00_0001); // bl 0x100034 (fallthrough 0x10002C is literal_data!)
+        put(0x2C, 0x1234_5678); // literal data word right after BL
+        put(0x30, 0xE1A0_0000); // nop
+        put(0x34, 0xEF00_003C); // svc #0x3c
+        put(0x38, 0xE12F_FF1E); // bx lr
+
+        // 0x100040: `ldr lr, [pc, #4]; bx r3` -> explicit_lr_returns to 0x100054!
+        put(0x40, 0xE59F_E004); // ldr lr, [pc, #4] -> 0x10004C (= 0x00100054)
+        put(0x44, 0xE12F_FF13); // bx r3
+        put(0x48, 0xE1A0_0000); // nop
+        put(0x4C, 0x0010_0054); // literal return target
+        put(0x50, 0xE1A0_0000); // nop
+        put(0x54, 0xEF00_0009); // svc #0x09 (ExitThread)
+        put(0x58, 0xE12F_FF1E); // bx lr
+
+        // 0x100080: virtual function referenced from .rodata (0x1000), containing mid-block 0x100088
+        put(0x80, 0xE1B0_1000); // movs r1, r0
+        put(0x84, 0xE3A0_2000); // mov r2, #0
+        put(0x88, 0x0A00_0000); // beq 0x100090 (mid-block! must NOT become address_taken_00100088!)
+        put(0x8C, 0xE282_2001); // add r2, r2, #1
+        put(0x90, 0xE1A0_0002); // mov r0, r2
+        put(0x94, 0xE12F_FF1E); // bx lr
+
+        // 0x1000A0: unconditional `ADD pc, pc, r0, lsl #2; NOP; B ...; B ...` jump table
+        put(0xA0, 0xE08F_F100); // add pc, pc, r0, lsl #2
+        put(0xA4, 0xE1A0_0000); // nop
+        put(0xA8, 0xEA00_0001); // b 0x1000B4
+        put(0xAC, 0xEAFF_FFFF); // b 0x1000B0 (targets next word -> fallthrough arm!)
+        put(0xB0, 0xE3A0_0001); // mov r0, #1
+        put(0xB4, 0xE12F_FF1E); // bx lr
+
+        // .rodata at file offset 0x1000: pointer to 0x00100080
+        put(0x1000, 0x0010_0080);
+
+        let ex = make_exheader(base, 0xB8, base + 0x1000, 4);
+        let (prog, _) = discover_program(&code, &ex, "ctr_bx").unwrap();
+        let by_entry: std::collections::HashMap<u32, &AotFunction> =
+            prog.functions.iter().map(|f| (f.entry, f)).collect();
+
+        // 1. Mid-block scalar literal 0x100088 must NOT split 0x100080 into a fake address_taken fn.
+        assert!(by_entry.contains_key(&0x0010_0080), "missing .rodata virtual fn 0x100080");
+        assert!(
+            !by_entry.contains_key(&0x0010_0088),
+            "BX1: mid-block .text literal 0x100088 must not become a spurious function"
+        );
+        // 2. Noreturn BL followed by literal pool at 0x10002C keeps 0x100020 closed_static_cfg=true.
+        assert!(
+            by_entry[&0x0010_0020].closed_static_cfg,
+            "BX1: BL followed by literal_data must keep closed_static_cfg=true"
+        );
+        // 3. `ldr lr, [pc, #4]; bx r3` resolves to indirect_call + resume (not untracked indirect_branch).
+        let f40 = by_entry[&0x0010_0040];
+        assert!(
+            f40.indirect_sites.iter().any(|&(_, k)| k == "indirect_call"),
+            "BX1: ldr lr,[pc]; bx r3 must be indirect_call, got {:?}",
+            f40.indirect_sites
+        );
+        assert!(
+            !f40.indirect_sites.iter().any(|&(_, k)| k == "indirect_branch"),
+            "BX1: ldr lr,[pc]; bx r3 must not remain indirect_branch"
+        );
+        // 4. Unconditional `ADD pc, pc, r0, lsl #2` resolves as closed switch_case with 0 indirect_sites.
+        let fa0 = by_entry[&0x0010_00A0];
+        assert!(
+            fa0.indirect_sites.is_empty(),
+            "BX1: ADD pc, pc, Rm, lsl #2 table must resolve to switch_case, got {:?}",
+            fa0.indirect_sites
+        );
+    }
 }

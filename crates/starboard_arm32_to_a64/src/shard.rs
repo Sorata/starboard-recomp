@@ -8042,7 +8042,9 @@ mod tests {
         let funcs = vec![f_strcmp, f_one_reg];
         let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
         let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
-        let ext_set = HashSet::new();
+        let mut ext_set = HashSet::new();
+        // Keep `f_one_reg` return flags live so BQ2b specifically exercises a 1-reg (`x24`) lean leaf.
+        ext_set.insert(pc_1r);
         let ext_access = HashMap::new();
         let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
         let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
@@ -9182,6 +9184,489 @@ mod tests {
         assert_eq!(
             gen_stores_bu3, 1,
             "BU3: expected 12B copy to seed wcache + coalesce write_gen for trailing stores (1 total), found {gen_stores_bu3}"
+        );
+    }
+
+    #[test]
+    fn test_batch_bv_cs_priority_adj_cbz_and_ro_leaf_w2() {
+        let mk_edge = |kind: EdgeKind, target: Option<u32>, site: u32, has_cond: bool| IrEdge {
+            kind,
+            target,
+            site,
+            has_cond,
+        };
+        let to_words = |elf: &[u8]| -> Vec<u32> {
+            let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+            let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+            let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+            let mut out = Vec::new();
+            for s in 0..shnum {
+                let off = shoff + s * shentsize;
+                let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+                let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+                let sh_offset = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                let sh_size = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                if sh_type == 1 && (sh_flags & 4) != 0 {
+                    for c in elf[sh_offset..sh_offset + sh_size].chunks_exact(4) {
+                        out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                    break;
+                }
+            }
+            out
+        };
+        let enc_b_cond = |cond: u32, pc: u32, tgt: u32| -> u32 {
+            (cond << 28) | 0x0A00_0000 | ((tgt.wrapping_sub(pc.wrapping_add(8)) >> 2) & 0x00FF_FFFF)
+        };
+        let enc_bl = |pc: u32, tgt: u32| -> u32 {
+            0xEB00_0000 | ((tgt.wrapping_sub(pc.wrapping_add(8)) >> 2) & 0x00FF_FFFF)
+        };
+
+        // 1. BV1 callee: PUSH {r4, r5, r6, lr}; BLX r12 (so may_throw=true, preserved_gprs = r4|r5|r6); POP {r4, r5, r6, pc}
+        let pc_callee = 0x0024_1000u32;
+        let f_callee = IrFunction {
+            name: "fn_bv1_callee".into(),
+            entry: pc_callee,
+            symbol: "ExecuteFunction_00241000".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_callee,
+                    end_pc: pc_callee + 12,
+                    insns: vec![
+                        IrInsn { pc: pc_callee,     raw: 0xE92D_4070 }, // push {r4-r6, lr}
+                        IrInsn { pc: pc_callee + 4, raw: 0xE1A0_4000 }, // mov r4, r0
+                        IrInsn { pc: pc_callee + 8, raw: 0xE12F_FF3C }, // blx r12
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::IndirectCall, None, pc_callee + 8, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_callee + 12), pc_callee + 8, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_callee + 12,
+                    end_pc: pc_callee + 20,
+                    insns: vec![
+                        IrInsn { pc: pc_callee + 12, raw: 0xE080_0004 }, // add r0, r0, r4
+                        IrInsn { pc: pc_callee + 16, raw: 0xE8BD_8070 }, // pop {r4-r6, pc}
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_callee + 16, false)],
+                },
+            ],
+            resume_entries: vec![pc_callee + 12],
+            dispatch_entries: vec![pc_callee, pc_callee + 12],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // 2. BV1 caller: uses r0, r1, r2 heavily (clobbered by BL!) and r4, r5, r6 (preserved across BL!).
+        //    BV1 must place r4, r5, r6 into host callee-saved w25..w28 and r0, r1 into caller-saved w6/w8!
+        let pc_caller = 0x0024_1100u32;
+        let f_caller = IrFunction {
+            name: "fn_bv1_caller".into(),
+            entry: pc_caller,
+            symbol: "ExecuteFunction_00241100".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_caller,
+                    end_pc: pc_caller + 40,
+                    insns: vec![
+                        IrInsn { pc: pc_caller,      raw: 0xE280_0001 }, // add r0, r0, #1
+                        IrInsn { pc: pc_caller + 4,  raw: 0xE280_0002 }, // add r0, r0, #2
+                        IrInsn { pc: pc_caller + 8,  raw: 0xE281_1001 }, // add r1, r1, #1
+                        IrInsn { pc: pc_caller + 12, raw: 0xE281_1002 }, // add r1, r1, #2
+                        IrInsn { pc: pc_caller + 16, raw: 0xE282_2001 }, // add r2, r2, #1
+                        IrInsn { pc: pc_caller + 20, raw: 0xE282_2002 }, // add r2, r2, #2
+                        IrInsn { pc: pc_caller + 24, raw: 0xE084_4000 }, // add r4, r4, r0
+                        IrInsn { pc: pc_caller + 28, raw: 0xE085_5001 }, // add r5, r5, r1
+                        IrInsn { pc: pc_caller + 32, raw: 0xE086_6002 }, // add r6, r6, r2
+                        IrInsn { pc: pc_caller + 36, raw: 0xE284_4003 }, // add r4, r4, #3
+                        IrInsn { pc: pc_caller + 40, raw: 0xE285_5003 }, // add r5, r5, #3
+                        IrInsn { pc: pc_caller + 44, raw: 0xE286_6003 }, // add r6, r6, #3
+                        IrInsn { pc: pc_caller + 48, raw: enc_bl(pc_caller + 48, pc_callee) },
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::DirectCall, Some(pc_callee), pc_caller + 48, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_caller + 52), pc_caller + 48, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_caller + 52,
+                    end_pc: pc_caller + 88,
+                    insns: vec![
+                        IrInsn { pc: pc_caller + 52, raw: 0xE080_0004 }, // add r0, r0, r4
+                        IrInsn { pc: pc_caller + 56, raw: 0xE080_0005 }, // add r0, r0, r5
+                        IrInsn { pc: pc_caller + 60, raw: 0xE080_0006 }, // add r0, r0, r6
+                        IrInsn { pc: pc_caller + 64, raw: 0xE081_1004 }, // add r1, r1, r4
+                        IrInsn { pc: pc_caller + 68, raw: 0xE081_1005 }, // add r1, r1, r5
+                        IrInsn { pc: pc_caller + 72, raw: 0xE082_2006 }, // add r2, r2, r6
+                        IrInsn { pc: pc_caller + 76, raw: 0xE080_0001 }, // add r0, r0, r1
+                        IrInsn { pc: pc_caller + 80, raw: 0xE080_0002 }, // add r0, r0, r2
+                        IrInsn { pc: pc_caller + 84, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_caller + 84, false)],
+                },
+            ],
+            resume_entries: vec![pc_caller + 52],
+            dispatch_entries: vec![pc_caller, pc_caller + 52],
+            direct_calls: vec![(pc_caller + 48, pc_callee)],
+            can_be_indirect_target: false,
+        };
+
+        // 3. BV2 + BV3: Read-only 2-stream integer leaf promoting 4 GPRs (r0..r3 -> w2 instead of w25!)
+        //    plus adjacent `LSRS r2, r2, #1; BNE` & `MULS r3, r3, r1; BEQ` fused into `cbnz`/`cbz`!
+        let p0 = 0x0024_1200u32;
+        let b_loop = p0 + 8;
+        let b_mul = p0 + 24;
+        let b_exit = p0 + 36;
+        let f_bv23 = IrFunction {
+            name: "fn_bv23_ro_leaf_adj_cbz".into(),
+            entry: p0,
+            symbol: "ExecuteFunction_00241200".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: p0,
+                    end_pc: b_loop,
+                    insns: vec![
+                        IrInsn { pc: p0,     raw: 0xE4D0_2001 }, // ldrb r2, [r0], #1
+                        IrInsn { pc: p0 + 4, raw: 0xE4D1_3001 }, // ldrb r3, [r1], #1
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Fallthrough, Some(b_loop), p0 + 4, false)],
+                },
+                IrBlock {
+                    pc: b_loop,
+                    end_pc: b_mul,
+                    insns: vec![
+                        IrInsn { pc: b_loop,      raw: 0xE4D0_2001 }, // ldrb r2, [r0], #1
+                        IrInsn { pc: b_loop + 4,  raw: 0xE4D1_3001 }, // ldrb r3, [r1], #1
+                        IrInsn { pc: b_loop + 8,  raw: 0xE1B0_20A2 }, // lsrs r2, r2, #1
+                        IrInsn { pc: b_loop + 12, raw: enc_b_cond(1, b_loop + 12, b_loop) }, // bne b_loop
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(b_loop), b_loop + 12, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(b_mul), b_loop + 12, false),
+                    ],
+                },
+                IrBlock {
+                    pc: b_mul,
+                    end_pc: b_mul + 8,
+                    insns: vec![
+                        IrInsn { pc: b_mul,     raw: 0xE013_0293 }, // muls r3, r3, r2
+                        IrInsn { pc: b_mul + 4, raw: enc_b_cond(0, b_mul + 4, b_exit) }, // beq b_exit
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(b_exit), b_mul + 4, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(b_mul + 8), b_mul + 4, false),
+                    ],
+                },
+                IrBlock {
+                    pc: b_mul + 8,
+                    end_pc: b_exit,
+                    insns: vec![IrInsn { pc: b_mul + 8, raw: 0xE283_3001 }], // add r3, r3, #1
+                    successors: vec![mk_edge(EdgeKind::Fallthrough, Some(b_exit), b_mul + 8, false)],
+                },
+                IrBlock {
+                    pc: b_exit,
+                    end_pc: b_exit + 8,
+                    insns: vec![
+                        IrInsn { pc: b_exit,     raw: 0xE1A0_0003 }, // mov r0, r3
+                        IrInsn { pc: b_exit + 4, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Return, None, b_exit + 4, false)],
+                },
+            ],
+            resume_entries: vec![],
+            dispatch_entries: vec![p0],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        let funcs = vec![f_callee, f_caller, f_bv23];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+
+        // BV1 planner check: with 6 promoted GPRs (3 preserved r4..r6 + 3 clobbered r0..r2) and 5
+        // pool slots (`uses_flags == false` -> w24..w28), preserved r4..r6 MUST ALL get host
+        // callee-saved regs (>= 19) while clobbered r2 overflows into host caller-saved (< 19)!
+        let plan_caller = crate::planner::plan_function_resources(
+            &funcs[1],
+            false,
+            0,
+            Some(&pinfo),
+            false,
+            &fn_entries,
+            &ext_access,
+            true,
+        );
+        for &r in &[4usize, 5, 6] {
+            let h = plan_caller.reg_map[r].expect("BV1: preserved r4..r6 must be promoted");
+            assert!(
+                crate::abi::is_callee_saved_gpr(h),
+                "BV1: preserved r{r} must be in host callee-saved reg (got w{h})"
+            );
+        }
+        assert!(
+            !crate::abi::is_callee_saved_gpr(plan_caller.reg_map[2].expect("BV1: r2 must be promoted")),
+            "BV1: overflow call-clobbered r2 should take host caller-saved reg (got {:?})",
+            plan_caller.reg_map[2]
+        );
+
+        // BV3 planner check: 4-GPR 2-stream RO integer leaf promotes ALL 4 GPRs into caller-saved regs (including w2)!
+        let plan_ro = crate::planner::plan_function_resources(
+            &funcs[2],
+            true,
+            0,
+            Some(&pinfo),
+            false,
+            &fn_entries,
+            &ext_access,
+            true,
+        );
+        assert!(
+            plan_ro.reg_map[..4].iter().all(|o| o.map_or(false, |h| !crate::abi::is_callee_saved_gpr(h))),
+            "BV3: 4-GPR 2-stream RO integer leaf must place all 4 GPRs in caller-saved regs (got {:?})",
+            &plan_ro.reg_map[..4]
+        );
+        assert!(
+            plan_ro.reg_map[..4].contains(&Some(2)),
+            "BV3: 4-GPR 2-stream RO integer leaf should use free caller-saved w2 (got {:?})",
+            &plan_ro.reg_map[..4]
+        );
+
+        // BV2 codegen check: ZERO `cmp w*, #0` (`0x7100_001F`) in hot body of `f_bv23`!
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf, _) = compile_shard_to_elf(33, &funcs, &[2], &ctx, true, None).unwrap();
+        let words = to_words(&elf);
+        let ret_pos = words.iter().position(|&w| w == 0xD65F_03C0).expect("BV2: expected ret");
+        let cmp_zero_hot = words[..ret_pos]
+            .iter()
+            .filter(|&&w| (w & 0xFFFF_FC1F) == 0x7100_001F)
+            .count();
+        assert_eq!(
+            cmp_zero_hot, 0,
+            "BV2: adjacent LSRS+BNE and MULS+BEQ must fuse to cbnz/cbz with 0 `cmp w*, #0` (got {cmp_zero_hot})"
+        );
+    }
+
+    #[test]
+    fn test_batch_bx_interproc_must_kill_tail_lr_ret_svc_and_frameless_w24() {
+        let mk_edge = |kind: EdgeKind, target: Option<u32>, site: u32, has_cond: bool| IrEdge {
+            kind,
+            target,
+            site,
+            has_cond,
+        };
+        let enc_bl = |pc: u32, tgt: u32| -> u32 {
+            let off = ((tgt.wrapping_sub(pc.wrapping_add(8))) >> 2) & 0x00FF_FFFF;
+            0xEB00_0000 | off
+        };
+
+        // 1. Flag-killing callee (`cmp r0, #0; bx lr`): must_kill_flags == 0xF, entry_reads == 0.
+        let pc_kill = 0x0025_0000u32;
+        let f_kill = IrFunction {
+            name: "fn_bx_kill".into(),
+            entry: pc_kill,
+            symbol: "ExecuteFunction_00250000".into(),
+            blocks: vec![IrBlock {
+                pc: pc_kill,
+                end_pc: pc_kill + 8,
+                insns: vec![
+                    IrInsn { pc: pc_kill,     raw: 0xE350_0000 }, // cmp r0, #0
+                    IrInsn { pc: pc_kill + 4, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![mk_edge(EdgeKind::Return, None, pc_kill + 4, false)],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_kill],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // 2. Indirect-target leaf with fused conditional run (`cmp r2, r3; addlo; strlo; strblo; bx lr`):
+        //    must get `returns_live == 0`, emit 0 `mrs x24, NZCV`, and 0 `str x24, [sp, #-0x10]!`.
+        let pc_cond = 0x0025_0100u32;
+        let f_cond = IrFunction {
+            name: "fn_bx_cond_leaf".into(),
+            entry: pc_cond,
+            symbol: "ExecuteFunction_00250100".into(),
+            blocks: vec![IrBlock {
+                pc: pc_cond,
+                end_pc: pc_cond + 24,
+                insns: vec![
+                    IrInsn { pc: pc_cond,      raw: 0xE891_000C }, // ldm r1, {r2, r3}
+                    IrInsn { pc: pc_cond + 4,  raw: 0xE152_0003 }, // cmp r2, r3
+                    IrInsn { pc: pc_cond + 8,  raw: 0x3282_3001 }, // addlo r3, r2, #1
+                    IrInsn { pc: pc_cond + 12, raw: 0x3581_3000 }, // strlo r3, [r1]
+                    IrInsn { pc: pc_cond + 16, raw: 0x35C2_0000 }, // strblo r0, [r2]
+                    IrInsn { pc: pc_cond + 20, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![mk_edge(EdgeKind::Return, None, pc_cond + 20, false)],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_cond],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // 3. ARMCC lr-offset return helper (`ldr r4, [lr], #4; add r12, lr, r4, lsl #2; pop {r4, lr}; bx r12`):
+        //    keeps `returns_live == 0xF` on itself (may_return_elsewhere), but does NOT taint `shared`!
+        let pc_lr_ret = 0x0025_0200u32;
+        let f_lr_ret = IrFunction {
+            name: "fn_bx_lr_ret".into(),
+            entry: pc_lr_ret,
+            symbol: "ExecuteFunction_00250200".into(),
+            blocks: vec![IrBlock {
+                pc: pc_lr_ret,
+                end_pc: pc_lr_ret + 16,
+                insns: vec![
+                    IrInsn { pc: pc_lr_ret,      raw: 0xE49E_4004 }, // ldr r4, [lr], #4
+                    IrInsn { pc: pc_lr_ret + 4,  raw: 0xE08E_C104 }, // add r12, lr, r4, lsl #2
+                    IrInsn { pc: pc_lr_ret + 8,  raw: 0xE8BD_4010 }, // pop {r4, lr}
+                    IrInsn { pc: pc_lr_ret + 12, raw: 0xE12F_FF1C }, // bx r12
+                ],
+                successors: vec![mk_edge(EdgeKind::IndirectBranch, None, pc_lr_ret + 12, false)],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_lr_ret],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // 4. Caller testing `must_kill_flags` + indirect tail (`bx r3`) + noreturn `svc #0x03`:
+        //    calls `blx r12` (indirect call), then `bl f_kill` (kills all flags!), then `svc #0x03` + dead `bx lr`.
+        //    Without `must_kill_flags`, `bl f_kill` wouldn't kill dead flags and `f_cond` would be tainted!
+        let pc_main = 0x0025_0300u32;
+        let f_main = IrFunction {
+            name: "fn_bx_main".into(),
+            entry: pc_main,
+            symbol: "ExecuteFunction_00250300".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_main,
+                    end_pc: pc_main + 4,
+                    insns: vec![IrInsn { pc: pc_main, raw: 0xE12F_FF3C }], // blx r12
+                    successors: vec![
+                        mk_edge(EdgeKind::IndirectCall, None, pc_main, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_main + 4), pc_main, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_main + 4,
+                    end_pc: pc_main + 8,
+                    insns: vec![IrInsn { pc: pc_main + 4, raw: enc_bl(pc_main + 4, pc_kill) }],
+                    successors: vec![
+                        mk_edge(EdgeKind::DirectCall, Some(pc_kill), pc_main + 4, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_main + 8), pc_main + 4, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_main + 8,
+                    end_pc: pc_main + 12,
+                    insns: vec![IrInsn { pc: pc_main + 8, raw: 0xEF00_0003 }], // svc #0x03 (ExitProcess)
+                    successors: vec![
+                        mk_edge(EdgeKind::Svc, None, pc_main + 8, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_main + 12), pc_main + 8, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_main + 12,
+                    end_pc: pc_main + 16,
+                    insns: vec![IrInsn { pc: pc_main + 12, raw: 0xE12F_FF1E }], // bx lr (unreachable after ExitProcess)
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_main + 12, false)],
+                },
+            ],
+            resume_entries: vec![pc_main + 4, pc_main + 8, pc_main + 12],
+            dispatch_entries: vec![pc_main, pc_main + 4, pc_main + 8, pc_main + 12],
+            direct_calls: vec![(pc_main + 4, pc_kill)],
+            can_be_indirect_target: false,
+        };
+
+        // 5. Indirect tail wrapper (`bx r3`) called by `f_main` (not an uncalled root) so
+        //    exact tail-call theorem proves `indirect_tail_flags == 0` and `return_live_vfp == 0`!
+        let pc_tail = 0x0025_0400u32;
+        let f_tail = IrFunction {
+            name: "fn_bx_ind_tail".into(),
+            entry: pc_tail,
+            symbol: "ExecuteFunction_00250400".into(),
+            blocks: vec![IrBlock {
+                pc: pc_tail,
+                end_pc: pc_tail + 4,
+                insns: vec![IrInsn { pc: pc_tail, raw: 0xE12F_FF13 }], // bx r3
+                successors: vec![mk_edge(EdgeKind::IndirectBranch, None, pc_tail, false)],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_tail],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        let funcs = vec![f_kill, f_cond, f_lr_ret, f_main, f_tail];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+
+        assert_eq!(cf.must_kill_flags.get(&pc_kill), Some(&0xF), "BX2: f_kill must kill all NZCV");
+        assert_eq!(cf.indirect_call_flags, 0, "BX3: indirect_call_flags must be 0");
+        assert_eq!(cf.indirect_tail_flags, 0, "BX3: indirect_tail_flags must be 0");
+        assert_eq!(cf.returns_live[&pc_lr_ret], 0xF, "BX4: lr-offset return helper itself keeps conservative 0xF");
+        assert_eq!(cf.returns_live[&pc_cond], 0, "BX4/BX5: unrelated indirect target must get returns_live=0");
+        assert_eq!(cf.return_live_vfp[&pc_cond], 0, "BX5: ExitProcess must not propagate VFP live-out into indirect targets");
+
+        // BX6 codegen check: `f_cond` must compile with 0 `mrs x24, NZCV` (`0xD53B_4218`)
+        // and 0 `str x24, [sp, #-0x10]!` (`0xF81F_0FF8`) — pure frameless 0-stack-op leaf!
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf, _) = compile_shard_to_elf(34, &funcs, &[1], &ctx, true, None).unwrap();
+        let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+        let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+        let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+        let mut words = Vec::new();
+        for s in 0..shnum {
+            let off = shoff + s * shentsize;
+            let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+            let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+            if sh_type == 1 && (sh_flags & 4) != 0 {
+                let s_off = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                let s_sz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                for c in elf[s_off..s_off + s_sz].chunks_exact(4) {
+                    words.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                }
+            }
+        }
+        assert!(
+            !words.contains(&0xD53B_4218),
+            "BX6: dead-after-cond-run leaf must emit 0 `mrs x24, NZCV`"
+        );
+        assert!(
+            !words.contains(&0xF81F_0FF8),
+            "BX6: dead-w24 leaf must emit 0 `str x24, [sp, #-0x10]!` (frameless)"
         );
     }
 }

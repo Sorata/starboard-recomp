@@ -3837,9 +3837,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 changed = false;
                 for blk in blocks {
                     let bpc = blk.pc;
-                    if dirty_in[&bpc] || b_writes[&bpc] {
+                    if (dirty_in[&bpc] || b_writes[&bpc])
+                        && liveness.block_live_out.get(&bpc).copied().unwrap_or(0xF) != 0
+                    {
                         for &s in &b_succs[&bpc] {
-                            if !dirty_in[&s] {
+                            if !dirty_in[&s]
+                                && liveness.block_live_in.get(&s).copied().unwrap_or(0xF) != 0
+                            {
                                 dirty_in.insert(s, true);
                                 changed = true;
                             }
@@ -5721,11 +5725,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let vfp_mode = self.ctx.cfg.vfp_mode;
         let mut all_preserve_caches = true;
         let mut all_preserve_w8 = true;
+        let mut all_no_other_flag_reads = true;
         let mut all_gw = 0u16;
         for j in start..end {
             let r = insns[j].raw;
             if crate::emitter::alu::is_prefetch(r) || (r & 0x0FFF_FFFF) == 0x0320_F000 {
                 continue;
+            }
+            if cond_run_reads_other_flags(r) {
+                all_no_other_flag_reads = false;
             }
             if !cond_body_preserves_caches(r) {
                 all_preserve_caches = false;
@@ -5734,6 +5742,27 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             if !cond_body_preserves_w8(r, vfp_mode) {
                 all_preserve_w8 = false;
+            }
+        }
+
+        // BX6: If hardware NZCV is live solely for this fused conditional run (flags dead
+        // after `end - 1`, no op inside reads other flags, last op doesn't write flags),
+        // consume HW NZCV directly in `begin_cond` without materializing `mrs x24, NZCV`.
+        let dead_after_run = !last_writes_flags
+            && all_no_other_flag_reads
+            && !self.ctx.cfg.block_entry_hooks
+            && self.hw_nzcv_valid
+            && self.nzcv_in_hw_only
+            && self
+                .live_after_by_pc
+                .get(&insns[end - 1].pc)
+                .copied()
+                .unwrap_or(0xF)
+                == 0;
+        if dead_after_run {
+            self.nzcv_in_hw_only = false;
+            if !self.dirty_in.get(&self.cur_block_pc).copied().unwrap_or(true) && !self.touched_w24 {
+                self.flags_dirty_in_block = false;
             }
         }
 
@@ -8013,13 +8042,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let coal_limit = if fallthrough_target.is_some() { n_insns } else { n_body };
             let can_coal_vfp = self.ctx.cfg.vfp_mode != 0;
 
-            // BS5a: Non-adjacent flag-setting ALU (`SUBS/ADDS/ANDS/ORRS/EORS/BICS/MOVS/MVNS/RSBS`)
-            // + non-flag-touching/non-clobbering ops + `BEQ`/`BNE` with dead outgoing flags ->
+            // BS5a + BV2: Flag-setting ALU (`SUBS/ADDS/ANDS/ORRS/EORS/BICS/MOVS/MVNS/RSBS/MULS/MLAS`)
+            // + zero-or-more non-flag-touching/non-clobbering ops + `BEQ`/`BNE` with dead outgoing flags ->
             // strip S-bit (`raw & !(1<<20)`) and fuse `BEQ`/`BNE` into `cbz`/`cbnz reg(r_z), target`!
+            // For adjacent (`j + 1 == n_body`), only fuse ops lacking a 1-insn flag-setting AArch64 form
+            // (`EORS`, `ORRS`, `MOVS` shifted/imm, `MVNS`, `MULS`, `MLAS`), saving `cmp #0` (e.g. Yaz0 `LSRS; BNE`).
             let deferred_cbz: Option<(usize, u8, u32, u32, u32)> = if self.uses_flags
                 && !self.ctx.cfg.block_entry_hooks
                 && self.small_function
-                && n_insns >= 3
+                && n_insns >= 2
                 && fallthrough_target.is_none()
                 && !self.pipelined_copy_blocks.contains_key(&bpc)
                 && !self.swar_read_loops.contains_key(&bpc)
@@ -8043,26 +8074,49 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                         let eff = instruction_effects_raw(rj);
                         if eff.flag_writes != 0 {
-                            if j + 1 < n_body
-                                && eff.flag_reads == 0
+                            let is_adj = j + 1 == n_body;
+                            if eff.flag_reads == 0
                                 && ((rj >> 26) & 3) == 0
                                 && (rj & (1 << 20)) != 0
-                                && ((rj & (1 << 25)) != 0 || (rj & 0x90) != 0x90)
-                                && (rj & 0x0190_0000) != 0x0100_0000
                             {
-                                let op = (rj >> 21) & 0xF;
-                                let is_rrx = (rj & (1 << 25)) == 0
-                                    && (rj & (1 << 4)) == 0
-                                    && ((rj >> 5) & 0x7F) == 0x03;
-                                let r_z = ((rj >> 12) & 0xF) as u8;
-                                if !is_rrx
-                                    && matches!(op, 0x0..=0x4 | 0xC..=0xF)
-                                    && r_z < 15
-                                    && insns[j + 1..n_body].iter().all(|mid| {
+                                let is_mul = (rj & 0x0FC0_00F0) == 0x0000_0090;
+                                let is_dp = ((rj & (1 << 25)) != 0 || (rj & 0x90) != 0x90)
+                                    && (rj & 0x0190_0000) != 0x0100_0000;
+                                let cand_rz: Option<u8> = if is_mul {
+                                    // MULS / MLAS: Rd is bits 19..16; no 1-insn flag-setting AArch64 form!
+                                    let rd = ((rj >> 16) & 0xF) as u8;
+                                    let acc = (rj & (1 << 21)) != 0;
+                                    let ok_mul = !acc || ((rj >> 12) & 0xF) != 15;
+                                    if ok_mul && rd < 15 && (rj & 0xF) != 15 && ((rj >> 8) & 0xF) != 15 {
+                                        Some(rd)
+                                    } else {
+                                        None
+                                    }
+                                } else if is_dp {
+                                    let op = (rj >> 21) & 0xF;
+                                    let is_rrx = (rj & (1 << 25)) == 0
+                                        && (rj & (1 << 4)) == 0
+                                        && ((rj >> 5) & 0x7F) == 0x03;
+                                    let r_z = ((rj >> 12) & 0xF) as u8;
+                                    let adj_ok = !is_adj
+                                        || matches!(op, 0x1 | 0xC | 0xF)
+                                        || (op == 0xD
+                                            && ((rj & (1 << 25)) != 0
+                                                || ((rj >> 4) & 0xFF) != 0));
+                                    if !is_rrx && adj_ok && matches!(op, 0x0..=0x4 | 0xC..=0xF) && r_z < 15 {
+                                        Some(r_z)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some(r_z) = cand_rz {
+                                    if insns[j + 1..n_body].iter().all(|mid| {
                                         (crate::program_info::insn_gpr_vfp_rw(mid.raw).1 & (1u16 << r_z)) == 0
-                                    })
-                                {
-                                    found_z = Some((j, r_z));
+                                    }) {
+                                        found_z = Some((j, r_z));
+                                    }
                                 }
                             }
                             break;

@@ -83,6 +83,7 @@ fn static_register_before(
     literal_data: Option<&[bool]>,
     pc: u32,
     mut reg: u8,
+    allow_pc_ldr: bool,
 ) -> Option<u32> {
     let mut adjustment: i64 = 0;
     let mut reg_bit: u16 = 1u16 << reg;
@@ -104,6 +105,18 @@ fn static_register_before(
         }
         if (wmask & reg_bit) == 0 {
             continue;
+        }
+        if allow_pc_ldr
+            && item.is_always()
+            && matches!(item.kind, InsnKind::Memory)
+            && (item.raw & 0x0F7F_0000) == 0x051F_0000
+            && item.rd == reg
+        {
+            let lit_pc = ((cand_pc.wrapping_add(8)) & !3).wrapping_add(item.imm as u32);
+            if let Some(val) = img.word_at_pc(lit_pc) {
+                return Some(((val as i64).wrapping_add(adjustment)) as u32);
+            }
+            break;
         }
         if !item.is_always() || !matches!(item.kind, InsnKind::DataProcessing) {
             break;
@@ -205,7 +218,7 @@ fn walk_cfg(img: &CodeImage, entries: &[u32], literal_data: &[bool]) -> WalkResu
             match item.kind {
                 InsnKind::DataProcessing => {
                     if item.rd == 15 || (item.raw >= 0xF000_0000 && item.stops_linear) {
-                        if let Some(ret) = static_register_before(img, &all_slots, Some(literal_data), pc, 14) {
+                        if let Some(ret) = static_register_before(img, &all_slots, Some(literal_data), pc, 14, true) {
                             if let Some(rs) = img.pc_to_slot(ret) {
                                 if !literal_data[rs] {
                                     explicit_lr_returns.insert(pc, ret);
@@ -228,7 +241,7 @@ fn walk_cfg(img: &CodeImage, entries: &[u32], literal_data: &[bool]) -> WalkResu
                 }
                 InsnKind::Memory => {
                     if (item.load && item.rd == 15) || (item.raw >= 0xF000_0000 && item.stops_linear) {
-                        if let Some(ret) = static_register_before(img, &all_slots, Some(literal_data), pc, 14) {
+                        if let Some(ret) = static_register_before(img, &all_slots, Some(literal_data), pc, 14, true) {
                             if let Some(rs) = img.pc_to_slot(ret) {
                                 if !literal_data[rs] {
                                     explicit_lr_returns.insert(pc, ret);
@@ -254,7 +267,7 @@ fn walk_cfg(img: &CodeImage, entries: &[u32], literal_data: &[bool]) -> WalkResu
                 }
                 InsnKind::Branch => {
                     let target = item.branch_target(pc);
-                    if let Some(ret) = static_register_before(img, &all_slots, Some(literal_data), pc, 14) {
+                    if let Some(ret) = static_register_before(img, &all_slots, Some(literal_data), pc, 14, true) {
                         if Some(ret) != target {
                             if let Some(rs) = img.pc_to_slot(ret) {
                                 if !literal_data[rs] {
@@ -298,7 +311,7 @@ fn walk_cfg(img: &CodeImage, entries: &[u32], literal_data: &[bool]) -> WalkResu
                 InsnKind::IndirectBranch => {
                     let is_reg_call = item.is_register_call();
                     if !is_reg_call {
-                        if let Some(ret) = static_register_before(img, &all_slots, Some(literal_data), pc, 14) {
+                        if let Some(ret) = static_register_before(img, &all_slots, Some(literal_data), pc, 14, true) {
                             if let Some(rs) = img.pc_to_slot(ret) {
                                 if !literal_data[rs] {
                                     explicit_lr_returns.insert(pc, ret);
@@ -330,7 +343,7 @@ fn walk_cfg(img: &CodeImage, entries: &[u32], literal_data: &[bool]) -> WalkResu
                 }
                 _ => {
                     if item.stops_linear {
-                        if let Some(ret) = static_register_before(img, &all_slots, Some(literal_data), pc, 14) {
+                        if let Some(ret) = static_register_before(img, &all_slots, Some(literal_data), pc, 14, true) {
                             if let Some(rs) = img.pc_to_slot(ret) {
                                 if !literal_data[rs] {
                                     explicit_lr_returns.insert(pc, ret);
@@ -488,7 +501,7 @@ pub fn base_relative_switch_tables(
         if !((branch.rn == base_reg && branch.rm == val_reg) || (branch.rn == val_reg && branch.rm == base_reg)) {
             continue;
         }
-        let Some(tbl_base) = static_register_before(img, reachable, None, load_pc, base_reg) else {
+        let Some(tbl_base) = static_register_before(img, reachable, None, load_pc, base_reg, false) else {
             continue;
         };
         let mut words = Vec::new();
@@ -529,6 +542,58 @@ pub fn base_relative_switch_tables(
     result
 }
 
+/// Unconditional `ADD pc, pc, Rm, LSL #2` followed by `NOP` and a contiguous run of
+/// unconditional `B` trampolines (e.g. ARMCC soft-float helper jump tables like `__fpl_fcheck_NaN2`).
+pub fn add_pc_branch_tables(
+    img: &CodeImage,
+    reachable: &[bool],
+) -> BTreeMap<u32, Vec<u32>> {
+    let mut result = BTreeMap::new();
+    for slot in 0..img.num_slots {
+        if !reachable[slot] {
+            continue;
+        }
+        let raw = img.decoded[slot].raw;
+        if (raw & 0xFFFF_FFF0) != 0xE08F_F100 || (raw & 0xF) == 15 {
+            continue;
+        }
+        let pc = img.slot_to_pc(slot);
+        let Some(nop_w) = img.word_at_pc(pc.wrapping_add(4)) else { continue };
+        if nop_w != 0xE1A0_0000 && nop_w != 0xE320_F000 {
+            continue;
+        }
+        let base = pc.wrapping_add(8);
+        let mut cases = Vec::new();
+        let mut last_target: Option<u32> = None;
+        for k in 0..256u32 {
+            let cpc = base.wrapping_add(k * 4);
+            let Some(cs) = img.pc_to_slot(cpc) else { break };
+            let cw = img.words[cs];
+            if (cw & 0xFF00_0000) != 0xEA00_0000 {
+                break;
+            }
+            cases.push(cpc);
+            last_target = img.decoded[cs].branch_target(cpc);
+        }
+        if cases.len() < 2 {
+            continue;
+        }
+        // If the final `B` in the table targets the immediately following word (`base + cases.len()*4`),
+        // include that word as the final fallthrough arm (ARMCC omits a redundant `B +0` at the end).
+        let next_pc = base.wrapping_add((cases.len() as u32) * 4);
+        if last_target == Some(next_pc) {
+            if let Some(ns) = img.pc_to_slot(next_pc) {
+                let nd = img.decoded[ns];
+                if (nd.raw >> 28) == 0xE && !matches!(nd.kind, InsnKind::Unknown | InsnKind::Svc) {
+                    cases.push(next_pc);
+                }
+            }
+        }
+        result.insert(pc, cases);
+    }
+    result
+}
+
 pub fn constant_pc_targets(img: &CodeImage, reachable: &[bool], valid_domain: &[bool]) -> BTreeMap<u32, u32> {
     let mut out = BTreeMap::new();
     for slot in 0..img.num_slots {
@@ -552,7 +617,7 @@ pub fn constant_pc_targets(img: &CodeImage, reachable: &[bool], valid_domain: &[
             continue;
         };
         let pc = img.slot_to_pc(slot);
-        if let Some(target) = static_register_before(img, reachable, None, pc, reg) {
+        if let Some(target) = static_register_before(img, reachable, None, pc, reg, false) {
             if let Some(ts) = img.pc_to_slot(target) {
                 if valid_domain[ts] && !matches!(img.decoded[ts].kind, InsnKind::Unknown | InsnKind::Svc) {
                     out.insert(pc, target);
@@ -698,9 +763,14 @@ fn literal_targets(
         }
     }
 
-    // Constant PC targets & base-relative switch tables.
+    // Constant PC targets, `ADD pc, pc, Rm, lsl #2` branch tables, & base-relative switch tables.
     for (_, target) in constant_pc_targets(img, reachable, &all_slots) {
         dyn_entries.insert(target);
+    }
+    for (_, cases) in add_pc_branch_tables(img, reachable) {
+        for c in cases {
+            dyn_entries.insert(c);
+        }
     }
     for (site, (tbl_base, words)) in base_relative_switch_tables(img, reachable, &all_slots) {
         for w in words {
@@ -884,18 +954,57 @@ fn fixed_point_flow(
     panic!("literal/CFG fixed point did not converge in 32 iterations");
 }
 
-fn pointer_entry_roots(img: &CodeImage, flow: &WalkResult, literal_data: &[bool]) -> BTreeSet<u32> {
+fn pointer_entry_roots(
+    img: &CodeImage,
+    flow: &WalkResult,
+    literal_data: &[bool],
+    literal_sources: Option<&BTreeMap<u32, Vec<u32>>>,
+    in_text_only: Option<bool>,
+) -> BTreeSet<u32> {
     let mut roots = BTreeSet::new();
     for (idx, &target) in img.words.iter().enumerate() {
         let src_pc = img.base.wrapping_add((idx as u32) << 2);
+        let in_text = img.pc_to_slot(src_pc).is_some();
+        if let Some(want_text) = in_text_only {
+            if in_text != want_text {
+                continue;
+            }
+        }
         if let Some(ss) = img.pc_to_slot(src_pc) {
             if flow.reachable[ss] || flow.unknown_stops[ss] {
                 continue;
             }
+            // Skip `.text` switch-table words (`ldr<cc> pc, [pc, Rm, lsl #2]`), which point
+            // to local switch case labels rather than standalone indirect-call functions.
+            if let Some(srcs) = literal_sources.and_then(|m| m.get(&src_pc)) {
+                if !srcs.is_empty()
+                    && srcs.iter().all(|&sp| {
+                        img.get(sp)
+                            .map_or(false, |d| (d.raw & 0x0FFF_FFF0) == 0x079F_F100)
+                    })
+                {
+                    continue;
+                }
+            }
         }
         let Some(ts) = img.pc_to_slot(target) else { continue };
-        if flow.reachable[ts] || literal_data[ts] {
+        if literal_data[ts] {
             continue;
+        }
+        if flow.reachable[ts] {
+            // In Phase 2 (`.text` literal pools), preserve genuine function-boundary targets
+            // that were already reached by a tail branch (`B target`) AND also stored as a
+            // callback pointer from a `.text` literal (e.g. `ldr r1, [pc, #..]; str r1, [r4]`),
+            // while skipping mid-block collisions from IPC command headers / scalar constants.
+            let is_clean_boundary = in_text_only == Some(true)
+                && flow.control_targets[ts]
+                && (ts == 0
+                    || !flow.reachable[ts - 1]
+                    || img.decoded[ts - 1].ends_block()
+                    || matches!(img.words[ts - 1], 0xE1A0_0000 | 0xE320_F000));
+            if !is_clean_boundary {
+                continue;
+            }
         }
         let item = img.decoded[ts];
         if (item.raw >> 28) == 0xE && !matches!(item.kind, InsnKind::Unknown) {
@@ -905,7 +1014,10 @@ fn pointer_entry_roots(img: &CodeImage, flow: &WalkResult, literal_data: &[bool]
     roots
 }
 
-/// Full address-aware flow (matching `a32_cpp_aot._address_aware_flow`).
+/// Full address-aware flow (two-phase pointer-root discovery: `.rodata`/`.data` tables
+/// first so vtable-reached functions and switch tables are already walked before scanning
+/// `.text` literal pools, preventing switch-table arms and IPC headers / scalar constants
+/// from splitting mid-block code into spurious `address_taken_*` functions).
 pub fn address_aware_flow(img: &CodeImage, initial_entries: &[u32]) -> FlowOutput {
     let emb = EmbeddedPrecomp::build(img);
     let mut stable: Vec<u32> = initial_entries.to_vec();
@@ -915,9 +1027,10 @@ pub fn address_aware_flow(img: &CodeImage, initial_entries: &[u32]) -> FlowOutpu
     let (mut flow, mut literal_data, mut literal_sources, mut iters) =
         fixed_point_flow(img, &emb, &stable);
 
-    let ptr_roots = pointer_entry_roots(img, &flow, &literal_data);
+    // Phase 1: `.rodata` / `.data` function-pointer tables (vtables, static callbacks).
+    let mut ptr_roots = pointer_entry_roots(img, &flow, &literal_data, None, Some(false));
+    let mut all_entries = stable;
     if !ptr_roots.is_empty() {
-        let mut all_entries = stable;
         all_entries.extend(ptr_roots.iter().copied());
         all_entries.sort_unstable();
         all_entries.dedup();
@@ -926,6 +1039,32 @@ pub fn address_aware_flow(img: &CodeImage, initial_entries: &[u32]) -> FlowOutpu
         literal_data = res.1;
         literal_sources = res.2;
         iters = res.3;
+    }
+
+    // Phase 2: `.text` literal-pool function pointers (excluding switch-table words and
+    // mid-block scalar collisions already walked in Phase 1).
+    let text_ptr_roots = pointer_entry_roots(
+        img,
+        &flow,
+        &literal_data,
+        Some(&literal_sources),
+        Some(true),
+    );
+    if !text_ptr_roots.is_empty() {
+        let need_rewalk = text_ptr_roots
+            .iter()
+            .any(|&t| img.pc_to_slot(t).map_or(false, |s| !flow.reachable[s]));
+        ptr_roots.extend(text_ptr_roots.iter().copied());
+        if need_rewalk {
+            all_entries.extend(text_ptr_roots.iter().copied());
+            all_entries.sort_unstable();
+            all_entries.dedup();
+            let res = fixed_point_flow(img, &emb, &all_entries);
+            flow = res.0;
+            literal_data = res.1;
+            literal_sources = res.2;
+            iters = res.3;
+        }
     }
 
     FlowOutput {

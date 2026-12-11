@@ -10,7 +10,8 @@ use starboard_arm32::{
 };
 
 use crate::flow::{
-    address_aware_flow, base_relative_switch_tables, constant_pc_targets, CodeImage,
+    add_pc_branch_tables, address_aware_flow, base_relative_switch_tables, constant_pc_targets,
+    CodeImage,
 };
 
 pub const PAGE_SIZE: u32 = 0x1000;
@@ -236,6 +237,14 @@ fn switch_targets(
     for (src, tgt) in constant_pc_targets(img, valid_pcs, valid_pcs) {
         mutable.entry(src).or_default().insert(tgt);
     }
+    for (src, cases) in add_pc_branch_tables(img, valid_pcs) {
+        let entry = mutable.entry(src).or_default();
+        for c in cases {
+            if img.pc_to_slot(c).map(|s| valid_pcs[s]).unwrap_or(false) {
+                entry.insert(c);
+            }
+        }
+    }
     let mut lit_or_valid = valid_pcs.to_vec();
     for &w in literal_sources.keys() {
         if let Some(s) = img.pc_to_slot(w) {
@@ -275,6 +284,8 @@ fn switch_targets(
 }
 
 fn compute_successors(
+    img: &CodeImage,
+    literal_data: &[bool],
     item: DecodedArm,
     pc: u32,
     explicit_lr_returns: &HashMap<u32, u32>,
@@ -310,7 +321,11 @@ fn compute_successors(
             if let Some(t) = item.branch_target(pc) {
                 edges.push(AotEdge { site: pc, kind: "direct_call", target: Some(t), condition: cond, value: None });
             }
-            edges.push(AotEdge { site: pc, kind: "resume", target: Some(fallthrough), condition: cond, value: None });
+            let fallthrough_is_lit = cond.is_none()
+                && img.pc_to_slot(fallthrough).map_or(false, |s| literal_data[s]);
+            if !fallthrough_is_lit {
+                edges.push(AotEdge { site: pc, kind: "resume", target: Some(fallthrough), condition: cond, value: None });
+            }
             edges
         }
         InsnKind::IndirectBranch => {
@@ -377,6 +392,7 @@ fn compute_successors(
 fn make_blocks(
     img: &CodeImage,
     valid: &[bool],
+    literal_data: &[bool],
     block_starts: &[bool],
     explicit_lr_returns: &HashMap<u32, u32>,
     sw_targets: &BTreeMap<u32, Vec<u32>>,
@@ -414,7 +430,7 @@ fn make_blocks(
                 value: None,
             }]
         } else {
-            compute_successors(img.decoded[prev_slot], prev_pc, explicit_lr_returns, sw_targets)
+            compute_successors(img, literal_data, img.decoded[prev_slot], prev_pc, explicit_lr_returns, sw_targets)
         };
 
         let id = blocks.len();
@@ -694,7 +710,14 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
     }
 
     let sw_targets = switch_targets(&img, &flow.literal_sources, &valid);
-    let mut blocks = make_blocks(&img, &valid, &flow.block_starts, &flow.explicit_lr_returns, &sw_targets);
+    let mut blocks = make_blocks(
+        &img,
+        &valid,
+        &flow.literal_data,
+        &flow.block_starts,
+        &flow.explicit_lr_returns,
+        &sw_targets,
+    );
     let mut entry_to_block: HashMap<u32, usize> = HashMap::with_capacity(blocks.len());
     for b in &blocks {
         entry_to_block.insert(b.pc, b.id);

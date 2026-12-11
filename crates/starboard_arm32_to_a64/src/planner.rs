@@ -228,6 +228,10 @@ pub fn plan_function_resources(
     let mut loop_guarded_vfp_count = 0u32;
     let mut reg_call_weight = [0u32; 16];
     let mut vfp_call_weight = [0u32; 32];
+    let mut reg_cs_flush_w = [0u32; 16];
+    let mut reg_cs_reload_w = [0u32; 16];
+    let mut vfp_cs_flush_w = [0u32; 32];
+    let mut vfp_cs_reload_w = [0u32; 32];
     let mut total_call_sites = 0u32;
     let mut total_call_weight = 0u32;
     let mut loop_call_sites = 0u32;
@@ -280,8 +284,16 @@ pub fn plan_function_resources(
         let vw = if in_loop { 8u32 } else { 1u32 };
         let mut blk_has_non_inlined_call = blk.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall);
         if blk_has_non_inlined_call {
-            for r in 0..15 { reg_call_weight[r] += w; }
-            for s in 0..32 { vfp_call_weight[s] += w; }
+            for r in 0..15 {
+                reg_call_weight[r] += w;
+                reg_cs_flush_w[r] += w;
+                reg_cs_reload_w[r] += w;
+            }
+            for s in 0..32 {
+                vfp_call_weight[s] += w;
+                vfp_cs_flush_w[s] += w;
+                vfp_cs_reload_w[s] += w;
+            }
             total_call_sites += 1;
             total_call_weight += w;
             if in_loop { loop_call_sites += 1; }
@@ -768,25 +780,56 @@ pub fn plan_function_resources(
                         if in_loop { loop_call_sites += 1; }
                         let mut gpr_touch = 0x7FFFu16;
                         let mut vfp_touch = 0xFFFF_FFFFu32;
+                        let mut gpr_flush = 0x7FFFu16;
+                        let mut gpr_reload = 0x7FFFu16;
+                        let mut vfp_flush = 0xFFFF_FFFFu32;
+                        let mut vfp_reload = 0xFFFF_FFFFu32;
                         if cond_bl == 0xE && !block_entry_hooks {
                             if let Some(sm) = program_info.and_then(|pi| pi.callee_summaries.get(&target)) {
                                 if !sm.may_throw {
                                     gpr_touch = sm.gpr_reads | sm.gpr_writes;
                                     vfp_touch = sm.vfp_reads | sm.vfp_writes;
+                                    gpr_flush = gpr_touch | (1u16 << 14);
+                                    gpr_reload = sm.gpr_writes & !sm.preserved_gprs;
+                                    vfp_flush = vfp_touch;
+                                    vfp_reload = sm.vfp_writes & !sm.preserved_vfp;
+                                } else {
+                                    // BV1: Even when `may_throw`, BJ3 skips reloading `preserved_gprs`/`preserved_vfp`
+                                    // into host callee-saved registers on normal return.
+                                    gpr_reload = 0x7FFFu16 & !sm.preserved_gprs;
+                                    vfp_reload = 0xFFFF_FFFFu32 & !sm.preserved_vfp;
                                 }
                             } else if let Some(ext) = external_access.get(&target) {
                                 gpr_touch = ext.in_gpr_mask | ext.out_gpr_mask;
                                 vfp_touch = if ext.touches_vfp { 0xFFFF_FFFF } else { 0 };
+                                gpr_flush = gpr_touch | (1u16 << 14);
+                                gpr_reload = ext.out_gpr_mask;
+                                vfp_flush = vfp_touch;
+                                vfp_reload = vfp_touch;
                             }
                         }
                         for r in 0..15 {
-                            if (gpr_touch & (1 << r)) != 0 {
+                            let bit = 1u16 << r;
+                            if (gpr_touch & bit) != 0 {
                                 reg_call_weight[r] += w;
+                            }
+                            if (gpr_flush & bit) != 0 {
+                                reg_cs_flush_w[r] += w;
+                            }
+                            if (gpr_reload & bit) != 0 {
+                                reg_cs_reload_w[r] += w;
                             }
                         }
                         for s in 0..32 {
-                            if (vfp_touch & (1 << s)) != 0 {
+                            let bit = 1u32 << s;
+                            if (vfp_touch & bit) != 0 {
                                 vfp_call_weight[s] += w;
+                            }
+                            if (vfp_flush & bit) != 0 {
+                                vfp_cs_flush_w[s] += w;
+                            }
+                            if (vfp_reload & bit) != 0 {
+                                vfp_cs_reload_w[s] += w;
                             }
                         }
                     }
@@ -927,22 +970,42 @@ pub fn plan_function_resources(
         if !needs_mem_reads {
             csgpr_pool.extend_from_slice(&[15, 16]);
         }
+        // BV3: In read-only integer leaves (`total_call_sites == 0 && !needs_mem_writes && !needs_guest`),
+        // `w2` is never clobbered by hot code, SWAR loops, or `RcRd*`/`TryRd*` probes (only `.cold` C++
+        // calls touch it, where `csgpr` is already flushed/reloaded), eliminating callee-saved spills
+        // such as `x25` in `#1 0x00292308` (`strcmp`).
+        if total_call_sites == 0 && !needs_mem_writes && !needs_guest {
+            csgpr_pool.push(2);
+        }
     }
 
+    let cs_gpr_call_cost = |r: usize| -> u32 {
+        if (fn_written_gprs & (1 << r)) == 0 {
+            reg_cs_reload_w[r]
+        } else {
+            reg_cs_flush_w[r] + reg_cs_reload_w[r]
+        }
+    };
+    let caller_gpr_call_cost = |r: usize| -> u32 {
+        if (fn_written_gprs & (1 << r)) == 0 {
+            total_call_weight
+        } else {
+            2 * total_call_weight
+        }
+    };
     let gpr_min_count = |r: usize, caller_saved: bool| -> u32 {
+        let is_ro = (fn_written_gprs & (1 << r)) == 0;
         if caller_saved {
             let cw = total_call_weight;
             if cw == 0 { return 2; }
-            let is_ro = (fn_written_gprs & (1 << r)) == 0;
             return if is_ro { (1 + cw).max(3) } else { 3 + 2 * cw };
         }
-        let cw = reg_call_weight[r];
-        if cw == 0 { return 3; }
-        let is_ro = (fn_written_gprs & (1 << r)) == 0;
+        let cost = cs_gpr_call_cost(r);
+        if cost == 0 { return 3; }
         if loop_counts[r] > 0 {
-            if is_ro { (1 + cw).max(3) } else { 3 + 2 * cw }
+            if is_ro { (1 + cost).max(3) } else { 3 + cost }
         } else {
-            if is_ro { (2 + cw).max(3) } else { 3 + 2 * cw }
+            if is_ro { (2 + cost).max(3) } else { 3 + cost }
         }
     };
     let is_call_temp_gpr = |r: usize| -> bool {
@@ -990,6 +1053,12 @@ pub fn plan_function_resources(
             }
         }
     } else {
+        // BV1: Swap-only callee-saved priority for non-leaf promoted GPRs:
+        //   Select the exact same promoted set (`S_pool ∪ S_cs`, so zero extra `sm3dl_csw_*` stubs,
+        //   zero `.eh_frame` growth, and zero `wcache` displacement), then — whenever `S_cs` is
+        //   non-empty — partition the selected GPRs so call-preserved regs (`pref > 0`, e.g. `r4..r11`)
+        //   take host callee-saved `pool` (`w25..w28`) first and call-clobbered regs (`pref == 0`,
+        //   e.g. `r0..r3`) take `csgpr_pool` (`w8, w6`), eliminating redundant post-call reloads.
         let mut ranked: Vec<(u32, u8, i8)> = (0..15)
             .filter(|&r| counts[r] >= gpr_min_count(r, false) && !is_call_temp_gpr(r))
             .map(|r| (counts[r], 0u8, r as i8))
@@ -998,28 +1067,69 @@ pub fn plan_function_resources(
             ranked.push((read_weight, 1u8, -1));
         }
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        for (&(_, _, slot), &h) in ranked.iter().zip(pool.iter()) {
-            if slot == -1 { rtab_reg = Some(h); } else { reg_map[slot as usize] = Some(h); }
+        let mut selected_gprs: Vec<usize> = Vec::with_capacity(pool.len() + csgpr_pool.len());
+        let mut pool_used = 0usize;
+        for &(_, _, slot) in ranked.iter().take(pool.len()) {
+            if slot == -1 {
+                rtab_reg = Some(pool[pool_used]);
+            } else {
+                selected_gprs.push(slot as usize);
+            }
+            pool_used += 1;
         }
+        let gpr_cs_thresh = |r: usize| -> u32 {
+            if loop_counts[r] > 0 {
+                gpr_min_count(r, true)
+            } else if (fn_written_gprs & (1 << r)) == 0 {
+                (2 + total_call_weight).max(3)
+            } else {
+                3 + 2 * total_call_weight
+            }
+        };
+        let mut cs_count = 0usize;
         if !csgpr_pool.is_empty() {
             let mut cs_extra: Vec<(u32, usize)> = (0..15)
                 .filter(|&r| {
-                    if reg_map[r].is_some() || is_call_temp_gpr(r) {
-                        return false;
-                    }
-                    let thresh = if loop_counts[r] > 0 {
-                        gpr_min_count(r, true)
-                    } else if (fn_written_gprs & (1 << r)) == 0 {
-                        (2 + total_call_weight).max(3)
-                    } else {
-                        3 + 2 * total_call_weight
-                    };
-                    counts[r] >= thresh
+                    !selected_gprs.contains(&r)
+                        && !is_call_temp_gpr(r)
+                        && counts[r] >= gpr_cs_thresh(r)
                 })
                 .map(|r| (counts[r], r))
                 .collect();
             cs_extra.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-            for (&(_, r), &h) in cs_extra.iter().zip(csgpr_pool.iter()) {
+            for &(_, r) in cs_extra.iter().take(csgpr_pool.len()) {
+                selected_gprs.push(r);
+                cs_count += 1;
+            }
+        }
+        let avail_pool_regs: Vec<u8> = pool
+            .iter()
+            .copied()
+            .filter(|&h| rtab_reg != Some(h))
+            .collect();
+        if cs_count == 0 {
+            for (&r, &h) in selected_gprs.iter().zip(avail_pool_regs.iter()) {
+                reg_map[r] = Some(h);
+            }
+        } else {
+            // Partition `selected_gprs`: `!ok_cl` first, then highest `pref = caller_cost - cs_cost`
+            // take `avail_pool_regs`; remaining (`pref == 0` clobbered) take `csgpr_pool`.
+            selected_gprs.sort_by(|&a, &b| {
+                let a_must = counts[a] < gpr_cs_thresh(a);
+                let b_must = counts[b] < gpr_cs_thresh(b);
+                let a_pref = caller_gpr_call_cost(a).saturating_sub(cs_gpr_call_cost(a));
+                let b_pref = caller_gpr_call_cost(b).saturating_sub(cs_gpr_call_cost(b));
+                b_must
+                    .cmp(&a_must)
+                    .then(b_pref.cmp(&a_pref))
+                    .then(counts[b].cmp(&counts[a]))
+                    .then(a.cmp(&b))
+            });
+            let n_pool = avail_pool_regs.len().min(selected_gprs.len());
+            for (&r, &h) in selected_gprs[..n_pool].iter().zip(avail_pool_regs.iter()) {
+                reg_map[r] = Some(h);
+            }
+            for (&r, &h) in selected_gprs[n_pool..].iter().zip(csgpr_pool.iter()) {
                 reg_map[r] = Some(h);
             }
         }
@@ -1071,43 +1181,93 @@ pub fn plan_function_resources(
                 vfp_map[lane] = Some(h);
             }
         } else {
+            // BV1: Same callee-saved priority for non-leaf VFP lanes (`s8..s15` vs `s16..s31, s5..s7`):
+            // preserved VFP lanes (`vfp_cs_pref > 0`) take `VFP_PROMO_POOL` (`s8..s15`) first;
+            // call-clobbered lanes (`vfp_cs_pref == 0`) take `VFP_CALLER_SAVED_POOL` first to avoid
+            // prologue/epilogue `d8..d15` stack spills and keep `s8..s15` free for preserved lanes.
+            let cs_vfp_call_cost = |s: usize| -> u32 {
+                if (fn_written_vfp & (1u32 << s)) == 0 {
+                    vfp_cs_reload_w[s]
+                } else {
+                    vfp_cs_flush_w[s] + vfp_cs_reload_w[s]
+                }
+            };
+            let caller_vfp_call_cost = |s: usize| -> u32 {
+                if (fn_written_vfp & (1u32 << s)) == 0 {
+                    total_call_weight
+                } else {
+                    2 * total_call_weight
+                }
+            };
+            let vfp_cs_thresh = |s: usize| -> u32 {
+                let cost = cs_vfp_call_cost(s);
+                if cost == 0 {
+                    3
+                } else if (fn_written_vfp & (1u32 << s)) == 0 {
+                    (1 + cost).max(3)
+                } else {
+                    3 + cost
+                }
+            };
+            let vfp_caller_thresh = |s: usize| -> u32 {
+                let is_ro = (fn_written_vfp & (1u32 << s)) == 0;
+                if has_loops {
+                    if is_ro { (1 + total_call_weight).max(3) } else { 3 + 2 * total_call_weight }
+                } else if is_ro {
+                    (2 + total_call_weight).max(3)
+                } else {
+                    3 + 2 * total_call_weight
+                }
+            };
+            // BV1: Swap-only callee-saved priority for non-leaf promoted VFP lanes (zero extra
+            // caller-saved promotions / `sm3dl_csw_*` stubs; only reassigns when overflow exists).
             let mut vfp_ranked: Vec<(u32, usize)> = (0..32)
-                .filter(|&s| {
-                    if vfp_aliased[s] { return false; }
-                    let cw = vfp_call_weight[s];
-                    let thresh = if cw == 0 {
-                        3
-                    } else if (fn_written_vfp & (1u32 << s)) == 0 {
-                        (1 + cw).max(3)
-                    } else {
-                        3 + 2 * cw
-                    };
-                    vfp_counts[s] >= thresh
-                })
+                .filter(|&s| !vfp_aliased[s] && vfp_counts[s] >= vfp_cs_thresh(s))
                 .map(|s| (vfp_counts[s], s))
                 .collect();
             vfp_ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-            for (&(_, lane), &h) in vfp_ranked.iter().zip(VFP_PROMO_POOL.iter()) {
-                vfp_map[lane] = Some(h);
-            }
+            let mut sel_vfp: Vec<usize> = vfp_ranked
+                .iter()
+                .take(VFP_PROMO_POOL.len())
+                .map(|&(_, s)| s)
+                .collect();
+            let mut vcs_count = 0usize;
             if use_csvfp {
                 let mut cs_vfp_extra: Vec<(u32, usize)> = (0..32)
                     .filter(|&s| {
-                        if vfp_aliased[s] || vfp_map[s].is_some() { return false; }
-                        let is_ro = (fn_written_vfp & (1u32 << s)) == 0;
-                        let thresh = if has_loops {
-                            if is_ro { (1 + total_call_weight).max(3) } else { 3 + 2 * total_call_weight }
-                        } else if is_ro {
-                            (2 + total_call_weight).max(3)
-                        } else {
-                            3 + 2 * total_call_weight
-                        };
-                        vfp_counts[s] >= thresh
+                        !vfp_aliased[s]
+                            && !sel_vfp.contains(&s)
+                            && vfp_counts[s] >= vfp_caller_thresh(s)
                     })
                     .map(|s| (vfp_counts[s], s))
                     .collect();
                 cs_vfp_extra.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-                for (&(_, lane), &h) in cs_vfp_extra.iter().zip(VFP_CALLER_SAVED_POOL.iter()) {
+                for &(_, lane) in cs_vfp_extra.iter().take(VFP_CALLER_SAVED_POOL.len()) {
+                    sel_vfp.push(lane);
+                    vcs_count += 1;
+                }
+            }
+            if vcs_count == 0 {
+                for (&lane, &h) in sel_vfp.iter().zip(VFP_PROMO_POOL.iter()) {
+                    vfp_map[lane] = Some(h);
+                }
+            } else {
+                sel_vfp.sort_by(|&a, &b| {
+                    let a_must = vfp_counts[a] < vfp_caller_thresh(a);
+                    let b_must = vfp_counts[b] < vfp_caller_thresh(b);
+                    let a_pref = caller_vfp_call_cost(a).saturating_sub(cs_vfp_call_cost(a));
+                    let b_pref = caller_vfp_call_cost(b).saturating_sub(cs_vfp_call_cost(b));
+                    b_must
+                        .cmp(&a_must)
+                        .then(b_pref.cmp(&a_pref))
+                        .then(vfp_counts[b].cmp(&vfp_counts[a]))
+                        .then(a.cmp(&b))
+                });
+                let n_vp = VFP_PROMO_POOL.len().min(sel_vfp.len());
+                for (&lane, &h) in sel_vfp[..n_vp].iter().zip(VFP_PROMO_POOL.iter()) {
+                    vfp_map[lane] = Some(h);
+                }
+                for (&lane, &h) in sel_vfp[n_vp..].iter().zip(VFP_CALLER_SAVED_POOL.iter()) {
                     vfp_map[lane] = Some(h);
                 }
             }
