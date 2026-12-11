@@ -129,6 +129,31 @@ pub struct ExternalAccess {
     pub touches_vfp: bool,
 }
 
+/// SHA-256 of the `code.bin` the built-in SM3DL tables below describe
+/// (Super Mario 3D Land, Europe v0, CTR-P-AREP).
+pub const SM3DL_EU_V0_CODE_SHA256: &str =
+    "e1d7e188ff88467df776c17cec45c44857fadf5b699944baa8cddcae7d939e64";
+
+/// The external-access table and excluded literal ranges to use when no
+/// `starboard-game.json` is given: SM3DL's built-in tables for SM3DL's code
+/// (or when no code is given at all, as before), and none for any other code.
+/// The tables name SM3DL guest addresses: on another game's code they would
+/// mark unrelated functions external and keep unrelated words out of literal
+/// folding.
+pub fn builtin_title_tables_for_code(
+    code: &[u8],
+) -> Option<(HashMap<u32, ExternalAccess>, Vec<(u32, u32)>)> {
+    if !code.is_empty() && !builtin_title_tables_apply(&starboard_arm32::sha256::sha256_hex(code)) {
+        return None;
+    }
+    Some((sm3dl_default_external_access(), sm3dl_default_excluded_literal_ranges()))
+}
+
+/// Whether the built-in SM3DL tables describe the code with this SHA-256 (hex).
+pub fn builtin_title_tables_apply(code_sha256_hex: &str) -> bool {
+    code_sha256_hex.eq_ignore_ascii_case(SM3DL_EU_V0_CODE_SHA256)
+}
+
 /// Default SM3DL native override access table (matches `Sm3dlAotExternalStateAccessFor`).
 pub fn sm3dl_default_external_access() -> HashMap<u32, ExternalAccess> {
     let mut m = HashMap::new();
@@ -350,4 +375,29 @@ pub const fn cond_body_preserves_nzcv(raw: u32) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_title_tables_only_for_sm3dl_code() {
+        assert!(builtin_title_tables_apply(SM3DL_EU_V0_CODE_SHA256));
+        assert!(builtin_title_tables_apply(&SM3DL_EU_V0_CODE_SHA256.to_ascii_uppercase()));
+        assert!(!builtin_title_tables_apply(
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        ));
+        assert!(!builtin_title_tables_apply(""));
+        assert_eq!(SM3DL_EU_V0_CODE_SHA256.len(), 64);
+
+        // Another game's code (any bytes that are not SM3DL's) gets no SM3DL addresses.
+        let other_code: Vec<u8> = (0u32..4096).flat_map(|i| (0xE1A0_0000u32 | i).to_le_bytes()).collect();
+        assert!(builtin_title_tables_for_code(&other_code).is_none());
+
+        // Without code the tool keeps its earlier behaviour (the SM3DL tables).
+        let (external, excluded) = builtin_title_tables_for_code(&[]).expect("no code: built-in tables");
+        assert_eq!(external.len(), sm3dl_default_external_access().len());
+        assert_eq!(excluded, sm3dl_default_excluded_literal_ranges());
+    }
 }

@@ -20,9 +20,7 @@ use std::process;
 use std::time::Instant;
 
 use starboard_arm32::sha256::sha256_hex;
-use starboard_arm32_to_a64::abi::{
-    sm3dl_default_excluded_literal_ranges, sm3dl_default_external_access,
-};
+use starboard_arm32_to_a64::abi::builtin_title_tables_for_code;
 use starboard_arm32_to_a64::cpp_emitter::{compile_program_to_cpp_dir, CppCompileOptions};
 use starboard_arm32_to_a64::game_config::load_game_config;
 use starboard_arm32_to_a64::ir::build_ir_from_program;
@@ -208,20 +206,6 @@ fn run() -> Result<(), String> {
     opts.emit.enable_wcache = explicit_wcache.unwrap_or_else(|| !env_flag("SM3DL_AOT_NO_WCACHE"));
     opts.emit.enable_za_outline = explicit_za_outline.unwrap_or_else(|| !env_flag("SM3DL_AOT_NO_ZA_OUTLINE"));
 
-    if let Some(ref cfg_path) = game_config_path {
-        let cfg = load_game_config(cfg_path)?;
-        opts.external_access = cfg.external_access;
-        opts.excluded_literal_ranges = cfg.excluded_literal_ranges;
-    } else if use_sm3dl_defaults {
-        opts.external_access = sm3dl_default_external_access();
-        opts.excluded_literal_ranges = sm3dl_default_excluded_literal_ranges();
-    } else {
-        opts.external_access.clear();
-        opts.excluded_literal_ranges.clear();
-    }
-    opts.excluded_literal_ranges.extend(extra_excluded_literals);
-    cpp_opts.excluded_literal_ranges = opts.excluded_literal_ranges.clone();
-
     if switch_plugin_out.is_none() && out_dir.is_none() {
         return Err("missing required --out-dir or --emit-switch-plugin <PATH>".into());
     }
@@ -235,6 +219,28 @@ fn run() -> Result<(), String> {
     } else {
         Vec::new()
     };
+
+    if let Some(ref cfg_path) = game_config_path {
+        let cfg = load_game_config(cfg_path)?;
+        opts.external_access = cfg.external_access;
+        opts.excluded_literal_ranges = cfg.excluded_literal_ranges;
+    } else if let Some((external, excluded)) =
+        builtin_title_tables_for_code(&code_bytes).filter(|_| use_sm3dl_defaults)
+    {
+        opts.external_access = external;
+        opts.excluded_literal_ranges = excluded;
+    } else {
+        if use_sm3dl_defaults {
+            eprintln!(
+                "sm3dl-aot-gen: no --game-config and code.bin is not Super Mario 3D Land: \
+                 no external-access table or excluded literal ranges applied"
+            );
+        }
+        opts.external_access.clear();
+        opts.excluded_literal_ranges.clear();
+    }
+    opts.excluded_literal_ranges.extend(extra_excluded_literals);
+    cpp_opts.excluded_literal_ranges = opts.excluded_literal_ranges.clone();
 
     let (functions, external_entries, program_sha256, selection_sha256, literal_text_size) =
         if let Some(ref pp) = program_path {
