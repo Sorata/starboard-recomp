@@ -2473,3 +2473,144 @@ pub fn find_self_killing_flag_blocks(
     }
     res
 }
+
+/// CD3: Backward transfer step for `FPSCR[31:28]` liveness within a single basic block.
+/// Tracks unconditional liveness (`uncond_live`) plus a per-condition mask (`cond_live`) of
+/// pending predicated `VMRS<c>` readers in the current flag-preserving region so same-condition
+/// `VCMP<c> ... VMRS<c>` pairs kill their own `FPSCR[31:28]` dependency cleanly.
+#[inline]
+pub(crate) fn fpscr_nzcv_step_rev(
+    raw: u32,
+    uncond_live: &mut bool,
+    cond_live: &mut u16,
+    killed: &mut bool,
+) {
+    let cond = (raw >> 28) & 0xF;
+    if cond != 0xF && (raw & 0x0FFF_0FFF) == 0x0EF1_0A10 {
+        let writes_flags = ((raw >> 12) & 0xF) == 15;
+        if writes_flags && *cond_live != 0 {
+            *uncond_live = true;
+            *cond_live = 0;
+        }
+        if cond == 0xE {
+            *uncond_live = true;
+        } else {
+            *cond_live |= 1u16 << cond;
+        }
+    } else if cond != 0xF
+        && ((raw & 0x0FBE_0E50) == 0x0EB4_0A40 || (raw & 0x0FFF_0FFF) == 0x0EE1_0A10)
+    {
+        if cond == 0xE {
+            *uncond_live = false;
+            *cond_live = 0;
+            *killed = true;
+        } else {
+            *cond_live &= !(1u16 << cond);
+        }
+    } else if *cond_live != 0 && instruction_effects_raw(raw).flag_writes != 0 {
+        *uncond_live = true;
+        *cond_live = 0;
+    }
+}
+
+/// CD3: Compute the set of `VMRS APSR_nzcv, FPSCR` (`0xEEF1_FA10`) PCs after which
+/// `FPSCR[31:28]` is provably dead (killed by a later unconditional `VCMP`/`VCMPE`/`VMSR`
+/// or dead at exits when `!any_return_fpscr_nzcv_live`), so fused `VCMP+VMRS` can skip
+/// `mrs` + `FPSCR` RMW on the hot path.
+pub fn compute_dead_fpscr_nzcv_after_vmrs(
+    func: &IrFunction,
+    any_return_fpscr_nzcv_live: bool,
+) -> HashSet<u32> {
+    let mut dead = HashSet::new();
+    let nb = func.blocks.len();
+    if nb == 0 {
+        return dead;
+    }
+    let mut has_vmrs_apsr = false;
+    for blk in &func.blocks {
+        if blk.insns.iter().any(|i| i.raw == 0xEEF1_FA10) {
+            has_vmrs_apsr = true;
+            break;
+        }
+    }
+    if !has_vmrs_apsr {
+        return dead;
+    }
+    let mut idx_of: HashMap<u32, usize> = HashMap::with_capacity(nb);
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        idx_of.insert(blk.pc, bi);
+    }
+    let mut gen = vec![false; nb];
+    let mut kill = vec![false; nb];
+    let mut exits = vec![false; nb];
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); nb];
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        let mut uncond_live = false;
+        let mut cond_live = 0u16;
+        let mut k = false;
+        for insn in blk.insns.iter().rev() {
+            fpscr_nzcv_step_rev(insn.raw, &mut uncond_live, &mut cond_live, &mut k);
+        }
+        gen[bi] = uncond_live || cond_live != 0;
+        kill[bi] = k;
+        if blk.successors.is_empty() {
+            exits[bi] = any_return_fpscr_nzcv_live;
+            continue;
+        }
+        for e in &blk.successors {
+            if let Some(t) = e.target {
+                if let Some(&si) = idx_of.get(&t) {
+                    if !succs[bi].contains(&si) {
+                        succs[bi].push(si);
+                    }
+                    continue;
+                }
+            }
+            if any_return_fpscr_nzcv_live || e.kind == EdgeKind::Unknown {
+                exits[bi] = true;
+            }
+        }
+    }
+    let mut live_in = gen.clone();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in (0..nb).rev() {
+            let mut out = exits[bi];
+            if !out {
+                for &si in &succs[bi] {
+                    if live_in[si] {
+                        out = true;
+                        break;
+                    }
+                }
+            }
+            let lv = gen[bi] || (out && !kill[bi]);
+            if lv != live_in[bi] {
+                live_in[bi] = lv;
+                changed = true;
+            }
+        }
+    }
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        let mut uncond_live = exits[bi];
+        if !uncond_live {
+            for &si in &succs[bi] {
+                if live_in[si] {
+                    uncond_live = true;
+                    break;
+                }
+            }
+        }
+        let mut cond_live = 0u16;
+        let mut dummy_k = false;
+        for insn in blk.insns.iter().rev() {
+            let raw = insn.raw;
+            if raw == 0xEEF1_FA10 && !uncond_live && cond_live == 0 {
+                dead.insert(insn.pc);
+            }
+            fpscr_nzcv_step_rev(raw, &mut uncond_live, &mut cond_live, &mut dummy_k);
+        }
+    }
+    dead
+}

@@ -1720,7 +1720,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.emit_refresh_fpscr_cache(false);
     }
 
-    pub fn emit_fused_vcmp_vmrs(&mut self, vcmp_raw: u32, vcmp_pc: u32) {
+    pub fn emit_fused_vcmp_vmrs(&mut self, vcmp_raw: u32, vcmp_pc: u32, fpscr_nzcv_dead: bool) {
         let dst = ((((vcmp_raw >> 12) & 0xF) * 2) + ((vcmp_raw >> 22) & 1)) as usize;
         let right = (((vcmp_raw & 0xF) * 2) + ((vcmp_raw >> 5) & 1)) as usize;
         let dst_off = OFF_GUEST_VFP + (dst as u32) * 4;
@@ -1728,7 +1728,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let is_vcmpe = (vcmp_raw & 0x0FBF_0FD0) == 0x0EB4_0AC0;
         let slow_lbl = self.new_label();
         let done_lbl = self.new_label();
-        self.emit_materialize_nzcv();
+        let elide_fpscr = fpscr_nzcv_dead && !self.ctx.cfg.block_entry_hooks;
+        if elide_fpscr {
+            // CD3: Unconditional `VCMP+VMRS` overwrites all 4 APSR flags, so any pending
+            // `nzcv_in_hw_only` is killed without needing `mrs x24, NZCV`.
+            self.nzcv_in_hw_only = false;
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+            self.hw_cond_test = None;
+        } else {
+            self.emit_materialize_nzcv();
+        }
         self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
         let dst_p = self.plan.vfp_map[dst];
         let rhs_p = self.plan.vfp_map[right];
@@ -1787,30 +1797,39 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else {
             self.scratch.body.fcmp_s(s_dst, s_rhs);
         }
-        let nzcv_w = if self.uses_flags {
-            self.touched_w24 = true;
-            self.scratch.body.mrs_nzcv(24);
-            24
-        } else {
-            self.scratch.body.mrs_nzcv(12);
-            12
-        };
-        if self.plan.use_fpscr_cache {
-            self.scratch.body.ldr_w(10, 23, OFF_GUEST_FPSCR);
-            self.scratch.body.and_w_imm(10, 10, 0x0FFF_FFFF);
-            self.scratch.body.orr_w(10, 10, nzcv_w);
-            self.scratch.body.str_w(10, 23, OFF_GUEST_FPSCR);
-        } else {
-            self.scratch.body.and_w_imm(13, 13, 0x0FFF_FFFF);
-            self.scratch.body.orr_w(13, 13, nzcv_w);
-            self.scratch.body.str_w(13, 23, OFF_GUEST_FPSCR);
+        if !elide_fpscr {
+            let nzcv_w = if self.uses_flags {
+                self.touched_w24 = true;
+                self.scratch.body.mrs_nzcv(24);
+                24
+            } else {
+                self.scratch.body.mrs_nzcv(12);
+                12
+            };
+            if self.plan.use_fpscr_cache {
+                self.scratch.body.ldr_w(10, 23, OFF_GUEST_FPSCR);
+                self.scratch.body.and_w_imm(10, 10, 0x0FFF_FFFF);
+                self.scratch.body.orr_w(10, 10, nzcv_w);
+                self.scratch.body.str_w(10, 23, OFF_GUEST_FPSCR);
+            } else {
+                self.scratch.body.and_w_imm(13, 13, 0x0FFF_FFFF);
+                self.scratch.body.orr_w(13, 13, nzcv_w);
+                self.scratch.body.str_w(13, 23, OFF_GUEST_FPSCR);
+            }
         }
         self.scratch.body.bind(done_lbl);
         self.clear_recent();
 
         self.scratch.cold.bind(slow_lbl);
         self.emit_vfp_slow_call(vcmp_raw, vcmp_pc);
-        if self.uses_flags {
+        if elide_fpscr || !self.uses_flags {
+            self.scratch.cold.ldr_w(12, 23, OFF_GUEST_FPSCR);
+            self.scratch.cold.msr_nzcv(12);
+            self.scratch.cold.b_lbl(done_lbl);
+            self.hw_nzcv_valid = true;
+            self.hw_nz_valid = false;
+            self.nzcv_in_hw_only = true;
+        } else {
             self.scratch.cold.ldr_w(12, 23, OFF_GUEST_FPSCR);
             self.scratch.cold.and_w_imm(24, 12, 0xF000_0000);
             self.scratch.cold.msr_nzcv(24);
@@ -1818,18 +1837,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hw_nzcv_valid = true;
             self.hw_nz_valid = false;
             self.nzcv_in_hw_only = false;
-        } else {
-            self.scratch.cold.ldr_w(12, 23, OFF_GUEST_FPSCR);
-            self.scratch.cold.msr_nzcv(12);
-            self.scratch.cold.b_lbl(done_lbl);
-            self.hw_nzcv_valid = true;
-            self.hw_nz_valid = false;
-            self.nzcv_in_hw_only = true;
         }
     }
 
     /// AO3: Fused `VCMP(E).F64 Dd, Dm` + `VMRS APSR_nzcv, FPSCR`.
-    pub fn emit_fused_vcmp64_vmrs(&mut self, vcmp_raw: u32, vcmp_pc: u32) {
+    pub fn emit_fused_vcmp64_vmrs(&mut self, vcmp_raw: u32, vcmp_pc: u32, fpscr_nzcv_dead: bool) {
         let d_dst = ((vcmp_raw >> 12) & 0xF) as usize;
         let d_right = (vcmp_raw & 0xF) as usize;
         let dst_off = (OFF_GUEST_VFP + (d_dst as u32) * 8) as i32;
@@ -1839,7 +1851,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         debug_assert!(self.plan.vfp_map[d_right * 2].is_none() && self.plan.vfp_map[d_right * 2 + 1].is_none());
         let slow_lbl = self.new_label();
         let done_lbl = self.new_label();
-        self.emit_materialize_nzcv();
+        let elide_fpscr = fpscr_nzcv_dead && !self.ctx.cfg.block_entry_hooks;
+        if elide_fpscr {
+            self.nzcv_in_hw_only = false;
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+            self.hw_cond_test = None;
+        } else {
+            self.emit_materialize_nzcv();
+        }
         self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
         self.hot().ldur_x(9, 23, dst_off);
         if d_right != d_dst {
@@ -1867,30 +1887,39 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else {
             self.scratch.body.fcmp_d(0, rhs_d);
         }
-        let nzcv_w = if self.uses_flags {
-            self.touched_w24 = true;
-            self.scratch.body.mrs_nzcv(24);
-            24
-        } else {
-            self.scratch.body.mrs_nzcv(12);
-            12
-        };
-        if self.plan.use_fpscr_cache {
-            self.scratch.body.ldr_w(10, 23, OFF_GUEST_FPSCR);
-            self.scratch.body.and_w_imm(10, 10, 0x0FFF_FFFF);
-            self.scratch.body.orr_w(10, 10, nzcv_w);
-            self.scratch.body.str_w(10, 23, OFF_GUEST_FPSCR);
-        } else {
-            self.scratch.body.and_w_imm(13, 13, 0x0FFF_FFFF);
-            self.scratch.body.orr_w(13, 13, nzcv_w);
-            self.scratch.body.str_w(13, 23, OFF_GUEST_FPSCR);
+        if !elide_fpscr {
+            let nzcv_w = if self.uses_flags {
+                self.touched_w24 = true;
+                self.scratch.body.mrs_nzcv(24);
+                24
+            } else {
+                self.scratch.body.mrs_nzcv(12);
+                12
+            };
+            if self.plan.use_fpscr_cache {
+                self.scratch.body.ldr_w(10, 23, OFF_GUEST_FPSCR);
+                self.scratch.body.and_w_imm(10, 10, 0x0FFF_FFFF);
+                self.scratch.body.orr_w(10, 10, nzcv_w);
+                self.scratch.body.str_w(10, 23, OFF_GUEST_FPSCR);
+            } else {
+                self.scratch.body.and_w_imm(13, 13, 0x0FFF_FFFF);
+                self.scratch.body.orr_w(13, 13, nzcv_w);
+                self.scratch.body.str_w(13, 23, OFF_GUEST_FPSCR);
+            }
         }
         self.scratch.body.bind(done_lbl);
         self.clear_recent();
 
         self.scratch.cold.bind(slow_lbl);
         self.emit_vfp_slow_call(vcmp_raw, vcmp_pc);
-        if self.uses_flags {
+        if elide_fpscr || !self.uses_flags {
+            self.scratch.cold.ldr_w(12, 23, OFF_GUEST_FPSCR);
+            self.scratch.cold.msr_nzcv(12);
+            self.scratch.cold.b_lbl(done_lbl);
+            self.hw_nzcv_valid = true;
+            self.hw_nz_valid = false;
+            self.nzcv_in_hw_only = true;
+        } else {
             self.scratch.cold.ldr_w(12, 23, OFF_GUEST_FPSCR);
             self.scratch.cold.and_w_imm(24, 12, 0xF000_0000);
             self.scratch.cold.msr_nzcv(24);
@@ -1898,13 +1927,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hw_nzcv_valid = true;
             self.hw_nz_valid = false;
             self.nzcv_in_hw_only = false;
-        } else {
-            self.scratch.cold.ldr_w(12, 23, OFF_GUEST_FPSCR);
-            self.scratch.cold.msr_nzcv(12);
-            self.scratch.cold.b_lbl(done_lbl);
-            self.hw_nzcv_valid = true;
-            self.hw_nz_valid = false;
-            self.nzcv_in_hw_only = true;
         }
     }
 

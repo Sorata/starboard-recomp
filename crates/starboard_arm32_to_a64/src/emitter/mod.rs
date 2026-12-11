@@ -3483,6 +3483,8 @@ pub struct FnEmitter<'a, 'b> {
     pub live_after_by_pc: HashMap<u32, u8>,
     pub block_live_in: HashMap<u32, u8>,
     pub block_live_out: HashMap<u32, u8>,
+    /// CD3: `VMRS APSR_nzcv, FPSCR` PCs after which `FPSCR[31:28]` is provably dead.
+    pub fpscr_nzcv_dead_after_vmrs: HashSet<u32>,
     pub self_killing_blocks: HashSet<u32>,
     pub hw_backedge_safe: HashSet<u32>,
     pub dirty_in: HashMap<u32, bool>,
@@ -5103,6 +5105,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
+        let fpscr_nzcv_dead_after_vmrs = if ctx.cfg.block_entry_hooks {
+            HashSet::new()
+        } else {
+            let any_ret_fpscr_live = ctx.callee_flags.map_or(true, |ip| ip.all_returns_live)
+                || ctx
+                    .program_info
+                    .map_or(true, |pi| pi.any_return_fpscr_nzcv_live);
+            crate::liveness::compute_dead_fpscr_nzcv_after_vmrs(func, any_ret_fpscr_live)
+        };
+
         Self {
             func,
             ctx,
@@ -5130,6 +5142,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             live_after_by_pc: liveness.live_after_by_pc,
             block_live_in: liveness.block_live_in,
             block_live_out: liveness.block_live_out,
+            fpscr_nzcv_dead_after_vmrs,
             self_killing_blocks,
             hw_backedge_safe,
             dirty_in,
@@ -5835,9 +5848,63 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return false;
         }
         let pcond = (insns[start].raw >> 28) & 0xF;
-        if pcond != tcond && pcond != invert_cond(tcond) {
+        // CD2: Check if `!pcond` uniquely determines `tcond` (and pick the exact `ccmp`/`ccmn`
+        // failure `nzcv_fail` nibble + whether `!pcond` branches early to `target` or `ft_pc`).
+        let prev_is_cmp_or_subs = {
+            let mut ok = false;
+            for k in (0..start).rev() {
+                let rk = insns[k].raw;
+                let ek = instruction_effects_raw(rk);
+                if ek.flag_writes != 0 {
+                    if (rk >> 28) == 0xE
+                        && ((rk >> 26) & 3) == 0
+                        && (rk & (1 << 20)) != 0
+                        && ((rk & (1 << 25)) != 0 || (rk & 0x90) != 0x90)
+                        && (rk & 0x0190_0000) != 0x0100_0000
+                    {
+                        let opk = (rk >> 21) & 0xF;
+                        let is_rrx = (rk & (1 << 25)) == 0
+                            && (rk & (1 << 4)) == 0
+                            && ((rk >> 5) & 0x7F) == 0x03;
+                        if !is_rrx && (opk == 0xA || (opk == 0x2 && ((rk >> 12) & 0xF) != 15)) {
+                            ok = true;
+                        }
+                    }
+                    break;
+                }
+                if (rk >> 28) != 0xE {
+                    break;
+                }
+            }
+            ok
+        };
+        let Some((nzcv_fail_for_ccmp, early_is_taken)) = (if pcond == tcond || pcond == invert_cond(tcond) {
+            let nz = match pcond {
+                0 | 2 | 4 | 6 | 8 | 11 | 13 => 0u32,
+                1 | 12 => 4,
+                3 | 9 => 2,
+                5 | 10 => 8,
+                7 => 1,
+                _ => unreachable!(),
+            };
+            Some((nz, tcond != pcond))
+        } else if pcond == 13 && matches!(tcond, 0 | 1) {
+            // !LE == GT => Z == 0 (always)
+            Some((0u32, tcond == 1))
+        } else if pcond == 9 && matches!(tcond, 0 | 1 | 2 | 3 | 8 | 9) {
+            // !LS == HI => C == 1, Z == 0 (always)
+            Some((2u32, matches!(tcond, 1 | 2 | 8)))
+        } else if prev_is_cmp_or_subs && pcond == 2 && matches!(tcond, 0 | 1 | 8 | 9) {
+            // After CMP/SUBS: !HS == LO => a <u b => C == 0, Z == 0
+            Some((0u32, matches!(tcond, 1 | 9)))
+        } else if prev_is_cmp_or_subs && pcond == 10 && matches!(tcond, 0 | 1 | 12 | 13) {
+            // After CMP/SUBS: !GE == LT => a <s b => N != V, Z == 0
+            Some((8u32, matches!(tcond, 1 | 13)))
+        } else {
+            None
+        }) else {
             return false;
-        }
+        };
 
         let mut uncond_insns: Vec<(usize, IrInsn)> = Vec::with_capacity(count);
         for j in start..n_body {
@@ -5896,14 +5963,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let is_imm = (last_raw & (1 << 25)) != 0;
             let rn = ((last_raw >> 16) & 0xF) as u8;
             if matches!(op, 0xA | 0xB) && rn < 15 {
-                let nzcv_fail: u32 = match pcond {
-                    0 | 2 | 4 | 6 | 8 | 11 | 13 => 0,
-                    1 | 12 => 4,
-                    3 | 9 => 2,
-                    5 | 10 => 8,
-                    7 => 1,
-                    _ => unreachable!(),
-                };
+                let nzcv_fail = nzcv_fail_for_ccmp;
                 if is_imm {
                     let imm = (last_raw & 0xFF).rotate_right(((last_raw >> 8) & 0xF) * 2);
                     if imm <= 31 {
@@ -5972,7 +6032,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
-        let early_pc = if tcond == pcond { ft_pc } else { target };
+        let early_pc = if early_is_taken { target } else { ft_pc };
         let early_dead = self.block_live_in.get(&early_pc).copied().unwrap_or(0xF) == 0;
         let early_lbl = self.branch_target_label(early_pc);
         let live_out_cv = (self.block_live_in.get(&target).copied().unwrap_or(0xF)
@@ -6484,6 +6544,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mut all_preserve_caches = true;
         let mut all_preserve_w8 = true;
         let mut all_no_other_flag_reads = true;
+        let mut all_preserve_nzcv = true;
         let mut all_gw = 0u16;
         for j in start..end {
             let r = insns[j].raw;
@@ -6492,6 +6553,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             if cond_run_reads_other_flags(r) {
                 all_no_other_flag_reads = false;
+            }
+            if !crate::abi::cond_body_preserves_nzcv(r) {
+                all_preserve_nzcv = false;
             }
             if !cond_body_preserves_caches(r) {
                 all_preserve_caches = false;
@@ -6524,8 +6588,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.flags_dirty_in_block = false;
             }
         }
+        // CD4b: Pure flag-preserving conditional runs (e.g. `MOVWNE + MOVTNE` before `BLNE`)
+        // preserve live HW NZCV directly across `begin_cond`/`end_cond` with zero `mrs x24, NZCV`.
+        let preserve_nzcv = !dead_after_run
+            && all_preserve_nzcv
+            && mid_cmp_orig.is_none()
+            && !last_writes_flags
+            && all_no_other_flag_reads;
 
-        let skip = self.begin_cond(raw0, false);
+        let skip = self.begin_cond(raw0, preserve_nzcv);
         if !all_preserve_caches {
             self.clear_mem_caches();
         } else if all_gw != 0 {
@@ -6564,7 +6635,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 *u5_stepped_to += 1;
             }
             let uraw = uncond_only[ui].raw;
-            if self.plan.needs_mem_reads
+            if !preserve_nzcv
+                && self.plan.needs_mem_reads
                 && self.plan.needs_mem_writes
                 && ui + 1 < uncond_only.len()
                 && ((uraw & 0xFFD0_0000) == 0xE890_0000 || (uraw & 0xFF90_0E00) == 0xEC90_0A00)
@@ -6575,7 +6647,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     continue;
                 }
             }
-            if self.needs_memory_reg && ui + 1 < uncond_only.len() {
+            if !preserve_nzcv && self.needs_memory_reg && ui + 1 < uncond_only.len() {
                 let consumed = self.try_emit_coalesced_mem_run(&uncond_only, ui, uncond_only.len());
                 if consumed > 0 {
                     ui += consumed;
@@ -6639,6 +6711,224 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.end_cond(skip);
         if self.uses_flags && !self.flags_dirty_in_block && (last_writes_flags || mid_cmp_orig.is_some()) {
             self.flags_dirty_in_block = true;
+        }
+        end - start
+    }
+
+    /// CD4a: Fuse a non-terminal predicated `if-then-else` diamond (`<cond=C run>` followed
+    /// immediately by `<cond=!C run>` with dead outgoing flags and at least one non-branchless op)
+    /// into `b.<!C> else_lbl; <then>; b done_lbl; else_lbl: <else>; done_lbl:` with zero `mrs`.
+    fn try_emit_pred_if_else(
+        &mut self,
+        insns: &[IrInsn],
+        start: usize,
+        limit: usize,
+        u5_stepped_to: &mut usize,
+    ) -> usize {
+        if self.ctx.cfg.block_entry_hooks || self.in_cond_depth != 0 {
+            return 0;
+        }
+        let raw0 = insns[start].raw;
+        let cond = (raw0 >> 28) & 0xF;
+        if cond >= 0xE || !cond_run_op_ok(raw0, cond) || cond_run_writes_flags(raw0) || cond_run_reads_other_flags(raw0) {
+            return 0;
+        }
+        let inv_cond = invert_cond(cond);
+
+        let mut mid = start;
+        let mut then_insns: Vec<(usize, IrInsn)> = Vec::new();
+        let mut has_non_branchless = false;
+        while mid < limit {
+            let r = insns[mid].raw;
+            if crate::emitter::alu::is_prefetch(r) || (r & 0x0FFF_FFFF) == 0x0320_F000 {
+                mid += 1;
+                continue;
+            }
+            if !cond_run_op_ok(r, cond) || cond_run_writes_flags(r) || cond_run_reads_other_flags(r) {
+                break;
+            }
+            if !is_branchless_pred_op(r) {
+                has_non_branchless = true;
+            }
+            then_insns.push((mid, IrInsn { pc: insns[mid].pc, raw: (r & 0x0FFF_FFFF) | 0xE000_0000 }));
+            mid += 1;
+        }
+        if then_insns.is_empty() || mid >= limit {
+            return 0;
+        }
+
+        let mut end = mid;
+        let mut else_insns: Vec<(usize, IrInsn)> = Vec::new();
+        while end < limit {
+            let r = insns[end].raw;
+            if crate::emitter::alu::is_prefetch(r) || (r & 0x0FFF_FFFF) == 0x0320_F000 {
+                end += 1;
+                continue;
+            }
+            if !cond_run_op_ok(r, inv_cond) || cond_run_writes_flags(r) || cond_run_reads_other_flags(r) {
+                break;
+            }
+            if !is_branchless_pred_op(r) {
+                has_non_branchless = true;
+            }
+            else_insns.push((end, IrInsn { pc: insns[end].pc, raw: (r & 0x0FFF_FFFF) | 0xE000_0000 }));
+            end += 1;
+        }
+        while end > mid {
+            let r = insns[end - 1].raw;
+            if crate::emitter::alu::is_prefetch(r) || (r & 0x0FFF_FFFF) == 0x0320_F000 {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+        if else_insns.is_empty() || !has_non_branchless {
+            return 0;
+        }
+        if self.live_after_by_pc.get(&insns[end - 1].pc).copied().unwrap_or(0xF) != 0 {
+            return 0;
+        }
+
+        let vfp_mode = self.ctx.cfg.vfp_mode;
+        let mut both_preserve_caches = true;
+        let mut both_preserve_w8 = true;
+        let mut all_gw = 0u16;
+        for &(j, _) in then_insns.iter().chain(else_insns.iter()) {
+            let r = insns[j].raw;
+            if !cond_body_preserves_caches(r) {
+                both_preserve_caches = false;
+            } else {
+                all_gw |= crate::program_info::insn_gpr_vfp_rw(r).1;
+            }
+            if !cond_body_preserves_w8(r, vfp_mode) {
+                both_preserve_w8 = false;
+            }
+        }
+
+        while *u5_stepped_to < start {
+            self.known_u5_regs = step_known_u5(self.known_u5_regs, insns[*u5_stepped_to].raw);
+            *u5_stepped_to += 1;
+        }
+        let pre_u5 = self.known_u5_regs;
+        let pre_rc = self.rcache;
+        let pre_wc = self.wcache;
+        let pre_wc_stamped = self.wcache_gen_stamped;
+        let pre_w8 = self.w8_has_fpscr_bad;
+        let pre_x3 = self.x3_gen_valid;
+
+        let else_lbl = self.new_label();
+        let done_lbl = self.new_label();
+
+        // Branch to `else_lbl` on `inv_cond` consuming HW flags directly (zero `mrs x24, NZCV`!).
+        if self.hw_nzcv_valid || (self.hw_nz_valid && matches!(inv_cond, 0 | 1 | 4 | 5)) {
+            if self.nzcv_in_hw_only {
+                self.nzcv_in_hw_only = false;
+                if !self.dirty_in.get(&self.cur_block_pc).copied().unwrap_or(true) && !self.touched_w24 {
+                    self.flags_dirty_in_block = false;
+                }
+            }
+            self.scratch.body.b_cond_lbl(inv_cond, else_lbl);
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+            self.hw_cond_test = None;
+        } else if let Some((cached_pair, even_cc, odd_cc)) = self.hw_cond_test {
+            if cached_pair == (inv_cond >> 1) {
+                let cc = if (inv_cond & 1) == 0 { even_cc } else { odd_cc };
+                self.scratch.body.b_cond_lbl(cc, else_lbl);
+                self.hw_nzcv_valid = false;
+                self.hw_nz_valid = false;
+                self.hw_cond_test = None;
+            } else {
+                self.emit_materialize_nzcv();
+                self.emit_branch_w24_cond(inv_cond, else_lbl, false, false);
+                self.hw_nzcv_valid = false;
+                self.hw_nz_valid = false;
+                self.hw_cond_test = None;
+            }
+        } else {
+            self.emit_materialize_nzcv();
+            self.emit_branch_w24_cond(inv_cond, else_lbl, false, false);
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+            self.hw_cond_test = None;
+        }
+        self.clear_recent();
+
+        let emit_arm = |this: &mut Self, arm: &[(usize, IrInsn)]| {
+            let uncond_only: Vec<IrInsn> = arm.iter().map(|&(_, ins)| ins).collect();
+            let mut ui = 0usize;
+            while ui < uncond_only.len() {
+                let uraw = uncond_only[ui].raw;
+                if this.plan.needs_mem_reads
+                    && this.plan.needs_mem_writes
+                    && ui + 1 < uncond_only.len()
+                    && ((uraw & 0xFFD0_0000) == 0xE890_0000 || (uraw & 0xFF90_0E00) == 0xEC90_0A00)
+                {
+                    let consumed = this.try_emit_coalesced_block_copy_in_cond(&uncond_only, ui, uncond_only.len());
+                    if consumed > 0 {
+                        for k in ui..ui + consumed {
+                            this.known_u5_regs = step_known_u5(this.known_u5_regs, uncond_only[k].raw);
+                        }
+                        ui += consumed;
+                        continue;
+                    }
+                }
+                if this.needs_memory_reg && ui + 1 < uncond_only.len() {
+                    let consumed = this.try_emit_coalesced_mem_run(&uncond_only, ui, uncond_only.len());
+                    if consumed > 0 {
+                        for k in ui..ui + consumed {
+                            this.known_u5_regs = step_known_u5(this.known_u5_regs, uncond_only[k].raw);
+                        }
+                        ui += consumed;
+                        continue;
+                    }
+                }
+                this.emit_non_control(uraw, uncond_only[ui].pc);
+                this.known_u5_regs = step_known_u5(this.known_u5_regs, uraw);
+                ui += 1;
+            }
+        };
+
+        self.in_cond_depth += 1;
+        // THEN arm
+        emit_arm(self, &then_insns);
+        let then_u5 = self.known_u5_regs;
+        self.hot().b_lbl(done_lbl);
+
+        // ELSE arm (starts from exact pre-diamond cache/u5 state!)
+        self.hot().bind(else_lbl);
+        self.rcache = pre_rc;
+        self.wcache = pre_wc;
+        self.wcache_gen_stamped = pre_wc_stamped;
+        self.w8_has_fpscr_bad = pre_w8;
+        self.x3_gen_valid = pre_x3;
+        self.known_u5_regs = pre_u5;
+        self.clear_recent();
+        emit_arm(self, &else_insns);
+        let else_u5 = self.known_u5_regs;
+
+        self.in_cond_depth -= 1;
+        self.hot().bind(done_lbl);
+        self.clear_recent();
+        self.known_u5_regs = then_u5 & else_u5;
+        *u5_stepped_to = end;
+        if both_preserve_caches {
+            self.rcache = pre_rc;
+            self.wcache = pre_wc;
+            self.wcache_gen_stamped = pre_wc_stamped;
+            if all_gw != 0 {
+                for r in 0..15u8 {
+                    if (all_gw & (1u16 << r)) != 0 {
+                        self.invalidate_rcache_reg(r);
+                    }
+                }
+            }
+        } else {
+            self.clear_mem_caches();
+        }
+        self.w8_has_fpscr_bad = if both_preserve_w8 { pre_w8 } else { false };
+        if !self.hoist_x3_gen {
+            self.x3_gen_valid = false;
         }
         end - start
     }
@@ -8959,6 +9249,103 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 None
             };
 
+            // CD1: Sink pure unconditional `CMP`/`CMN`/`TST`/`TEQ` past non-interfering
+            // unconditional non-flag-touching ops (especially `STR`/`LDR`, which clobber HW NZCV
+            // and would otherwise force `mrs x24, NZCV` + `bic`/`tst`/`msr`) directly to a
+            // trailing conditional branch/return with dead outgoing flags!
+            let deferred_cmp_branch: Option<(usize, IrInsn)> = if deferred_cbz.is_none()
+                && !self.ctx.cfg.block_entry_hooks
+                && self.small_function
+                && n_body < n_insns
+                && n_body >= 2
+                && fallthrough_target.is_none()
+                && !self.pipelined_copy_blocks.contains_key(&bpc)
+                && !self.swar_read_loops.contains_key(&bpc)
+            {
+                let term = insns[n_body];
+                let tcond = (term.raw >> 28) & 0xF;
+                let ft_pc = term.pc.wrapping_add(4);
+                let is_br = tcond < 0xE && (term.raw & 0x0F00_0000) == 0x0A00_0000;
+                let is_ret_lr = tcond < 0xE
+                    && matches!(term.raw & 0x0FFF_FFFF, 0x012F_FF1E | 0x01A0_F00E);
+                let term_ok = block.successors.iter().any(|e| e.kind == EdgeKind::Fallthrough)
+                    && self.block_live_in.get(&ft_pc).copied().unwrap_or(0xF) == 0
+                    && if is_br {
+                        let target = branch_target(term.pc, term.raw);
+                        self.block_pcs.contains(&target)
+                            && self.block_live_in.get(&target).copied().unwrap_or(0xF) == 0
+                    } else if is_ret_lr {
+                        self.return_flags_dead
+                    } else {
+                        false
+                    };
+                if term_ok {
+                    let mut found: Option<(usize, IrInsn)> = None;
+                    for j in (0..n_body).rev() {
+                        let rj = insns[j].raw;
+                        if (rj >> 28) != 0xE {
+                            break;
+                        }
+                        let eff = instruction_effects_raw(rj);
+                        if eff.flag_writes != 0 {
+                            if j + 1 < n_body
+                                && eff.flag_reads == 0
+                                && ((rj >> 26) & 3) == 0
+                                && (rj & (1 << 20)) != 0
+                                && ((rj & (1 << 25)) != 0 || (rj & 0x90) != 0x90)
+                                && (rj & 0x0190_0000) != 0x0100_0000
+                            {
+                                let op = (rj >> 21) & 0xF;
+                                let is_imm = (rj & (1 << 25)) != 0;
+                                let is_rrx = !is_imm
+                                    && (rj & (1 << 4)) == 0
+                                    && ((rj >> 5) & 0x7F) == 0x03;
+                                let op_ok = matches!(op, 0xA | 0xB)
+                                    || (matches!(op, 0x8 | 0x9) && matches!(tcond, 0 | 1 | 4 | 5));
+                                if op_ok && !is_rrx {
+                                    let rn = (rj >> 16) & 0xF;
+                                    let rm = rj & 0xF;
+                                    let rs = (rj >> 8) & 0xF;
+                                    let reg_shift = !is_imm && (rj & (1 << 4)) != 0;
+                                    let regs_ok = rn < 15
+                                        && (is_imm || rm < 15)
+                                        && (!reg_shift || rs < 15);
+                                    if regs_ok {
+                                        let mut rmask = 1u16 << rn;
+                                        if !is_imm {
+                                            rmask |= 1u16 << rm;
+                                        }
+                                        if reg_shift {
+                                            rmask |= 1u16 << rs;
+                                        }
+                                        let mids_ok = insns[j + 1..n_body].iter().all(|mid| {
+                                            let mr = mid.raw;
+                                            let (_, gw, _, _, may_throw) =
+                                                crate::program_info::insn_gpr_vfp_rw(mr);
+                                            !may_throw
+                                                && (mr & 0x0F00_0000) != 0x0F00_0000
+                                                && (gw & rmask) == 0
+                                        });
+                                        if mids_ok {
+                                            found = Some((j, insns[j]));
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        if eff.flag_reads != 0 {
+                            break;
+                        }
+                    }
+                    found
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             let mut bi = 0usize;
             let mut u5_stepped_to = 0usize;
             if let Some(pcl) = self.pipelined_copy_blocks.get(&bpc).cloned() {
@@ -8994,21 +9381,32 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         continue;
                     }
                 }
+                if let Some((cmp_idx, _)) = deferred_cmp_branch {
+                    if bi == cmp_idx {
+                        bi += 1;
+                        continue;
+                    }
+                }
                 // Fused VCMP(E).F32/F64 + VMRS APSR_nzcv, FPSCR
                 if check_vcmp
                     && bi + 1 < coal_limit
                     && insns[bi + 1].raw == 0xEEF1_FA10
                     && self.flags_needed(insns[bi + 1].pc)
                 {
+                    let fpscr_dead = self.fpscr_nzcv_dead_after_vmrs.contains(&insns[bi + 1].pc);
                     if (raw & 0xFFBF_0F50) == 0xEEB4_0A40 {
-                        self.emit_fused_vcmp_vmrs(raw, insn.pc);
-                        self.flags_dirty_in_block = true;
+                        self.emit_fused_vcmp_vmrs(raw, insn.pc, fpscr_dead);
+                        if self.uses_flags {
+                            self.flags_dirty_in_block = true;
+                        }
                         bi += 2;
                         continue;
                     }
                     if (raw & 0xFFBF_0F50) == 0xEEB4_0B40 && (raw & ((1 << 22) | (1 << 5))) == 0 {
-                        self.emit_fused_vcmp64_vmrs(raw, insn.pc);
-                        self.flags_dirty_in_block = true;
+                        self.emit_fused_vcmp64_vmrs(raw, insn.pc, fpscr_dead);
+                        if self.uses_flags {
+                            self.flags_dirty_in_block = true;
+                        }
                         bi += 2;
                         continue;
                     }
@@ -9234,6 +9632,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     bi = n_insns + 1;
                     break;
                 }
+                // CD4a: Non-terminal predicated if-then-else diamond fusion (zero `mrs`)
+                if (raw >> 28) < 0xE && bi + 1 < coal_limit {
+                    let consumed = self.try_emit_pred_if_else(insns, bi, coal_limit, &mut u5_stepped_to);
+                    if consumed > 0 {
+                        bi += consumed;
+                        continue;
+                    }
+                }
                 // BF4: Consecutive same-predicate instruction run fusion -> single branch
                 if (raw >> 28) < 0xE && bi + 1 < coal_limit {
                     let consumed = self.try_emit_cond_run(insns, bi, coal_limit, &mut u5_stepped_to);
@@ -9318,6 +9724,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().cbnz_lbl(0, z_w, tgt_lbl);
                 }
                 self.emit_goto_or_branch(ft_pc);
+            } else if let Some((_, cmp_insn)) = deferred_cmp_branch {
+                while u5_stepped_to < bi {
+                    self.known_u5_regs = step_known_u5(self.known_u5_regs, insns[u5_stepped_to].raw);
+                    u5_stepped_to += 1;
+                }
+                self.nzcv_in_hw_only = false;
+                self.hw_nzcv_valid = false;
+                self.hw_nz_valid = false;
+                self.hw_cond_test = None;
+                if !self.try_emit_fused_cmp_branch(block, cmp_insn, insns[n_body]) {
+                    self.emit_non_control(cmp_insn.raw, cmp_insn.pc);
+                    if self.uses_flags && !self.flags_dirty_in_block {
+                        self.flags_dirty_in_block = true;
+                    }
+                    self.emit_terminal(block);
+                }
             } else if n_insns > 0 {
                 while u5_stepped_to < bi {
                     self.known_u5_regs = step_known_u5(self.known_u5_regs, insns[u5_stepped_to].raw);

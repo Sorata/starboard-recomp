@@ -11276,4 +11276,291 @@ mod tests {
         let has_x5_post = w_ro.iter().any(|&w| (w & 0xFFFF_FFE0) == 0xB840_44A0);
         assert!(has_x15_post && has_x5_post, "CC5: ro-loop must emit post-inc `ldr w*, [x15], #4` and `[x5], #4`");
     }
+
+    #[test]
+    fn test_batch_cd_deferred_cmp_ccmp_dead_fpscr_and_pred_diamond() {
+        use crate::emitter::{EmitConfig, ShardContext};
+        use crate::ir::{IrBlock, IrEdge, IrFunction, IrInsn};
+        use crate::liveness::compute_interprocedural_flags_with_ext;
+        use crate::program_info::compute_asm_program_info_with_ext;
+        use std::collections::{HashMap, HashSet};
+
+        let enc_b = |cond: u32, pc: u32, target: u32| -> u32 {
+            let imm24 = (((target as i32) - (pc as i32) - 8) >> 2) as u32 & 0x00FF_FFFF;
+            (cond << 28) | 0x0A00_0000 | imm24
+        };
+
+        // CD1: Deferred CMP-to-branch across intervening unconditional STR + ADD (0 `mrs`!).
+        let pc_cd1 = 0x002F_0000u32;
+        let f_cd1 = IrFunction {
+            name: "fn_cd1_defer_cmp".into(),
+            symbol: "ExecuteFunction_002F0000".into(),
+            entry: pc_cd1,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_cd1,
+                    end_pc: pc_cd1 + 0x10,
+                    insns: vec![
+                        IrInsn { pc: pc_cd1 + 0x00, raw: 0xE350_0000 }, // cmp r0, #0
+                        IrInsn { pc: pc_cd1 + 0x04, raw: 0xE581_2000 }, // str r2, [r1]
+                        IrInsn { pc: pc_cd1 + 0x08, raw: 0xE282_2001 }, // add r2, r2, #1
+                        IrInsn { pc: pc_cd1 + 0x0C, raw: enc_b(0, pc_cd1 + 0x0C, pc_cd1 + 0x18) }, // beq exit
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: pc_cd1 + 0x0C, target: Some(pc_cd1 + 0x18), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: pc_cd1 + 0x0C, target: Some(pc_cd1 + 0x10), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_cd1 + 0x10,
+                    end_pc: pc_cd1 + 0x18,
+                    insns: vec![
+                        IrInsn { pc: pc_cd1 + 0x10, raw: 0xE280_0005 }, // add r0, r0, #5
+                        IrInsn { pc: pc_cd1 + 0x14, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_cd1 + 0x14, target: None, has_cond: false }],
+                },
+                IrBlock {
+                    pc: pc_cd1 + 0x18,
+                    end_pc: pc_cd1 + 0x20,
+                    insns: vec![
+                        IrInsn { pc: pc_cd1 + 0x18, raw: 0xE1A0_0002 }, // mov r0, r2
+                        IrInsn { pc: pc_cd1 + 0x1C, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_cd1 + 0x1C, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![pc_cd1],
+            dispatch_entries: vec![pc_cd1],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // CD2: Generalized `ccmp` short-circuit (`CMP r0, #1; CMPHS r0, r1; BEQ exit`).
+        let pc_cd2 = 0x002F_0100u32;
+        let f_cd2 = IrFunction {
+            name: "fn_cd2_ccmp_hs".into(),
+            symbol: "ExecuteFunction_002F0100".into(),
+            entry: pc_cd2,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_cd2,
+                    end_pc: pc_cd2 + 0x0C,
+                    insns: vec![
+                        IrInsn { pc: pc_cd2 + 0x00, raw: 0xE350_0001 }, // cmp r0, #1
+                        IrInsn { pc: pc_cd2 + 0x04, raw: 0x2150_0001 }, // cmphs r0, r1
+                        IrInsn { pc: pc_cd2 + 0x08, raw: enc_b(0, pc_cd2 + 0x08, pc_cd2 + 0x14) }, // beq exit
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: pc_cd2 + 0x08, target: Some(pc_cd2 + 0x14), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: pc_cd2 + 0x08, target: Some(pc_cd2 + 0x0C), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_cd2 + 0x0C,
+                    end_pc: pc_cd2 + 0x14,
+                    insns: vec![
+                        IrInsn { pc: pc_cd2 + 0x0C, raw: 0xE3A0_0001 }, // mov r0, #1
+                        IrInsn { pc: pc_cd2 + 0x10, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_cd2 + 0x10, target: None, has_cond: false }],
+                },
+                IrBlock {
+                    pc: pc_cd2 + 0x14,
+                    end_pc: pc_cd2 + 0x1C,
+                    insns: vec![
+                        IrInsn { pc: pc_cd2 + 0x14, raw: 0xE3A0_0000 }, // mov r0, #0
+                        IrInsn { pc: pc_cd2 + 0x18, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_cd2 + 0x18, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![pc_cd2],
+            dispatch_entries: vec![pc_cd2],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // CD3: Fused `VCMPE.F32 + VMRS APSR_nzcv, FPSCR` plus predicated `VCMPELO + VMRSLO` + SVC wrapper.
+        let pc_cd3 = 0x002F_0200u32;
+        let f_cd3 = IrFunction {
+            name: "fn_cd3_vcmp_dead_fpscr".into(),
+            symbol: "ExecuteFunction_002F0200".into(),
+            entry: pc_cd3,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_cd3,
+                    end_pc: pc_cd3 + 0x18,
+                    insns: vec![
+                        IrInsn { pc: pc_cd3 + 0x00, raw: 0xEEB4_0AC1 }, // vcmpe.f32 s0, s2
+                        IrInsn { pc: pc_cd3 + 0x04, raw: 0xEEF1_FA10 }, // vmrs apsr_nzcv, fpscr
+                        IrInsn { pc: pc_cd3 + 0x08, raw: 0x3EB4_0AC1 }, // vcmpelo.f32 s0, s2
+                        IrInsn { pc: pc_cd3 + 0x0C, raw: 0x3EF1_FA10 }, // vmrslo apsr_nzcv, fpscr
+                        IrInsn { pc: pc_cd3 + 0x10, raw: 0xB3A0_0001 }, // movlt r0, #1
+                        IrInsn { pc: pc_cd3 + 0x14, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_cd3 + 0x14, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![pc_cd3],
+            dispatch_entries: vec![pc_cd3],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+        let pc_svc = 0x002F_0280u32;
+        let f_svc = IrFunction {
+            name: "fn_cd3_svc".into(),
+            symbol: "ExecuteFunction_002F0280".into(),
+            entry: pc_svc,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_svc,
+                    end_pc: pc_svc + 4,
+                    insns: vec![IrInsn { pc: pc_svc, raw: 0xEF00_0024 }], // svc #0x24
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Svc, site: pc_svc, target: None, has_cond: false },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: pc_svc, target: Some(pc_svc + 4), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_svc + 4,
+                    end_pc: pc_svc + 8,
+                    insns: vec![IrInsn { pc: pc_svc + 4, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_svc + 4, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![pc_svc, pc_svc + 4],
+            dispatch_entries: vec![pc_svc, pc_svc + 4],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // CD4: Non-terminal predicated diamond (`STREQ; ADDNE; SUBNE`) + `CMP; STREQ; BEQ` (`preserve_nzcv`) -> 0 `mrs`!
+        let pc_cd4 = 0x002F_0300u32;
+        let f_cd4 = IrFunction {
+            name: "fn_cd4_pred_diamond".into(),
+            symbol: "ExecuteFunction_002F0300".into(),
+            entry: pc_cd4,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_cd4,
+                    end_pc: pc_cd4 + 0x18,
+                    insns: vec![
+                        IrInsn { pc: pc_cd4 + 0x00, raw: 0xE350_0000 }, // cmp r0, #0
+                        IrInsn { pc: pc_cd4 + 0x04, raw: 0x0581_2000 }, // streq r2, [r1]
+                        IrInsn { pc: pc_cd4 + 0x08, raw: 0x1282_2001 }, // addne r2, r2, #1
+                        IrInsn { pc: pc_cd4 + 0x0C, raw: 0x1581_2004 }, // strne r2, [r1, #4]
+                        IrInsn { pc: pc_cd4 + 0x10, raw: 0xE1A0_0002 }, // mov r0, r2
+                        IrInsn { pc: pc_cd4 + 0x14, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_cd4 + 0x14, target: None, has_cond: false }],
+                },
+            ],
+            resume_entries: vec![pc_cd4],
+            dispatch_entries: vec![pc_cd4],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        let funcs = vec![f_cd1, f_cd2, f_cd3, f_svc, f_cd4];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+
+        assert!(!pinfo.any_return_fpscr_nzcv_live, "CD3: matched VCMP+VMRS (including cond) + SVC must keep any_return_fpscr_nzcv_live=false");
+
+        // Negative CD3 test: a function with an unmatched entry `VMRS` must set `any_return_fpscr_nzcv_live = true`.
+        let mut funcs_live = funcs.clone();
+        let pc_live = 0x002F_0400u32;
+        funcs_live.push(IrFunction {
+            name: "fn_cd3_live_entry_vmrs".into(),
+            symbol: "ExecuteFunction_002F0400".into(),
+            entry: pc_live,
+            blocks: vec![IrBlock {
+                pc: pc_live,
+                end_pc: pc_live + 8,
+                insns: vec![
+                    IrInsn { pc: pc_live, raw: 0xEEF1_FA10 }, // vmrs apsr_nzcv, fpscr (unmatched!)
+                    IrInsn { pc: pc_live + 4, raw: 0xE12F_FF1E },
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_live + 4, target: None, has_cond: false }],
+            }],
+            resume_entries: vec![pc_live],
+            dispatch_entries: vec![pc_live],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        });
+        let pinfo_live = compute_asm_program_info_with_ext(&funcs_live, &ext_set, &ext_access, fn_entries.clone());
+        assert!(pinfo_live.any_return_fpscr_nzcv_live, "CD3: unmatched entry VMRS must set any_return_fpscr_nzcv_live=true");
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let extract_text = |elf: &[u8]| -> Vec<u32> {
+            let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+            let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+            let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+            let mut out = Vec::new();
+            for s in 0..shnum {
+                let off = shoff + s * shentsize;
+                let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+                let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+                if sh_type == 1 && (sh_flags & 4) != 0 {
+                    let s_off = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                    let s_sz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                    for c in elf[s_off..s_off + s_sz].chunks_exact(4) {
+                        out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                }
+            }
+            out
+        };
+        let count_mrs = |words: &[u32]| words.iter().filter(|&&w| (w & 0xFFFF_FFE0) == 0xD53B_4200).count();
+
+        // CD1: deferred CMP across STR + ADD emits 0 `mrs`!
+        let (elf_cd1, _) = compile_shard_to_elf(53, &funcs, &[0], &ctx, true, None).unwrap();
+        let w_cd1 = extract_text(&elf_cd1);
+        assert_eq!(count_mrs(&w_cd1), 0, "CD1: deferred CMP+STR+ADD+BEQ must emit 0 `mrs`");
+
+        // CD2: CMP r0, #1; CMPHS r0, r1; BEQ emits `ccmp` (`0x7A40_0000` mask `0xFFE0_0C10`) and 0 `mrs`!
+        let (elf_cd2, _) = compile_shard_to_elf(54, &funcs, &[1], &ctx, true, None).unwrap();
+        let w_cd2 = extract_text(&elf_cd2);
+        assert_eq!(count_mrs(&w_cd2), 0, "CD2: CMP+CMPHS+BEQ must emit 0 `mrs`");
+        assert!(
+            w_cd2.iter().any(|&w| (w & 0xFFE0_0C10) == 0x7A40_0000),
+            "CD2: CMP+CMPHS+BEQ must emit `ccmp`"
+        );
+
+        // CD3: fused VCMPE+VMRS with dead FPSCR skips `str w*, [x23, #0x44]` (`0xB900_46E0` mask `0xFFFF_FFE0`)!
+        let (elf_cd3, _) = compile_shard_to_elf(55, &funcs, &[2], &ctx, true, None).unwrap();
+        let w_cd3 = extract_text(&elf_cd3);
+        let fpscr_stores_dead = w_cd3.iter().filter(|&&w| (w & 0xFFFF_FFE0) == 0xB900_46E0).count();
+        // Only the predicated `vcmpelo` (not fused) stores FPSCR; the unconditional fused `vcmpe+vmrs` must skip it (<=1 store)!
+        assert!(fpscr_stores_dead <= 1, "CD3: dead fused VCMP+VMRS must skip [x23, #0x44] FPSCR write, got {fpscr_stores_dead}");
+
+        // CD3 safety: with `all_returns_live = true`, fused VCMP+VMRS MUST still store `[x23, #0x44]`!
+        let cf_all = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, true);
+        let ctx_all = ShardContext { callee_flags: Some(&cf_all), ..ctx };
+        let (elf_cd3_all, _) = compile_shard_to_elf(56, &funcs, &[2], &ctx_all, true, None).unwrap();
+        let w_cd3_all = extract_text(&elf_cd3_all);
+        let fpscr_stores_all = w_cd3_all.iter().filter(|&&w| (w & 0xFFFF_FFE0) == 0xB900_46E0).count();
+        assert!(fpscr_stores_all >= 2, "CD3: all_returns_live=true must keep fused VCMP+VMRS FPSCR write, got {fpscr_stores_all}");
+
+        // CD4: non-terminal predicated diamond emits 0 `mrs`!
+        let (elf_cd4, _) = compile_shard_to_elf(57, &funcs, &[4], &ctx, true, None).unwrap();
+        let w_cd4 = extract_text(&elf_cd4);
+        assert_eq!(count_mrs(&w_cd4), 0, "CD4: non-terminal predicated diamond must emit 0 `mrs`");
+    }
 }

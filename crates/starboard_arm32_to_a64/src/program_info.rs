@@ -61,6 +61,11 @@ pub struct AsmProgramInfo {
     /// BY2: True if any `can_be_indirect_target` compiled function (or any external entry not
     /// proven VFP-free in `external_access`) may modify VFP `FPSCR` control bits (`VMSR FPSCR`).
     pub any_indirect_writes_fpscr: bool,
+    /// CD3: True if any compiled function may read `FPSCR[31:28]` (`VMRS`) from function entry
+    /// or after a call return (`Resume`) before unconditionally killing it (`VCMP`/`VCMPE`/`VMSR`),
+    /// or if any external entry may touch VFP. When false, `FPSCR[31:28]` is never live across
+    /// function/call boundaries and dead `FPSCR` writes in fused `VCMP+VMRS` can be elided.
+    pub any_return_fpscr_nzcv_live: bool,
 }
 
 /// Conservative `(vfp_reads_mask, vfp_writes_mask)` over `s0..s31` for a `top == 3` insn.
@@ -1494,6 +1499,96 @@ pub fn compute_asm_program_info_with_ext(
         );
     }
 
+    // CD3: Whole-program check for whether any function reads `FPSCR[31:28]` across a function
+    // entry or call-resume boundary (or any external entry touches VFP).
+    let mut any_return_fpscr_nzcv_live = external_entries
+        .iter()
+        .any(|t| external_access.get(t).map_or(true, |ext| ext.touches_vfp));
+    if !any_return_fpscr_nzcv_live {
+        for f in functions {
+            let mut has_reader = false;
+            for blk in &f.blocks {
+                for insn in &blk.insns {
+                    let raw = insn.raw;
+                    if (raw >> 28) != 0xF && (raw & 0x0FFF_0FFF) == 0x0EF1_0A10 {
+                        has_reader = true;
+                        break;
+                    }
+                }
+                if has_reader {
+                    break;
+                }
+            }
+            if !has_reader {
+                continue;
+            }
+            let nb = f.blocks.len();
+            let mut idx_of: HashMap<u32, usize> = HashMap::with_capacity(nb);
+            for (bi, blk) in f.blocks.iter().enumerate() {
+                idx_of.insert(blk.pc, bi);
+            }
+            let mut gen = vec![false; nb];
+            let mut kill = vec![false; nb];
+            let mut succs: Vec<Vec<usize>> = vec![Vec::new(); nb];
+            let mut is_resume_blk = vec![false; nb];
+            let mut has_unknown_ind = false;
+            for (bi, blk) in f.blocks.iter().enumerate() {
+                let mut uncond_live = false;
+                let mut cond_live = 0u16;
+                let mut k = false;
+                for insn in blk.insns.iter().rev() {
+                    crate::liveness::fpscr_nzcv_step_rev(
+                        insn.raw,
+                        &mut uncond_live,
+                        &mut cond_live,
+                        &mut k,
+                    );
+                }
+                gen[bi] = uncond_live || cond_live != 0;
+                kill[bi] = k;
+                for e in &blk.successors {
+                    if let Some(t) = e.target {
+                        if let Some(&si) = idx_of.get(&t) {
+                            if e.kind == EdgeKind::Resume {
+                                is_resume_blk[si] = true;
+                            }
+                            if !succs[bi].contains(&si) {
+                                succs[bi].push(si);
+                            }
+                        }
+                    } else if matches!(e.kind, EdgeKind::IndirectBranch | EdgeKind::Unknown) {
+                        has_unknown_ind = true;
+                    }
+                }
+            }
+            let mut live_in = gen.clone();
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for bi in (0..nb).rev() {
+                    let mut out = false;
+                    for &si in &succs[bi] {
+                        if live_in[si] {
+                            out = true;
+                            break;
+                        }
+                    }
+                    let lv = gen[bi] || (out && !kill[bi]);
+                    if lv != live_in[bi] {
+                        live_in[bi] = lv;
+                        changed = true;
+                    }
+                }
+            }
+            let entry_live = idx_of.get(&f.entry).map_or(false, |&ei| live_in[ei]);
+            let resume_live = (0..nb).any(|bi| is_resume_blk[bi] && live_in[bi]);
+            if entry_live || resume_live || (has_unknown_ind && live_in.iter().any(|&v| v)) {
+                any_return_fpscr_nzcv_live = true;
+                break;
+            }
+        }
+    }
+
     AsmProgramInfo {
         inline_leaves,
         callee_summaries,
@@ -1501,6 +1596,7 @@ pub fn compute_asm_program_info_with_ext(
         has_resume_entries,
         returns_entry_lr,
         any_indirect_writes_fpscr,
+        any_return_fpscr_nzcv_live,
     }
 }
 
