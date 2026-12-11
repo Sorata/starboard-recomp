@@ -381,17 +381,21 @@ const DispatchEntry* sm3dl_afast_find_entry(uint32_t pc) noexcept {
         uint32_t lo = 0U;
         bool ok = true;
         if (entry != nullptr) {
-            const intptr_t delta =
-                reinterpret_cast<intptr_t>(entry->Execute) -
-                reinterpret_cast<intptr_t>(gSm3dlAotFastEntryCache);
-            if (delta == 0 || (delta & 3) != 0 ||
-                delta < static_cast<intptr_t>(INT32_MIN) ||
-                delta > static_cast<intptr_t>(INT32_MAX)) {
+            // BY4: Only cache main function entries (`OwnerEntry == pc`) in the 2-way fast
+            // cache so mid-function `block_limit` resumes stay in `gSm3dlAotDispatchCache`
+            // without evicting hot virtual methods, and the inline probe skips bit-0 masking.
+            if (entry->OwnerEntry != pc) {
                 ok = false;
             } else {
-                lo = static_cast<uint32_t>(static_cast<int32_t>(delta));
-                if (entry->OwnerEntry != pc) {
-                    lo |= 1U;
+                const intptr_t delta =
+                    reinterpret_cast<intptr_t>(entry->Execute) -
+                    reinterpret_cast<intptr_t>(gSm3dlAotFastEntryCache);
+                if (delta == 0 || (delta & 3) != 0 ||
+                    delta < static_cast<intptr_t>(INT32_MIN) ||
+                    delta > static_cast<intptr_t>(INT32_MAX)) {
+                    ok = false;
+                } else {
+                    lo = static_cast<uint32_t>(static_cast<int32_t>(delta));
                 }
             }
         }

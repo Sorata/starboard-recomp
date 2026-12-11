@@ -234,13 +234,17 @@ pub fn plan_function_resources(
     let mut vfp_cs_reload_w = [0u32; 32];
     let mut total_call_sites = 0u32;
     let mut total_call_weight = 0u32;
-    let mut loop_call_sites = 0u32;
+    let mut fpscr_clobber_calls = 0u32;
+    let mut loop_fpscr_clobber_calls = 0u32;
 
     let blocks = &func.blocks;
     let fn_block_pcs: HashSet<u32> = blocks.iter().map(|b| b.pc).collect();
     let fn_total_insns: usize = blocks.iter().map(|b| b.insns.len()).sum();
 
-    let mut loop_ranges: Vec<(u32, u32)> = Vec::new();
+    // BY5: Merge back-edge ranges by distinct loop header `lo` so multiple back-edges to the
+    // same header stay depth 1 while genuinely nested inner loops (e.g. `#2 0x001F9A24` 160-sample
+    // DSP loop inside 2-channel outer loop) get higher register-promotion weight than outer loops.
+    let mut loop_header_max_hi: HashMap<u32, u32> = HashMap::new();
     for blk in blocks {
         let bpc = blk.pc;
         for e in &blk.successors {
@@ -249,16 +253,26 @@ pub fn plan_function_resources(
             }
             if let Some(ti) = e.target {
                 if ti <= bpc && fn_block_pcs.contains(&ti) {
-                    loop_ranges.push((ti, bpc));
+                    loop_header_max_hi
+                        .entry(ti)
+                        .and_modify(|hi| *hi = (*hi).max(bpc))
+                        .or_insert(bpc);
                 }
             }
         }
     }
+    let loop_ranges: Vec<(u32, u32)> = loop_header_max_hi.into_iter().collect();
     let mut loop_pcs: HashSet<u32> = HashSet::new();
+    let mut loop_depths: HashMap<u32, u32> = HashMap::new();
     if !loop_ranges.is_empty() {
         for blk in blocks {
-            if loop_ranges.iter().any(|&(lo, hi)| lo <= blk.pc && blk.pc <= hi) {
+            let depth = loop_ranges
+                .iter()
+                .filter(|&&(lo, hi)| lo <= blk.pc && blk.pc <= hi)
+                .count() as u32;
+            if depth > 0 {
                 loop_pcs.insert(blk.pc);
+                loop_depths.insert(blk.pc, depth);
             }
         }
     }
@@ -279,9 +293,24 @@ pub fn plan_function_resources(
     let has_loops = !loop_pcs.is_empty();
 
     for blk in blocks {
-        let in_loop = has_loops && loop_pcs.contains(&blk.pc);
-        let w = if in_loop { 4u32 } else { 1u32 };
-        let vw = if in_loop { 8u32 } else { 1u32 };
+        let depth = if has_loops {
+            loop_depths.get(&blk.pc).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let in_loop = depth > 0;
+        let w = match depth {
+            0 => 1u32,
+            1 => 4,
+            2 => 16,
+            _ => 32,
+        };
+        let vw = match depth {
+            0 => 1u32,
+            1 => 8,
+            2 => 24,
+            _ => 48,
+        };
         let mut blk_has_non_inlined_call = blk.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall);
         if blk_has_non_inlined_call {
             for r in 0..15 {
@@ -296,7 +325,14 @@ pub fn plan_function_resources(
             }
             total_call_sites += 1;
             total_call_weight += w;
-            if in_loop { loop_call_sites += 1; }
+            let ind_cond_ok = blk.insns.last().map_or(false, |i| (i.raw >> 28) == 0xE);
+            let ind_preserves_fpscr = ind_cond_ok
+                && !block_entry_hooks
+                && program_info.map_or(false, |pi| !pi.any_indirect_writes_fpscr);
+            if !ind_preserves_fpscr {
+                fpscr_clobber_calls += 1;
+                if in_loop { loop_fpscr_clobber_calls += 1; }
+            }
         }
         let n_ins = blk.insns.len();
         let mut blk_seen_gprs = 0u16;
@@ -777,7 +813,18 @@ pub fn plan_function_resources(
                         blk_has_non_inlined_call = true;
                         total_call_sites += 1;
                         total_call_weight += w;
-                        if in_loop { loop_call_sites += 1; }
+                        let bl_preserves_fpscr = cond_bl == 0xE
+                            && !block_entry_hooks
+                            && (program_info
+                                .and_then(|pi| pi.callee_summaries.get(&target))
+                                .map_or(false, |sm| !sm.writes_fpscr_mode)
+                                || external_access
+                                    .get(&target)
+                                    .map_or(false, |ext| !ext.touches_vfp));
+                        if !bl_preserves_fpscr {
+                            fpscr_clobber_calls += 1;
+                            if in_loop { loop_fpscr_clobber_calls += 1; }
+                        }
                         let mut gpr_touch = 0x7FFFu16;
                         let mut vfp_touch = 0xFFFF_FFFFu32;
                         let mut gpr_flush = 0x7FFFu16;
@@ -881,11 +928,11 @@ pub fn plan_function_resources(
         if !needs_memory { pool.push(22); }
     }
 
-    // BJ1a: In a non-loop leaf (`!has_loops && total_call_sites == 0`), count effective FPSCR
-    // guard sites after `try_emit_coalesced_vfp_run` (`min_count = 2` when `!use_fpscr_cache`).
+    // BJ1a + BY2: In non-loop functions, count effective FPSCR guard sites after
+    // `try_emit_coalesced_vfp_run` (`min_count = 2` when `!use_fpscr_cache`).
     // If the entire function emits <= 1 FPSCR guard (e.g. `#5 0x0027CB64` Vec3f::sub), caching
     // `fpscr_bad` in a callee-saved register or stack spill only adds overhead with zero reuse!
-    let effective_vfp_guards = if needs_guest && !has_loops && total_call_sites == 0 && guarded_vfp_count >= 2 && vfp_mode != 0 {
+    let effective_vfp_guards = if needs_guest && !has_loops && guarded_vfp_count >= 2 && vfp_mode != 0 {
         let mut guards = 0u32;
         for blk in &func.blocks {
             let insns = &blk.insns;
@@ -936,10 +983,11 @@ pub fn plan_function_resources(
         guarded_vfp_count
     };
 
+    // BY2: Only count calls that can actually write FPSCR toward the cache profitability threshold.
     let use_fpscr_cache = needs_guest
-        && ((loop_guarded_vfp_count >= 1 && loop_call_sites == 0)
-            || (loop_guarded_vfp_count >= 2 && loop_guarded_vfp_count > loop_call_sites)
-            || (!has_loops && effective_vfp_guards >= 2 + total_call_sites));
+        && ((loop_guarded_vfp_count >= 1 && loop_fpscr_clobber_calls == 0)
+            || (loop_guarded_vfp_count >= 2 && loop_guarded_vfp_count > loop_fpscr_clobber_calls)
+            || (!has_loops && effective_vfp_guards >= 2 + fpscr_clobber_calls));
 
     let mut stream_read_bases = if !block_entry_hooks
         && total_call_sites == 0

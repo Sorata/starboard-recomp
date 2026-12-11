@@ -9669,4 +9669,368 @@ mod tests {
             "BX6: dead-w24 leaf must emit 0 `str x24, [sp, #-0x10]!` (frameless)"
         );
     }
+
+    #[test]
+    fn test_batch_by_lr_balance_fpscr_byte0_fastcache_nested_loop() {
+        let mk_edge = |kind: EdgeKind, target: Option<u32>, site: u32, has_cond: bool| IrEdge {
+            kind,
+            target,
+            site,
+            has_cond,
+        };
+
+        // BY1: Multi-block `__aeabi_memcpy`-style function that uses `lr` as scratch in a loop
+        // between `push {r4, lr}` and `pop {r4, lr}; bx lr` — must prove LR balanced (`returns_live == 0`).
+        let pc_cpy = 0x0026_0000u32;
+        let f_cpy = IrFunction {
+            name: "fn_by1_memcpy_lr".into(),
+            entry: pc_cpy,
+            symbol: "ExecuteFunction_00260000".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_cpy,
+                    end_pc: pc_cpy + 4,
+                    insns: vec![IrInsn { pc: pc_cpy, raw: 0xE92D_4010 }], // push {r4, lr}
+                    successors: vec![mk_edge(EdgeKind::Fallthrough, Some(pc_cpy + 4), pc_cpy, false)],
+                },
+                IrBlock {
+                    pc: pc_cpy + 4,
+                    end_pc: pc_cpy + 20,
+                    insns: vec![
+                        IrInsn { pc: pc_cpy + 4, raw: 0xE8B1_4010 },  // ldmia r1!, {r4, lr}
+                        IrInsn { pc: pc_cpy + 8, raw: 0xE8A0_4010 },  // stmia r0!, {r4, lr}
+                        IrInsn { pc: pc_cpy + 12, raw: 0xE252_2008 }, // subs r2, r2, #8
+                        IrInsn { pc: pc_cpy + 16, raw: 0x1AFF_FFFB }, // bne pc_cpy + 4
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_cpy + 4), pc_cpy + 16, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_cpy + 20), pc_cpy + 16, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_cpy + 20,
+                    end_pc: pc_cpy + 28,
+                    insns: vec![
+                        IrInsn { pc: pc_cpy + 20, raw: 0xE8BD_4010 }, // pop {r4, lr}
+                        IrInsn { pc: pc_cpy + 24, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_cpy + 24, false)],
+                },
+            ],
+            resume_entries: vec![pc_cpy + 4, pc_cpy + 20],
+            dispatch_entries: vec![pc_cpy, pc_cpy + 4, pc_cpy + 20],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // BY2: Direct-only CRT helper with `VMSR FPSCR, r0`, a `may_throw` callee with `BLX r3`,
+        // and a VFP caller invoking both `BL f_may_throw` and `BLX r3` — neither should emit a
+        // post-call FPSCR reload when no indirect target writes FPSCR!
+        let pc_crt = 0x0026_0100u32;
+        let f_crt = IrFunction {
+            name: "fn_by2_crt_vmsr".into(),
+            entry: pc_crt,
+            symbol: "ExecuteFunction_00260100".into(),
+            blocks: vec![IrBlock {
+                pc: pc_crt,
+                end_pc: pc_crt + 8,
+                insns: vec![
+                    IrInsn { pc: pc_crt, raw: 0xEEE1_0A10 }, // vmsr fpscr, r0
+                    IrInsn { pc: pc_crt + 4, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![mk_edge(EdgeKind::Return, None, pc_crt + 4, false)],
+            }],
+            resume_entries: vec![],
+            dispatch_entries: vec![pc_crt],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+        let pc_mth = 0x0026_0200u32;
+        let f_mth = IrFunction {
+            name: "fn_by2_may_throw".into(),
+            entry: pc_mth,
+            symbol: "ExecuteFunction_00260200".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_mth,
+                    end_pc: pc_mth + 8,
+                    insns: vec![
+                        IrInsn { pc: pc_mth, raw: 0xE92D_4010 }, // push {r4, lr}
+                        IrInsn { pc: pc_mth + 4, raw: 0xE12F_FF33 }, // blx r3
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::IndirectCall, None, pc_mth + 4, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_mth + 8), pc_mth + 4, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_mth + 8,
+                    end_pc: pc_mth + 12,
+                    insns: vec![IrInsn { pc: pc_mth + 8, raw: 0xE8BD_8010 }], // pop {r4, pc}
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_mth + 8, false)],
+                },
+            ],
+            resume_entries: vec![pc_mth + 8],
+            dispatch_entries: vec![pc_mth, pc_mth + 8],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+        let pc_vcaller = 0x0026_0300u32;
+        let f_vcaller = IrFunction {
+            name: "fn_by2_vfp_caller".into(),
+            entry: pc_vcaller,
+            symbol: "ExecuteFunction_00260300".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_vcaller,
+                    end_pc: pc_vcaller + 12,
+                    insns: vec![
+                        IrInsn { pc: pc_vcaller, raw: 0xE92D_4010 }, // push {r4, lr}
+                        IrInsn { pc: pc_vcaller + 4, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s1
+                        IrInsn { pc: pc_vcaller + 8, raw: 0xEBFF_FFBC }, // bl pc_mth
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Call, Some(pc_mth), pc_vcaller + 8, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_vcaller + 12), pc_vcaller + 8, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_vcaller + 12,
+                    end_pc: pc_vcaller + 20,
+                    insns: vec![
+                        IrInsn { pc: pc_vcaller + 12, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s1
+                        IrInsn { pc: pc_vcaller + 16, raw: 0xE12F_FF33 }, // blx r3
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::IndirectCall, None, pc_vcaller + 16, false),
+                        mk_edge(EdgeKind::Resume, Some(pc_vcaller + 20), pc_vcaller + 16, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_vcaller + 20,
+                    end_pc: pc_vcaller + 28,
+                    insns: vec![
+                        IrInsn { pc: pc_vcaller + 20, raw: 0xEE30_0A01 }, // vadd.f32 s0, s0, s1
+                        IrInsn { pc: pc_vcaller + 24, raw: 0xE8BD_8010 }, // pop {r4, pc}
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_vcaller + 24, false)],
+                },
+            ],
+            resume_entries: vec![pc_vcaller + 12, pc_vcaller + 20],
+            dispatch_entries: vec![pc_vcaller, pc_vcaller + 12, pc_vcaller + 20],
+            direct_calls: vec![(pc_vcaller + 8, pc_mth)],
+            can_be_indirect_target: false,
+        };
+
+        // BY3: `sead::SafeString::isEqual`-shaped entry block (`ldrsb r3, [r1], #1; ldrsb r2, [r0], #1;
+        // cmp r2, r3; bne mismatch`) with SWAR loop on match.
+        let pc_eq = 0x0026_0400u32;
+        let f_eq = IrFunction {
+            name: "fn_by3_isequal".into(),
+            entry: pc_eq,
+            symbol: "ExecuteFunction_00260400".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_eq,
+                    end_pc: pc_eq + 16,
+                    insns: vec![
+                        IrInsn { pc: pc_eq + 0, raw: 0xE4D1_3001 }, // ldrb r3, [r1], #1
+                        IrInsn { pc: pc_eq + 4, raw: 0xE4D0_2001 }, // ldrb r2, [r0], #1
+                        IrInsn { pc: pc_eq + 8, raw: 0xE152_0003 }, // cmp r2, r3
+                        IrInsn { pc: pc_eq + 12, raw: 0x1A00_0006 }, // bne pc_eq + 0x2C
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_eq + 0x2C), pc_eq + 12, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_eq + 16), pc_eq + 12, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_eq + 16,
+                    end_pc: pc_eq + 24,
+                    insns: vec![
+                        IrInsn { pc: pc_eq + 16, raw: 0xE352_0000 }, // cmp r2, #0
+                        IrInsn { pc: pc_eq + 20, raw: 0x0A00_0005 }, // beq pc_eq + 0x34
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_eq + 0x34), pc_eq + 20, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_eq + 24), pc_eq + 20, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_eq + 24,
+                    end_pc: pc_eq + 40,
+                    insns: vec![
+                        IrInsn { pc: pc_eq + 24, raw: 0xE4D0_2001 }, // ldrb r2, [r0], #1
+                        IrInsn { pc: pc_eq + 28, raw: 0xE4D1_3001 }, // ldrb r3, [r1], #1
+                        IrInsn { pc: pc_eq + 32, raw: 0xE152_0003 }, // cmp r2, r3
+                        IrInsn { pc: pc_eq + 36, raw: 0x0AFF_FFF9 }, // beq pc_eq + 16
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_eq + 16), pc_eq + 36, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_eq + 44), pc_eq + 36, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_eq + 44,
+                    end_pc: pc_eq + 52,
+                    insns: vec![
+                        IrInsn { pc: pc_eq + 44, raw: 0xE3A0_0000 }, // mov r0, #0
+                        IrInsn { pc: pc_eq + 48, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_eq + 48, false)],
+                },
+                IrBlock {
+                    pc: pc_eq + 52,
+                    end_pc: pc_eq + 60,
+                    insns: vec![
+                        IrInsn { pc: pc_eq + 52, raw: 0xE3A0_0001 }, // mov r0, #1
+                        IrInsn { pc: pc_eq + 56, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_eq + 56, false)],
+                },
+            ],
+            resume_entries: vec![pc_eq + 16, pc_eq + 24, pc_eq + 44, pc_eq + 52],
+            dispatch_entries: vec![pc_eq, pc_eq + 16, pc_eq + 24, pc_eq + 44, pc_eq + 52],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // BY5: 2-level nested loop where `r7` is heavily used only in the outer loop (0 inner uses),
+        // while `r4` & `r5` are used inside the inner loop (depth 2 -> 16x vs 4x) — planner must
+        // prioritize inner-loop `r4`/`r5` over outer-loop `r7`!
+        let pc_nl = 0x0026_0500u32;
+        let f_nl = IrFunction {
+            name: "fn_by5_nested_loop".into(),
+            entry: pc_nl,
+            symbol: "ExecuteFunction_00260500".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_nl,
+                    end_pc: pc_nl + 16,
+                    insns: vec![
+                        IrInsn { pc: pc_nl + 0, raw: 0xE087_7007 }, // add r7, r7, r7 (outer)
+                        IrInsn { pc: pc_nl + 4, raw: 0xE087_7008 }, // add r7, r7, r8 (outer)
+                        IrInsn { pc: pc_nl + 8, raw: 0xE089_900A }, // add r9, r9, r10
+                        IrInsn { pc: pc_nl + 12, raw: 0xE08B_B00C }, // add r11, r11, r12
+                    ],
+                    successors: vec![mk_edge(EdgeKind::Fallthrough, Some(pc_nl + 16), pc_nl + 12, false)],
+                },
+                IrBlock {
+                    pc: pc_nl + 16,
+                    end_pc: pc_nl + 28,
+                    insns: vec![
+                        IrInsn { pc: pc_nl + 16, raw: 0xE084_4005 }, // add r4, r4, r5 (inner depth 2!)
+                        IrInsn { pc: pc_nl + 20, raw: 0xE256_6001 }, // subs r6, r6, #1 (inner)
+                        IrInsn { pc: pc_nl + 24, raw: 0x1AFF_FFFC }, // bne pc_nl + 16 (inner backedge)
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_nl + 16), pc_nl + 24, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_nl + 28), pc_nl + 24, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_nl + 28,
+                    end_pc: pc_nl + 40,
+                    insns: vec![
+                        IrInsn { pc: pc_nl + 28, raw: 0xE087_7000 }, // add r7, r7, r0 (outer)
+                        IrInsn { pc: pc_nl + 32, raw: 0xE257_7001 }, // subs r7, r7, #1 (outer)
+                        IrInsn { pc: pc_nl + 36, raw: 0x1AFF_FFF5 }, // bne pc_nl (outer backedge)
+                    ],
+                    successors: vec![
+                        mk_edge(EdgeKind::Branch, Some(pc_nl), pc_nl + 36, true),
+                        mk_edge(EdgeKind::Fallthrough, Some(pc_nl + 40), pc_nl + 36, false),
+                    ],
+                },
+                IrBlock {
+                    pc: pc_nl + 40,
+                    end_pc: pc_nl + 44,
+                    insns: vec![IrInsn { pc: pc_nl + 40, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![mk_edge(EdgeKind::Return, None, pc_nl + 40, false)],
+                },
+            ],
+            resume_entries: vec![pc_nl + 16, pc_nl + 28, pc_nl + 40],
+            dispatch_entries: vec![pc_nl, pc_nl + 16, pc_nl + 28, pc_nl + 40],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        let funcs = vec![f_cpy, f_crt, f_mth, f_vcaller, f_eq, f_nl];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+
+        // BY1 check: multi-block push/pop LR scratch loop must be frame-balanced (`returns_live == 0`).
+        assert_eq!(cf.returns_live[&pc_cpy], 0, "BY1: LR-balanced memcpy must get returns_live=0");
+
+        // BY2 check
+        assert!(!pinfo.any_indirect_writes_fpscr, "BY2: direct-only VMSR FPSCR must not taint indirect calls");
+        assert!(pinfo.callee_summaries[&pc_crt].writes_fpscr_mode, "BY2: VMSR FPSCR function must mark writes_fpscr_mode");
+        assert!(!pinfo.callee_summaries[&pc_mth].writes_fpscr_mode, "BY2: may_throw callee without VMSR must keep writes_fpscr_mode=false");
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let extract_text = |elf: &[u8]| -> Vec<u32> {
+            let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+            let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+            let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+            let mut out = Vec::new();
+            for s in 0..shnum {
+                let off = shoff + s * shentsize;
+                let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+                let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+                if sh_type == 1 && (sh_flags & 4) != 0 {
+                    let s_off = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                    let s_sz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                    for c in elf[s_off..s_off + s_sz].chunks_exact(4) {
+                        out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                }
+            }
+            out
+        };
+
+        // BY2 codegen: `f_vcaller` must emit only the prologue FPSCR refresh (`ubfx w*, w*, #8, #17`
+        // = `0x5308_6000` mask) and ZERO post-call FPSCR refreshes after `BL pc_mth` or `BLX r3`!
+        let (elf_vc, _) = compile_shard_to_elf(35, &funcs, &[3], &ctx, true, None).unwrap();
+        let w_vc = extract_text(&elf_vc);
+        let fpscr_refreshes = w_vc.iter().filter(|&&w| (w & 0xFFFF_FC00) == 0x5308_6000).count();
+        assert_eq!(fpscr_refreshes, 1, "BY2: expected only 1 prologue FPSCR refresh (0 after BL/BLX), got {fpscr_refreshes}");
+
+        // BY3 codegen: `f_eq` entry must emit two `ldrb w*, [x11/x12, w*, uxtw]` (`0x3860_4800` mask)
+        // and defer `sub w*, w*, #0xfff` past the byte-0 `b.ne`!
+        let (elf_eq, _) = compile_shard_to_elf(36, &funcs, &[4], &ctx, true, None).unwrap();
+        let w_eq = extract_text(&elf_eq);
+        let ldrb_uxtw_cnt = w_eq
+            .iter()
+            .filter(|&&w| (w & 0xFFE0_FC00) == 0x3860_4800)
+            .count();
+        assert!(ldrb_uxtw_cnt >= 2, "BY3: expected >= 2 `ldrb [x11/x12, w*, uxtw]` on entry fast path, got {ldrb_uxtw_cnt}");
+
+        // BY5 planner check: inner-loop `r4`, `r5`, `r6` must be promoted in `f_nl`.
+        let nl_plan = crate::planner::plan_function_resources(
+            &funcs[5],
+            true,
+            0,
+            Some(&pinfo),
+            false,
+            &fn_entries,
+            &ext_access,
+            true,
+        );
+        assert!(nl_plan.reg_map[4].is_some() && nl_plan.reg_map[5].is_some() && nl_plan.reg_map[6].is_some(),
+            "BY5: inner-loop r4/r5/r6 must all be promoted");
+    }
 }

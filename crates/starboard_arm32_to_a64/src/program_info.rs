@@ -57,6 +57,9 @@ pub struct AsmProgramInfo {
     /// `Sm3dlWholeAotFlowKind::Returned` (kind == 0) ONLY via `BX{cond} lr` / `MOV{cond} pc, lr`
     /// (or a direct tail-call chain of such functions). Direct `BL` callers can check `cbnz w0`.
     pub returns_entry_lr: HashSet<u32>,
+    /// BY2: True if any `can_be_indirect_target` compiled function (or any external entry not
+    /// proven VFP-free in `external_access`) may modify VFP `FPSCR` control bits (`VMSR FPSCR`).
+    pub any_indirect_writes_fpscr: bool,
 }
 
 /// Conservative `(vfp_reads_mask, vfp_writes_mask)` over `s0..s31` for a `top == 3` insn.
@@ -512,36 +515,10 @@ pub const fn insn_gpr_vfp_rw(raw: u32) -> (u16, u16, u32, u32, bool) {
 
 #[inline]
 pub const fn insn_writes_fpscr_mode(raw: u32) -> bool {
-    if ((raw >> 26) & 3) != 3 {
-        return false;
-    }
-    if (raw & 0x0F00_0000) == 0x0F00_0000 {
-        return true;
-    }
-    if (raw & 0x0FFF_0FFF) == 0x0EE1_0A10 {
-        return true;
-    }
-    if matches!(raw & 0x0FFF_0FFF, 0x0E1D_0F70 | 0x0E07_0F9A | 0x0E07_0FBA | 0x0EF1_0A10) {
-        return false;
-    }
-    if matches!(raw & 0x0FF0_0FD0, 0x0C40_0B10 | 0x0C50_0B10) {
-        return false;
-    }
-    if matches!(raw & 0x0FBF_0E00, 0x0D2D_0A00 | 0x0CBD_0A00)
-        || (raw & 0x0E00_0E00) == 0x0C00_0A00
-    {
-        return false;
-    }
-    if matches!(raw & 0x0F30_0E00, 0x0D00_0A00 | 0x0D10_0A00) {
-        return false;
-    }
-    if (raw & 0x0FE0_0F7F) == 0x0E00_0A10 {
-        return false;
-    }
-    if (raw & 0x0F00_0E10) == 0x0E00_0A00 {
-        return false;
-    }
-    true
+    // Only `VMSR FPSCR, Rt` can modify `guest.fpscr[24:8]` (control/rounding/FTZ/stride bits)
+    // in our AArch64 emitter; all other `top == 3` instructions either leave control bits
+    // untouched or exit immediately via `FlowKind::Unsupported` without returning to any caller.
+    (raw >> 28) != 0xF && (raw & 0x0FFF_0FFF) == 0x0EE1_0A10
 }
 
 fn classify_inline_leaf(func: &IrFunction, external_entries: &HashSet<u32>) -> Option<InlineLeafInfo> {
@@ -973,6 +950,7 @@ pub fn compute_asm_program_info_with_ext(
     let mut vfp_w = vec![0u32; n];
     let mut may_throw = vec![false; n];
     let mut writes_fpscr = vec![false; n];
+    let mut has_ind_transfer = vec![false; n];
     let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut ret_lr_ok = vec![true; n];
     let mut ret_lr_tail_callers: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -1005,7 +983,9 @@ pub fn compute_asm_program_info_with_ext(
         let mut vr = 0u32;
         let mut vw = 0u32;
         let mut mt = external_entries.contains(&func.entry);
-        let mut wf = mt;
+        let mut wf = external_entries.contains(&func.entry)
+            && external_access.get(&func.entry).map_or(true, |ext| ext.touches_vfp);
+        let mut ind_xfer = false;
         let mut lr_ok = !mt && !func.blocks.is_empty();
         let mut ext_cg = 0u16;
         let mut ext_cv = 0u32;
@@ -1044,6 +1024,7 @@ pub fn compute_asm_program_info_with_ext(
         for blk in &func.blocks {
             if blk.successors.is_empty() {
                 mt = true;
+                wf = true;
                 lr_ok = false;
                 push_pop_lr_ok = false;
             }
@@ -1051,10 +1032,11 @@ pub fn compute_asm_program_info_with_ext(
             let mut blk_has_ret = false;
             for e in &blk.successors {
                 match e.kind {
-                    EdgeKind::Branch | EdgeKind::Fallthrough | EdgeKind::Resume => {
+                    EdgeKind::Branch | EdgeKind::Fallthrough | EdgeKind::Resume | EdgeKind::SwitchCase => {
                         match e.target {
                             None => {
                                 mt = true;
+                                wf = true;
                                 lr_ok = false;
                                 push_pop_lr_ok = false;
                             }
@@ -1089,9 +1071,11 @@ pub fn compute_asm_program_info_with_ext(
                                         }
                                     } else {
                                         mt = true;
+                                        wf = true;
                                     }
                                 } else {
                                     mt = true;
+                                    wf = true;
                                 }
                                 lr_ok = false;
                             }
@@ -1127,9 +1111,11 @@ pub fn compute_asm_program_info_with_ext(
                                 }
                             } else {
                                 mt = true;
+                                wf = true;
                             }
                         } else {
                             mt = true;
+                            wf = true;
                         }
                     }
                     EdgeKind::Return => {
@@ -1147,8 +1133,28 @@ pub fn compute_asm_program_info_with_ext(
                             }
                         }
                     }
+                    EdgeKind::Svc => {
+                        // CTR kernel SVCs preserve VFP FPSCR control bits (never taint `wf`).
+                        mt = true;
+                        lr_ok = false;
+                        push_pop_lr_ok = false;
+                    }
+                    EdgeKind::IndirectCall | EdgeKind::IndirectBranch => {
+                        mt = true;
+                        ind_xfer = true;
+                        lr_ok = false;
+                        push_pop_lr_ok = false;
+                    }
+                    EdgeKind::Unknown => {
+                        // Unsupported instructions exit immediately via `FlowKind::Unsupported`
+                        // without modifying `guest.fpscr` or returning normally to callers.
+                        mt = true;
+                        lr_ok = false;
+                        push_pop_lr_ok = false;
+                    }
                     _ => {
                         mt = true;
+                        wf = true;
                         lr_ok = false;
                         push_pop_lr_ok = false;
                     }
@@ -1163,8 +1169,32 @@ pub fn compute_asm_program_info_with_ext(
                 vw |= ivw;
                 lgw |= igw;
                 lvw |= ivw;
-                if imt { mt = true; }
-                if !wf && insn_writes_fpscr_mode(raw) { wf = true; }
+                let is_blx = (raw >> 28) != 0xF && (raw & 0x0FFF_FFF0) == 0x012F_FF30;
+                let is_svc = (raw >> 28) != 0xF && (raw & 0x0F00_0000) == 0x0F00_0000;
+                if imt {
+                    mt = true;
+                    if !is_blx && !is_svc {
+                        wf = true;
+                    }
+                }
+                if !wf && insn_writes_fpscr_mode(raw) {
+                    // BY2 monotonic soundness: an unconditional `MOV Rt, #imm; VMSR FPSCR, Rt`
+                    // writing a fast-mode FPSCR constant (`(imm & 0x01FF_FF00) == 0x0100_0000`,
+                    // e.g. CRT `__fp_init` `0x0300_0000`) always produces `fpscr_bad == 0`, so it
+                    // can never invalidate a caller's cached `fpscr_bad == 0` fast-path check
+                    // (and a stale non-zero cache strictly falls back to the exact soft-VFP helper).
+                    let rt = (raw >> 12) & 0xF;
+                    let fast_mode_const = idx > 0 && {
+                        let prev = blk.insns[idx - 1].raw;
+                        (prev & 0xFFFF_F000) == (0xE3A0_0000 | (rt << 12)) && {
+                            let imm = (prev & 0xFF).rotate_right(((prev >> 8) & 0xF) * 2);
+                            (imm & 0x01FF_FF00) == 0x0100_0000
+                        }
+                    };
+                    if !fast_mode_const {
+                        wf = true;
+                    }
+                }
                 if lr_ok {
                     // Reject any instruction that can write r14 (lr), or LDM/LDR writing pc.
                     let cond = (raw >> 28) & 0xF;
@@ -1204,7 +1234,6 @@ pub fn compute_asm_program_info_with_ext(
             gw = 0x7FFF;
             vr = 0xFFFF_FFFF;
             vw = 0xFFFF_FFFF;
-            wf = true;
         }
         gpr_r[fi] = gr;
         gpr_w[fi] = gw;
@@ -1212,6 +1241,7 @@ pub fn compute_asm_program_info_with_ext(
         vfp_w[fi] = vw;
         may_throw[fi] = mt;
         writes_fpscr[fi] = wf;
+        has_ind_transfer[fi] = ind_xfer;
         ret_lr_ok[fi] = lr_ok || push_pop_lr_ok;
         for &ti in &cset {
             callers[ti].push(fi);
@@ -1232,7 +1262,7 @@ pub fn compute_asm_program_info_with_ext(
             (gpr_r[cur], gpr_w[cur], vfp_r[cur], vfp_w[cur], may_throw[cur], writes_fpscr[cur]);
         for &caller in &callers[cur] {
             let new_mt = may_throw[caller] || c_mt;
-            let new_wf = writes_fpscr[caller] || c_wf || new_mt;
+            let new_wf = writes_fpscr[caller] || c_wf;
             let (new_gr, new_gw, new_vr, new_vw) = if new_mt {
                 (0x7FFF, 0x7FFF, 0xFFFF_FFFF, 0xFFFF_FFFF)
             } else {
@@ -1254,6 +1284,33 @@ pub fn compute_asm_program_info_with_ext(
                 if !in_work[caller] {
                     in_work[caller] = true;
                     worklist.push(caller);
+                }
+            }
+        }
+    }
+
+    // BY2: Decouple `writes_fpscr_mode` from `may_throw`: propagate indirect FPSCR writes
+    // ONLY when some `can_be_indirect_target` function or external entry may actually touch FPSCR.
+    let any_indirect_writes_fpscr = functions
+        .iter()
+        .enumerate()
+        .any(|(fi, f)| f.can_be_indirect_target && writes_fpscr[fi])
+        || external_entries
+            .iter()
+            .any(|t| external_access.get(t).map_or(true, |ext| ext.touches_vfp));
+    if any_indirect_writes_fpscr {
+        let mut wf_work: Vec<usize> = Vec::new();
+        for fi in 0..n {
+            if has_ind_transfer[fi] && !writes_fpscr[fi] {
+                writes_fpscr[fi] = true;
+                wf_work.push(fi);
+            }
+        }
+        while let Some(cur) = wf_work.pop() {
+            for &caller in &callers[cur] {
+                if !writes_fpscr[caller] {
+                    writes_fpscr[caller] = true;
+                    wf_work.push(caller);
                 }
             }
         }
@@ -1362,6 +1419,7 @@ pub fn compute_asm_program_info_with_ext(
         asm_entries,
         has_resume_entries,
         returns_entry_lr,
+        any_indirect_writes_fpscr,
     }
 }
 
@@ -1611,7 +1669,7 @@ fn analyze_stack_preserved_regs(
         for e in &blk.successors {
             match e.kind {
                 EdgeKind::Return => blk_ret = true,
-                EdgeKind::Branch | EdgeKind::Fallthrough | EdgeKind::Resume => {
+                EdgeKind::Branch | EdgeKind::Fallthrough | EdgeKind::Resume | EdgeKind::SwitchCase => {
                     let Some(t) = e.target else {
                         return (0, 0, Vec::new());
                     };

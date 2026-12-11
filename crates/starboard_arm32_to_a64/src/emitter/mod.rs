@@ -5256,6 +5256,214 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
     }
 
+    /// BY3: Fast entry byte-0 compare for dual-stream string comparisons (`ldrsb/ldrb [p0], #1;
+    /// ldrsb/ldrb [p1], #1; cmp v0, v1; bne mismatch`) that defers stream `(ptr, off)` seeding
+    /// until byte 0 actually matches (~15% of calls), shaving 6 instructions and issuing both
+    /// flat-table page lookups in parallel on the ~85% byte-0 mismatch path.
+    fn try_emit_stream_byte0_cmp_entry(&mut self, block: &IrBlock) -> bool {
+        if block.pc != self.func.entry
+            || !self.entry_not_reentered
+            || self.ctx.cfg.block_entry_hooks
+            || !self.small_function
+            || self.in_cond_depth != 0
+            || self.w8_has_fpscr_bad
+            || self.stream_seeded[0]
+            || self.stream_seeded[1]
+            || self.plan.stream_read_bases[0].is_none()
+            || self.plan.stream_read_bases[1].is_none()
+            || block.insns.len() != 4
+        {
+            return false;
+        }
+        let Some(rt_u8) = self.plan.rtab_reg else {
+            return false;
+        };
+        let insns = &block.insns;
+        let (Some((r_p0, r_v0, s0)), Some((r_p1, r_v1, s1))) = (
+            match_stream_byte_postinc1(insns[0].raw),
+            match_stream_byte_postinc1(insns[1].raw),
+        ) else {
+            return false;
+        };
+        if r_p0 == r_p1
+            || r_v0 == r_v1
+            || r_v0 == r_p0
+            || r_v0 == r_p1
+            || r_v1 == r_p0
+            || r_v1 == r_p1
+        {
+            return false;
+        }
+        let slot0 = if self.plan.stream_read_bases[0] == Some(r_p0) {
+            0usize
+        } else if self.plan.stream_read_bases[1] == Some(r_p0) {
+            1usize
+        } else {
+            return false;
+        };
+        let slot1 = 1 - slot0;
+        if self.plan.stream_read_bases[slot1] != Some(r_p1) {
+            return false;
+        }
+        let (Some(h0_u8), Some(h1_u8), Some(dst0_u8), Some(dst1_u8)) = (
+            self.plan.reg_map[r_p0 as usize],
+            self.plan.reg_map[r_p1 as usize],
+            self.plan.reg_map[r_v0 as usize],
+            self.plan.reg_map[r_v1 as usize],
+        ) else {
+            return false;
+        };
+        let reserved = |r: u8| matches!(r, 0 | 1 | 3 | 4 | 5 | 9..=17) || r == rt_u8;
+        if reserved(h0_u8) || reserved(h1_u8) || reserved(dst0_u8) || reserved(dst1_u8) {
+            return false;
+        }
+        let raw2 = insns[2].raw;
+        if (raw2 & 0xFFF0_FFF0) != 0xE150_0000 {
+            return false;
+        }
+        let rn2 = ((raw2 >> 16) & 0xF) as u8;
+        let rm2 = (raw2 & 0xF) as u8;
+        let (cmp_lhs, cmp_rhs) = if rn2 == r_v0 && rm2 == r_v1 {
+            (dst0_u8 as u32, dst1_u8 as u32)
+        } else if rn2 == r_v1 && rm2 == r_v0 {
+            (dst1_u8 as u32, dst0_u8 as u32)
+        } else {
+            return false;
+        };
+        let raw3 = insns[3].raw;
+        if (raw3 & 0xFF00_0000) != 0x1A00_0000 {
+            return false;
+        }
+        let mismatch_pc = branch_target(insns[3].pc, raw3);
+        let match_pc = block
+            .successors
+            .iter()
+            .find(|e| e.kind == EdgeKind::Fallthrough)
+            .and_then(|e| e.target)
+            .unwrap_or_else(|| insns[3].pc.wrapping_add(4));
+        if mismatch_pc == match_pc
+            || !self.block_pcs.contains(&mismatch_pc)
+            || !self.block_pcs.contains(&match_pc)
+        {
+            return false;
+        }
+        if self.block_live_in.get(&mismatch_pc).copied().unwrap_or(0xF) != 0
+            || self.block_live_in.get(&match_pc).copied().unwrap_or(0xF) != 0
+        {
+            return false;
+        }
+        // Soundness: `w16`/`w17` remain uninitialized along the fast mismatch exit, so ensure
+        // no block reachable from `mismatch_pc` executes a streaming post-inc load.
+        let mut vis = HashSet::new();
+        let mut stk = vec![mismatch_pc];
+        while let Some(xpc) = stk.pop() {
+            if !vis.insert(xpc) {
+                continue;
+            }
+            let Some(&xi) = self.block_order.get(&xpc) else {
+                return false;
+            };
+            for xi_ins in &self.func.blocks[xi].insns {
+                if let Some((sr, _, _)) = crate::planner::match_stream_postinc_load(xi_ins.raw) {
+                    if sr == r_p0 || sr == r_p1 {
+                        return false;
+                    }
+                }
+            }
+            for e in &self.func.blocks[xi].successors {
+                if let Some(t) = e.target {
+                    if self.block_pcs.contains(&t) {
+                        stk.push(t);
+                    }
+                }
+            }
+        }
+
+        let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Rd8);
+        let rt = rt_u8 as u32;
+        let h0 = h0_u8 as u32;
+        let h1 = h1_u8 as u32;
+        let dst0 = dst0_u8 as u32;
+        let dst1 = dst1_u8 as u32;
+        let (ptr0, off0) = if slot0 == 0 { (15u32, 16u32) } else { (5u32, 17u32) };
+        let (ptr1, off1) = if slot1 == 0 { (15u32, 16u32) } else { (5u32, 17u32) };
+        let slow0 = self.new_label();
+        let slow1 = self.new_label();
+        let fault_epi = self.fault_epilogue_label();
+        let mismatch_lbl = self.branch_target_label(mismatch_pc);
+        let match_lbl = self.branch_target_label(match_pc);
+
+        self.stream_seeded = [true, true];
+        self.clear_recent();
+        self.hw_nzcv_valid = false;
+        self.hw_nz_valid = false;
+        self.nzcv_in_hw_only = false;
+
+        // Hot path: issue both page-table loads in parallel, deferring stream seeding past BNE.
+        self.hot().lsr_w_imm(9, h0, 12);
+        self.hot().lsr_w_imm(10, h1, 12);
+        self.hot().ldr_x_reg_lsl3(11, rt, 9);
+        self.hot().ldr_x_reg_lsl3(12, rt, 10);
+        self.emit_cold_cbz(1, 11, slow0);
+        if s0 {
+            self.hot().ldrsb_w_uxtw(dst0, 11, h0);
+        } else {
+            self.hot().ldrb_uxtw(dst0, 11, h0);
+        }
+        self.hot().add_w_imm(h0, h0, 1);
+        self.emit_cold_cbz(1, 12, slow1);
+        if s1 {
+            self.hot().ldrsb_w_uxtw(dst1, 12, h1);
+        } else {
+            self.hot().ldrb_uxtw(dst1, 12, h1);
+        }
+        self.hot().add_w_imm(h1, h1, 1);
+        self.hot().cmp_w(cmp_lhs, cmp_rhs);
+        self.hot().b_cond_lbl(CC_NE, mismatch_lbl);
+
+        // Byte 0 matched: seed `(ptr0, off0)` and `(ptr1, off1)` from the already-loaded `x11`/`x12`.
+        self.hot().sub_w_imm(9, h0, 1);
+        self.hot().and_w_imm(off0, 9, 0xFFF);
+        self.hot().add_x_uxtw(ptr0, 11, 9, 0);
+        self.hot().add_x_imm(ptr0, ptr0, 1);
+        self.hot().sub_w_imm(off0, off0, 4095);
+        self.hot().sub_w_imm(10, h1, 1);
+        self.hot().and_w_imm(off1, 10, 0xFFF);
+        self.hot().add_x_uxtw(ptr1, 12, 10, 0);
+        self.hot().add_x_imm(ptr1, ptr1, 1);
+        self.hot().sub_w_imm(off1, off1, 4095);
+        self.emit_goto_or_branch(match_pc);
+
+        // Cold slow path: exact fault ordering; `Rd8` poisons `w16 = w17 = 0x2000` so the
+        // match target cleanly reseeds streams without touching `x11`/`x12`.
+        self.scratch.cold.bind(slow0);
+        self.scratch.cold.mov_w(1, h0);
+        self.append_shard_mem_call(ShardHelper::Rd8, insns[0].pc, true);
+        self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+        if s0 {
+            self.scratch.cold.sxtb_w(dst0, 0);
+        } else {
+            self.scratch.cold.mov_w(dst0, 0);
+        }
+        self.scratch.cold.add_w_imm(h0, h0, 1);
+
+        self.scratch.cold.bind(slow1);
+        self.scratch.cold.mov_w(1, h1);
+        self.append_shard_mem_call(ShardHelper::Rd8, insns[1].pc, true);
+        self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+        if s1 {
+            self.scratch.cold.sxtb_w(dst1, 0);
+        } else {
+            self.scratch.cold.mov_w(dst1, 0);
+        }
+        self.scratch.cold.add_w_imm(h1, h1, 1);
+        self.scratch.cold.cmp_w(cmp_lhs, cmp_rhs);
+        self.scratch.cold.b_cond_lbl(CC_NE, mismatch_lbl);
+        self.scratch.cold.b_lbl(match_lbl);
+
+        true
+    }
+
     /// BO1: Emit exact `blocks_rem`-preserving and fault-exact 8-byte SWAR fast path at the entry
     /// of a `strcmp` (2-block) or `strlen` (1-block) streaming byte loop before its scalar fallback.
     fn emit_swar_read_fast_path(&mut self, swar: SwarReadLoop) {
@@ -8137,6 +8345,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let mut u5_stepped_to = 0usize;
             if let Some(pcl) = self.pipelined_copy_blocks.get(&bpc).cloned() {
                 self.emit_pipelined_copy_body(block, &pcl, blk_lbl, blim_lbl, live_out_flags);
+                bi = n_insns + 1;
+            } else if self.try_emit_stream_byte0_cmp_entry(block) {
                 bi = n_insns + 1;
             } else if let Some(&swar) = self.swar_read_loops.get(&bpc) {
                 if !self.hw_ft_in_blocks.contains(&bpc) && self.in_cond_depth == 0 {

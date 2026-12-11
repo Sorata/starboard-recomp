@@ -18,6 +18,7 @@ pub enum EdgeKind {
     Resume,
     Return,
     Svc,
+    SwitchCase,
     Unknown,
 }
 
@@ -33,6 +34,7 @@ impl EdgeKind {
             "resume" => Self::Resume,
             "return" => Self::Return,
             "svc" => Self::Svc,
+            "switch_case" => Self::SwitchCase,
             _ => Self::Unknown,
         }
     }

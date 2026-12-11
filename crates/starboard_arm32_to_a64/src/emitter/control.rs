@@ -386,6 +386,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if cond == 0xE && !self.ctx.cfg.block_entry_hooks {
                     if self.ctx.function_symbols.contains_key(&target) {
                         if let Some(sm) = self.ctx.program_info.and_then(|p| p.callee_summaries.get(&target)) {
+                            if !sm.writes_fpscr_mode {
+                                fpscr_preserved = true;
+                            }
                             if !sm.may_throw {
                                 let gtouch = sm.gpr_reads | sm.gpr_writes | (1 << 14);
                                 let vtouch = sm.vfp_reads | sm.vfp_writes;
@@ -393,9 +396,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 reload_gprs = Some(prom_gpr_mask & (sm.gpr_writes & !sm.preserved_gprs));
                                 flush_vfp = Some(prom_vfp_mask & vtouch);
                                 reload_vfp = Some(prom_vfp_mask & (sm.vfp_writes & !sm.preserved_vfp));
-                                if !sm.writes_fpscr_mode {
-                                    fpscr_preserved = true;
-                                }
                             } else {
                                 // BJ3: Even when `callee` may_throw (e.g. contains `BLX`), any
                                 // callee-saved GPR/VFP strictly preserved on normal return
@@ -1102,7 +1102,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 self.emit_reload_flags(false);
             }
-            self.emit_refresh_fpscr_cache(false);
+            let ind_fpscr_preserved = cond == 0xE
+                && !self.ctx.cfg.block_entry_hooks
+                && self.ctx.program_info.map_or(false, |p| !p.any_indirect_writes_fpscr);
+            if !ind_fpscr_preserved {
+                self.emit_refresh_fpscr_cache(false);
+            } else {
+                self.w8_has_fpscr_bad = false;
+            }
             if self.hoist_x3_gen && self.x3_need.contains(&return_pc) {
                 self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
             }
@@ -1390,7 +1397,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else {
             self.emit_reload_flags(false);
         }
-        self.emit_refresh_fpscr_cache(false);
+        let ind_fpscr_preserved = cond == 0xE
+            && !self.ctx.cfg.block_entry_hooks
+            && self.ctx.program_info.map_or(false, |p| !p.any_indirect_writes_fpscr);
+        if !ind_fpscr_preserved {
+            self.emit_refresh_fpscr_cache(false);
+        } else {
+            self.w8_has_fpscr_bad = false;
+        }
         if self.hoist_x3_gen && self.x3_need.contains(&return_pc) {
             self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
         }

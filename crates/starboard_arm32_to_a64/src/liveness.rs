@@ -552,26 +552,8 @@ fn function_lr_scratch_is_frame_balanced(
     }
     let eidx = entry_idx as usize;
 
-    // Precompute per-block: (uncond_saves_lr_before_write, has_noncall_lr_write, succs)
-    let mut blk_saves_lr = vec![false; n];
-    let mut blk_writes_lr_before_save = vec![false; n];
     let mut blk_succs: Vec<Vec<usize>> = vec![Vec::new(); n];
-
     for (bi, blk) in f.blocks.iter().enumerate() {
-        let mut saved = false;
-        let is_expl = is_explicit_lr_call_block(blk);
-        for insn in &blk.insns {
-            let w = insn.raw;
-            if (w & 0xFFFF_4000) == 0xE92D_4000 || w == 0xE52D_E004 {
-                saved = true;
-                continue;
-            }
-            let info = compute_ip_insn_info(w);
-            if (info & 0x400) != 0 && !is_expl && !saved {
-                blk_writes_lr_before_save[bi] = true;
-            }
-        }
-        blk_saves_lr[bi] = saved;
         for e in &blk.successors {
             if let Some(t) = e.target {
                 if let Some(&si) = idx_of.get(&t) {
@@ -583,8 +565,46 @@ fn function_lr_scratch_is_frame_balanced(
         }
     }
 
-    // Forward must-analysis: `lr_saved_in[bi]` = true iff `lr` is saved on EVERY path from entry to `bi`.
-    // Also track `lr_dirty_in[bi]` = true iff `lr` MAY have been modified on SOME path from entry to `bi`.
+    // BY1: Exact per-instruction `(saved, dirty)` forward dataflow across blocks so shrink-wrapped
+    // `PUSH {..., lr} ... <lr scratch> ... POP {..., lr} ... BX lr` frames (e.g. `__aeabi_memcpy`
+    // `0x00292354`) clear `lr_dirty_in` after `POP {..., lr}` instead of staying tainted until exit.
+    let step_block = |blk: &IrBlock, mut saved: bool, mut dirty: bool| -> Option<(bool, bool)> {
+        let is_expl = is_explicit_lr_call_block(blk);
+        for insn in &blk.insns {
+            let w = insn.raw;
+            if (w & 0xFFFF_4000) == 0xE92D_4000 || w == 0xE52D_E004 {
+                if !dirty {
+                    saved = true;
+                }
+                continue;
+            }
+            if (w & 0xFFFF_4000) == 0xE8BD_4000
+                || (w & 0xFFFF_F000) == 0xE49D_E000
+                || (w & 0xFFFF_F000) == 0xE59D_E000
+            {
+                if saved {
+                    dirty = false;
+                    if (w & 0xFFFF_F000) != 0xE59D_E000 {
+                        saved = false;
+                    }
+                } else {
+                    dirty = true;
+                }
+                continue;
+            }
+            let info = compute_ip_insn_info(w);
+            if (info & 0x400) != 0 && !is_expl {
+                if !saved {
+                    return None;
+                }
+                dirty = true;
+            }
+        }
+        Some((saved, dirty))
+    };
+
+    // Forward must-analysis: `lr_saved_in[bi]` = true iff entry `lr` is saved on EVERY path to `bi`.
+    // Also track `lr_dirty_in[bi]` = true iff `lr` MAY currently differ from entry `lr` on SOME path.
     let mut reachable = vec![false; n];
     reachable[eidx] = true;
     let mut lr_saved_in = vec![true; n];
@@ -597,21 +617,9 @@ fn function_lr_scratch_is_frame_balanced(
             if !reachable[bi] {
                 continue;
             }
-            if blk_writes_lr_before_save[bi] && !lr_saved_in[bi] {
+            let Some((saved_out, dirty_out)) = step_block(&f.blocks[bi], lr_saved_in[bi], lr_dirty_in[bi]) else {
                 return false;
-            }
-            let saved_out = lr_saved_in[bi] || blk_saves_lr[bi];
-            let mut dirty_out = lr_dirty_in[bi];
-            let is_expl = is_explicit_lr_call_block(&f.blocks[bi]);
-            if !dirty_out {
-                for insn in &f.blocks[bi].insns {
-                    let info = compute_ip_insn_info(insn.raw);
-                    if (info & 0x400) != 0 && !is_expl {
-                        dirty_out = true;
-                        break;
-                    }
-                }
-            }
+            };
             for &si in &blk_succs[bi] {
                 if !reachable[si] {
                     reachable[si] = true;
@@ -661,23 +669,10 @@ fn function_lr_scratch_is_frame_balanced(
             }
         }
         if needs_lr_clean {
-            let mut lr_clean = !lr_dirty_in[bi];
-            let is_expl = is_explicit_lr_call_block(blk);
-            for insn in &blk.insns {
-                let w = insn.raw;
-                if (w & 0xFFFF_4000) == 0xE8BD_4000
-                    || (w & 0xFFFF_F000) == 0xE49D_E000
-                    || (w & 0xFFFF_F000) == 0xE59D_E000
-                {
-                    lr_clean = true;
-                    continue;
-                }
-                let info = compute_ip_insn_info(w);
-                if (info & 0x400) != 0 && !is_expl {
-                    lr_clean = false;
-                }
-            }
-            if !lr_clean {
+            let Some((_, dirty_out)) = step_block(blk, lr_saved_in[bi], lr_dirty_in[bi]) else {
+                return false;
+            };
+            if dirty_out {
                 return false;
             }
         }
