@@ -8,6 +8,7 @@
 //! next to `sm3dl-switch-setup` + `sm3dl.nro` and run it.
 
 use std::env;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process;
 
@@ -48,8 +49,10 @@ fn print_usage() {
     );
 }
 
-fn run() -> Result<(), String> {
-    let args: Vec<String> = env::args().skip(1).collect();
+fn run(raw_args: Vec<OsString>) -> Result<(), String> {
+    // Paths may be any bytes the OS allows (not only UTF-8): options are text,
+    // a dump path is kept as the OS gave it.
+    let args: Vec<String> = raw_args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_usage();
         return Ok(());
@@ -101,7 +104,7 @@ fn run() -> Result<(), String> {
                 if dump_path.is_some() {
                     return Err(format!("unexpected extra argument: {pos}"));
                 }
-                dump_path = Some(PathBuf::from(pos));
+                dump_path = Some(PathBuf::from(raw_args[i].clone()));
             }
         }
         i += 1;
@@ -182,9 +185,32 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+/// Windows: a program started by a double-click (no arguments) gets its own
+/// console window, which closes when the program ends: wait for Enter so the
+/// result can be read.
+#[cfg(windows)]
+fn wait_for_enter_if_started_without_arguments(started_without_arguments: bool) {
+    use std::io::{BufRead, Write};
+    if started_without_arguments {
+        print!("\nPress Enter to close this window.");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut line);
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_for_enter_if_started_without_arguments(_started_without_arguments: bool) {}
+
 fn main() {
-    if let Err(e) = run() {
-        Theme::for_stderr().eprint_err("sm3dl-switch-setup error", &e);
+    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+    let started_without_arguments = raw_args.is_empty();
+    let result = run(raw_args);
+    if let Err(e) = &result {
+        Theme::for_stderr().eprint_err("sm3dl-switch-setup error", e);
+    }
+    wait_for_enter_if_started_without_arguments(started_without_arguments);
+    if result.is_err() {
         process::exit(1);
     }
 }
