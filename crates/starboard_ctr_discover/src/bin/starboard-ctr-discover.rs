@@ -11,7 +11,7 @@ use std::process;
 
 use starboard_ctr_discover::{
     discover_program, render_closed_selection_json, render_inventory_csv,
-    render_program_manifest_json,
+    render_program_manifest_json, parse_exheader_segments, thumb_interworking_report,
 };
 
 fn main() {
@@ -85,6 +85,27 @@ fn main() {
             process::exit(1);
         });
         println!("seleção: {n_sel} funções com CFG fechado, {n_ext} externas");
+    }
+
+    // Thumb code is not translated: say so before a port finds it at run time.
+    if let Ok(segs) = parse_exheader_segments(&exheader) {
+        let thumb = thumb_interworking_report(&code, &segs, prog.blocks.iter().map(|b| (b.pc, b.instruction_count)));
+        if thumb.is_empty() {
+            println!("Thumb interworking: none found");
+        } else {
+            let first = thumb
+                .blx_immediate_sites
+                .first()
+                .map(|&(site, target)| format!(" (first: 0x{site:08X} -> 0x{target:08X})"))
+                .unwrap_or_default();
+            println!(
+                "Thumb interworking: {} BLX <imm> call sites{}, {} data pointers to Thumb functions; \
+                 Thumb code is not translated (see starboard-ctr PORTING.md)",
+                thumb.blx_immediate_sites.len(),
+                first,
+                thumb.thumb_function_pointers.len()
+            );
+        }
     }
 
     let total_insns: usize = prog.blocks.iter().map(|b| b.instruction_count).sum();

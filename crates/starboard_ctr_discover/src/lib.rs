@@ -4,7 +4,10 @@ pub mod discover;
 pub mod flow;
 pub mod json_out;
 
-pub use discover::{discover_program, parse_exheader_segments, AotBlock, AotEdge, AotFunction, AotProgram, CodeSegments};
+pub use discover::{
+    discover_program, parse_exheader_segments, thumb_interworking_report, AotBlock, AotEdge, AotFunction,
+    AotProgram, CodeSegments, ThumbInterworkingReport,
+};
 pub use json_out::{render_closed_selection_json, render_inventory_csv, render_program_manifest_json};
 
 #[cfg(test)]
@@ -185,5 +188,48 @@ mod tests {
             "BX1: ADD pc, pc, Rm, lsl #2 table must resolve to switch_case, got {:?}",
             fa0.indirect_sites
         );
+    }
+
+    #[test]
+    fn thumb_interworking_report_finds_blx_and_thumb_pointers() {
+        use crate::discover::{thumb_interworking_report, CodeSegments, SegmentInfo};
+        // .text 0x100000 (0x40 bytes) then .rodata 0x200000 (0x10 bytes) in one image.
+        let mut code = vec![0u8; 0x50];
+        let put32 = |code: &mut Vec<u8>, at: usize, v: u32| code[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let put16 = |code: &mut Vec<u8>, at: usize, v: u16| code[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        put32(&mut code, 0x00, 0xE92D_4010); // push {r4, lr}
+        put32(&mut code, 0x04, 0xFA00_0004); // blx #+0x10 (H=0): 0x100004 + 8 + 0x10 = 0x10001C
+        put32(&mut code, 0x08, 0xFB00_0003); // blx #+0xC (H=1): 0x100008 + 8 + 0xC + 2 = 0x10001E
+        put32(&mut code, 0x0C, 0xE8BD_8010); // pop {r4, pc}
+        put16(&mut code, 0x1C, 0xB510); // Thumb push {r4, lr}
+        put16(&mut code, 0x20, 0xE92D); // Thumb PUSH.W {r4-r11, lr}
+        put16(&mut code, 0x22, 0x4FF0);
+        put16(&mut code, 0x30, 0x4770); // Thumb bx lr (no push: not counted)
+        put32(&mut code, 0x40, 0x0010_001D); // -> Thumb push at 0x10001C
+        put32(&mut code, 0x44, 0x0010_0021); // -> Thumb PUSH.W at 0x100020
+        put32(&mut code, 0x48, 0x0010_0031); // -> no push: ignored
+        put32(&mut code, 0x4C, 0x0010_0000); // even (ARM) pointer: ignored
+        let segs = CodeSegments {
+            text: SegmentInfo { address: 0x0010_0000, offset: 0, size: 0x40 },
+            ro: SegmentInfo { address: 0x0020_0000, offset: 0x40, size: 0x10 },
+            data: SegmentInfo { address: 0x0030_0000, offset: 0x50, size: 0 },
+        };
+        let report = thumb_interworking_report(&code, &segs, [(0x0010_0000u32, 4usize)]);
+        assert_eq!(report.blx_immediate_sites, vec![(0x0010_0004, 0x0010_001D), (0x0010_0008, 0x0010_001F)]);
+        assert_eq!(report.thumb_function_pointers.iter().copied().collect::<Vec<_>>(), vec![0x0010_001C, 0x0010_0020]);
+        assert!(!report.is_empty());
+
+        // Only discovered blocks are scanned for BLX, and a pure-ARM image reports nothing.
+        let none = thumb_interworking_report(&code, &segs, [(0x0010_0000u32, 1usize)]);
+        assert!(none.blx_immediate_sites.is_empty());
+        let mut arm_only = code.clone();
+        put32(&mut arm_only, 0x04, 0xEB00_0004); // bl, not blx
+        put32(&mut arm_only, 0x08, 0xEB00_0003);
+        for at in [0x40, 0x44] {
+            put32(&mut arm_only, at, 0);
+        }
+        assert!(thumb_interworking_report(&arm_only, &segs, [(0x0010_0000u32, 4usize)]).is_empty());
+        // Blocks that run past .text stop at its end.
+        assert!(thumb_interworking_report(&arm_only, &segs, [(0x0010_0038u32, 64usize)]).is_empty());
     }
 }

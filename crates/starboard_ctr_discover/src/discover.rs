@@ -69,6 +69,88 @@ pub fn data_code_pointers(code: &[u8], segs: &CodeSegments) -> BTreeSet<u32> {
     ptrs
 }
 
+/// Signs that an executable mixes in Thumb code, which the ARM32 -> AArch64
+/// translator does not decode (its Thumb targets are never translated and a
+/// call into one stops the program at run time):
+/// - ARM `BLX <imm>` calls in discovered blocks (they always enter Thumb state);
+/// - words in `.rodata`/`.data` holding an odd address in `.text` whose first
+///   halfword is a Thumb `PUSH {..., lr}` (16-bit `0xB5xx` or 32-bit `PUSH.W`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ThumbInterworkingReport {
+    /// (call site, Thumb target with bit 0 set), in address order.
+    pub blx_immediate_sites: Vec<(u32, u32)>,
+    /// Thumb functions (even addresses) that data words point at.
+    pub thumb_function_pointers: BTreeSet<u32>,
+}
+
+impl ThumbInterworkingReport {
+    pub fn is_empty(&self) -> bool {
+        self.blx_immediate_sites.is_empty() && self.thumb_function_pointers.is_empty()
+    }
+}
+
+fn text_halfword(code: &[u8], segs: &CodeSegments, address: u32) -> Option<u16> {
+    let rel = address.checked_sub(segs.text.address)? as usize;
+    if rel + 2 > segs.text.size {
+        return None;
+    }
+    let at = segs.text.offset.checked_add(rel)?;
+    let bytes = code.get(at..at + 2)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+/// The report for `code`, looking for `BLX <imm>` only inside `blocks`
+/// (start PC and instruction count of each discovered block).
+pub fn thumb_interworking_report(
+    code: &[u8],
+    segs: &CodeSegments,
+    blocks: impl IntoIterator<Item = (u32, usize)>,
+) -> ThumbInterworkingReport {
+    let mut report = ThumbInterworkingReport::default();
+    let text_start = segs.text.address;
+    let text_end = text_start.wrapping_add(segs.text.size as u32);
+    for (pc, count) in blocks {
+        for i in 0..count {
+            let site = pc.wrapping_add((i as u32) * 4);
+            let (Some(lo), Some(hi)) =
+                (text_halfword(code, segs, site), text_halfword(code, segs, site.wrapping_add(2)))
+            else {
+                break;
+            };
+            let raw = u32::from(lo) | (u32::from(hi) << 16);
+            if (raw & 0xFE00_0000) == 0xFA00_0000 {
+                let imm24 = (raw & 0x00FF_FFFF) as i32;
+                let offset = ((imm24 << 8) >> 6) as u32 | ((raw >> 23) & 2);
+                report.blx_immediate_sites.push((site, site.wrapping_add(8).wrapping_add(offset) | 1));
+            }
+        }
+    }
+    report.blx_immediate_sites.sort_unstable();
+    report.blx_immediate_sites.dedup();
+    for seg in [segs.ro, segs.data] {
+        let limit = (seg.offset + seg.size).min(code.len());
+        if limit < seg.offset + 4 {
+            continue;
+        }
+        let aligned_end = seg.offset + ((limit - seg.offset) & !3);
+        for chunk in code[seg.offset..aligned_end].chunks_exact(4) {
+            let val = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if (val & 1) == 0 || val < text_start || val >= text_end {
+                continue;
+            }
+            let target = val & !1;
+            let Some(first) = text_halfword(code, segs, target) else { continue };
+            let push_lr = (first & 0xFF00) == 0xB500
+                || (first == 0xE92D
+                    && text_halfword(code, segs, target.wrapping_add(2)).map_or(false, |h| (h & 0x4000) != 0));
+            if push_lr {
+                report.thumb_function_pointers.insert(target);
+            }
+        }
+    }
+    report
+}
+
 fn pc_relative_use(code: &[u8], offset: usize, end: usize, register: u32) -> Option<bool> {
     // Returns Some(true) for "code", Some(false) for "data", None for unknown.
     let stop = (offset + 4 * 8).min(end);
