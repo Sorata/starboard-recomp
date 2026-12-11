@@ -200,6 +200,30 @@ pub fn find_default_nro(exe_dir: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
     find_default_nro_named(exe_dir, cwd, "sm3dl.nro")
 }
 
+/// Whether the tool should wait for Enter before it exits, from the number of
+/// processes attached to its Windows console (`0` when that is unknown).
+/// A console that only this process uses was opened for it by Explorer
+/// (double-click, or a dump dropped onto the program) and closes when the
+/// program ends, so the result would vanish before it can be read.
+pub fn wait_before_console_closes(console_processes: u32, started_without_arguments: bool) -> bool {
+    match console_processes {
+        0 => started_without_arguments,
+        1 => true,
+        _ => false,
+    }
+}
+
+/// The default output folder: `sd` in the current folder, except when the
+/// file manager started the tool (the current folder is then not one the user
+/// chose, for example the profile or system folder after a drag and drop),
+/// where it goes next to the program.
+pub fn default_out_sd_root(cwd: &Path, exe_dir: Option<&Path>, started_by_file_manager: bool) -> PathBuf {
+    match exe_dir {
+        Some(dir) if started_by_file_manager => dir.join("sd"),
+        _ => cwd.join("sd"),
+    }
+}
+
 pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary, String> {
     let t0 = Instant::now();
     let theme = Theme::for_stdout();
@@ -403,8 +427,29 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
 
 #[cfg(test)]
 mod tests {
-    #[cfg(has_embedded_game_config)]
     use super::*;
+
+    #[test]
+    fn waits_for_enter_only_when_the_console_closes_with_the_tool() {
+        // Explorer double-click or drag and drop: only this process on the console.
+        assert!(wait_before_console_closes(1, false));
+        assert!(wait_before_console_closes(1, true));
+        // Started from cmd or PowerShell: the shell is attached too.
+        assert!(!wait_before_console_closes(2, false));
+        assert!(!wait_before_console_closes(3, true));
+        // Unknown (not Windows, or no console): only a start without arguments waits.
+        assert!(wait_before_console_closes(0, true));
+        assert!(!wait_before_console_closes(0, false));
+    }
+
+    #[test]
+    fn file_manager_starts_write_next_to_the_program() {
+        let cwd = Path::new("cwd");
+        let exe = Path::new("tool");
+        assert_eq!(default_out_sd_root(cwd, Some(exe), true), exe.join("sd"));
+        assert_eq!(default_out_sd_root(cwd, Some(exe), false), cwd.join("sd"));
+        assert_eq!(default_out_sd_root(cwd, None, true), cwd.join("sd"));
+    }
 
     #[cfg(has_embedded_game_config)]
     #[test]

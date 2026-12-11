@@ -13,8 +13,8 @@ use std::path::PathBuf;
 use std::process;
 
 use starboard_kit_tools::switch_setup::{
-    find_default_nro_named, find_single_dump_in_dir, resolve_game_config, run_switch_setup,
-    SwitchSetupOptions,
+    default_out_sd_root, find_default_nro_named, find_single_dump_in_dir, resolve_game_config,
+    run_switch_setup, wait_before_console_closes, SwitchSetupOptions,
 };
 use starboard_kit_tools::ui::{format_count, Theme};
 
@@ -38,7 +38,8 @@ fn print_usage() {
          \x20                      (auto-detected if a single dump sits next to this tool)\n\n\
          Options:\n\
          \x20 --nro PATH           Path to dump-free runtime NRO (default: ./<nro_name> next to tool)\n\
-         \x20 --out DIR            Output SD card root directory (default: ./sd)\n\
+         \x20 --out DIR            Output SD card root directory (default: ./sd, or sd next to\n\
+         \x20                      this tool when started from Explorer)\n\
          \x20 --game-config PATH   Override built-in starboard-game.json manifest\n\
          \x20 --supported PATH     Override built-in supported.json hash table\n\
          \x20 --allow-any          Skip supported-version SHA-256 verification\n\
@@ -49,7 +50,7 @@ fn print_usage() {
     );
 }
 
-fn run(raw_args: Vec<OsString>) -> Result<(), String> {
+fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), String> {
     // Paths may be any bytes the OS allows (not only UTF-8): options are text,
     // a dump path is kept as the OS gave it.
     let args: Vec<String> = raw_args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -132,7 +133,8 @@ fn run(raw_args: Vec<OsString>) -> Result<(), String> {
         nro_path = find_default_nro_named(exe_dir.as_deref(), &cwd, &cfg.nro_name);
     }
 
-    let out_sd_root = out_dir.unwrap_or_else(|| cwd.join("sd"));
+    let out_sd_root =
+        out_dir.unwrap_or_else(|| default_out_sd_root(&cwd, exe_dir.as_deref(), started_by_file_manager));
     let summary = run_switch_setup(&SwitchSetupOptions {
         dump_path,
         nro_path,
@@ -185,31 +187,45 @@ fn run(raw_args: Vec<OsString>) -> Result<(), String> {
     Ok(())
 }
 
-/// Windows: a program started by a double-click (no arguments) gets its own
-/// console window, which closes when the program ends: wait for Enter so the
-/// result can be read.
+/// How many processes share this program's console (Windows); 0 if unknown.
 #[cfg(windows)]
-fn wait_for_enter_if_started_without_arguments(started_without_arguments: bool) {
-    use std::io::{BufRead, Write};
-    if started_without_arguments {
-        print!("\nPress Enter to close this window.");
-        let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        let _ = std::io::stdin().lock().read_line(&mut line);
+fn console_process_count() -> u32 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(process_list: *mut u32, process_count: u32) -> u32;
     }
+    let mut list = [0u32; 8];
+    // SAFETY: the buffer holds `list.len()` process ids; the call writes at most that many.
+    unsafe { GetConsoleProcessList(list.as_mut_ptr(), list.len() as u32) }
 }
 
 #[cfg(not(windows))]
-fn wait_for_enter_if_started_without_arguments(_started_without_arguments: bool) {}
+fn console_process_count() -> u32 {
+    0
+}
+
+/// Windows: a program started from Explorer (double-click, or a dump dropped
+/// onto it) gets its own console window, which closes when the program ends:
+/// wait for Enter so the result can be read.
+fn wait_for_enter() {
+    use std::io::{BufRead, Write};
+    print!("\nPress Enter to close this window.");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+}
 
 fn main() {
     let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
-    let started_without_arguments = raw_args.is_empty();
-    let result = run(raw_args);
+    let console_processes = console_process_count();
+    let wait = cfg!(windows) && wait_before_console_closes(console_processes, raw_args.is_empty());
+    let result = run(raw_args, console_processes == 1);
     if let Err(e) = &result {
         Theme::for_stderr().eprint_err("sm3dl-switch-setup error", e);
     }
-    wait_for_enter_if_started_without_arguments(started_without_arguments);
+    if wait {
+        wait_for_enter();
+    }
     if result.is_err() {
         process::exit(1);
     }
