@@ -1190,7 +1190,6 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.eor_w_sh(9, 3, 3, ShiftKind::Lsr, 11);
         b.ubfx_w(9, 9, 2, 11);
         b.adrp_sym(10, sym_fcache);
-        b.add_lo12_sym(10, 10, sym_fcache);
         b.add_x_lsl(13, 10, 9, 4);
         b.ldp_x(11, 12, 13, 0);
         b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
@@ -1267,7 +1266,6 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.eor_w_sh(9, 3, 3, ShiftKind::Lsr, 11);
         b.ubfx_w(9, 9, 2, 11);
         b.adrp_sym(10, sym_fcache);
-        b.add_lo12_sym(10, 10, sym_fcache);
         b.add_x_lsl(13, 10, 9, 4);
         b.ldp_x(11, 12, 13, 0);
         b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
@@ -1275,8 +1273,8 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
         b.b_cond_lbl(CC_NE, miss);
         b.cbz_lbl(0, 11, branch_ret);
-        b.and_w_imm(0, 11, 1);
-        b.cbnz_lbl(0, 0, branch_ret);
+        b.tbnz_lbl(11, 0, branch_ret);
+        b.mov_w(0, WZR);
         b.add_x_sxtw(16, 10, 11, 0);
         b.br(16);
         b.bind(dispatch);
@@ -1372,7 +1370,6 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.eor_w_sh(9, 3, 3, ShiftKind::Lsr, 11);
         b.ubfx_w(9, 9, 2, 11);
         b.adrp_sym(10, sym_fcache);
-        b.add_lo12_sym(10, 10, sym_fcache);
         b.add_x_lsl(13, 10, 9, 4);
         b.ldp_x(11, 12, 13, 0);
         b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);

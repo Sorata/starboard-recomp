@@ -173,8 +173,9 @@ fn build_rust_switch_plugin_unit(
     let mut obj = A64ObjectBuilder::new();
     obj.resolve_hidden_intra_section = true;
 
-    // 1. `.bss`: fast-entry dispatch cache (2048 sets * 16 bytes = 32 KiB) + optional sampler buffers.
-    obj.switch_bss(64);
+    // 1. `.bss`: page-aligned fast-entry dispatch cache (2048 sets * 16 bytes = 32 KiB) so
+    // `:lo12:gSm3dlAotFastEntryCache == 0` and every `adrp` probe skips `add :lo12:` (CI1).
+    obj.switch_bss(4096);
     let sym_fcache = obj.define_object_sym("gSm3dlAotFastEntryCache", true);
     obj.emit_zero_bytes(2048 * 16);
     obj.end_sym_size(sym_fcache);
@@ -6244,8 +6245,10 @@ mod tests {
             "BI2b: expected cold resume `msr nzcv, x24` thunk for hw_ft_in block"
         );
 
-        // BI4a assertion: indirect helpers use branch-free `csel x11, x11, x12, eq` (0x9A8C_016B)
-        // and `and w0, w11, #1` (0x1200_0160) in all 3 helpers!
+        // BI4a + CI1 assertion: all 3 indirect helpers use branch-free `csel x11, x11, x12, eq` (0x9A8C_016B),
+        // `sm3dl_afast_indirect` + `sm3dl_afast_run_loop` use `and w0, w11, #1` (0x1200_0160), and
+        // `sm3dl_afast_tail_indirect` uses `tbnz w11, #0, branch_ret` + `mov w0, wzr` (0x2A1F_03E0) with
+        // zero `:lo12:` add on page-aligned `gSm3dlAotFastEntryCache`.
         let mut hb = starboard_a64_elf::A64ObjectBuilder::new();
         crate::helpers::emit_fast_dispatch_helpers(&mut hb, false);
         let elf_ind = hb.finish_elf64().unwrap();
@@ -6253,7 +6256,7 @@ mod tests {
         let csel_cnt = w_ind.iter().filter(|&&w| w == 0x9A8C_016B).count();
         let and_bit0_cnt = w_ind.iter().filter(|&&w| w == 0x1200_0160).count();
         assert_eq!(csel_cnt, 3, "BI4a: expected 3 branch-free `csel x11, x11, x12, eq` in indirect helpers, got {csel_cnt}");
-        assert_eq!(and_bit0_cnt, 3, "BI4a: expected 3 branch-free `and w0, w11, #1` in indirect helpers, got {and_bit0_cnt}");
+        assert_eq!(and_bit0_cnt, 2, "BI4a+CI1: expected 2 `and w0, w11, #1` in indirect/run_loop helpers, got {and_bit0_cnt}");
     }
 
     #[test]
@@ -12611,5 +12614,255 @@ mod tests {
         assert_eq!(n_gen_ld, 1, "CH2: multi-store RMW must coalesce write-gen update to 1, got {n_gen_ld}");
         assert!(w_rmw.contains(&0xB100_094A), "CH2: 2-store RMW must emit `adds x10, x10, #2`");
         assert!(w_rmw.contains(&0xAA1F_03E0), "CH1+CH2: RMW leaf must return via `mov x0, xzr`");
+    }
+
+    #[test]
+    fn test_batch_ci_fastcache_streq_and_multisub_sp() {
+        // CI1: Inline `BLX` + `tail_indirect` single-branch probe (`eor x12, x3, x11, lsr #32;
+        // cmn x12, x11, lsl #63; ccmp w11, #0, #4, eq; b.eq miss; mov w0, wzr`) with page-aligned
+        // `gSm3dlAotFastEntryCache` (4096-byte `.bss` alignment, zero `add x10, x10, :lo12:`).
+        let pc_blx = 0x0010_0100u32;
+        let pc_tail = 0x0010_0200u32;
+        let pc_streq = 0x0010_0300u32;
+        let pc_sp = 0x0010_0400u32;
+
+        let f_blx = IrFunction {
+            name: "fn_ci1_blx".into(),
+            symbol: "ExecuteFunction_00100100".into(),
+            entry: pc_blx,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_blx,
+                    end_pc: pc_blx + 0x08,
+                    insns: vec![
+                        IrInsn { pc: pc_blx + 0x00, raw: 0xE92D_4010 }, // push {r4, lr}
+                        IrInsn { pc: pc_blx + 0x04, raw: 0xE12F_FF30 }, // blx r0
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::IndirectCall, site: pc_blx + 0x04, target: None, has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: pc_blx + 0x04, target: Some(pc_blx + 0x08), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_blx + 0x08,
+                    end_pc: pc_blx + 0x10,
+                    insns: vec![
+                        IrInsn { pc: pc_blx + 0x08, raw: 0xE280_0001 }, // add r0, r0, #1 (keeps r0 live at indirect return)
+                        IrInsn { pc: pc_blx + 0x0C, raw: 0xE8BD_8010 }, // pop {r4, pc}
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_blx + 0x0C, target: None, has_cond: false }],
+                },
+            ],
+            dispatch_entries: vec![pc_blx, pc_blx + 0x08],
+            resume_entries: vec![pc_blx + 0x08],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+        let f_tail = IrFunction {
+            name: "fn_ci1_tail".into(),
+            symbol: "ExecuteFunction_00100200".into(),
+            entry: pc_tail,
+            blocks: vec![IrBlock {
+                pc: pc_tail,
+                end_pc: pc_tail + 0x04,
+                insns: vec![IrInsn { pc: pc_tail, raw: 0xE12F_FF13 }], // bx r3 (tail-indirect)
+                successors: vec![IrEdge { kind: EdgeKind::IndirectBranch, site: pc_tail, target: None, has_cond: false }],
+            }],
+            dispatch_entries: vec![pc_tail],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+        // CI2: Exact `#1 0x00292308` dual-stream `str_eq` (5 blocks: B0 -> B1 <-> B2, mismatch, match).
+        let f_streq = IrFunction {
+            name: "fn_ci2_streq".into(),
+            symbol: "ExecuteFunction_00100300".into(),
+            entry: pc_streq,
+            blocks: vec![
+                IrBlock {
+                    pc: pc_streq + 0x00,
+                    end_pc: pc_streq + 0x10,
+                    insns: vec![
+                        IrInsn { pc: pc_streq + 0x00, raw: 0xE0D1_30D1 }, // ldrsb r3, [r1], #1
+                        IrInsn { pc: pc_streq + 0x04, raw: 0xE0D0_20D1 }, // ldrsb r2, [r0], #1
+                        IrInsn { pc: pc_streq + 0x08, raw: 0xE152_0003 }, // cmp r2, r3
+                        IrInsn { pc: pc_streq + 0x0C, raw: 0x1A00_0005 }, // bne pc_streq + 0x28
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Fallthrough, site: pc_streq + 0x0C, target: Some(pc_streq + 0x10), has_cond: true },
+                        IrEdge { kind: EdgeKind::Branch, site: pc_streq + 0x0C, target: Some(pc_streq + 0x28), has_cond: true },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_streq + 0x10,
+                    end_pc: pc_streq + 0x18,
+                    insns: vec![
+                        IrInsn { pc: pc_streq + 0x10, raw: 0xE352_0000 }, // cmp r2, #0
+                        IrInsn { pc: pc_streq + 0x14, raw: 0x0A00_0005 }, // beq pc_streq + 0x30
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Fallthrough, site: pc_streq + 0x14, target: Some(pc_streq + 0x18), has_cond: true },
+                        IrEdge { kind: EdgeKind::Branch, site: pc_streq + 0x14, target: Some(pc_streq + 0x30), has_cond: true },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_streq + 0x18,
+                    end_pc: pc_streq + 0x28,
+                    insns: vec![
+                        IrInsn { pc: pc_streq + 0x18, raw: 0xE0D0_20D1 }, // ldrsb r2, [r0], #1
+                        IrInsn { pc: pc_streq + 0x1C, raw: 0xE0D1_30D1 }, // ldrsb r3, [r1], #1
+                        IrInsn { pc: pc_streq + 0x20, raw: 0xE152_0003 }, // cmp r2, r3
+                        IrInsn { pc: pc_streq + 0x24, raw: 0x0AFF_FFF9 }, // beq pc_streq + 0x10
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Fallthrough, site: pc_streq + 0x24, target: Some(pc_streq + 0x28), has_cond: true },
+                        IrEdge { kind: EdgeKind::Branch, site: pc_streq + 0x24, target: Some(pc_streq + 0x10), has_cond: true },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_streq + 0x28,
+                    end_pc: pc_streq + 0x30,
+                    insns: vec![
+                        IrInsn { pc: pc_streq + 0x28, raw: 0xE3A0_0000 }, // mov r0, #0
+                        IrInsn { pc: pc_streq + 0x2C, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_streq + 0x2C, target: None, has_cond: false }],
+                },
+                IrBlock {
+                    pc: pc_streq + 0x30,
+                    end_pc: pc_streq + 0x38,
+                    insns: vec![
+                        IrInsn { pc: pc_streq + 0x30, raw: 0xE3A0_0001 }, // mov r0, #1
+                        IrInsn { pc: pc_streq + 0x34, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_streq + 0x34, target: None, has_cond: false }],
+                },
+            ],
+            dispatch_entries: vec![pc_streq],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+        // CI3: Multi-`SUB sp` prologue (`PUSH; VPUSH; SUB sp, #0x800; MOV r0, #0; SUB sp, #0x24`)
+        // and multi-`ADD sp` epilogue (`ADD sp, #0x24; ADD sp, #0x800; VPOP; POP {r4, pc}`).
+        let f_sp = IrFunction {
+            name: "fn_ci3_multisub_sp".into(),
+            symbol: "ExecuteFunction_00100400".into(),
+            entry: pc_sp,
+            blocks: vec![IrBlock {
+                pc: pc_sp,
+                end_pc: pc_sp + 0x24,
+                insns: vec![
+                    IrInsn { pc: pc_sp + 0x00, raw: 0xE92D_4010 }, // push {r4, lr}
+                    IrInsn { pc: pc_sp + 0x04, raw: 0xED2D_8B04 }, // vpush {d8-d9}
+                    IrInsn { pc: pc_sp + 0x08, raw: 0xE24D_DC08 }, // sub sp, sp, #0x800
+                    IrInsn { pc: pc_sp + 0x0C, raw: 0xE3A0_0000 }, // mov r0, #0
+                    IrInsn { pc: pc_sp + 0x10, raw: 0xE24D_D024 }, // sub sp, sp, #0x24
+                    IrInsn { pc: pc_sp + 0x14, raw: 0xE28D_D024 }, // add sp, sp, #0x24
+                    IrInsn { pc: pc_sp + 0x18, raw: 0xE28D_DC08 }, // add sp, sp, #0x800
+                    IrInsn { pc: pc_sp + 0x1C, raw: 0xECBD_8B04 }, // vpop {d8-d9}
+                    IrInsn { pc: pc_sp + 0x20, raw: 0xE8BD_8010 }, // pop {r4, pc}
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_sp + 0x20, target: None, has_cond: false }],
+            }],
+            dispatch_entries: vec![pc_sp],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        let funcs = vec![f_blx, f_tail, f_streq, f_sp];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let extract_text = |elf: &[u8]| -> Vec<u32> {
+            let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+            let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+            let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+            let mut out = Vec::new();
+            for s in 0..shnum {
+                let off = shoff + s * shentsize;
+                let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+                let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+                if sh_type == 1 && (sh_flags & 4) != 0 {
+                    let s_off = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                    let s_sz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                    for c in elf[s_off..s_off + s_sz].chunks_exact(4) {
+                        out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                }
+            }
+            out
+        };
+
+        // CI1a: Plugin `.bss` `gSm3dlAotFastEntryCache` must be 4096-byte aligned.
+        let dt = build_dispatch_table_data(&funcs);
+        let plugin_unit = build_rust_switch_plugin_unit(&funcs, &dt, true, false).unwrap();
+        let bss_sec = plugin_unit
+            .sections
+            .iter()
+            .find(|s| s.name == ".bss")
+            .expect("CI1: plugin must have .bss");
+        assert_eq!(bss_sec.align, 4096, "CI1: gSm3dlAotFastEntryCache .bss must be 4096-byte aligned");
+
+        // CI1b: `f_blx` and `f_tail` emit single-branch `eor x12, x3, x11, lsr #32` (0xCA4B_806C),
+        // `cmn x12, x11, lsl #63` (0xAB0B_FD9F), `ccmp w11, #0, #4, eq` (0x7A40_0964), zero `add x10, x10, #0`.
+        let (elf_blx, _) = compile_shard_to_elf(71, &funcs, &[0], &ctx, true, None).unwrap();
+        let w_blx = extract_text(&elf_blx);
+        assert!(w_blx.contains(&0xCA4B_806C), "CI1: inline BLX must emit `eor x12, x3, x11, lsr #32`");
+        assert!(w_blx.contains(&0xAB0B_FD9F), "CI1: inline BLX must emit `cmn x12, x11, lsl #63`");
+        assert!(w_blx.contains(&0x7A40_0964), "CI1: inline BLX must emit `ccmp w11, #0, #4, eq`");
+        assert!(!w_blx.contains(&0x9100_014A), "CI1: inline BLX must drop `add x10, x10, :lo12:`");
+
+        let (elf_tail, _) = compile_shard_to_elf(72, &funcs, &[1], &ctx, true, None).unwrap();
+        let w_tail = extract_text(&elf_tail);
+        assert!(w_tail.contains(&0xCA4B_806C), "CI1: tail-indirect must emit `eor x12, x3, x11, lsr #32`");
+        assert!(w_tail.contains(&0xAB0B_FD9F), "CI1: tail-indirect must emit `cmn x12, x11, lsl #63`");
+        assert!(w_tail.contains(&0x7A40_0964), "CI1: tail-indirect must emit `ccmp w11, #0, #4, eq`");
+        assert!(!w_tail.contains(&0x9100_014A), "CI1: tail-indirect must drop `add x10, x10, :lo12:`");
+
+        // CI2: `f_streq` fuses both budget checks into `subs w4, w4, #2` (0x7100_0884) and folds
+        // `mov wR, wzr` into `stp wzr, w*, [x21]` (or `str wzr, [x21]`) on the 85% mismatch path!
+        let (elf_streq, _) = compile_shard_to_elf(73, &funcs, &[2], &ctx, true, None).unwrap();
+        let w_streq = extract_text(&elf_streq);
+        assert!(w_streq.contains(&0x7100_0884), "CI2: dual-stream str_eq must emit fused `subs w4, w4, #2`");
+        let has_wzr_r0_store = w_streq.iter().any(|&w| {
+            ((w & 0xFFC0_03FF) == 0x2900_02BF) // stp wzr, w*, [x21]
+                || (w == 0xB900_02BF)          // str wzr, [x21]
+        });
+        assert!(has_wzr_r0_store, "CI2b: str_eq mismatch return must fold `mov wR, wzr` into `stp/str wzr, [x21]`");
+
+        // CI3: `f_sp` folds `PUSH+VPUSH+SUB #0x800+SUB #0x24` into a single `sub w14, wRn, #0x83c`
+        // (0x18 bytes push+vpush + 0x824 = 0x83c) and `ADD #0x24+ADD #0x800+VPOP+POP` into a single
+        // `add w13, wRn, #0x824`, with ZERO separate `#0x24` SP adjustments!
+        let (elf_sp, _) = compile_shard_to_elf(74, &funcs, &[3], &ctx, true, None).unwrap();
+        let w_sp = extract_text(&elf_sp);
+        assert!(
+            w_sp.iter().any(|&w| (w & 0xFFFF_FC1F) == 0x5120_F00E),
+            "CI3: prologue must fold both SUB sp into `sub w14, wRn, #0x83c`"
+        );
+        assert!(
+            w_sp.iter().any(|&w| (w & 0xFFFF_FC1F) == 0x1120_900D),
+            "CI3: epilogue must fold both ADD sp into `add w13, wRn, #0x824`"
+        );
+        assert!(
+            !w_sp.iter().any(|&w| (w & 0xFFFF_FC00) == 0x5100_9000 || (w & 0xFFFF_FC00) == 0x1100_9000),
+            "CI3: must not emit separate `#0x24` SP adjustments"
+        );
     }
 }

@@ -380,6 +380,7 @@ pub trait A64EmitExt: EmitA64 {
     #[inline] fn cmp_x_sxtw(&mut self, rn: u32, rm: u32) { self.word(enc_add_sub_extended(1, 1, 1, XZR, rn, rm, ExtendKind::Sxtw, 0).unwrap()); }
     #[inline] fn cmn_w(&mut self, rn: u32, rm: u32) { self.adds_w(WZR, rn, rm); }
     #[inline] fn cmn_w_sh(&mut self, rn: u32, rm: u32, sh: ShiftKind, amt: u32) { self.adds_w_sh(WZR, rn, rm, sh, amt); }
+    #[inline] fn cmn_x_sh(&mut self, rn: u32, rm: u32, sh: ShiftKind, amt: u32) { self.word(enc_add_sub_shifted(1, 0, 1, XZR, rn, rm, sh, amt).unwrap()); }
     #[inline] fn neg_w(&mut self, rd: u32, rm: u32) { self.sub_w(rd, WZR, rm); }
     #[inline] fn negs_w(&mut self, rd: u32, rm: u32) { self.subs_w(rd, WZR, rm); }
 
@@ -415,6 +416,7 @@ pub trait A64EmitExt: EmitA64 {
     #[inline] fn orn_w_sh(&mut self, rd: u32, rn: u32, rm: u32, sh: ShiftKind, amt: u32) { self.word(enc_logical_shifted(0, 1, 1, rd, rn, rm, sh, amt).unwrap()); }
     #[inline] fn mvn_w_sh(&mut self, rd: u32, rm: u32, sh: ShiftKind, amt: u32) { self.orn_w_sh(rd, WZR, rm, sh, amt); }
     #[inline] fn eor_w_sh(&mut self, rd: u32, rn: u32, rm: u32, sh: ShiftKind, amt: u32) { self.word(enc_logical_shifted(0, 2, 0, rd, rn, rm, sh, amt).unwrap()); }
+    #[inline] fn eor_x_sh(&mut self, rd: u32, rn: u32, rm: u32, sh: ShiftKind, amt: u32) { self.word(enc_logical_shifted(1, 2, 0, rd, rn, rm, sh, amt).unwrap()); }
     #[inline] fn tst_w_sh(&mut self, rn: u32, rm: u32, sh: ShiftKind, amt: u32) { self.ands_w_sh(WZR, rn, rm, sh, amt); }
 
     #[inline] fn and_w_imm(&mut self, rd: u32, rn: u32, imm: u32) { self.word(enc_logical_imm(0, 0, rd, rn, imm as u64).unwrap()); }

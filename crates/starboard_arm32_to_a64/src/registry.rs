@@ -372,7 +372,7 @@ const DispatchEntry* FindDispatchEntry(uint32_t pc) noexcept {{
     if fast_dispatch {
         out.push_str(
             r#"extern "C" __attribute__((visibility("hidden")))
-DispatchCacheSet gSm3dlAotFastEntryCache[size_t{1} << kDispatchCacheSetBits]{};
+alignas(4096) DispatchCacheSet gSm3dlAotFastEntryCache[size_t{1} << kDispatchCacheSetBits]{};
 
 extern "C" __attribute__((visibility("hidden")))
 const DispatchEntry* sm3dl_afast_find_entry(uint32_t pc) noexcept {

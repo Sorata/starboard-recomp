@@ -1980,7 +1980,34 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.obj.ret();
                 } else if self.omit_cpp_wrapper && self.fast_indirect {
                     let tgt = self.scratch.intern_sym(self.obj, "sm3dl_afast_tail_indirect");
+                    let sym_fcache = self.scratch.intern_sym(self.obj, "gSm3dlAotFastEntryCache");
                     leaf_load_reg(self.obj, state_reg, &cache_map, last_reg, 3, term_rm);
+                    let ti_miss = self.obj.new_label();
+                    if self.ctx.cfg.sample_profile {
+                        let sym_hc = self.scratch.intern_sym(self.obj, "gSm3dlAotHelperCounts");
+                        self.obj.adrp_sym(9, sym_hc);
+                        self.obj.add_lo12_sym(9, 9, sym_hc);
+                        self.obj.ldr_x(10, 9, 8 * 8);
+                        self.obj.add_x_imm(10, 10, 1);
+                        self.obj.str_x(10, 9, 8 * 8);
+                    }
+                    // CI1: Per-site single-branch 2-way `gSm3dlAotFastEntryCache` probe + `br x16`
+                    // on frameless tail-indirect thunks (dedicated BTB slot, 0 shared jump).
+                    self.obj.eor_w_sh(9, 3, 3, ShiftKind::Lsr, 11);
+                    self.obj.ubfx_w(9, 9, 2, 11);
+                    self.obj.adrp_sym(10, sym_fcache);
+                    self.obj.add_x_lsl(13, 10, 9, 4);
+                    self.obj.ldp_x(11, 12, 13, 0);
+                    self.obj.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
+                    self.obj.csel_x(11, 11, 12, CC_EQ);
+                    self.obj.eor_x_sh(12, 3, 11, ShiftKind::Lsr, 32);
+                    self.obj.cmn_x_sh(12, 11, ShiftKind::Lsl, 63);
+                    self.obj.ccmp_w_imm(11, 0, 4, CC_EQ);
+                    self.obj.b_cond_lbl(CC_EQ, ti_miss);
+                    self.obj.mov_w(0, WZR);
+                    self.obj.add_x_sxtw(16, 10, 11, 0);
+                    self.obj.br(16);
+                    self.obj.bind(ti_miss);
                     self.obj.b_sym(tgt);
                 } else if self.omit_cpp_wrapper {
                     let tgt = self.scratch.intern_sym(self.obj, MANGLED_TAIL_INDIRECT);

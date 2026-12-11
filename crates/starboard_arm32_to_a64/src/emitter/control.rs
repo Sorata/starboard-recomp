@@ -1443,20 +1443,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hot().eor_w_sh(9, 3, 3, ShiftKind::Lsr, 11);
         self.hot().ubfx_w(9, 9, 2, 11);
         self.hot().adrp_sym(10, sym_fcache);
-        self.hot().add_lo12_sym(10, 10, sym_fcache);
         self.hot().add_x_lsl(13, 10, 9, 4);
         self.hot().ldp_x(11, 12, 13, 0);
         self.hot().cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
         self.hot().csel_x(11, 11, 12, CC_EQ);
-        self.hot().cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
-        self.emit_cold_b(CC_NE, miss_lbl);
-        self.emit_cold_cbz(0, 11, miss_lbl);
         let fast_ret_chk = self.fast_abi
             && !self.ctx.cfg.block_entry_hooks
             && self.ctx.program_info.map_or(false, |p| p.all_compiled_returns_entry_lr);
         if fast_ret_chk {
-            self.hot().and_w_imm(0, 11, 1);
-            self.emit_cold_cbnz(0, 0, miss_lbl);
+            // CI1: Single-branch tag + non-zero + main-entry check (`x3[63:32]==0`, so
+            // `x12 = (x11>>32)^x3` has bits[63:32]==0 and `cmn x12, x11, lsl #63` sets EQ iff
+            // `tag==pc && (w11&1)==0`; `ccmp w11,#0,#4,eq` + `b.eq` combines all 3 misses into 1 branch).
+            self.hot().eor_x_sh(12, 3, 11, ShiftKind::Lsr, 32);
+            self.hot().cmn_x_sh(12, 11, ShiftKind::Lsl, 63);
+            self.hot().ccmp_w_imm(11, 0, 4, CC_EQ);
+            self.emit_cold_b(CC_EQ, miss_lbl);
+            self.hot().mov_w(0, WZR);
             self.hot().add_x_sxtw(16, 10, 11, 0);
             self.hot().blr(16);
             self.emit_cold_cbnz(0, 0, self.epi_raw_lbl);
@@ -1487,6 +1489,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.scratch.cold.b_lbl(done_lbl);
             true
         } else {
+            self.hot().cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
+            self.hot().ccmp_w_imm(11, 0, 4, CC_EQ);
+            self.emit_cold_b(CC_EQ, miss_lbl);
             self.hot().and_w_imm(0, 11, 1);
             self.hot().and_w_imm(11, 11, 0xFFFF_FFFE);
             self.hot().add_x_sxtw(16, 10, 11, 0);
