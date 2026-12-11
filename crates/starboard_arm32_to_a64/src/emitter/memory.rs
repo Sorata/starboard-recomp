@@ -1131,6 +1131,99 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.b_lbl(done_lbl);
     }
 
+    /// CC3: Fast 64-bit `LDRD` pair load directly into `(dst0_w, dst1_w)` via `ldp w, w`,
+    /// saving `lsr x9, x0, #32` + `mov` when either destination register is promoted.
+    pub fn emit_fast_read64_pair(
+        &mut self,
+        pc: u32,
+        addr_w: u32,
+        dst0_w: u32,
+        dst1_w: u32,
+        seed_rcache: Option<(u8, i32)>,
+    ) {
+        debug_assert!(self.plan.needs_mem_reads);
+        debug_assert_ne!(dst0_w, dst1_w);
+        debug_assert!(dst0_w != 12 && dst1_w != 12 && dst1_w != 0);
+        let _ = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Rd64);
+        let had_w8 = self.w8_has_fpscr_bad;
+        let slow_lbl = self.new_label();
+        let done_lbl = self.new_label();
+        let seed = if self.in_cond_depth == 0 { seed_rcache } else { None };
+        let off_reg = if seed.is_some() { 16 } else { 12 };
+        self.emit_fast_read_check(addr_w, 8, slow_lbl, off_reg);
+        if let Some(s) = seed {
+            self.hot().add_x_uxtw(15, 11, addr_w, 0);
+            self.hot().ldp_w(dst0_w, dst1_w, 15, 0);
+            self.hot().bind(done_lbl);
+            self.rcache = Some(s);
+        } else {
+            self.hot().add_x_uxtw(12, 11, addr_w, 0);
+            self.hot().ldp_w(dst0_w, dst1_w, 12, 0);
+            self.hot().bind(done_lbl);
+        }
+        let fault_epi = self.fault_epilogue_label();
+        self.scratch.cold.bind(slow_lbl);
+        if addr_w != 1 {
+            self.scratch.cold.mov_w(1, addr_w);
+        }
+        self.append_shard_mem_call(ShardHelper::Rd64, pc, true);
+        self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+        self.scratch.cold.lsr_x_imm(dst1_w, 0, 32);
+        if dst0_w != 0 {
+            self.scratch.cold.mov_w(dst0_w, 0);
+        }
+        if had_w8 {
+            self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+        }
+        self.scratch.cold.b_lbl(done_lbl);
+    }
+
+    /// CC3: Commit 64-bit `x0` into guest GPR pair `(rd, rd+1)` with a single `str x0, [x21, #off]`
+    /// when both registers are unpromoted (and `rd` is even < 14, so 8-byte aligned).
+    fn emit_store_guest_reg_pair_x0(&mut self, rd: u8) {
+        if (rd & 1) == 0
+            && rd < 14
+            && self.plan.reg_map[rd as usize].is_none()
+            && self.plan.reg_map[(rd + 1) as usize].is_none()
+        {
+            self.invalidate_rcache_reg(rd);
+            self.invalidate_rcache_reg(rd + 1);
+            self.hot().str_x(0, 21, OFF_STATE_R + (rd as u32) * 4);
+        } else {
+            self.emit_store_guest_reg(0, rd);
+            self.hot().lsr_x_imm(9, 0, 32);
+            self.emit_store_guest_reg(9, rd + 1);
+        }
+    }
+
+    /// CC3: Load guest GPR pair `(rd, rd+1)` into `x2` for `STRD`, using a single 64-bit
+    /// `ldr x2, [x21, #off]` when both regs are unpromoted and neither was recently written in
+    /// `recent_gpr` (avoiding partial store-to-load forwarding stalls).
+    fn emit_load_guest_reg_pair_x2(&mut self, rd: u8, pc: u32) {
+        if (rd & 1) == 0
+            && rd < 14
+            && self.plan.reg_map[rd as usize].is_none()
+            && self.plan.reg_map[(rd + 1) as usize].is_none()
+            && self.recent_gpr[rd as usize] == 0xFF
+            && self.recent_gpr[(rd + 1) as usize] == 0xFF
+        {
+            self.hot().ldr_x(2, 21, OFF_STATE_R + (rd as u32) * 4);
+            return;
+        }
+        let hi_in_9 = self.plan.reg_map[(rd + 1) as usize].is_none()
+            && self.recent_gpr[(rd + 1) as usize] == 9;
+        let (lo_w, hi_w) = if hi_in_9 {
+            let h = self.reg_or_load_ro_w12(10, rd + 1, pc);
+            let l = self.reg_or_load(9, rd, pc);
+            (l, h)
+        } else {
+            let l = self.reg_or_load(9, rd, pc);
+            let h = self.reg_or_load_ro_w12(10, rd + 1, pc);
+            (l, h)
+        };
+        self.hot().orr_x_lsl(2, lo_w, hi_w, 32);
+    }
+
     pub fn emit_fast_write64(
         &mut self,
         pc: u32,
@@ -2010,9 +2103,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if load {
                 if dbl {
                     if self.try_emit_cached_read(8, pc, cache_rn, cache_off, 0, None, false) {
-                        self.emit_store_guest_reg(0, rd);
-                        self.hot().lsr_x_imm(9, 0, 32);
-                        self.emit_store_guest_reg(9, rd + 1);
+                        self.emit_store_guest_reg_pair_x0(rd);
                         return;
                     }
                 } else {
@@ -2026,20 +2117,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             } else if dbl {
                 if self.can_hit_wcache(8, cache_rn, cache_off) {
-                    // BD1: Keep lo_w zero-extended via reg_or_load (64-bit orr_x_lsl reads x_lo[63:32]),
-                    // while hi_w (shifted << 32) can read w0/w12/w14 directly without mov.
-                    let hi_in_9 = self.plan.reg_map[(rd + 1) as usize].is_none()
-                        && self.recent_gpr[(rd + 1) as usize] == 9;
-                    let (lo_w, hi_w) = if hi_in_9 {
-                        let h = self.reg_or_load_ro_w12(10, rd + 1, pc);
-                        let l = self.reg_or_load(9, rd, pc);
-                        (l, h)
-                    } else {
-                        let l = self.reg_or_load(9, rd, pc);
-                        let h = self.reg_or_load_ro_w12(10, rd + 1, pc);
-                        (l, h)
-                    };
-                    self.hot().orr_x_lsl(2, lo_w, hi_w, 32);
+                    self.emit_load_guest_reg_pair_x2(rd, pc);
                     if self.try_emit_cached_write(8, pc, cache_rn, cache_off, 2, None) {
                         return;
                     }
@@ -2101,9 +2179,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let saved_wc_stamped = self.wcache_gen_stamped;
                     let hit = if dbl {
                         if self.try_emit_cached_read(8, pc, rn, access_off, 0, None, false) {
-                            self.emit_store_guest_reg(0, rd);
-                            self.hot().lsr_x_imm(9, 0, 32);
-                            self.emit_store_guest_reg(9, rd + 1);
+                            self.emit_store_guest_reg_pair_x0(rd);
                             true
                         } else {
                             false
@@ -2154,18 +2230,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let saved_wc = self.wcache;
                     let hit = if dbl {
                         if self.can_hit_wcache(8, rn, access_off) {
-                            let hi_in_9 = self.plan.reg_map[(rd + 1) as usize].is_none()
-                                && self.recent_gpr[(rd + 1) as usize] == 9;
-                            let (lo_w, hi_w) = if hi_in_9 {
-                                let h = self.reg_or_load_ro_w12(10, rd + 1, pc);
-                                let l = self.reg_or_load(9, rd, pc);
-                                (l, h)
-                            } else {
-                                let l = self.reg_or_load(9, rd, pc);
-                                let h = self.reg_or_load_ro_w12(10, rd + 1, pc);
-                                (l, h)
-                            };
-                            self.hot().orr_x_lsl(2, lo_w, hi_w, 32);
+                            self.emit_load_guest_reg_pair_x2(rd, pc);
                             self.try_emit_cached_write(8, pc, rn, access_off, 2, None)
                         } else {
                             false
@@ -2328,23 +2393,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         };
 
         if dbl && load {
-            self.emit_fast_read64(pc, addr_w, seed_rcache);
-            self.emit_store_guest_reg(0, rd);
-            self.hot().lsr_x_imm(9, 0, 32);
-            self.emit_store_guest_reg(9, rd + 1);
-        } else if dbl {
-            let hi_in_9 = self.plan.reg_map[(rd + 1) as usize].is_none()
-                && self.recent_gpr[(rd + 1) as usize] == 9;
-            let (lo_w, hi_w) = if hi_in_9 {
-                let h = self.reg_or_load_ro_w12(10, rd + 1, pc);
-                let l = self.reg_or_load(9, rd, pc);
-                (l, h)
+            if self.plan.reg_map[rd as usize].is_some()
+                || self.plan.reg_map[(rd + 1) as usize].is_some()
+            {
+                let d0 = self.dst_reg(0, rd);
+                let d1 = self.dst_reg(9, rd + 1);
+                self.emit_fast_read64_pair(pc, addr_w, d0, d1, seed_rcache);
+                self.commit_dst(d0, rd);
+                self.commit_dst(d1, rd + 1);
             } else {
-                let l = self.reg_or_load(9, rd, pc);
-                let h = self.reg_or_load_ro_w12(10, rd + 1, pc);
-                (l, h)
-            };
-            self.hot().orr_x_lsl(2, lo_w, hi_w, 32);
+                self.emit_fast_read64(pc, addr_w, seed_rcache);
+                self.emit_store_guest_reg_pair_x0(rd);
+            }
+        } else if dbl {
+            self.emit_load_guest_reg_pair_x2(rd, pc);
             self.emit_fast_write64(pc, addr_w, seed_wcache);
         } else if load {
             let dst_w = if (!writeback || deferred_postinc.is_some()) && addr_w != 14 {

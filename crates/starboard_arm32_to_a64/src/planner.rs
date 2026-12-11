@@ -82,24 +82,18 @@ fn detect_ro_stream_read_bases(
     if loop_pcs.is_empty() {
         return [None, None];
     }
-    let mut other_writes = 0u16;
+    let n_blks = func.blocks.len();
+    let pc_to_bi: HashMap<u32, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.pc, i))
+        .collect();
+    let mut blk_stream_rn = vec![0u16; n_blks];
     let mut loop_loads = [0u32; 15];
     let mut total_loads = [0u32; 15];
 
-    for blk in &func.blocks {
-        // A pure terminal return block (all edges Return, zero memory reads) can freely
-        // write return registers like `r0` without affecting any earlier streaming loads.
-        let is_pure_return_blk = !blk.successors.is_empty()
-            && blk.successors.iter().all(|e| e.kind == EdgeKind::Return)
-            && !blk.insns.iter().any(|i| {
-                let r = i.raw;
-                let op26 = (r >> 26) & 3;
-                (op26 == 1 && (r & 0x0200_0010) != 0x0200_0010 && (r & (1 << 20)) != 0)
-                    || (op26 == 0 && (r & 0x0200_0000) == 0 && (r & 0x90) == 0x90 && (r & 0x60) != 0)
-                    || (op26 == 2 && (r & 0x0200_0000) == 0)
-                    || (op26 == 3 && matches!(r & 0x0F30_0E00, 0x0D00_0A00 | 0x0D10_0A00))
-                    || (op26 == 3 && (r & 0x0E00_0E00) == 0x0C00_0A00)
-            });
+    for (bi, blk) in func.blocks.iter().enumerate() {
         let in_loop = loop_pcs.contains(&blk.pc);
         for insn in &blk.insns {
             let raw = insn.raw;
@@ -108,10 +102,15 @@ fn detect_ro_stream_read_bases(
             }
             let cond = (raw >> 28) & 0xF;
             let op26 = (raw >> 26) & 3;
-            // Disqualify functions with LDM/STM, VLDM/VSTM, PC switches, SWI, or exec helpers
-            // (so no slow helper can clobber x5/w17 unexpectedly).
+            // Disqualify functions with non-stack LDM/STM (or in-loop LDM/STM), VLDM/VSTM,
+            // PC switches, SWI, or exec helpers (so no slow helper can clobber x5/w17 unexpectedly).
+            // CC5: Allow out-of-loop stack PUSH/POP (`rn == sp`, non-user-mode): `emit_ldm`/`emit_stm`
+            // preserve `(x5, w17)` on their 2-page fast paths and poison `w16`/`w17` on C++ slow paths.
             if op26 == 2 && (raw & 0x0200_0000) == 0 {
-                return [None, None]; // LDM/STM
+                let rn = (raw >> 16) & 0xF;
+                if rn != 13 || (raw & (1 << 22)) != 0 || in_loop {
+                    return [None, None]; // LDM/STM
+                }
             }
             if op26 == 3 && (raw & 0x0E00_0E00) == 0x0C00_0A00 {
                 return [None, None]; // VLDM/VSTM/VMOV_drr
@@ -147,23 +146,65 @@ fn detect_ro_stream_read_bases(
                 && !matches!((raw >> 21) & 0xF, 0x8..=0xB)
                 && ((raw >> 12) & 0xF) == 15
             {
-                return [None, None]; // DP writing pc
+                // CC5: Allow `MOV pc, lr` return (identical to `BX lr`).
+                if (raw & 0x0FFF_FFFF) != 0x01A0_F00E {
+                    return [None, None]; // DP writing pc
+                }
             }
-            let (_, gw, _, _, may_throw) = insn_gpr_vfp_rw(raw);
+            let (_, _, _, _, may_throw) = insn_gpr_vfp_rw(raw);
             if may_throw {
                 return [None, None];
             }
-            if is_pure_return_blk {
-                continue;
-            }
-            if let Some((rn, rd, _)) = match_stream_postinc_load(raw) {
+            if let Some((rn, _, _)) = match_stream_postinc_load(raw) {
                 if in_loop {
                     loop_loads[rn as usize] += 1;
                 }
                 total_loads[rn as usize] += 1;
-                other_writes |= 1u16 << rd;
+                blk_stream_rn[bi] |= 1u16 << rn;
+            }
+        }
+    }
+
+    // CC5: Backward reachability per base register so post-loop epilogue blocks that write
+    // return values (e.g. `r0`) + restore `lr` (`LDR lr, [sp], #4`) without ever reaching
+    // another streaming load on `r0`/`r1` do not disqualify streaming bases (e.g. `#9 0x0028AA60`).
+    let mut future_stream_out = vec![0u16; n_blks];
+    let mut future_stream_in = blk_stream_rn.clone();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in (0..n_blks).rev() {
+            let mut out = 0u16;
+            for e in &func.blocks[bi].successors {
+                if let Some(&si) = e.target.and_then(|t| pc_to_bi.get(&t)) {
+                    out |= future_stream_in[si];
+                } else if matches!(e.kind, EdgeKind::IndirectBranch | EdgeKind::Unknown) {
+                    out = 0x7FFF;
+                }
+            }
+            let next_in = out | blk_stream_rn[bi];
+            if out != future_stream_out[bi] || next_in != future_stream_in[bi] {
+                future_stream_out[bi] = out;
+                future_stream_in[bi] = next_in;
+                changed = true;
+            }
+        }
+    }
+
+    let mut other_writes = 0u16;
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        let mut live_rn = future_stream_out[bi];
+        for insn in blk.insns.iter().rev() {
+            let raw = insn.raw;
+            if is_prefetch(raw) || (raw & 0x0FFF_FFFF) == 0x0320_F000 {
+                continue;
+            }
+            if let Some((rn, rd, _)) = match_stream_postinc_load(raw) {
+                other_writes |= (1u16 << rd) & live_rn;
+                live_rn |= 1u16 << rn;
             } else {
-                other_writes |= gw;
+                let (_, gw, _, _, _) = insn_gpr_vfp_rw(raw);
+                other_writes |= gw & live_rn;
             }
         }
     }
@@ -1043,11 +1084,14 @@ pub fn plan_function_resources_ex(
             || (loop_guarded_vfp_count >= 2 && loop_guarded_vfp_count > loop_fpscr_clobber_calls)
             || (!has_loops && effective_vfp_guards >= 2 + fpscr_clobber_calls));
 
+    // CC5: Allow read-only loop streaming bases whenever `loop_write_count == 0`
+    // (even if prologue/epilogue spill `lr` to stack, e.g. `#9 0x0028AA60`), disabling
+    // `wcache` so `(x5, w17)` remains dedicated to `stream_read_bases[1]`.
     let mut stream_read_bases = if !block_entry_hooks
         && total_call_sites == 0
         && inlined_bl_targets.is_empty()
         && needs_mem_reads
-        && !needs_mem_writes
+        && loop_write_count == 0
     {
         detect_ro_stream_read_bases(func, &loop_pcs)
     } else {
@@ -1413,13 +1457,26 @@ pub fn plan_function_resources_ex(
         }
     }
 
+    // BF2b + CC5: Keep only streaming read bases promoted in `reg_map` (compacting slot 1 -> 0).
+    for slot in &mut stream_read_bases {
+        if let Some(rn) = *slot {
+            if reg_map[rn as usize].is_none() {
+                *slot = None;
+            }
+        }
+    }
+    if stream_read_bases[0].is_none() && stream_read_bases[1].is_some() {
+        stream_read_bases[0] = stream_read_bases[1].take();
+    }
+
     // AK: Zero-register-pressure write-page cache register selection.
     // Only uses caller-saved GPRs NOT assigned in `reg_map` (and not `w8` when FPSCR cache
     // spills to `w8`; when `fpscr_bad_reg.is_some()`, `w8` is automatically reclaimed here!).
     // `w17` is fixed as `wcache_off` (auto-poisoned to `0x2000` by all C++ slow helpers).
+    // Disabled when `stream_read_bases[0].is_some()` so `(x5, w17)` stays dedicated to slot 1.
     let mut wcache_fp_reg: Option<u8> = None;
     let mut wcache_ptr_reg: Option<u8> = None;
-    if !block_entry_hooks && needs_mem_writes {
+    if !block_entry_hooks && needs_mem_writes && stream_read_bases[0].is_none() {
         let mut used_cs_mask = 0u32;
         for h in reg_map.iter().flatten() {
             used_cs_mask |= 1u32 << *h;
@@ -1437,15 +1494,6 @@ pub fn plan_function_resources_ex(
                         break;
                     }
                 }
-            }
-        }
-    }
-
-    // BF2b: Defensive check — only keep streaming read bases that were promoted in `reg_map`.
-    for slot in &mut stream_read_bases {
-        if let Some(rn) = *slot {
-            if reg_map[rn as usize].is_none() {
-                *slot = None;
             }
         }
     }

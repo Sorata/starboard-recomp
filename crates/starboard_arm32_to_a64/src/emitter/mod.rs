@@ -8327,7 +8327,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         };
         let use_fn_rcache = self.plan.needs_mem_reads
             && !self.has_pc_switches
-            && self.plan.stream_read_bases[0].is_none();
+            && self.plan.stream_read_bases[0].is_none()
+            && self.plan.stream_read_bases[1].is_none();
         let (fn_rcache_seeds, verified_rc_loops) = if use_fn_rcache {
             scan_fn_rcache_seeds(
                 blocks,
@@ -8590,7 +8591,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 HashSet::new()
             } else if use_fn_rcache {
                 fn_rcache_seeds.clone()
-            } else if self.plan.needs_mem_reads && self.plan.stream_read_bases[0].is_none() {
+            } else if self.plan.needs_mem_reads
+                && self.plan.stream_read_bases[0].is_none()
+                && self.plan.stream_read_bases[1].is_none()
+            {
                 scan_block_rcache_seeds_with_excl(&block.insns, wc_claimed.as_ref())
             } else {
                 HashSet::new()
@@ -9143,6 +9147,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 // Coalesced LDR/STR / VLDR/VSTR (F32 & F64) copy run
                 if bi + 3 < coal_limit
+                    && self.plan.stream_read_bases[0].is_none()
+                    && self.plan.stream_read_bases[1].is_none()
                     && ((raw & 0xFFF0_0000) == 0xE590_0000
                         || (raw & 0xFFB0_0F00) == 0xED90_0A00
                         || (raw & 0xFFF0_0F00) == 0xED90_0B00
@@ -9157,6 +9163,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 // Coalesced init stores / Batch AE generalized RW/RMW + AG2 post-inc STR coalescing
                 if self.plan.needs_mem_writes
                     && !self.stream_write_insns.contains(&insn.pc)
+                    && self.plan.stream_read_bases[0].is_none()
+                    && self.plan.stream_read_bases[1].is_none()
                     && bi + 1 < coal_limit
                     && ((raw & 0xFF20_0000) == 0xE500_0000
                         || (raw & 0xFF60_0090) == 0xE140_0090
@@ -9247,6 +9255,34 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 {
                     bi = n_insns + 1;
                     break;
+                }
+                // CC2: Single predicated non-branchless op whose outgoing flags are dead
+                // (mirrors BX6+BZ1b in `try_emit_cond_run`): consume HW NZCV directly in
+                // `begin_cond` without materializing `mrs x24, NZCV`.
+                let cond = (raw >> 28) & 0xF;
+                if cond < 0xE
+                    && self.uses_flags
+                    && !self.ctx.cfg.block_entry_hooks
+                    && self.in_cond_depth == 0
+                    && self.hw_nzcv_valid
+                    && self.nzcv_in_hw_only
+                    && cond_run_op_ok(raw, cond)
+                    && !cond_run_writes_flags(raw)
+                    && !cond_run_reads_other_flags(raw)
+                    && !is_branchless_pred_op(raw)
+                    && self
+                        .live_after_by_pc
+                        .get(&insn.pc)
+                        .copied()
+                        .unwrap_or(0xF)
+                        == 0
+                {
+                    self.nzcv_in_hw_only = false;
+                    if !self.dirty_in.get(&self.cur_block_pc).copied().unwrap_or(true)
+                        && !self.touched_w24
+                    {
+                        self.flags_dirty_in_block = false;
+                    }
                 }
                 self.emit_non_control(raw, insn.pc);
                 if self.uses_flags && !self.flags_dirty_in_block && instruction_effects_raw(raw).flag_writes != 0 {

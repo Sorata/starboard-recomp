@@ -1317,14 +1317,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let rmw = rmw_roles[op_idx];
                     let rmw_clears_x7 = matches!(rmw, Some(RmwRole::Seed { .. } | RmwRole::Use { is_last: false, .. }));
 
+                    let mut cold_addr_w = 13u32;
                     if let Some(role) = rmw {
                         let comb_min = match role {
                             RmwRole::Seed { comb_min, comb_span } => {
                                 let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 13, *rn);
-                                if comb_min > 0 { self.obj.add_w_imm(13, rn_s, comb_min as u32); }
-                                else if comb_min < 0 { self.obj.sub_w_imm(13, rn_s, (-comb_min) as u32); }
-                                else if rn_s != 13 { self.obj.mov_w(13, rn_s); }
-                                emit_frameless_write_check(self.obj, fgroups_reg, comb_span, slow_lbl);
+                                let addr_w = if comb_min > 0 { self.obj.add_w_imm(13, rn_s, comb_min as u32); 13 }
+                                else if comb_min < 0 { self.obj.sub_w_imm(13, rn_s, (-comb_min) as u32); 13 }
+                                else { rn_s };
+                                emit_frameless_write_check(self.obj, fgroups_reg, addr_w, comb_span, slow_lbl);
                                 self.obj.add_x_uxtw(12, 12, 11, 0);
                                 comb_min
                             }
@@ -1349,41 +1350,48 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             leaf_commit_reg(self.obj, state_reg, &cache_map, &mut dirty_cached, &mut last_reg, d, *rd);
                         }
                     } else {
-                        if let LeafOp::LoadReg { rm, add, stype, amount, .. } = item {
+                        let addr_w = if let LeafOp::LoadReg { rm, add, stype, amount, .. } = item {
                             let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 10, *rn);
                             let rm_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 11, *rm);
                             emit_leaf_reg_addr(self.obj, rn_s, rm_s, *add, *stype, *amount);
+                            13
                         } else {
                             let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 13, *rn);
-                            if pre && off > 0 { self.obj.add_w_imm(13, rn_s, off as u32); }
-                            else if pre && off < 0 { self.obj.sub_w_imm(13, rn_s, (-off) as u32); }
-                            else if rn_s != 13 { self.obj.mov_w(13, rn_s); }
-                        }
+                            if pre && off > 0 { self.obj.add_w_imm(13, rn_s, off as u32); 13 }
+                            else if pre && off < 0 { self.obj.sub_w_imm(13, rn_s, (-off) as u32); 13 }
+                            else if wb && !pre && (rn_s == 9 || (!is_vfp_ld && rd == rn)) {
+                                self.obj.mov_w(13, rn_s);
+                                13
+                            } else {
+                                rn_s
+                            }
+                        };
+                        cold_addr_w = addr_w;
 
-                        emit_frameless_read_check(self.obj, pinned_fast, has_mem_write, size as u32, slow_lbl);
+                        emit_frameless_read_check(self.obj, pinned_fast, has_mem_write, addr_w, size as u32, slow_lbl);
                         if is_vfp_ld {
-                            self.obj.ldr_w_uxtw(9, 11, 13);
+                            self.obj.ldr_w_uxtw(9, 11, addr_w);
                             self.obj.str_w(9, guest_reg, OFF_GUEST_VFP + (*rd as u32) * 4);
                             last_reg = None;
                         } else {
                             let d = cache_map[*rd as usize].map_or(9, |h| h as u32);
                             match (size, signed) {
-                                (1, false) => self.obj.ldrb_uxtw(d, 11, 13),
-                                (1, true) => self.obj.ldrsb_w_uxtw(d, 11, 13),
-                                (2, false) => self.obj.ldrh_uxtw(d, 11, 13),
-                                (2, true) => self.obj.ldrsh_w_uxtw(d, 11, 13),
-                                _ => self.obj.ldr_w_uxtw(d, 11, 13),
+                                (1, false) => self.obj.ldrb_uxtw(d, 11, addr_w),
+                                (1, true) => self.obj.ldrsb_w_uxtw(d, 11, addr_w),
+                                (2, false) => self.obj.ldrh_uxtw(d, 11, addr_w),
+                                (2, true) => self.obj.ldrsh_w_uxtw(d, 11, addr_w),
+                                _ => self.obj.ldr_w_uxtw(d, 11, addr_w),
                             }
                             leaf_commit_reg(self.obj, state_reg, &cache_map, &mut dirty_cached, &mut last_reg, d, *rd);
                         }
                         if wb {
                             if pre {
-                                leaf_commit_reg(self.obj, state_reg, &cache_map, &mut dirty_cached, &mut last_reg, 13, *rn);
+                                leaf_commit_reg(self.obj, state_reg, &cache_map, &mut dirty_cached, &mut last_reg, addr_w, *rn);
                             } else {
                                 let d_rn = cache_map[*rn as usize].map_or(10, |h| h as u32);
-                                if off > 0 { self.obj.add_w_imm(d_rn, 13, off as u32); }
-                                else if off < 0 { self.obj.sub_w_imm(d_rn, 13, (-off) as u32); }
-                                else if d_rn != 13 { self.obj.mov_w(d_rn, 13); }
+                                if off > 0 { self.obj.add_w_imm(d_rn, addr_w, off as u32); }
+                                else if off < 0 { self.obj.sub_w_imm(d_rn, addr_w, (-off) as u32); }
+                                else if d_rn != addr_w { self.obj.mov_w(d_rn, addr_w); }
                                 leaf_commit_reg(self.obj, state_reg, &cache_map, &mut dirty_cached, &mut last_reg, d_rn, *rn);
                             }
                         }
@@ -1403,7 +1411,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if rmw.is_some() {
                         emit_leaf_cold_rn_addr(&mut self.scratch.cold, *rn, off);
                     } else {
-                        self.scratch.cold.mov_w(1, 13);
+                        self.scratch.cold.mov_w(1, cold_addr_w);
                     }
                     self.emit_leaf_shard_mem_call(sh, *pc);
                     if save_x20_x21 {
@@ -1460,14 +1468,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let rmw = rmw_roles[op_idx];
                     let rmw_clears_x7 = matches!(rmw, Some(RmwRole::Seed { .. } | RmwRole::Use { is_last: false, .. }));
 
+                    let mut cold_addr_w = 13u32;
                     if let Some(role) = rmw {
                         let comb_min = match role {
                             RmwRole::Seed { comb_min, comb_span } => {
                                 let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 13, *rn);
-                                if comb_min > 0 { self.obj.add_w_imm(13, rn_s, comb_min as u32); }
-                                else if comb_min < 0 { self.obj.sub_w_imm(13, rn_s, (-comb_min) as u32); }
-                                else if rn_s != 13 { self.obj.mov_w(13, rn_s); }
-                                emit_frameless_write_check(self.obj, fgroups_reg, comb_span, slow_lbl);
+                                let addr_w = if comb_min > 0 { self.obj.add_w_imm(13, rn_s, comb_min as u32); 13 }
+                                else if comb_min < 0 { self.obj.sub_w_imm(13, rn_s, (-comb_min) as u32); 13 }
+                                else { rn_s };
+                                emit_frameless_write_check(self.obj, fgroups_reg, addr_w, comb_span, slow_lbl);
                                 self.obj.add_x_uxtw(12, 12, 11, 0);
                                 comb_min
                             }
@@ -1479,12 +1488,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.obj.ldr_x(9, 12, (*off - comb_min) as u32);
                     } else {
                         let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 13, *rn);
-                        if *off > 0 { self.obj.add_w_imm(13, rn_s, *off as u32); }
-                        else if *off < 0 { self.obj.sub_w_imm(13, rn_s, (-*off) as u32); }
-                        else if rn_s != 13 { self.obj.mov_w(13, rn_s); }
+                        let addr_w = if *off > 0 { self.obj.add_w_imm(13, rn_s, *off as u32); 13 }
+                        else if *off < 0 { self.obj.sub_w_imm(13, rn_s, (-*off) as u32); 13 }
+                        else { rn_s };
+                        cold_addr_w = addr_w;
 
-                        emit_frameless_read_check(self.obj, pinned_fast, has_mem_write, 8, slow_lbl);
-                        self.obj.ldr_x_uxtw(9, 11, 13);
+                        emit_frameless_read_check(self.obj, pinned_fast, has_mem_write, addr_w, 8, slow_lbl);
+                        self.obj.ldr_x_uxtw(9, 11, addr_w);
                     }
                     if *is_vfp {
                         self.obj.stur_x(9, guest_reg, (OFF_GUEST_VFP + (*rd_or_lane as u32) * 4) as i32);
@@ -1507,7 +1517,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if rmw.is_some() {
                         emit_leaf_cold_rn_addr(&mut self.scratch.cold, *rn, *off);
                     } else {
-                        self.scratch.cold.mov_w(1, 13);
+                        self.scratch.cold.mov_w(1, cold_addr_w);
                     }
                     self.emit_leaf_shard_mem_call(ShardHelper::Rd64, *pc);
                     if save_x20_x21 {
@@ -1575,14 +1585,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         leaf_load_reg(self.obj, state_reg, &cache_map, last_reg, 14, *rd);
                         14
                     };
+                    let mut cold_addr_w = 13u32;
                     if let Some(role) = rmw {
                         let comb_min = match role {
                             RmwRole::Seed { comb_min, comb_span } => {
                                 let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 13, *rn);
-                                if comb_min > 0 { self.obj.add_w_imm(13, rn_s, comb_min as u32); }
-                                else if comb_min < 0 { self.obj.sub_w_imm(13, rn_s, (-comb_min) as u32); }
-                                else if rn_s != 13 { self.obj.mov_w(13, rn_s); }
-                                emit_frameless_write_check(self.obj, fgroups_reg, comb_span, slow_lbl);
+                                let addr_w = if comb_min > 0 { self.obj.add_w_imm(13, rn_s, comb_min as u32); 13 }
+                                else if comb_min < 0 { self.obj.sub_w_imm(13, rn_s, (-comb_min) as u32); 13 }
+                                else { rn_s };
+                                emit_frameless_write_check(self.obj, fgroups_reg, addr_w, comb_span, slow_lbl);
                                 self.obj.add_x_uxtw(12, 12, 11, 0);
                                 comb_min
                             }
@@ -1599,18 +1610,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                         emit_frameless_gen_update(self.obj, &mut self.scratch.cold, pinned_fast, 1, done_lbl);
                     } else {
-                        if let LeafOp::StoreReg { rm, add, stype, amount, .. } = item {
+                        let addr_w = if let LeafOp::StoreReg { rm, add, stype, amount, .. } = item {
                             let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 10, *rn);
                             let rm_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 11, *rm);
                             emit_leaf_reg_addr(self.obj, rn_s, rm_s, *add, *stype, *amount);
+                            13
                         } else {
                             let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 13, *rn);
-                            if pre && off > 0 { self.obj.add_w_imm(13, rn_s, off as u32); }
-                            else if pre && off < 0 { self.obj.sub_w_imm(13, rn_s, (-off) as u32); }
-                            else if rn_s != 13 { self.obj.mov_w(13, rn_s); }
-                        }
+                            if pre && off > 0 { self.obj.add_w_imm(13, rn_s, off as u32); 13 }
+                            else if pre && off < 0 { self.obj.sub_w_imm(13, rn_s, (-off) as u32); 13 }
+                            else { rn_s }
+                        };
+                        cold_addr_w = addr_w;
 
-                        emit_frameless_write_check(self.obj, fgroups_reg, size as u32, slow_lbl);
+                        emit_frameless_write_check(self.obj, fgroups_reg, addr_w, size as u32, slow_lbl);
                         match size {
                             1 => self.obj.strb_uxtw(val_s, 12, 11),
                             2 => self.obj.strh_uxtw(val_s, 12, 11),
@@ -1621,13 +1634,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         if wb {
                             let d_rn = cache_map[*rn as usize].map_or(9, |h| h as u32);
                             if pre {
-                                if d_rn != 13 { self.obj.mov_w(d_rn, 13); }
+                                if d_rn != addr_w { self.obj.mov_w(d_rn, addr_w); }
                             } else if off > 0 {
-                                self.obj.add_w_imm(d_rn, 13, off as u32);
+                                self.obj.add_w_imm(d_rn, addr_w, off as u32);
                             } else if off < 0 {
-                                self.obj.sub_w_imm(d_rn, 13, (-off) as u32);
-                            } else if d_rn != 13 {
-                                self.obj.mov_w(d_rn, 13);
+                                self.obj.sub_w_imm(d_rn, addr_w, (-off) as u32);
+                            } else if d_rn != addr_w {
+                                self.obj.mov_w(d_rn, addr_w);
                             }
                             leaf_commit_reg(self.obj, state_reg, &cache_map, &mut dirty_cached, &mut last_reg, d_rn, *rn);
                             self.obj.bind(done_lbl);
@@ -1646,7 +1659,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if rmw.is_some() {
                         emit_leaf_cold_rn_addr(&mut self.scratch.cold, *rn, off);
                     } else {
-                        self.scratch.cold.mov_w(1, 13);
+                        self.scratch.cold.mov_w(1, cold_addr_w);
                     }
                     self.scratch.cold.mov_w(2, val_s);
                     self.emit_leaf_shard_mem_call(sh, *pc);
@@ -1695,14 +1708,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let hi_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 11, *rd_or_lane + 1);
                         self.obj.orr_x_lsl(14, lo_s, hi_s, 32);
                     }
+                    let mut cold_addr_w = 13u32;
                     if let Some(role) = rmw {
                         let comb_min = match role {
                             RmwRole::Seed { comb_min, comb_span } => {
                                 let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 13, *rn);
-                                if comb_min > 0 { self.obj.add_w_imm(13, rn_s, comb_min as u32); }
-                                else if comb_min < 0 { self.obj.sub_w_imm(13, rn_s, (-comb_min) as u32); }
-                                else if rn_s != 13 { self.obj.mov_w(13, rn_s); }
-                                emit_frameless_write_check(self.obj, fgroups_reg, comb_span, slow_lbl);
+                                let addr_w = if comb_min > 0 { self.obj.add_w_imm(13, rn_s, comb_min as u32); 13 }
+                                else if comb_min < 0 { self.obj.sub_w_imm(13, rn_s, (-comb_min) as u32); 13 }
+                                else { rn_s };
+                                emit_frameless_write_check(self.obj, fgroups_reg, addr_w, comb_span, slow_lbl);
                                 self.obj.add_x_uxtw(12, 12, 11, 0);
                                 comb_min
                             }
@@ -1714,11 +1728,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.obj.str_x(14, 12, (*off - comb_min) as u32);
                     } else {
                         let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 13, *rn);
-                        if *off > 0 { self.obj.add_w_imm(13, rn_s, *off as u32); }
-                        else if *off < 0 { self.obj.sub_w_imm(13, rn_s, (-*off) as u32); }
-                        else if rn_s != 13 { self.obj.mov_w(13, rn_s); }
+                        let addr_w = if *off > 0 { self.obj.add_w_imm(13, rn_s, *off as u32); 13 }
+                        else if *off < 0 { self.obj.sub_w_imm(13, rn_s, (-*off) as u32); 13 }
+                        else { rn_s };
+                        cold_addr_w = addr_w;
 
-                        emit_frameless_write_check(self.obj, fgroups_reg, 8, slow_lbl);
+                        emit_frameless_write_check(self.obj, fgroups_reg, addr_w, 8, slow_lbl);
                         self.obj.str_x_uxtw(14, 12, 11);
                     }
                     emit_frameless_gen_update(self.obj, &mut self.scratch.cold, pinned_fast, 1, done_lbl);
@@ -1735,7 +1750,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if rmw.is_some() {
                         emit_leaf_cold_rn_addr(&mut self.scratch.cold, *rn, *off);
                     } else {
-                        self.scratch.cold.mov_w(1, 13);
+                        self.scratch.cold.mov_w(1, cold_addr_w);
                     }
                     self.scratch.cold.mov_x(2, 14);
                     self.emit_leaf_shard_mem_call(ShardHelper::Wr64, *pc);
@@ -1772,13 +1787,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let rmw = rmw_roles[op_idx];
                     let rmw_clears_x7 = matches!(rmw, Some(RmwRole::Seed { .. } | RmwRole::Use { is_last: false, .. }));
 
+                    let mut post_addr_w = 13u32;
                     let base_off = match rmw {
                         Some(RmwRole::Seed { comb_min, comb_span }) => {
                             let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 13, *rn);
-                            if comb_min > 0 { self.obj.add_w_imm(13, rn_s, comb_min as u32); }
-                            else if comb_min < 0 { self.obj.sub_w_imm(13, rn_s, (-comb_min) as u32); }
-                            else if rn_s != 13 { self.obj.mov_w(13, rn_s); }
-                            emit_frameless_write_check(self.obj, fgroups_reg, comb_span, slow_lbl);
+                            let addr_w = if comb_min > 0 { self.obj.add_w_imm(13, rn_s, comb_min as u32); 13 }
+                            else if comb_min < 0 { self.obj.sub_w_imm(13, rn_s, (-comb_min) as u32); 13 }
+                            else { rn_s };
+                            emit_frameless_write_check(self.obj, fgroups_reg, addr_w, comb_span, slow_lbl);
                             self.obj.add_x_uxtw(12, 12, 11, 0);
                             comb_min
                         }
@@ -1788,11 +1804,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                         None => {
                             let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 13, *rn);
-                            if *min_off > 0 { self.obj.add_w_imm(13, rn_s, *min_off as u32); }
-                            else if *min_off < 0 { self.obj.sub_w_imm(13, rn_s, (-*min_off) as u32); }
-                            else if rn_s != 13 { self.obj.mov_w(13, rn_s); }
-                            emit_frameless_read_check(self.obj, pinned_fast, has_mem_write, *span, slow_lbl);
-                            self.obj.add_x_uxtw(12, 11, 13, 0);
+                            let addr_w = if *min_off > 0 { self.obj.add_w_imm(13, rn_s, *min_off as u32); 13 }
+                            else if *min_off < 0 { self.obj.sub_w_imm(13, rn_s, (-*min_off) as u32); 13 }
+                            else if *is_post && (rn_s == 9 || (!*is_vfp && items.iter().any(|&(_, _, r)| r == *rn))) {
+                                self.obj.mov_w(13, rn_s);
+                                13
+                            } else {
+                                rn_s
+                            };
+                            post_addr_w = addr_w;
+                            emit_frameless_read_check(self.obj, pinned_fast, has_mem_write, addr_w, *span, slow_lbl);
+                            self.obj.add_x_uxtw(12, 11, addr_w, 0);
                             *min_off
                         }
                     };
@@ -1849,7 +1871,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     if *is_post {
                         let d_rn = cache_map[*rn as usize].map_or(9, |h| h as u32);
-                        self.obj.add_w_imm(d_rn, 13, *span);
+                        self.obj.add_w_imm(d_rn, post_addr_w, *span);
                         leaf_commit_reg(self.obj, state_reg, &cache_map, &mut dirty_cached, &mut last_reg, d_rn, *rn);
                     }
                     self.obj.bind(done_lbl);
@@ -1926,13 +1948,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let rmw = rmw_roles[op_idx];
                     let rmw_clears_x7 = matches!(rmw, Some(RmwRole::Seed { .. } | RmwRole::Use { is_last: false, .. }));
 
+                    let mut post_addr_w = 13u32;
                     let base_off = match rmw {
                         Some(RmwRole::Seed { comb_min, comb_span }) => {
                             let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 13, *rn);
-                            if comb_min > 0 { self.obj.add_w_imm(13, rn_s, comb_min as u32); }
-                            else if comb_min < 0 { self.obj.sub_w_imm(13, rn_s, (-comb_min) as u32); }
-                            else if rn_s != 13 { self.obj.mov_w(13, rn_s); }
-                            emit_frameless_write_check(self.obj, fgroups_reg, comb_span, slow_lbl);
+                            let addr_w = if comb_min > 0 { self.obj.add_w_imm(13, rn_s, comb_min as u32); 13 }
+                            else if comb_min < 0 { self.obj.sub_w_imm(13, rn_s, (-comb_min) as u32); 13 }
+                            else { rn_s };
+                            emit_frameless_write_check(self.obj, fgroups_reg, addr_w, comb_span, slow_lbl);
                             self.obj.add_x_uxtw(12, 12, 11, 0);
                             comb_min
                         }
@@ -1942,10 +1965,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                         None => {
                             let rn_s = leaf_reg_or_load(self.obj, state_reg, &cache_map, last_reg, 13, *rn);
-                            if *min_off > 0 { self.obj.add_w_imm(13, rn_s, *min_off as u32); }
-                            else if *min_off < 0 { self.obj.sub_w_imm(13, rn_s, (-*min_off) as u32); }
-                            else if rn_s != 13 { self.obj.mov_w(13, rn_s); }
-                            emit_frameless_write_check(self.obj, fgroups_reg, *span, slow_lbl);
+                            let addr_w = if *min_off > 0 { self.obj.add_w_imm(13, rn_s, *min_off as u32); 13 }
+                            else if *min_off < 0 { self.obj.sub_w_imm(13, rn_s, (-*min_off) as u32); 13 }
+                            else if *is_post && rn_s == 9 {
+                                self.obj.mov_w(13, rn_s);
+                                13
+                            } else {
+                                rn_s
+                            };
+                            post_addr_w = addr_w;
+                            emit_frameless_write_check(self.obj, fgroups_reg, addr_w, *span, slow_lbl);
                             self.obj.add_x_uxtw(12, 12, 11, 0);
                             *min_off
                         }
@@ -2000,7 +2029,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     emit_frameless_gen_update(self.obj, &mut self.scratch.cold, pinned_fast, rcount as u32, wrap_done);
                     if *is_post {
                         let d_rn = cache_map[*rn as usize].map_or(9, |h| h as u32);
-                        self.obj.add_w_imm(d_rn, 13, *span);
+                        self.obj.add_w_imm(d_rn, post_addr_w, *span);
                         leaf_commit_reg(self.obj, state_reg, &cache_map, &mut dirty_cached, &mut last_reg, d_rn, *rn);
                         self.obj.bind(done_lbl);
                     }
@@ -2325,30 +2354,31 @@ fn emit_frameless_read_check<E: EmitA64 + ?Sized>(
     out: &mut E,
     pinned_fast: bool,
     has_mem_write: bool,
+    addr_w: u32,
     span: u32,
     slow_lbl: LabelId,
 ) {
     if span == 1 {
         if !pinned_fast && has_mem_write {
             out.ldr_x(7, 5, OFF_MEM_FLAT_READ as u32);
-            out.lsr_w_imm(10, 13, 12);
+            out.lsr_w_imm(10, addr_w, 12);
             out.ldr_x_reg_lsl3(11, 7, 10);
         } else {
             let rtab = if pinned_fast { 19 } else { 5 };
-            out.lsr_w_imm(10, 13, 12);
+            out.lsr_w_imm(10, addr_w, 12);
             out.ldr_x_reg_lsl3(11, rtab, 10);
         }
         out.cbz_lbl(1, 11, slow_lbl);
     } else {
         if !pinned_fast && has_mem_write {
             out.ldr_x(7, 5, OFF_MEM_FLAT_READ as u32);
-            out.lsr_w_imm(10, 13, 12);
-            out.and_w_imm(12, 13, 0xFFF);
+            out.lsr_w_imm(10, addr_w, 12);
+            out.and_w_imm(12, addr_w, 0xFFF);
             out.ldr_x_reg_lsl3(11, 7, 10);
         } else {
             let rtab = if pinned_fast { 19 } else { 5 };
-            out.lsr_w_imm(10, 13, 12);
-            out.and_w_imm(12, 13, 0xFFF);
+            out.lsr_w_imm(10, addr_w, 12);
+            out.and_w_imm(12, addr_w, 0xFFF);
             out.ldr_x_reg_lsl3(11, rtab, 10);
         }
         out.cmp_w_imm(12, 4096 - span);
@@ -2360,12 +2390,13 @@ fn emit_frameless_read_check<E: EmitA64 + ?Sized>(
 fn emit_frameless_write_check<E: EmitA64 + ?Sized>(
     out: &mut E,
     fgroups_reg: u32,
+    addr_w: u32,
     span: u32,
     slow_lbl: LabelId,
 ) {
-    out.lsr_w_imm(10, 13, 20);
+    out.lsr_w_imm(10, addr_w, 20);
     out.ldr_x_reg_lsl3(7, fgroups_reg, 10);
-    out.and_w_imm(11, 13, 0xFFF);
+    out.and_w_imm(11, addr_w, 0xFFF);
     if span > 1 {
         out.cmp_w_imm(11, 4096 - span);
         out.ccmp_x_imm(7, 0, 4, CC_LS);
@@ -2373,7 +2404,7 @@ fn emit_frameless_write_check<E: EmitA64 + ?Sized>(
     } else {
         out.cbz_lbl(1, 7, slow_lbl);
     }
-    out.ubfx_x(10, 13, 12, 8);
+    out.ubfx_x(10, addr_w, 12, 8);
     out.add_x_lsl(7, 7, 10, 5);
     out.ldr_x(12, 7, 8);
     out.cbz_lbl(1, 12, slow_lbl);
