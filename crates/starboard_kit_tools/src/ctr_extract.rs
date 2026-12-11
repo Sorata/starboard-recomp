@@ -594,10 +594,11 @@ pub fn load_supported_versions(path: &Path) -> Result<Vec<SupportedVersion>, Str
     parse_supported_versions_str(&text, &path.display().to_string())
 }
 
-/// The program ID in an ExHeader (start of its access control info, 0x200).
+/// The program ID in an ExHeader (start of its access control info, 0x200);
+/// `None` when it is missing or unset (zero).
 pub fn program_id_from_exheader(exheader: &[u8]) -> Option<u64> {
     let bytes: [u8; 8] = exheader.get(0x200..0x208)?.try_into().ok()?;
-    Some(u64::from_le_bytes(bytes))
+    Some(u64::from_le_bytes(bytes)).filter(|&id| id != 0)
 }
 
 /// What a non-game program ID names (its high 32 bits), or `None` for a game
@@ -1058,6 +1059,7 @@ mod dump_message_tests {
         exheader[0x200..0x208].copy_from_slice(&0x0004_0000_0005_3F00u64.to_le_bytes());
         assert_eq!(program_id_from_exheader(&exheader), Some(0x0004_0000_0005_3F00));
         assert_eq!(program_id_from_exheader(&exheader[..0x204]), None);
+        assert_eq!(program_id_from_exheader(&[0u8; 0x400]), None);
     }
 
     #[test]
