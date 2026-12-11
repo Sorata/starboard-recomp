@@ -1512,39 +1512,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                     self.hot().tst_w_imm(10, 0x7FFF_FFFF);
                                     self.emit_cold_b(CC_NE, slow_lbl);
                                 }
-                                ZaKind::Mul => {
-                                    self.hot().fmov_w_s(10, za_s0);
-                                    self.hot().fmov_w_s(11, za_s1);
-                                    self.hot().ands_w_imm(10, 10, 0x7FFF_FFFF);
-                                    self.hot().and_w_imm(11, 11, 0x7FFF_FFFF);
-                                    self.hot().ccmp_w_imm(11, 0, 4, CC_NE);
-                                    self.emit_cold_b(CC_NE, slow_lbl);
-                                    self.hot().orr_w(12, 10, 11);
-                                    // AU3: bit 31 is 0; w12==0 wraps to 0xFFFF_FFFF (ok),
-                                    // subnormals & 0x0080_0000 map to 0..=0x7F_FFFF (slow).
-                                    self.hot().sub_w_imm(12, 12, 1);
-                                    self.hot().tst_w_imm(12, 0xFF80_0000);
-                                    self.emit_cold_b(CC_EQ, slow_lbl);
-                                }
-                                ZaKind::Add | ZaKind::Sub => {
-                                    let cancel_lbl = self.new_label();
-                                    self.hot().fmov_w_s(10, za_s0);
-                                    self.hot().fmov_w_s(11, za_s1);
-                                    self.hot().eor_w(12, 10, 11);
-                                    if za_kind == ZaKind::Add {
-                                        self.hot().eor_w_imm(12, 12, 0x8000_0000);
-                                    }
-                                    self.hot().cbz_lbl(0, 12, cancel_lbl);
-                                    self.hot().orr_w(12, 10, 11);
-                                    self.hot().tst_w_imm(12, 0x7FFF_FFFF);
-                                    self.emit_cold_b(CC_NE, slow_lbl);
-                                    self.hot().b_lbl(ok_lbl);
-                                    self.hot().bind(cancel_lbl);
-                                    self.hot().and_w_imm(12, 10, 0x7FFF_FFFF);
-                                    self.hot().sub_w_imm(12, 12, 1);
-                                    self.hot().tst_w_imm(12, 0xFF80_0000);
-                                    self.emit_cold_b(CC_EQ, slow_lbl);
-                                }
+                                // An exact +-0 from FADD/FSUB/FMUL/FNMUL is the guest's own result
+                                // in the guarded FZ=1/RN mode (exact cancellation or zero operands
+                                // give the same signed zero; an underflowed product is +-0 with
+                                // the XOR sign on both, flushed or not): see za_zero_result_exact.
+                                ZaKind::Mul | ZaKind::Add | ZaKind::Sub => {}
                                 ZaKind::Div => {
                                     let inf_lbl = self.new_label();
                                     self.hot().fmov_w_s(10, za_s0);
@@ -1621,37 +1593,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                     self.scratch.cold.tst_w_imm(10, 0x7FFF_FFFF);
                                     self.emit_cold_b_to_cold(CC_NE, slow_lbl);
                                 }
-                                ZaKind::Mul => {
-                                    self.scratch.cold.fmov_w_s(10, za_s0);
-                                    self.scratch.cold.fmov_w_s(11, za_s1);
-                                    self.scratch.cold.ands_w_imm(10, 10, 0x7FFF_FFFF);
-                                    self.scratch.cold.and_w_imm(11, 11, 0x7FFF_FFFF);
-                                    self.scratch.cold.ccmp_w_imm(11, 0, 4, CC_NE);
-                                    self.emit_cold_b_to_cold(CC_NE, slow_lbl);
-                                    self.scratch.cold.orr_w(12, 10, 11);
-                                    self.scratch.cold.sub_w_imm(12, 12, 1);
-                                    self.scratch.cold.tst_w_imm(12, 0xFF80_0000);
-                                    self.emit_cold_b_to_cold(CC_EQ, slow_lbl);
-                                }
-                                ZaKind::Add | ZaKind::Sub => {
-                                    let cancel_lbl = self.new_label();
-                                    self.scratch.cold.fmov_w_s(10, za_s0);
-                                    self.scratch.cold.fmov_w_s(11, za_s1);
-                                    self.scratch.cold.eor_w(12, 10, 11);
-                                    if za_kind == ZaKind::Add {
-                                        self.scratch.cold.eor_w_imm(12, 12, 0x8000_0000);
-                                    }
-                                    self.scratch.cold.cbz_lbl(0, 12, cancel_lbl);
-                                    self.scratch.cold.orr_w(12, 10, 11);
-                                    self.scratch.cold.tst_w_imm(12, 0x7FFF_FFFF);
-                                    self.emit_cold_b_to_cold(CC_NE, slow_lbl);
-                                    self.scratch.cold.b_lbl(ok_lbl);
-                                    self.scratch.cold.bind(cancel_lbl);
-                                    self.scratch.cold.and_w_imm(12, 10, 0x7FFF_FFFF);
-                                    self.scratch.cold.sub_w_imm(12, 12, 1);
-                                    self.scratch.cold.tst_w_imm(12, 0xFF80_0000);
-                                    self.emit_cold_b_to_cold(CC_EQ, slow_lbl);
-                                }
+                                // Exact +-0 results of FADD/FSUB/FMUL/FNMUL need no operand check
+                                // (see the in-line variant above and za_zero_result_exact).
+                                ZaKind::Mul | ZaKind::Add | ZaKind::Sub => {}
                                 ZaKind::Div => {
                                     let inf_lbl = self.new_label();
                                     self.scratch.cold.fmov_w_s(10, za_s0);
@@ -2089,5 +2033,82 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         self.scratch.cold.b_lbl(run_done);
         count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // The guest's VFP in the mode the fast path guards (FPSCR.FZ=1, round to
+    // nearest): denormal operands read as zeros of their sign, denormal
+    // results become zeros of their sign. The host computes plain IEEE.
+    fn flush(x: f32) -> f32 {
+        if x.is_subnormal() {
+            if x.is_sign_negative() { -0.0 } else { 0.0 }
+        } else {
+            x
+        }
+    }
+
+    fn guest(a: f32, b: f32, op: fn(f32, f32) -> f32) -> f32 {
+        flush(op(flush(a), flush(b)))
+    }
+
+    /// An exact +-0 the host computes for FADD, FSUB, FMUL or FNMUL is bit for bit
+    /// the guest's result, so the zero-aware check needs no operand test for them.
+    #[test]
+    fn za_zero_result_exact() {
+        let ops: [(&str, fn(f32, f32) -> f32); 4] = [
+            ("add", |a, b| a + b),
+            ("sub", |a, b| a - b),
+            ("mul", |a, b| a * b),
+            ("nmul", |a, b| -(a * b)),
+        ];
+        let mut values: Vec<f32> = vec![
+            0.0, -0.0, 1.0, -1.0, 0.5, 3.0e-39, -3.0e-39, 1.0e-45, -1.0e-45, 1.0e-40,
+            f32::MIN_POSITIVE, -f32::MIN_POSITIVE, 1.0e-20, -1.0e-20, 1.0e-30, 2.0e-26, 1.0e20, f32::MAX,
+        ];
+        for bits in [0x0000_0001u32, 0x0040_0000, 0x007F_FFFF, 0x0080_0000, 0x0080_0001, 0x0100_0000] {
+            values.push(f32::from_bits(bits));
+            values.push(f32::from_bits(bits | 0x8000_0000));
+        }
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..1500 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let x = f32::from_bits(state as u32);
+            if x.is_finite() {
+                values.push(x);
+                values.push(-x);
+            }
+        }
+        let mut zeros = 0usize;
+        for &a in &values {
+            for &b in values.iter().step_by(7).chain([a, -a].iter()) {
+                for (name, op) in ops {
+                    let host = op(a, b);
+                    if host.to_bits() & 0x7FFF_FFFF != 0 {
+                        continue;
+                    }
+                    zeros += 1;
+                    let want = guest(a, b, op);
+                    assert_eq!(
+                        host.to_bits(),
+                        want.to_bits(),
+                        "{name}({:#010x}, {:#010x}): host {:#010x} guest {:#010x}",
+                        a.to_bits(),
+                        b.to_bits(),
+                        host.to_bits(),
+                        want.to_bits()
+                    );
+                }
+            }
+        }
+        assert!(zeros > 5_000, "too few zero results checked: {zeros}");
+        // Control: FDIV keeps its operand test (0 / denormal is +0 on the host, NaN on the guest).
+        let div: fn(f32, f32) -> f32 = |a, b| a / b;
+        let tiny = f32::from_bits(1);
+        assert_eq!(div(0.0, tiny).to_bits(), 0);
+        assert!(guest(0.0, tiny, div).is_nan());
     }
 }

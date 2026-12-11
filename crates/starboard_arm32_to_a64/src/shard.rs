@@ -2227,8 +2227,10 @@ mod tests {
         assert!(words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x3310_7C00), "AN4: missing bfxil #16,#16");
         // AN4: `orrs` with dead C/V must NOT emit slow `and w24, w24, #0x30000000` (0x1204_0718)!
         assert!(!words.iter().any(|&w| w == 0x1204_0718), "AN4: ORRS with dead C/V emitted slow w24 mask");
-        // AN5: `ccmp w11, #0, #4, ne` (0x7A40_1964) in ZaMul
-        assert!(words.iter().any(|&w| w == 0x7A40_1964), "AN5: missing ccmp w11, #0, #4, ne in ZaMul");
+        // AN5 (superseded): an exact +-0 FMUL result needs no operand test (za_zero_result_exact):
+        // the zero path is `tst w9, #0x7FFF_FFFF` (0x7200_793F) alone, no `ccmp w11, #0, #4, ne`.
+        assert!(words.iter().any(|&w| w == 0x7200_793F), "AN5: missing tst w9, #0x7FFF_FFFF zero check");
+        assert!(!words.iter().any(|&w| w == 0x7A40_1964), "AN5: FMUL zero path still tests its operands");
     }
 
     #[test]
@@ -3713,8 +3715,11 @@ mod tests {
         assert!(plan1.use_fpscr_cache && plan1.fpscr_bad_reg.is_none(), "AU1a/AU4 test requires w8 spill");
         let (elf1, _) = compile_shard_to_elf(0, &funcs, &[1], &ctx, true, None).unwrap();
         let w1: Vec<u32> = elf1.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        // AU3: `tst w12, #0xFF80_0000` (immr=9, imms=8 -> 0x7209_219F) present, ZERO `tst w12, #0x7F80_0000` (0x7209_1D9F)
-        assert!(w1.contains(&0x7209_219F), "AU3: missing branch-free `tst w12, #0xFF80_0000` in loop ZA");
+        // AU3 (superseded): the loop's VADD/VMUL zero paths are `tst w9, #0x7FFF_FFFF` (0x7200_793F)
+        // alone (za_zero_result_exact): no operand tests `tst w12, #0xFF80_0000` (0x7209_219F) or
+        // `tst w12, #0x7F80_0000` (0x7209_1D9F).
+        assert!(w1.contains(&0x7200_793F), "AU3: missing tst w9, #0x7FFF_FFFF zero check in loop ZA");
+        assert!(!w1.contains(&0x7209_219F), "AU3: loop ZA zero path still tests its operands");
         assert!(!w1.contains(&0x7209_1D9F), "AU3: unexpected legacy `tst w12, #0x7F80_0000` in loop ZA");
         // AU1a + AU4: `ldr w8, [sp, #32]` (0xB940_23E8) should NOT be emitted inside the loop body
         // (1 in fwd_lbl + cold slow paths only). Check `cbnz w8` count == 2 (VADDNE + VMUL) while
