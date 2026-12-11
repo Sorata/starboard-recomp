@@ -1,3 +1,3 @@
 /target/
-!crates/*/src/bin/
-!crates/*/src/bin/**
+**/*.rs.bk
+.DS_Store
