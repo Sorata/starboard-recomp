@@ -19,6 +19,37 @@ use std::process::{Command, Stdio};
 // Shared helpers
 // ---------------------------------------------------------------------------
 
+/// The rotated copy of a console log: the runtime renames `perf.txt` to
+/// `perf.old.txt` (and `hitches.txt`, `spikes.txt` the same way) when it
+/// passes its size limit, then starts the file again.
+pub fn rotated_log_path(path: &Path) -> PathBuf {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+    let rotated = match name.strip_suffix(".txt") {
+        Some(stem) => format!("{stem}.old.txt"),
+        None => format!("{name}.old"),
+    };
+    path.with_file_name(rotated)
+}
+
+/// A console log with its rotated part first (the older lines), so a run
+/// longer than one rotation reads in order; `None` when neither file exists.
+pub fn read_log_with_rotation(path: &Path) -> Result<Option<String>, String> {
+    let mut text = String::new();
+    let mut found = false;
+    for part in [rotated_log_path(path), path.to_path_buf()] {
+        if !part.is_file() {
+            continue;
+        }
+        let bytes = fs::read(&part).map_err(|e| format!("read {}: {e}", part.display()))?;
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(&bytes));
+        found = true;
+    }
+    Ok(found.then_some(text))
+}
+
 fn read_text_maybe_xz(path: &Path) -> Result<String, String> {
     if path.extension().and_then(|s| s.to_str()) == Some("xz") {
         let out = Command::new("xz")
@@ -1245,12 +1276,9 @@ pub fn format_sweep_compare(
 
 pub fn run_perf_split(dir: &Path) -> Result<String, String> {
     let split_file = |name: &str, mut is_new: Box<dyn FnMut(&str) -> bool>| -> Result<Vec<Vec<String>>, String> {
-        let p = dir.join(name);
-        if !p.exists() {
+        let Some(text) = read_log_with_rotation(&dir.join(name))? else {
             return Ok(Vec::new());
-        }
-        let bytes = fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
-        let text = String::from_utf8_lossy(&bytes);
+        };
         let mut runs: Vec<Vec<String>> = vec![Vec::new()];
         for line in text.split_inclusive('\n') {
             if is_new(line) && !runs.last().unwrap().is_empty() {
@@ -1606,6 +1634,32 @@ guest pc=0x003A0D38 stays as it is\n",
             "{}",
             lines[2]
         );
+        let _ = fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn rotated_logs_read_oldest_first_and_split_by_run() {
+        assert_eq!(rotated_log_path(Path::new("logs/perf.txt")), Path::new("logs/perf.old.txt"));
+        assert_eq!(rotated_log_path(Path::new("hitches.txt")), Path::new("hitches.old.txt"));
+        assert_eq!(rotated_log_path(Path::new("stderr.log")), Path::new("stderr.log.old"));
+
+        let d = tmp_dir("rotated");
+        assert_eq!(read_log_with_rotation(&d.join("perf.txt")).unwrap(), None);
+        // The first run passes the rotation limit (its start is in perf.old.txt,
+        // without a final newline), then a second run starts after it.
+        fs::write(d.join("perf.old.txt"), "host_frames=150 guest=9\nhost_frames=300 guest=9").unwrap();
+        assert_eq!(
+            read_log_with_rotation(&d.join("perf.txt")).unwrap().as_deref(),
+            Some("host_frames=150 guest=9\nhost_frames=300 guest=9")
+        );
+        fs::write(d.join("perf.txt"), "host_frames=450 guest=9\nhost_frames=150 guest=8\n").unwrap();
+        let text = read_log_with_rotation(&d.join("perf.txt")).unwrap().unwrap();
+        assert_eq!(text.lines().count(), 4, "{text}");
+        assert!(text.starts_with("host_frames=150 guest=9\nhost_frames=300"), "{text}");
+        fs::write(d.join("hitches.old.txt"), "session_start program=a\n").unwrap();
+        fs::write(d.join("hitches.txt"), "frame=3 t=1 dt_ms=40\nsession_start program=b\n").unwrap();
+        let split_out = run_perf_split(&d).unwrap();
+        assert!(split_out.contains("run1: perf lines 3, hitch lines 2"), "{split_out}");
+        assert!(split_out.contains("run2: perf lines 1, hitch lines 1"), "{split_out}");
         let _ = fs::remove_dir_all(&d);
     }
 }

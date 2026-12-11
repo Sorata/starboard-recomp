@@ -468,10 +468,9 @@ fn parse_kv_line(line: &str) -> RowMap {
 }
 
 fn read_perf_text(dir: &Path) -> Result<String, String> {
-    let plain = dir.join("perf.txt");
-    if plain.is_file() {
-        let bytes = fs::read(&plain).map_err(|e| format!("read {}: {e}", plain.display()))?;
-        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+    // perf.old.txt (rotated by the runtime at its size limit) comes first.
+    if let Some(text) = crate::log_tools::read_log_with_rotation(&dir.join("perf.txt"))? {
+        return Ok(text);
     }
     let xz = dir.join("perf.txt.xz");
     if xz.is_file() {
@@ -1070,6 +1069,19 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn soak_summary_reads_the_rotated_perf_log_first() {
+        let d = tmp_dir("soak_rotated");
+        let row = |hf: u32, fps: f64| format!("host_frames={hf} pictures_fps={fps} dsp_mix=1.2 heap_arena_mb=900\n");
+        let old: String = (1..=6).map(|i| row(150 * i, 60.0)).collect();
+        let cur: String = (7..=10).map(|i| row(150 * i, 50.0)).collect();
+        fs::write(d.join("perf.old.txt"), old).unwrap();
+        fs::write(d.join("perf.txt"), cur).unwrap();
+        let out = format_soak_summary(&d, "soak").unwrap();
+        assert!(out.starts_with("soak windows 10 "), "{out}");
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
