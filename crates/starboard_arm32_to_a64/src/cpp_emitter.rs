@@ -715,6 +715,114 @@ impl<'a> FnCppCtx<'a> {
         Ok(())
     }
 
+    /// SMMUL / SMMLA / SMMLS (bit 5 rounds): the top word of (ra << 32) +/- rn * rm.
+    fn emit_most_significant_multiply(&self, out: &mut String, item: IrInsn) -> Result<(), String> {
+        let raw = item.raw;
+        let pc = item.pc;
+        let rd = (raw >> 16) & 0xF;
+        let ra = (raw >> 12) & 0xF;
+        let rm = (raw >> 8) & 0xF;
+        let rn = raw & 0xF;
+        let sub = (raw & 0xC0) == 0xC0;
+        if rd == 15 || rm == 15 || rn == 15 || (sub && ra == 15) {
+            return Err(format!("most significant word multiply uses PC at 0x{pc:08X}"));
+        }
+        let mut body = vec![format!(
+            "const int64_t product = static_cast<int64_t>(static_cast<int32_t>({})) * static_cast<int32_t>({});",
+            self.reg(rn, None)?,
+            self.reg(rm, None)?
+        )];
+        if ra == 15 {
+            body.push("uint64_t result = static_cast<uint64_t>(product);".to_string());
+        } else {
+            body.push(format!(
+                "uint64_t result = (static_cast<uint64_t>({}) << 32) {} static_cast<uint64_t>(product);",
+                self.reg(ra, None)?,
+                if sub { "-" } else { "+" }
+            ));
+        }
+        if (raw & (1 << 5)) != 0 {
+            body.push("result += 0x80000000ULL;".to_string());
+        }
+        body.push(format!("{} = static_cast<uint32_t>(result >> 32);", self.reg(rd, None)?));
+        self.emit_cond(out, raw, &body);
+        Ok(())
+    }
+
+    /// UBFX / SBFX / BFI / BFC (ARMv6T2: not on the 3DS's ARM11, but the decoder knows them).
+    fn emit_bitfield(&self, out: &mut String, item: IrInsn) -> Result<(), String> {
+        let raw = item.raw;
+        let pc = item.pc;
+        let rd = (raw >> 12) & 0xF;
+        let rn = raw & 0xF;
+        let lsb = (raw >> 7) & 31;
+        let high = (raw >> 16) & 31; // widthminus1 for UBFX / SBFX, msb for BFI / BFC
+        if rd == 15 {
+            return Err(format!("bitfield instruction writes PC at 0x{pc:08X}"));
+        }
+        let body = if (raw & 0x0FA0_0070) == 0x07A0_0050 {
+            let width = high + 1;
+            if lsb + width > 32 || rn == 15 {
+                return Err(format!("bitfield extract 0x{raw:08X} at 0x{pc:08X} unsupported"));
+            }
+            let value = self.reg(rn, None)?;
+            if (raw & (1 << 22)) != 0 {
+                vec![format!(
+                    "{} = static_cast<uint32_t>(({value} >> {lsb}U) & {:#X}U);",
+                    self.reg(rd, None)?,
+                    if width == 32 { u32::MAX } else { (1u32 << width) - 1 }
+                )]
+            } else {
+                vec![format!(
+                    "{} = static_cast<uint32_t>(static_cast<int32_t>({value} << {}U) >> {}U);",
+                    self.reg(rd, None)?,
+                    32 - lsb - width,
+                    32 - width
+                )]
+            }
+        } else {
+            if high < lsb {
+                return Err(format!("bitfield insert 0x{raw:08X} at 0x{pc:08X} unsupported"));
+            }
+            let width = high - lsb + 1;
+            let mask = (if width == 32 { u32::MAX } else { (1u32 << width) - 1 }) << lsb;
+            let insert = if rn == 15 {
+                "0U".to_string() // BFC
+            } else {
+                format!("(({} << {lsb}U) & {mask:#X}U)", self.reg(rn, None)?)
+            };
+            let dst = self.reg(rd, None)?;
+            vec![format!("{dst} = ({dst} & {:#X}U) | {insert};", !mask)]
+        };
+        self.emit_cond(out, raw, &body);
+        Ok(())
+    }
+
+    /// USAD8 / USADA8: the sum of the four absolute byte differences (+ ra).
+    fn emit_sum_absolute_differences(&self, out: &mut String, item: IrInsn) -> Result<(), String> {
+        let raw = item.raw;
+        let pc = item.pc;
+        let rd = (raw >> 16) & 0xF;
+        let ra = (raw >> 12) & 0xF;
+        let rm = (raw >> 8) & 0xF;
+        let rn = raw & 0xF;
+        if rd == 15 || rm == 15 || rn == 15 {
+            return Err(format!("USAD8 uses PC at 0x{pc:08X}"));
+        }
+        let mut body = vec![
+            format!("const uint32_t left = {};", self.reg(rn, None)?),
+            format!("const uint32_t right = {};", self.reg(rm, None)?),
+            "uint32_t sum = 0U;".to_string(),
+            "for (uint32_t shift = 0U; shift < 32U; shift += 8U) { const int32_t a = static_cast<int32_t>((left >> shift) & 0xFFU), b = static_cast<int32_t>((right >> shift) & 0xFFU); sum += static_cast<uint32_t>(a > b ? a - b : b - a); }".to_string(),
+        ];
+        if ra != 15 {
+            body.push(format!("sum += {};", self.reg(ra, None)?));
+        }
+        body.push(format!("{} = sum;", self.reg(rd, None)?));
+        self.emit_cond(out, raw, &body);
+        Ok(())
+    }
+
     fn emit_exclusive(&self, out: &mut String, item: IrInsn) -> Result<(), String> {
         let raw = item.raw;
         let pc = item.pc;
@@ -1910,9 +2018,21 @@ impl<'a> FnCppCtx<'a> {
                     if matches!(raw & 0x0FF0_00D0, 0x0700_0010 | 0x0700_0050) {
                         return self.emit_dual_signed_multiply(out, item);
                     }
+                    if matches!(raw & 0x0FF0_00D0, 0x0750_0010 | 0x0750_00D0) {
+                        return self.emit_most_significant_multiply(out, item);
+                    }
+                    if (raw & 0x0FF0_00F0) == 0x0780_0010 {
+                        return self.emit_sum_absolute_differences(out, item);
+                    }
+                    if (raw & 0x0FA0_0070) == 0x07A0_0050 || (raw & 0x0FE0_0070) == 0x07C0_0010 {
+                        return self.emit_bitfield(out, item);
+                    }
                     if (raw & 0x0F00_0010) == 0x0600_0010 {
                         return self.emit_extension(out, item);
                     }
+                    // Never a load or store (bits 25 and 4 set): an error, like the other
+                    // instructions this emitter does not translate.
+                    return Err(format!("media instruction 0x{raw:08X} at 0x{pc:08X} unsupported"));
                 }
                 self.emit_single_memory(out, item, false, None)
             }
