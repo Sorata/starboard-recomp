@@ -12961,4 +12961,57 @@ mod tests {
         assert!(w_div.contains(&0x7200_793F), "CJ1: VDIV must retain its `tst w9, #0x7FFF_FFFF` operand-checking ZA stub");
         assert!(!w_div.contains(&0x3A49_0124), "CJ1: VDIV must NOT skip operand check with `ccmn w9, w9, #4, eq`");
     }
+
+    #[test]
+    fn test_partial_logical_flags_clear_w24_low_bits() {
+        // `movs r1, r1, lsl #1; adc r0, r0, #0`: only the shifter carry of MOVS is live.
+        // w24 was never loaded (no flags live at entry), so the partial update must clear
+        // the host bits below the flags (`and w24, w24, #0xf0000000`) before the flush
+        // packs it into the guest flag bytes.
+        let pc = 0x0010_0700u32;
+        let f = IrFunction {
+            name: "fn_partial_c".into(),
+            symbol: "ExecuteFunction_00100700".into(),
+            entry: pc,
+            blocks: vec![IrBlock {
+                pc,
+                end_pc: pc + 0x0C,
+                insns: vec![
+                    IrInsn { pc, raw: 0xE1B0_1081 },     // movs r1, r1, lsl #1
+                    IrInsn { pc: pc + 4, raw: 0xE2A0_0000 }, // adc r0, r0, #0
+                    IrInsn { pc: pc + 8, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: pc + 8, target: None, has_cond: false }],
+            }],
+            dispatch_entries: vec![pc],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+        let funcs = vec![f];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf, _) = compile_shard_to_elf(0, &funcs, &[0], &ctx, true, None).unwrap();
+        let words: Vec<u32> = elf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(
+            words.windows(2).any(|w| w[0] == 0x1204_0F18 && w[1] == 0x1202_7B18),
+            "partial carry update must clear w24's low bits: `and w24, w24, #0xf0000000; and w24, w24, #0xdfffffff`"
+        );
+    }
 }

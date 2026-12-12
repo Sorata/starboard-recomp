@@ -275,17 +275,30 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hw_nzcv_valid = false;
         self.hw_nz_valid = false;
 
+        // w24 keeps the flags in bits 31..28 and must be zero below them: the flush
+        // (`rbit; mul #0x204081; and #0x01010101`) carries any low bit into the flag
+        // bytes. A function whose flags were not live at entry never loaded w24, so a
+        // partial update must clear the host bits it still holds (the caller's x24).
         match (need_n, need_z, need_c) {
             (true, true, true) => self.hot().and_w_imm(24, 24, 0x1000_0000),
             (true, true, false) => self.hot().and_w_imm(24, 24, 0x3000_0000),
-            (false, true, true) => self.hot().and_w_imm(24, 24, 0x9FFF_FFFF),
+            (false, true, true) => {
+                self.hot().and_w_imm(24, 24, 0xF000_0000);
+                self.hot().and_w_imm(24, 24, 0x9FFF_FFFF);
+            }
             (true, false, true) => {
-                self.hot().and_w_imm(24, 24, 0x7FFF_FFFF);
+                self.hot().and_w_imm(24, 24, 0x7000_0000);
                 self.hot().and_w_imm(24, 24, 0xDFFF_FFFF);
             }
-            (true, false, false) => self.hot().and_w_imm(24, 24, 0x7FFF_FFFF),
-            (false, true, false) => self.hot().and_w_imm(24, 24, 0xBFFF_FFFF),
-            (false, false, true) => self.hot().and_w_imm(24, 24, 0xDFFF_FFFF),
+            (true, false, false) => self.hot().and_w_imm(24, 24, 0x7000_0000),
+            (false, true, false) => {
+                self.hot().and_w_imm(24, 24, 0xF000_0000);
+                self.hot().and_w_imm(24, 24, 0xBFFF_FFFF);
+            }
+            (false, false, true) => {
+                self.hot().and_w_imm(24, 24, 0xF000_0000);
+                self.hot().and_w_imm(24, 24, 0xDFFF_FFFF);
+            }
             (false, false, false) => unreachable!(),
         }
 
