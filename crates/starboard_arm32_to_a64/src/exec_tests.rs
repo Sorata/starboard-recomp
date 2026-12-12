@@ -513,10 +513,18 @@ impl Machine {
         let before = SLOW_CALLS.load(Ordering::Relaxed);
         let misc_before = MISC_CALLS.load(Ordering::Relaxed);
         let flow = unsafe { sm3dl_vfp_exec_call(&args) };
+        let flow_pc = (flow >> 32) as u32;
+        if flow & 0xFF == 1 && flow_pc != 0x00C0_FFEE && (entry & 0xFFF0_0000) == (flow_pc & 0xFFF0_0000) {
+            // A branch to the program that no translated code continues: the runtime
+            // would resume it (for example a computed jump past a table). Not modelled here.
+            MISC_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
         // Returned, or a branch to the guest lr (how a function that called the runtime
-        // returns). After a stubbed runtime call (a skipped case) any flow is accepted.
+        // returns). After a stubbed runtime call (a skipped case) any flow is accepted: the
+        // code may leave for the runtime to resume after it.
         assert!(
             MISC_CALLS.load(Ordering::Relaxed) != misc_before
+                || SLOW_CALLS.load(Ordering::Relaxed) != before
                 || flow & 0xFF == 0
                 || (flow & 0xFF == 1 && flow >> 32 == 0x00C0_FFEE),
             "translated {entry:#x} left with flow {flow:#x}"
@@ -2039,6 +2047,48 @@ fn vfp_step(raw: u32, r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut Guest,
     Some(Some(()))
 }
 
+/// An ARMCC jump table: `and r12, rX, #(n-1); add pc, pc, r12, lsl #2; nop; b case0; ...`,
+/// each case a short group ending with a branch to the common end (the last falls through).
+fn random_switch(rng: &mut Rng) -> Vec<Op> {
+    let src = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 12];
+    let n = [2usize, 4][rng.below(2) as usize];
+    let cases: Vec<Vec<u32>> = (0..n)
+        .map(|_| {
+            let mut v = random_instructions(rng, 14);
+            if rng.below(2) == 0 {
+                let c = if rng.below(3) == 0 { rng.below(14) } else { 14 };
+                v.extend(random_instructions(rng, c));
+            }
+            v
+        })
+        .collect();
+    let x = src[rng.below(src.len() as u32) as usize];
+    let mut out = vec![
+        Op::Raw(0xE200_C000 | (x << 16) | (n as u32 - 1)), // and r12, rX, #(n-1)
+        Op::Raw(0xE08F_F10C),                              // add pc, pc, r12, lsl #2
+        Op::Raw(0xE1A0_0000),                              // nop
+    ];
+    // Op positions relative to the first table entry.
+    let mut case_start = Vec::with_capacity(n);
+    let mut at = n;
+    for (i, c) in cases.iter().enumerate() {
+        case_start.push(at);
+        at += c.len() + usize::from(i + 1 < n);
+    }
+    let end = at;
+    for (k, &cs) in case_start.iter().enumerate() {
+        out.push(Op::Skip(14, (cs - k - 1) as u32));
+    }
+    for (i, c) in cases.iter().enumerate() {
+        out.extend(c.iter().map(|&w| Op::Raw(w)));
+        if i + 1 < n {
+            let here = case_start[i] + c.len();
+            out.push(Op::Skip(14, (end - here - 1) as u32));
+        }
+    }
+    out
+}
+
 /// A straight run of `len` slots of function `k`: instruction groups, forward calls
 /// (from functions that saved lr, some conditional), conditional returns (`ret` with
 /// a condition) and conditional skips over whole slots inside the run.
@@ -2046,12 +2096,23 @@ fn random_run(rng: &mut Rng, body: &mut Vec<Op>, len: u32, k: usize, helpers: us
     let mut slots: Vec<Vec<Op>> = Vec::new();
     for _ in 0..len {
         let cond = if rng.below(10) < 7 { 14 } else { rng.below(14) };
-        slots.push(match rng.below(14) {
+        slots.push(match rng.below(16) {
             10..=11 if saves && k < helpers => {
                 let call_cond = if rng.below(4) == 0 { rng.below(14) } else { 14 };
                 vec![Op::Call(k + 1 + rng.below((helpers - k) as u32) as usize, call_cond)]
             }
             12 if rng.below(3) == 0 => vec![Op::Raw((rng.below(14) << 28) | (ret & 0x0FFF_FFFF))],
+            13 => {
+                // A diamond: a group under a condition, then one under the opposite condition.
+                let c = rng.below(14);
+                let mut v: Vec<Op> = random_instructions(rng, c).into_iter().map(Op::Raw).collect();
+                let other = random_instructions(rng, c ^ 1);
+                v.extend(other.into_iter().map(Op::Raw));
+                v
+            }
+            // Off by default until emitter/mod.rs follows SwitchCase edges in its BS3 call-site
+            // dirty dataflow (translated_jump_table_dirty_regression); FUZZ_JUMP_TABLES=1 turns them on.
+            14 if std::env::var_os("FUZZ_JUMP_TABLES").is_some() => random_switch(rng),
             _ => random_instructions(rng, cond).into_iter().map(Op::Raw).collect(),
         });
     }
@@ -2228,7 +2289,9 @@ fn interpret(code: &[u32], r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut G
             let rn = ((raw >> 16) & 0xF) as usize;
             r[((raw >> 12) & 0xF) as usize] = if rn == 15 { ext } else { r[rn].wrapping_add(ext) };
         } else if raw & 0x0C00_0000 == 0 && raw & 0x0E00_0090 != 0x0000_0090 {
+            r[15] = pc + 8; // as an operand, pc reads 8 ahead
             let (writes, res, f) = data_processing(raw, r, *flags);
+            r[15] = pc + 4;
             if writes {
                 r[((raw >> 12) & 0xF) as usize] = res;
             }
@@ -2574,6 +2637,28 @@ fn translated_same_condition_tail_cache_regression() {
     assert!(bad.is_empty(), "same-condition tail cache regression differs:\n{}", bad.join("\n"));
 }
 
+#[test]
+#[ignore = "needs SwitchCase edges in the BS3 call-site dirty dataflow in emitter/mod.rs"]
+fn translated_jump_table_dirty_regression() {
+    let _exclusive = exclusive();
+    let programs: [(&str, Vec<u32>); 1] = [
+        // f0: push {r4-r11, lr}; bl f1; mvns r0, r4, lsr #6; add r0, r0, #1; add r0, r0, #2;
+        //     and r12, r8, #1; add pc, pc, r12, lsl #2; nop; b c0; b c1; c0: nop; b end; c1: nop;
+        //     end: blne f1; pop {r4-r11, pc}
+        // f1: push {r4, lr}; strh r0, [r9, #0xb6]; pop {r4, pc}
+        // The call-site dirty dataflow (BS3) did not follow the jump table's SwitchCase edges,
+        // so r0 looked clean at BLNE: not stored for f1, then reloaded stale after it.
+        ("a register written before a jump table and read by a later callee", vec![
+            0xE92D_4FF0, 0xEB00_000C, 0xE1F3_0324, 0xE280_0001, 0xE280_0002, 0xE208_C001, 0xE08F_F10C, 0xE320_F000,
+            0xEA00_0000, 0xEA00_0001, 0xE320_F000, 0xEA00_0000, 0xE320_F000, 0x1B00_0000, 0xE8BD_8FF0, 0xE92D_4010,
+            0xE1C9_0BB6, 0xE8BD_8010,
+        ]),
+    ];
+    let (checked, bad) = regression_differences(&programs);
+    assert!(checked > 40, "too few runs");
+    assert!(bad.is_empty(), "jump table dirty regression differs:\n{}", bad.join("\n"));
+}
+
 /// A tool, not a check: `MIN_CODE=<comma-separated hex words> cargo test -- --ignored
 /// minimize_a_failing_program --nocapture` replaces instructions of a program that
 /// differs from the interpreter with NOPs while it still differs, and prints what is left.
@@ -2611,15 +2696,15 @@ fn minimize_a_failing_program() {
         (n, bad)
     };
     eprintln!("MIN start {:?}", count(&code, false));
-    let keep = |w: u32| (w & 0x0F00_0000) == 0x0B00_0000 || w == 0xE12F_FF1E || (w & 0xFFFF_0000) == 0xE92D_0000 || (w & 0xFFFF_0000) == 0xE8BD_0000 || (w & 0x0E00_0000) == 0x0A00_0000;
+    let keep = |w: u32| (w & 0x0F00_0000) == 0x0B00_0000 || w == 0xE12F_FF1E || (w & 0xFFFF_0000) == 0xE92D_0000 || (w & 0xFFFF_0000) == 0xE8BD_0000 || (w & 0x0E00_0000) == 0x0A00_0000 || (w & 0x0FFF_FFF0) == 0x008F_F100;
     loop {
         let mut changed = false;
         for i in 0..code.len() {
-            if keep(code[i]) || code[i] == 0xE1A0_0000 {
-                continue;
+            if keep(code[i]) || code[i] == 0xE320_F000 || code.get(i + 1).is_some_and(|&w| (w & 0x0FFF_FFF0) == 0x008F_F100) {
+                continue; // also the bound of a jump table index
             }
             let old = code[i];
-            code[i] = 0xE1A0_0000;
+            code[i] = 0xE320_F000; // nop (not `mov r0, r0`, which reads and writes r0)
             let (n, bad) = count(&code, false);
             if n > 10 && bad > 0 {
                 changed = true;
