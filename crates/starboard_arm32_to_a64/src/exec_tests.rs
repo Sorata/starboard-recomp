@@ -1995,6 +1995,8 @@ enum Op {
     Lit(u32, u32, u32, u32, u32),
     /// `ldr r12, =f_t` from an address literal after the pool (for an indirect call).
     FnLit(usize),
+    /// `b<cond>` to function `t` (a tail call: `t` returns to this function's caller).
+    Tail(usize, u32),
 }
 
 /// The words of each function's literal pool (after its return).
@@ -2839,6 +2841,13 @@ fn random_program(rng: &mut Rng) -> Vec<u32> {
         if let Some((_, store)) = matrix {
             body.extend(store);
         }
+        // A helper that saved nothing may end in a tail call to a later one, sometimes only on
+        // a condition (then it returns itself otherwise).
+        if !saves && k != 0 && k < helpers && rng.below(3) == 0 {
+            let t = k + 1 + rng.below((helpers - k) as u32) as usize;
+            let cond = if rng.below(2) == 0 { 14 } else { rng.below(14) };
+            body.push(Op::Tail(t, cond)); // then its own `bx lr` (reached when the condition fails)
+        }
         body.extend(ret.iter().map(|&w| Op::Raw(w)));
         funcs.push(body);
     }
@@ -2858,6 +2867,7 @@ fn random_program(rng: &mut Rng) -> Vec<u32> {
             code.push(match *op {
                 Op::Raw(raw) => raw,
                 Op::Call(t, cond) => branch(cond, at, starts[t]) | (1 << 24),
+                Op::Tail(t, cond) => branch(cond, at, starts[t]),
                 Op::Skip(cond, n) => branch(cond, at, at + 4 + 4 * n),
                 Op::Back(to) => branch(1, at, starts[k] + 4 * to as u32),
                 Op::FnLit(t) => {
