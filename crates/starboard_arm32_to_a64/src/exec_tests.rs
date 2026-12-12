@@ -12,7 +12,10 @@
 //! `rust-lld`, `-C link-self-contained=yes -C linker-flavor=ld.lld`).
 
 use super::*;
-use crate::abi::{OFF_CTX_BLOCKS_REM, OFF_CTX_STATS, OFF_GUEST_FPSCR, OFF_GUEST_VFP, OFF_MEM_FAST_GROUPS, OFF_MEM_FLAT_READ};
+use crate::abi::{
+    OFF_CTX_BLOCKS_REM, OFF_CTX_STATS, OFF_GUEST_EXCL_ADDR, OFF_GUEST_FPSCR, OFF_GUEST_VFP, OFF_MEM_FAST_GROUPS,
+    OFF_MEM_FLAT_READ, OFF_MEM_RANGE_GEN,
+};
 use crate::ir::{EdgeKind, IrBlock, IrEdge, IrInsn};
 use starboard_a64_elf::elf64::{STB_GLOBAL, STV_DEFAULT};
 use std::collections::BTreeSet;
@@ -212,6 +215,13 @@ fn region_write(address: u32, size: u32, v: u64) {
         }
     }
 }
+/// The runtime's writes advance the memory's range generation (the LDREX token, among others).
+fn bump_range_generation(memory: *mut u8) {
+    unsafe {
+        let gen = memory.add(OFF_MEM_RANGE_GEN as usize) as *mut u64;
+        *gen = (*gen).wrapping_add(1);
+    }
+}
 extern "C" fn read8_stub(_m: *const u8, a: u32) -> u64 {
     (1 << 32) | region_read(a, 1)
 }
@@ -230,19 +240,23 @@ struct Read64 {
 extern "C" fn read64_stub(_m: *const u8, a: u32) -> Read64 {
     Read64 { value: region_read(a, 8), ok: 1, fault: a }
 }
-extern "C" fn write8_stub(_m: *mut u8, a: u32, v: u32) -> u32 {
+extern "C" fn write8_stub(m: *mut u8, a: u32, v: u32) -> u32 {
+    bump_range_generation(m);
     region_write(a, 1, v as u64);
     1
 }
-extern "C" fn write16_stub(_m: *mut u8, a: u32, v: u32) -> u32 {
+extern "C" fn write16_stub(m: *mut u8, a: u32, v: u32) -> u32 {
+    bump_range_generation(m);
     region_write(a, 2, v as u64);
     1
 }
-extern "C" fn write32_stub(_m: *mut u8, a: u32, v: u32) -> u32 {
+extern "C" fn write32_stub(m: *mut u8, a: u32, v: u32) -> u32 {
+    bump_range_generation(m);
     region_write(a, 4, v as u64);
     1
 }
-extern "C" fn write64_stub(_m: *mut u8, a: u32, v: u64) -> u64 {
+extern "C" fn write64_stub(m: *mut u8, a: u32, v: u64) -> u64 {
+    bump_range_generation(m);
     region_write(a, 8, v);
     1 << 32
 }
@@ -258,7 +272,8 @@ extern "C" fn ldm_stub(_m: *const u8, first: u32, mask: u32, regs: *mut u32) -> 
     }
     (1 << 32) | pc as u64
 }
-extern "C" fn stm_stub(_m: *mut u8, first: u32, mask: u32, pc8: u32, regs: *const u32) -> u64 {
+extern "C" fn stm_stub(m: *mut u8, first: u32, mask: u32, pc8: u32, regs: *const u32) -> u64 {
+    bump_range_generation(m);
     let mut addr = first;
     for r in 0..16 {
         if mask & (1 << r) != 0 {
@@ -715,6 +730,9 @@ impl Machine {
         for (i, &v) in s.iter().enumerate() {
             self.set_s(i, v);
         }
+        // No LDREX monitor from an earlier run: address, token, size and valid.
+        let excl = unsafe { std::slice::from_raw_parts_mut(self.guest.as_mut_ptr() as *mut u8, 256) };
+        excl[OFF_GUEST_EXCL_ADDR as usize..OFF_GUEST_EXCL_ADDR as usize + 14].fill(0);
     }
     /// s0-s15 after a run that differ from `want`, as text. FPSCR.NZCV is not
     /// compared: a fused `vcmp; vmrs APSR_nzcv` skips it when nothing reads it later.
@@ -1487,10 +1505,14 @@ struct Guest<'a> {
     stack_ok: bool,
     /// Read-only bytes at `PROGRAM_BASE` (the program, for PC-relative literals).
     code: &'a [u8],
+    /// Stores so far, and the LDREX monitor: address, size and the store count it saw. As the
+    /// translator and the runtime do, any store in between makes the STREX fail.
+    stores: u64,
+    exclusive: Option<(u32, u32, u64)>,
 }
 impl<'a> Guest<'a> {
     fn new(base: u32, bytes: &'a mut [u8]) -> Self {
-        Guest { base, bytes, stack_from: u32::MAX, stack_ok: true, code: &[] }
+        Guest { base, bytes, stack_from: u32::MAX, stack_ok: true, code: &[], stores: 0, exclusive: None }
     }
     fn in_code(&self, a: u32, n: u32) -> bool {
         a >= PROGRAM_BASE && (a as u64 + n as u64) <= PROGRAM_BASE as u64 + self.code.len() as u64
@@ -1509,6 +1531,7 @@ impl<'a> Guest<'a> {
         (0..n).fold(0u32, |v, i| v | (self.bytes[(a - self.base + i) as usize] as u32) << (8 * i))
     }
     fn write(&mut self, a: u32, n: u32, v: u32) {
+        self.stores += 1;
         for i in 0..n {
             self.bytes[(a - self.base + i) as usize] = (v >> (8 * i)) as u8;
         }
@@ -1986,7 +2009,8 @@ fn random_instructions(rng: &mut Rng, cond: u32) -> Vec<u32> {
     let d = |rng: &mut Rng| dst[rng.below(dst.len() as u32) as usize];
     let s = |rng: &mut Rng| src[rng.below(src.len() as u32) as usize];
     let c = cond << 28;
-    match rng.below(15) {
+    match rng.below(16) {
+        15 => random_exclusive(rng, c),
         14 => vec![random_media(rng, c)],
         12..=13 => random_vfp(rng, c),
         0..=4 => {
@@ -2091,6 +2115,37 @@ fn random_instructions(rng: &mut Rng, cond: u32) -> Vec<u32> {
             vec![c | 0x0800_0000 | (rng.below(4) << 23) | (rng.below(2) << 21) | (rng.below(2) << 20) | (11 << 16) | list]
         }
     }
+}
+
+/// `add r12, r9, #off; ldrex(b/h) rT, [r12]; <op>; strex(b/h) rS, rV, [r12]` on a word of
+/// page 0: sometimes a store between them, a STREX of another size or to the next word, or no
+/// LDREX at all (the STREX then fails, as after any store).
+fn random_exclusive(rng: &mut Rng, c: u32) -> Vec<u32> {
+    let regs = [0u32, 1, 2, 3, 4, 5, 6, 7, 8];
+    let pick = |rng: &mut Rng| regs[rng.below(regs.len() as u32) as usize];
+    let sizes = [(0x0190_0F9Fu32, 0x0180_0F90u32), (0x01D0_0F9F, 0x01C0_0F90), (0x01F0_0F9F, 0x01E0_0F90)];
+    let (ld, st) = sizes[rng.below(3) as usize];
+    let t = pick(rng);
+    let v = pick(rng);
+    let mut s = pick(rng);
+    while s == v {
+        s = pick(rng);
+    }
+    let mut out = vec![0xE289_C000 | (4 * rng.below(64))]; // add r12, r9, #off
+    if rng.below(8) != 0 {
+        out.push(c | ld | (12 << 16) | (t << 12));
+    }
+    if rng.below(2) == 0 {
+        out.push(c | 0x0280_0001 | (t << 16) | (t << 12)); // add rT, rT, #1
+    }
+    match rng.below(6) {
+        0 => out.push(c | 0x0580_0000 | (9 << 16) | (pick(rng) << 12) | (4 * rng.below(0x100))), // str rX, [r9, #imm]
+        1 => out.push(0xE28C_C004), // add r12, r12, #4: the STREX goes to another word
+        _ => {}
+    }
+    let st = if rng.below(8) == 0 { sizes[rng.below(3) as usize].1 } else { st };
+    out.push(c | st | (12 << 16) | (s << 12) | v);
+    out
 }
 
 /// One random ARMv5TE / ARMv6 media or halfword multiply instruction (`c` = condition bits)
@@ -3019,6 +3074,42 @@ fn media_step(raw: u32, r: &mut [u32; 16]) -> Option<Option<()>> {
     Some(Some(()))
 }
 
+/// LDREX / LDREXB / LDREXH and STREX / STREXB / STREXH (`None`: outside the region, an
+/// unaligned address, or a register choice the architecture leaves UNPREDICTABLE).
+fn exclusive_step(raw: u32, r: &mut [u32; 16], mem: &mut Guest) -> Option<()> {
+    let size = match (raw >> 21) & 3 {
+        0 => 4,
+        2 => 1,
+        3 => 2,
+        _ => return None, // LDREXD / STREXD
+    };
+    let rn = ((raw >> 16) & 0xF) as usize;
+    let a = r[rn];
+    if rn == 15 || a % size != 0 || !mem.inside(a, size) {
+        return None;
+    }
+    if raw & (1 << 20) != 0 {
+        let rt = ((raw >> 12) & 0xF) as usize;
+        if rt == 15 {
+            return None;
+        }
+        r[rt] = mem.read(a, size);
+        mem.exclusive = Some((a, size, mem.stores));
+    } else {
+        let (rd, rt) = (((raw >> 12) & 0xF) as usize, (raw & 0xF) as usize);
+        if rd == 15 || rt == 15 || rd == rn || rd == rt {
+            return None;
+        }
+        let ok = mem.exclusive == Some((a, size, mem.stores));
+        if ok {
+            mem.write(a, size, r[rt]);
+        }
+        mem.exclusive = None;
+        r[rd] = (!ok) as u32;
+    }
+    Some(())
+}
+
 fn interpret(code: &[u32], r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut Guest, vfp: &mut Vfp) -> Option<()> {
     r[15] = PROGRAM_BASE;
     for _ in 0..20_000 {
@@ -3052,6 +3143,8 @@ fn interpret(code: &[u32], r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut G
             }
             r[14] = pc + 4;
             r[15] = target;
+        } else if raw & 0x0F90_0FFF == 0x0190_0F9F || raw & 0x0F90_0FF0 == 0x0180_0F90 {
+            exclusive_step(raw, r, mem)?;
         } else if let Some(done) = media_step(raw, r) {
             done?;
         } else if raw & 0x0F00_00F0 == 0x0000_0090 {
