@@ -31,6 +31,95 @@ pub fn is_prefetch(raw: u32) -> bool {
         || (raw & 0xFF70_F010) == 0xF650_F000
 }
 
+/// Register operands the ARM architecture calls UNPREDICTABLE and this emitter has no guest
+/// register for: r15 as a writeback base, a register offset or a data destination, LDRD/STRD
+/// with an odd or r14 first register, LDREXD/STREXD likewise, a long multiply with RdHi = RdLo,
+/// and LDM/STM with an r15 base or no registers. A compiler never emits them (SM3DL has none);
+/// data that discovery takes for code may. The runtime executes them, as it does other
+/// instructions this emitter does not translate.
+pub fn has_unpredictable_operands(raw: u32) -> bool {
+    if (raw >> 28) == 0xF {
+        return false;
+    }
+    let rn = (raw >> 16) & 0xF;
+    let rd = (raw >> 12) & 0xF;
+    let rs = (raw >> 8) & 0xF;
+    let rm = raw & 0xF;
+    let writeback = (raw & (1 << 24)) == 0 || (raw & (1 << 21)) != 0;
+    match (raw >> 25) & 7 {
+        // LDR/STR/LDRB/STRB, immediate offset (LDRB/STRB with Rt = 15 too)
+        0b010 => (writeback && rn == 15) || ((raw & (1 << 22)) != 0 && rd == 15),
+        // LDR/STR/LDRB/STRB, register offset
+        0b011 if (raw & 0x10) == 0 => {
+            (writeback && rn == 15) || rm == 15 || ((raw & (1 << 22)) != 0 && rd == 15)
+        }
+        // Media instructions
+        0b011 => {
+            let pc_in = |r: u32| r == 15;
+            match (raw >> 23) & 3 {
+                // Parallel add/subtract
+                0 => pc_in(rd) || pc_in(rn) || pc_in(rm),
+                // Packing, extension, saturation, reversal, select (Rn = 15 in SXTAB is SXTB)
+                1 => pc_in(rd) || pc_in(rm),
+                // SMLAD/SMLSD/SMUAD/SMUSD, SMLALD/SMLSLD, SMMUL/SMMLA/SMMLS (Ra = 15: no accumulator)
+                2 => {
+                    let long = (raw & 0x0070_0000) == 0x0040_0000;
+                    pc_in(rn) || pc_in(rs) || pc_in(rm) || (long && (pc_in(rd) || rd == rn))
+                }
+                // USAD8/USADA8, then SBFX/UBFX/BFI/BFC (Rn = 15 in BFI is BFC)
+                _ => {
+                    if (raw & 0x0070_0000) == 0 {
+                        pc_in(rn) || pc_in(rs) || pc_in(rm)
+                    } else {
+                        let extract = (raw & 0x0020_0000) != 0;
+                        pc_in(rd) || (extract && pc_in(rm))
+                    }
+                }
+            }
+        }
+        // LDM/STM
+        0b100 => rn == 15 || (raw & 0xFFFF) == 0,
+        0b000 if (raw & 0x90) == 0x90 && (raw & 0x60) != 0 => {
+            // LDRH/STRH/LDRSB/LDRSH/LDRD/STRD
+            let dual = (raw & (1 << 20)) == 0 && (raw & 0x40) != 0;
+            let reg_offset = (raw & (1 << 22)) == 0;
+            (writeback && rn == 15)
+                || (reg_offset && rm == 15)
+                || if dual { rd & 1 == 1 || rd == 14 } else { rd == 15 }
+        }
+        0b000 if (raw & 0x0F00_00F0) == 0x0000_0090 => {
+            // MUL/MLA/MLS, UMAAL, UMULL/UMLAL/SMULL/SMLAL (MUL has no accumulator)
+            let op = (raw >> 21) & 7;
+            let two_results = op == 2 || op >= 4;
+            rn == 15 || rs == 15 || rm == 15 || (op != 0 && rd == 15) || (two_results && rd == rn)
+        }
+        0b000 if (raw & 0x0FB0_0FF0) == 0x0100_0090 => {
+            // SWP/SWPB
+            rn == 15 || rd == 15 || rm == 15
+        }
+        0b000 if (raw & 0x0F80_0FF0) == 0x0180_0F90 => {
+            // LDREX/STREX (B/H/D): Rd is the status register of a store
+            let load = (raw & (1 << 20)) != 0;
+            let dual = (raw & 0x0060_0000) == 0x0020_0000;
+            let rt = if load { rd } else { rm };
+            rn == 15 || rd == 15 || rt == 15 || (dual && (rt & 1 == 1 || rt == 14))
+        }
+        0b000 if (raw & 0x0F90_0090) == 0x0100_0080 => {
+            // SMLA<x><y>, SMLAW<y>/SMULW<y>, SMLAL<x><y>, SMUL<x><y>
+            let op = (raw >> 21) & 3;
+            let accumulates = op == 0 || (op == 1 && (raw & 0x20) == 0) || op == 2;
+            rn == 15 || rs == 15 || rm == 15 || (accumulates && rd == 15) || (op == 2 && rd == rn)
+        }
+        0b000 if (raw & 0x0F90_00F0) == 0x0100_0050 => {
+            // QADD/QSUB/QDADD/QDSUB
+            rn == 15 || rd == 15 || rm == 15
+        }
+        0b000 if (raw & 0x0FFF_0FF0) == 0x016F_0F10 => rd == 15 || rm == 15, // CLZ
+        0b000 if (raw & 0x0FBF_0FFF) == 0x010F_0000 => rd == 15,             // MRS
+        _ => false,
+    }
+}
+
 impl<'a, 'b> FnEmitter<'a, 'b> {
     pub fn emit_shifted_register(
         &mut self,
@@ -1923,6 +2012,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.begin_cond(raw, cond_body_preserves_nzcv(raw) || self.is_folded_literal_load(raw, pc))
         };
 
+        if has_unpredictable_operands(raw) {
+            self.emit_exec_helper("sm3dl_asm_exec_misc", raw, pc, true, true, false);
+            self.end_cond(skip);
+            return;
+        }
+
         let op26 = (raw >> 26) & 3;
         if op26 == 0 {
             if (raw & 0x0200_0000) != 0 {
@@ -2792,5 +2887,67 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.emit_vfp(raw, pc);
         }
         self.end_cond(skip);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_unpredictable_operands;
+
+    #[test]
+    fn unpredictable_operands_are_left_to_the_runtime() {
+        for raw in [
+            0x082F_245Bu32, // stmdaeq pc!, {..}
+            0x99BF_1CB6,    // ldmibls pc!, {..}
+            0xE891_0000,    // ldm r1, {}
+            0xE17F_B5D8,    // ldrsb r11, [pc, #-88]!
+            0xE12F_C3BC,    // strh r12, [pc, -r12]!
+            0xE18B_E6F9,    // strd lr, pc, [r11, r9]
+            0xE180_F6D8,    // ldrd pc, [r0, r8]
+            0xE1C2_10D8,    // ldrd r1, [r2, #8] (odd first register)
+            0xE5BF_0004,    // ldr r0, [pc, #4]!
+            0xE79F_000F,    // ldr r0, [pc, pc]
+            0xE5D1_F000,    // ldrb pc, [r1]
+            0xE744_F418,    // smlald pc, r4, r8, r4
+            0xE741_1418,    // smlald r1, r1, r8, r4 (RdHi = RdLo)
+            0xE7AF_FE49,    // sbfx pc, r9, #28, #16
+            0xE6EF_F071,    // uxtb pc, r1
+            0xE00F_0291,    // mul pc, r1, r2
+            0xE0C1_1392,    // smull r1, r1, r2, r3 (RdHi = RdLo)
+            0xE16F_FF11,    // clz pc, r1
+            0xE10F_F000,    // mrs pc, cpsr
+            0xE1B0_FF9F,    // ldrexd pc, [r0]
+            0xE18F_2F91,    // strex r2, r1, [pc]
+            0xE10F_0081,    // smlabb pc, r1, r0, r0
+        ] {
+            assert!(has_unpredictable_operands(raw), "{raw:08x}");
+        }
+        for raw in [
+            0xE92D_4FF0u32, // push {r4-r11, lr}
+            0xE8BD_8FF0,    // pop {r4-r11, pc}
+            0xE59F_0010,    // ldr r0, [pc, #16]
+            0xE59F_F010,    // ldr pc, [pc, #16]
+            0xE79F_0100,    // ldr r0, [pc, r0, lsl #2]
+            0xE5BD_0004,    // ldr r0, [sp, #4]!
+            0xE58F_F000,    // str pc, [pc] (implementation defined, not unpredictable)
+            0xE1C2_00D8,    // ldrd r0, [r2, #8]
+            0xE1C2_00F8,    // strd r0, [r2, #8]
+            0xE0D1_00B2,    // ldrh r0, [r1], #2
+            0xE700_F211,    // smuad r0, r1, r2 (Ra = 15: no accumulator)
+            0xE751_F213,    // smmul r1, r3, r2
+            0xE781_F213,    // usad8 r1, r3, r2
+            0xE7DF_0F1F,    // bfc r0, #30, #2 (Rn = 15)
+            0xE6AF_0071,    // sxtb r0, r1 (Rn = 15)
+            0xE000_0291,    // mul r0, r1, r2
+            0xE0C1_0392,    // smull r0, r1, r2, r3
+            0xE1B0_2F9F,    // ldrexd r2, [r0]
+            0xE180_2F91,    // strex r2, r1, [r0]
+            0xE16F_0F11,    // clz r0, r1
+            0xE10F_0000,    // mrs r0, cpsr
+            0xE1A0_F00E,    // mov pc, lr
+            0xF57F_F01F,    // clrex
+        ] {
+            assert!(!has_unpredictable_operands(raw), "{raw:08x}");
+        }
     }
 }

@@ -8,7 +8,7 @@ use starboard_a64_elf::encode::ShiftKind;
 
 use crate::abi::*;
 use crate::emit_ops::*;
-use crate::emitter::alu::is_prefetch;
+use crate::emitter::alu::{has_unpredictable_operands, is_prefetch};
 use crate::emitter::FnEmitter;
 use crate::ir::{EdgeKind, IrBlock};
 use crate::liveness::instruction_effects_raw;
@@ -382,8 +382,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             || matches!(raw & 0xFFFF_FFF0, 0xF57F_F040 | 0xF57F_F050 | 0xF57F_F060)
         {
             self.emit_non_control(raw, pc);
-            let ft = block.successors.iter().find(|e| e.kind == EdgeKind::Fallthrough).unwrap().target.unwrap();
-            self.emit_goto_or_branch(ft);
+            match block.successors.iter().find(|e| e.kind == EdgeKind::Fallthrough).and_then(|e| e.target) {
+                Some(ft) => self.emit_goto_or_branch(ft),
+                // The last word of the code, or one before a word discovery could not decode
+                None => self.emit_return_flow_imm(5, pc.wrapping_add(4), 0),
+            }
+            return;
+        }
+
+        // UNPREDICTABLE operands (LDM pc!, {.., pc}, LDRB pc, ..): the runtime executes the
+        // instruction and resumes after it
+        if has_unpredictable_operands(raw) {
+            let skip = self.begin_cond(raw, false);
+            self.emit_exec_helper("sm3dl_asm_exec_misc", raw, pc, true, true, false);
+            self.emit_return_flow_imm(5, pc.wrapping_add(4), 0);
+            self.end_cond(skip);
+            if cond != 0xE {
+                self.emit_goto_or_branch(pc.wrapping_add(4));
+            }
             return;
         }
 
