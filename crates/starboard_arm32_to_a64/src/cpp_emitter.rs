@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use starboard_arm32::sha256::sha256_hex;
 
+use crate::emitter::alu::has_unpredictable_operands;
 use crate::ir::{EdgeKind, IrBlock, IrFunction, IrInsn, LiteralImage};
 use crate::liveness::{
     analyze_function_liveness, compute_interprocedural_flags, InterproceduralFlags, FLAG_C, FLAG_N,
@@ -1908,6 +1909,16 @@ impl<'a> FnCppCtx<'a> {
                 return Ok(());
             }
         }
+        // UNPREDICTABLE register operands (r15 bases, destinations and pairs): the runtime
+        // takes them, as in the AArch64 emitter, instead of the whole build failing.
+        if has_unpredictable_operands(raw) {
+            self.emit_cond(
+                out,
+                raw,
+                &[format!("return Sm3dlWholeAotFlow{{Sm3dlWholeAotFlowKind::Unsupported, 0x{pc:08X}U, 0x{raw:08X}U}};")],
+            );
+            return Ok(());
+        }
 
         let op26 = (raw >> 26) & 3;
         match op26 {
@@ -2123,6 +2134,14 @@ impl<'a> FnCppCtx<'a> {
         let item = *block.insns.last().ok_or("empty block")?;
         let raw = item.raw;
         let pc = item.pc;
+
+        // UNPREDICTABLE operands (LDM pc!, {.., pc}, LDRB pc, ..): the runtime takes the
+        // instruction; when its condition fails, the code goes on after it.
+        if has_unpredictable_operands(raw) {
+            self.emit_non_control(out, item, live_flags)?;
+            Self::emit_fallthrough_or_resume(out, block, pc, block_pcs);
+            return Ok(());
+        }
 
         // Architecturally inert hints overlapping loads to r15
         if raw == 0xF57F_F01F
