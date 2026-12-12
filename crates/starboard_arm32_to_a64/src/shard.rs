@@ -1472,12 +1472,14 @@ mod tests {
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
-        // AI1 + CJ1: `tst w9, #0x7FFFFFFF` (0x7200793F) appears ONLY inside the remaining operand-dependent
-        // ZA sites (`VDIV`/`VMLA`/`VMLS`), while `VADD`/`VSUB`/`VMUL`/`VNMUL`/`VSQRT` use inline branch-free
-        // `ccmn w9, w9, #4, eq` (0x3A49_0124) with zero `.cold` ZA stub!
+        // AI1 + CJ1: `tst w9, #0x7FFFFFFF` (0x7200793F) opens every `.cold` ZA stub (1 each in
+        // Sqrt/Mul/Add/Sub/Div + 2 each in Vmla/Vmls = 9): a zero result keeps its operand checks
+        // unless it is +0 from VADD/VSQRT, which `ccmp w9, #0, #4, eq` (0x7A40_0924) lets through.
         let tst_w9_cnt = words.iter().filter(|&&w| w == 0x7200_793F).count();
-        assert_eq!(tst_w9_cnt, 4, "AI1+CJ1: expected 4 remaining Za* tst w9 insns (Div/Vmla/Vmls), found {tst_w9_cnt}");
-        assert!(words.contains(&0x3A49_0124), "CJ1: missing branch-free `ccmn w9, w9, #4, eq` for zero-exact VFP ops");
+        assert_eq!(tst_w9_cnt, 9, "AI1+CJ1: expected 9 Za* tst w9 insns, found {tst_w9_cnt}");
+        let ccmp_w9_cnt = words.iter().filter(|&&w| w == 0x7A40_0924).count();
+        assert_eq!(ccmp_w9_cnt, 2, "CJ1: expected `ccmp w9, #0, #4, eq` on VADD and VSQRT, found {ccmp_w9_cnt}");
+        assert!(!words.contains(&0x3A49_0124), "CJ1: a -0 result must not skip its operand checks (`ccmn w9, w9`)");
         // AI2: `tbnz w11, #20, ...` (mask 0xFFF8_001F == 0x37A0_000B) appears in Ldm, Stm, Vldm, Vstm (>=4).
         let tbnz_w11_20 = words.iter().filter(|&&w| (w & 0xFFF8_001F) == 0x37A0_000B).count();
         assert!(tbnz_w11_20 >= 4, "AI2: expected Ldm+Stm+Vldm+Vstm two-page guards, found {tbnz_w11_20}");
@@ -2226,10 +2228,10 @@ mod tests {
         assert!(words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x3310_7C00), "AN4: missing bfxil #16,#16");
         // AN4: `orrs` with dead C/V must NOT emit slow `and w24, w24, #0x30000000` (0x1204_0718)!
         assert!(!words.iter().any(|&w| w == 0x1204_0718), "AN4: ORRS with dead C/V emitted slow w24 mask");
-        // AN5 + CJ1: exact +-0 FMUL needs no operand test and no `.cold` ZA stub:
-        // uses branch-free `ccmn w9, w9, #4, eq` (0x3A49_0124) directly in `.hot`.
-        assert!(words.contains(&0x3A49_0124), "AN5+CJ1: missing branch-free `ccmn w9, w9, #4, eq`");
-        assert!(!words.iter().any(|&w| w == 0x7A40_1964), "AN5: FMUL zero path still tests its operands");
+        // AN5: an FMUL zero keeps its operand test (`ccmp w11, #0, #4, ne`, 0x7A40_1964): the
+        // reference flushes a denormal operand to +0, so -denormal * -3 is -0 there, +0 on the host.
+        assert!(words.iter().any(|&w| w == 0x7A40_1964), "AN5: FMUL zero path must test its operands");
+        assert!(!words.contains(&0x3A49_0124), "AN5: FMUL zero must not skip its operand test (`ccmn w9, w9`)");
     }
 
     #[test]
@@ -3691,10 +3693,12 @@ mod tests {
         assert!(plan1.use_fpscr_cache && plan1.fpscr_bad_reg.is_none(), "AU1a/AU4 test requires w8 spill");
         let (elf1, _) = compile_shard_to_elf(0, &funcs, &[1], &ctx, true, None).unwrap();
         let w1: Vec<u32> = elf1.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        // AU3 + CJ1: the loop's VADD/VMUL zero paths use branch-free `ccmn w9, w9, #4, eq` (0x3A49_0124)
-        // directly in `.hot`, with no operand tests (`tst w12, #0xFF80_0000` / `tst w12, #0x7F80_0000`).
-        assert!(w1.contains(&0x3A49_0124), "AU3+CJ1: missing branch-free `ccmn w9, w9, #4, eq` in loop ZA");
-        assert!(!w1.contains(&0x7209_219F), "AU3: loop ZA zero path still tests its operands");
+        // AU3 + CJ1: the loop's VADD +0 passes `ccmp w9, #0, #4, eq` (0x7A40_0924); its -0 and the
+        // VMUL zeros keep the AU3 operand test `tst w12, #0xFF80_0000` (0x7209_219F), not the
+        // legacy `tst w12, #0x7F80_0000` (0x7209_1D9F).
+        assert!(w1.contains(&0x7A40_0924), "AU3+CJ1: missing `ccmp w9, #0, #4, eq` for the loop VADD");
+        assert!(w1.contains(&0x7209_219F), "AU3: loop ZA zero paths must test their operands");
+        assert!(!w1.contains(&0x3A49_0124), "AU3: loop ZA must not accept -0 without operand tests");
         assert!(!w1.contains(&0x7209_1D9F), "AU3: unexpected legacy `tst w12, #0x7F80_0000` in loop ZA");
         // AU1a + AU4: `ldr w8, [sp, #32]` (0xB940_23E8) should NOT be emitted inside the loop body
         // (1 in fwd_lbl + cold slow paths only). Check `cbnz w8` count == 2 (VADDNE + VMUL) while
@@ -5811,7 +5815,8 @@ mod tests {
         assert!(w1.contains(&0x3100_0610), "BI4b: missing fused `adds w16, w16, #1`");
         assert!(w1.contains(&0x3100_0631), "BI4b: missing fused `adds w17, w17, #1`");
 
-        // BG1 + CJ1 check: `f_vfp_loop` uses branch-free `tst w10, #0x7f000000; ccmn w9, w9, #4, eq; b.ne slow`!
+        // BG1 + CJ1 check: `f_vfp_loop`'s VADD uses branch-free `tst w10, #0x7f000000; ccmp w9, #0, #4, eq;
+        // b.ne za_lbl` (normal and +0 results stay in `.hot`).
         let (elf2, _) = compile_shard_to_elf(1, &funcs, &[1], &ctx, true, None).unwrap();
         let w2: Vec<u32> = elf2.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         assert!(
@@ -5819,8 +5824,8 @@ mod tests {
             "BG1: loop VFP ZA should not call ShardHelper::Za*"
         );
         assert!(
-            w2.windows(3).any(|w| w[0] == 0x7208_195F && w[1] == 0x3A49_0124 && (w[2] & 0xFF00_001F) == 0x5400_0001),
-            "CJ1: loop VFP op must emit branch-free `.hot` `tst w10, #0x7f000000; ccmn w9, w9, #4, eq; b.ne slow`"
+            w2.windows(3).any(|w| w[0] == 0x7208_195F && w[1] == 0x7A40_0924 && (w[2] & 0xFF00_001F) == 0x5400_0001),
+            "CJ1: loop VADD must emit branch-free `.hot` `tst w10, #0x7f000000; ccmp w9, #0, #4, eq; b.ne`"
         );
 
         // BG2b + CC1: `f_memcpy` emits pipelined 32B post-indexed `stp q0, q1, [x<ptr_c>], #32`
@@ -12848,9 +12853,9 @@ mod tests {
 
     #[test]
     fn test_batch_cj_branchless_zero_exact_vfp() {
-        // CJ1: Verify f32 (`VADD`, `VSUB`, `VMUL`, `VNMUL`, `VSQRT`) and f64 (`VADD.F64`, `VMUL.F64`)
-        // emit branch-free `ccmn w9, w9, #4, eq` (0x3A49_0124) / `ccmn x9, x9, #4, eq` (0xBA49_0124)
-        // with ZERO `tst w9, #0x7FFF_FFFF` `.cold` stubs, while `VDIV.F32` keeps its operand-checking ZA stub!
+        // CJ1: f32 `VADD`/`VSQRT` and `VADD.F64` let a +0 result through branch-free (`ccmp w9/x9, #0,
+        // #4, eq`); `VSUB`, `VMUL`, `VNMUL` zeros and every -0 keep their operand checks, and `VDIV.F32`
+        // keeps its operand-checking ZA stub.
         let pc_exact = 0x0010_0500u32;
         let pc_div = 0x0010_0600u32;
         let f_exact = IrFunction {
@@ -12936,11 +12941,16 @@ mod tests {
 
         let (elf_exact, _) = compile_shard_to_elf(75, &funcs, &[0], &ctx, true, None).unwrap();
         let w_exact = extract_text(&elf_exact);
-        let ccmn32 = w_exact.iter().filter(|&&w| w == 0x3A49_0124).count();
-        let ccmn64 = w_exact.iter().filter(|&&w| w == 0xBA49_0124).count();
-        assert_eq!(ccmn32, 5, "CJ1: expected 5 f32 `ccmn w9, w9, #4, eq` guards, got {ccmn32}");
-        assert_eq!(ccmn64, 2, "CJ1: expected 2 f64 `ccmn x9, x9, #4, eq` guards, got {ccmn64}");
-        assert!(!w_exact.contains(&0x7200_793F), "CJ1: zero-exact VFP ops must emit ZERO `tst w9, #0x7FFF_FFFF` cold stubs");
+        // Only a +0 from VADD/VSQRT (f32) and VADD.F64 is the reference model's result whatever the
+        // operands (it flushes to +0; ARMv8 keeps the sign): `ccmp w9/x9, #0, #4, eq`. Every f32 op
+        // keeps a `.cold` ZA stub for -0 and the other kinds' zeros; VMUL.F64 zeros go to the slow path.
+        let ccmp32 = w_exact.iter().filter(|&&w| w == 0x7A40_0924).count();
+        let ccmp64 = w_exact.iter().filter(|&&w| w == 0xFA40_0924).count();
+        assert_eq!(ccmp32, 2, "CJ1: expected 2 f32 `ccmp w9, #0, #4, eq` guards (VADD, VSQRT), got {ccmp32}");
+        assert_eq!(ccmp64, 1, "CJ1: expected 1 f64 `ccmp x9, #0, #4, eq` guard (VADD.F64), got {ccmp64}");
+        let stubs = w_exact.iter().filter(|&&w| w == 0x7200_793F).count();
+        assert_eq!(stubs, 5, "CJ1: expected a `.cold` ZA stub for each of the 5 f32 ops, got {stubs}");
+        assert!(!w_exact.contains(&0x3A49_0124) && !w_exact.contains(&0xBA49_0124), "CJ1: -0 must not skip checks");
 
         let (elf_div, _) = compile_shard_to_elf(76, &funcs, &[1], &ctx, true, None).unwrap();
         let w_div = extract_text(&elf_div);

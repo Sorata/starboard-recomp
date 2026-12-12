@@ -1253,17 +1253,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             }
                         }
                     }
-                    // Verify normal finite double exponent (1..=2046); for zero-exact ops in vfp_mode 2
-                    // (VADD/VSUB/VMUL/VSQRT), ±0.0 also falls straight through via `ccmn x9, x9, #4, eq` (CJ1).
+                    // Verify normal finite double exponent (1..=2046); for VADD/VSQRT in vfp_mode 2
+                    // a +0.0 result also falls straight through via `ccmp x9, #0, #4, eq` (CJ1): the
+                    // reference model flushes to +0, so a host +0 is its result, a host -0 may not be
+                    // (see `za_zero_result_exact_f64`); VSUB/VMUL zeros keep the slow path.
                     self.hot().fmov_x_d(9, 2);
                     self.hot().ubfx_x(10, 9, 52, 11);
                     self.hot().add_w_imm(10, 10, 1);
                     self.hot().tst_w_imm(10, 0x7FE);
                     let f64_zero_exact = self.ctx.cfg.vfp_mode == 2
-                        && (unary == 0x0EB1_0BC0
-                            || matches!(ternary, 0x0E30_0B00 | 0x0E30_0B40 | 0x0E20_0B00));
+                        && (unary == 0x0EB1_0BC0 || ternary == 0x0E30_0B00);
                     if f64_zero_exact {
-                        self.hot().ccmn_x_reg(9, 9, 4, CC_EQ);
+                        self.hot().ccmp_x_imm(9, 0, 4, CC_EQ);
                         self.emit_cold_b(CC_NE, slow_lbl);
                     } else {
                         self.emit_cold_b(CC_EQ, slow_lbl);
@@ -1501,23 +1502,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().fmov_w_s(9, res_s);
                     self.hot().add_w_imm(10, 9, 0x0080_0000);
                     self.hot().tst_w_imm(10, 0x7F00_0000);
-                    if use_za && matches!(za_kind, ZaKind::Add | ZaKind::Sub | ZaKind::Mul | ZaKind::Sqrt) {
-                        // CJ1: Exact ±0.0 from FADD/FSUB/FMUL/FNMUL/VSQRT matches FZ=1/RN guest bits
-                        // unconditionally (see `za_zero_result_exact`). `ccmn w9, w9, #4, eq` sets Z=1
-                        // for normal floats and ±0.0 (w9+w9 == 0) and Z=0 only for subnormals/Inf/NaN:
-                        // 0 taken branches on ±0.0 and 0 `.cold` ZA stub!
-                        self.hot().ccmn_w_reg(9, 9, 4, CC_EQ);
-                        self.emit_cold_b(CC_NE, slow_lbl);
-                        if let Some(dp) = dst_p {
-                            if res_s != dp as u32 {
-                                self.hot().mov_v16b(dp as u32, res_s);
-                            }
-                        } else {
-                            self.hot().str_s(res_s, 23, dst_off);
-                        }
-                        self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
-                        return;
-                    }
+                    // CJ1: a +0.0 from FADD/VSQRT is the reference model's result whatever the
+                    // operands (it flushes denormal operands and tiny results to +0; see
+                    // `za_zero_result_exact`): `ccmp w9, #0, #4, eq` lets it through with normal
+                    // results. -0.0 and FSUB/FMUL/FNMUL zeros keep the operand checks below
+                    // (-0 - (-denormal) is +0 on the host, -0 in the reference).
+                    let plus_zero_exact = matches!(za_kind, ZaKind::Add | ZaKind::Sqrt);
                     if use_za {
                         // BG1 (B59 settled on native ARM64): Outline zero-aware checks to `.cold` by
                         // default so `.hot` stays 5 straight-line insns with 0 taken branches on
@@ -1527,7 +1517,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         // keeps the full ZA check inline in `.hot`.
                         let ok_lbl = self.new_label();
                         if !self.ctx.cfg.enable_za_outline {
-                            self.hot().b_cond_lbl(CC_NE, ok_lbl);
+                            if plus_zero_exact {
+                                self.hot().ccmp_w_imm(9, 0, 4, CC_EQ);
+                                self.hot().b_cond_lbl(CC_EQ, ok_lbl);
+                            } else {
+                                self.hot().b_cond_lbl(CC_NE, ok_lbl);
+                            }
                             self.hot().tst_w_imm(9, 0x7FFF_FFFF);
                             self.emit_cold_b(CC_NE, slow_lbl);
                             match za_kind {
@@ -1536,11 +1531,39 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                     self.hot().tst_w_imm(10, 0x7FFF_FFFF);
                                     self.emit_cold_b(CC_NE, slow_lbl);
                                 }
-                                // An exact +-0 from FADD/FSUB/FMUL/FNMUL is the guest's own result
-                                // in the guarded FZ=1/RN mode (exact cancellation or zero operands
-                                // give the same signed zero; an underflowed product is +-0 with
-                                // the XOR sign on both, flushed or not): see za_zero_result_exact.
-                                ZaKind::Mul | ZaKind::Add | ZaKind::Sub => {}
+                                ZaKind::Mul => {
+                                    self.hot().fmov_w_s(10, za_s0);
+                                    self.hot().fmov_w_s(11, za_s1);
+                                    self.hot().ands_w_imm(10, 10, 0x7FFF_FFFF);
+                                    self.hot().and_w_imm(11, 11, 0x7FFF_FFFF);
+                                    self.hot().ccmp_w_imm(11, 0, 4, CC_NE);
+                                    self.emit_cold_b(CC_NE, slow_lbl);
+                                    self.hot().orr_w(12, 10, 11);
+                                    // AU3: bit 31 is 0; w12==0 wraps to 0xFFFF_FFFF (ok),
+                                    // subnormals & 0x0080_0000 map to 0..=0x7F_FFFF (slow).
+                                    self.hot().sub_w_imm(12, 12, 1);
+                                    self.hot().tst_w_imm(12, 0xFF80_0000);
+                                    self.emit_cold_b(CC_EQ, slow_lbl);
+                                }
+                                ZaKind::Add | ZaKind::Sub => {
+                                    let cancel_lbl = self.new_label();
+                                    self.hot().fmov_w_s(10, za_s0);
+                                    self.hot().fmov_w_s(11, za_s1);
+                                    self.hot().eor_w(12, 10, 11);
+                                    if za_kind == ZaKind::Add {
+                                        self.hot().eor_w_imm(12, 12, 0x8000_0000);
+                                    }
+                                    self.hot().cbz_lbl(0, 12, cancel_lbl);
+                                    self.hot().orr_w(12, 10, 11);
+                                    self.hot().tst_w_imm(12, 0x7FFF_FFFF);
+                                    self.emit_cold_b(CC_NE, slow_lbl);
+                                    self.hot().b_lbl(ok_lbl);
+                                    self.hot().bind(cancel_lbl);
+                                    self.hot().and_w_imm(12, 10, 0x7FFF_FFFF);
+                                    self.hot().sub_w_imm(12, 12, 1);
+                                    self.hot().tst_w_imm(12, 0xFF80_0000);
+                                    self.emit_cold_b(CC_EQ, slow_lbl);
+                                }
                                 ZaKind::Div => {
                                     let inf_lbl = self.new_label();
                                     self.hot().fmov_w_s(10, za_s0);
@@ -1596,7 +1619,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             }
                         } else {
                             let za_lbl = self.new_label();
-                            self.emit_cold_b(CC_EQ, za_lbl);
+                            if plus_zero_exact {
+                                self.hot().ccmp_w_imm(9, 0, 4, CC_EQ);
+                                self.emit_cold_b(CC_NE, za_lbl);
+                            } else {
+                                self.emit_cold_b(CC_EQ, za_lbl);
+                            }
                             self.hot().bind(ok_lbl);
                             if let Some(dp) = dst_p {
                                 if res_s != dp as u32 {
@@ -1617,9 +1645,37 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                     self.scratch.cold.tst_w_imm(10, 0x7FFF_FFFF);
                                     self.emit_cold_b_to_cold(CC_NE, slow_lbl);
                                 }
-                                // Exact +-0 results of FADD/FSUB/FMUL/FNMUL need no operand check
-                                // (see the in-line variant above and za_zero_result_exact).
-                                ZaKind::Mul | ZaKind::Add | ZaKind::Sub => {}
+                                ZaKind::Mul => {
+                                    self.scratch.cold.fmov_w_s(10, za_s0);
+                                    self.scratch.cold.fmov_w_s(11, za_s1);
+                                    self.scratch.cold.ands_w_imm(10, 10, 0x7FFF_FFFF);
+                                    self.scratch.cold.and_w_imm(11, 11, 0x7FFF_FFFF);
+                                    self.scratch.cold.ccmp_w_imm(11, 0, 4, CC_NE);
+                                    self.emit_cold_b_to_cold(CC_NE, slow_lbl);
+                                    self.scratch.cold.orr_w(12, 10, 11);
+                                    self.scratch.cold.sub_w_imm(12, 12, 1);
+                                    self.scratch.cold.tst_w_imm(12, 0xFF80_0000);
+                                    self.emit_cold_b_to_cold(CC_EQ, slow_lbl);
+                                }
+                                ZaKind::Add | ZaKind::Sub => {
+                                    let cancel_lbl = self.new_label();
+                                    self.scratch.cold.fmov_w_s(10, za_s0);
+                                    self.scratch.cold.fmov_w_s(11, za_s1);
+                                    self.scratch.cold.eor_w(12, 10, 11);
+                                    if za_kind == ZaKind::Add {
+                                        self.scratch.cold.eor_w_imm(12, 12, 0x8000_0000);
+                                    }
+                                    self.scratch.cold.cbz_lbl(0, 12, cancel_lbl);
+                                    self.scratch.cold.orr_w(12, 10, 11);
+                                    self.scratch.cold.tst_w_imm(12, 0x7FFF_FFFF);
+                                    self.emit_cold_b_to_cold(CC_NE, slow_lbl);
+                                    self.scratch.cold.b_lbl(ok_lbl);
+                                    self.scratch.cold.bind(cancel_lbl);
+                                    self.scratch.cold.and_w_imm(12, 10, 0x7FFF_FFFF);
+                                    self.scratch.cold.sub_w_imm(12, 12, 1);
+                                    self.scratch.cold.tst_w_imm(12, 0xFF80_0000);
+                                    self.emit_cold_b_to_cold(CC_EQ, slow_lbl);
+                                }
                                 ZaKind::Div => {
                                     let inf_lbl = self.new_label();
                                     self.scratch.cold.fmov_w_s(10, za_s0);
@@ -2062,10 +2118,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
 #[cfg(test)]
 mod tests {
-    // The guest's VFP in the mode the fast path guards (FPSCR.FZ=1, round to
-    // nearest): denormal operands read as zeros of their sign, denormal
-    // results become zeros of their sign. The host computes plain IEEE.
-    fn flush(x: f32) -> f32 {
+    // In the mode the fast paths guard (FPSCR.FZ=1, round to nearest) the host
+    // runs with the same FZ in FPCR. ARMv8 flushes a denormal operand or result
+    // to a zero OF ITS SIGN; the reference model the native code must match bit
+    // for bit (starboard-ctr upstream/recomp/a32_vfp_scalar.cpp and
+    // a32_vfp_binary64.cpp, the VFP11 behaviour) flushes both to +0.
+    fn host_flush(x: f32) -> f32 {
         if x.is_subnormal() {
             if x.is_sign_negative() { -0.0 } else { 0.0 }
         } else {
@@ -2073,23 +2131,38 @@ mod tests {
         }
     }
 
-    fn guest(a: f32, b: f32, op: fn(f32, f32) -> f32) -> f32 {
-        flush(op(flush(a), flush(b)))
+    fn reference_flush(x: f32) -> f32 {
+        if x.is_subnormal() { 0.0 } else { x }
     }
 
-    /// An exact +-0 the host computes for FADD, FSUB, FMUL or FNMUL is bit for bit
-    /// the guest's result, so the zero-aware check needs no operand test for them.
-    #[test]
-    fn za_zero_result_exact() {
-        let ops: [(&str, fn(f32, f32) -> f32); 4] = [
-            ("add", |a, b| a + b),
-            ("sub", |a, b| a - b),
-            ("mul", |a, b| a * b),
-            ("nmul", |a, b| -(a * b)),
-        ];
+    fn host(a: f32, b: f32, op: fn(f32, f32) -> f32) -> f32 {
+        host_flush(op(host_flush(a), host_flush(b)))
+    }
+
+    fn reference(a: f32, b: f32, op: fn(f32, f32) -> f32) -> f32 {
+        reference_flush(op(reference_flush(a), reference_flush(b)))
+    }
+
+    // The emitted operand checks for a zero result (`.cold` / in-line ZA arms).
+    fn mul_zero_accepted(a: f32, b: f32) -> bool {
+        let (x, y) = (a.to_bits() & 0x7FFF_FFFF, b.to_bits() & 0x7FFF_FFFF);
+        (x == 0 || y == 0) && ((x | y).wrapping_sub(1) & 0xFF80_0000) != 0
+    }
+
+    fn add_sub_zero_accepted(a: f32, b: f32, add: bool) -> bool {
+        let sign = if add { 0x8000_0000 } else { 0 };
+        if (a.to_bits() ^ b.to_bits() ^ sign) == 0 {
+            ((a.to_bits() & 0x7FFF_FFFF).wrapping_sub(1) & 0xFF80_0000) != 0
+        } else {
+            ((a.to_bits() | b.to_bits()) & 0x7FFF_FFFF) == 0
+        }
+    }
+
+    fn values() -> Vec<f32> {
         let mut values: Vec<f32> = vec![
-            0.0, -0.0, 1.0, -1.0, 0.5, 3.0e-39, -3.0e-39, 1.0e-45, -1.0e-45, 1.0e-40,
-            f32::MIN_POSITIVE, -f32::MIN_POSITIVE, 1.0e-20, -1.0e-20, 1.0e-30, 2.0e-26, 1.0e20, f32::MAX,
+            0.0, -0.0, 1.0, -1.0, 0.5, 3.0, -3.0, 3.0e-39, -3.0e-39, 1.0e-45, -1.0e-45, 1.0e-40,
+            f32::MIN_POSITIVE, -f32::MIN_POSITIVE, 1.5 * f32::MIN_POSITIVE, -1.5 * f32::MIN_POSITIVE,
+            1.0e-20, -1.0e-20, 1.0e-30, -1.0e-30, 2.0e-26, 1.0e20, f32::MAX,
         ];
         for bits in [0x0000_0001u32, 0x0040_0000, 0x007F_FFFF, 0x0080_0000, 0x0080_0001, 0x0100_0000] {
             values.push(f32::from_bits(bits));
@@ -2106,71 +2179,135 @@ mod tests {
                 values.push(-x);
             }
         }
-        let mut zeros = 0usize;
+        values
+    }
+
+    /// A host +0 from FADD or VSQRT is the reference's result whatever the
+    /// operands, so `ccmp w9, #0` lets it through; every other zero the fast path
+    /// accepts passes the operand checks, which make it the reference's result too.
+    #[test]
+    fn za_zero_result_exact() {
+        let add: fn(f32, f32) -> f32 = |a, b| a + b;
+        let sub: fn(f32, f32) -> f32 = |a, b| a - b;
+        let mul: fn(f32, f32) -> f32 = |a, b| a * b;
+        let nmul: fn(f32, f32) -> f32 = |a, b| -(a * b);
+        let values = values();
+        let (mut plus_zeros, mut checked_zeros) = (0usize, 0usize);
         for &a in &values {
             for &b in values.iter().step_by(7).chain([a, -a].iter()) {
-                for (name, op) in ops {
-                    let host = op(a, b);
-                    if host.to_bits() & 0x7FFF_FFFF != 0 {
+                for (name, op, plus_zero_exact) in
+                    [("add", add, true), ("sub", sub, false), ("mul", mul, false), ("nmul", nmul, false)]
+                {
+                    let h = host(a, b, op);
+                    if h.to_bits() & 0x7FFF_FFFF != 0 {
                         continue;
                     }
-                    zeros += 1;
-                    let want = guest(a, b, op);
+                    let accepted = if plus_zero_exact && h.to_bits() == 0 {
+                        plus_zeros += 1;
+                        true
+                    } else {
+                        match name {
+                            "add" => add_sub_zero_accepted(a, b, true),
+                            "sub" => add_sub_zero_accepted(a, b, false),
+                            _ => mul_zero_accepted(a, b),
+                        }
+                    };
+                    if !accepted {
+                        continue;
+                    }
+                    checked_zeros += 1;
+                    let want = reference(a, b, op);
                     assert_eq!(
-                        host.to_bits(),
+                        h.to_bits(),
                         want.to_bits(),
-                        "{name}({:#010x}, {:#010x}): host {:#010x} guest {:#010x}",
+                        "{name}({:#010x}, {:#010x}): host {:#010x} reference {:#010x}",
                         a.to_bits(),
                         b.to_bits(),
-                        host.to_bits(),
+                        h.to_bits(),
                         want.to_bits()
                     );
                 }
             }
-        }
-        assert!(zeros > 5_000, "too few zero results checked: {zeros}");
-        // Control: FDIV keeps its operand test (0 / denormal is +0 on the host, NaN on the guest).
-        let div: fn(f32, f32) -> f32 = |a, b| a / b;
-        let tiny = f32::from_bits(1);
-        assert_eq!(div(0.0, tiny).to_bits(), 0);
-        assert!(guest(0.0, tiny, div).is_nan());
-
-        // VSQRT.F32: exact +-0 result occurs iff input is +-0, matching FZ=1/RN bit-for-bit.
-        for &a in &values {
-            let host = a.sqrt();
-            if host.to_bits() & 0x7FFF_FFFF == 0 {
-                let want = flush(flush(a).sqrt());
-                assert_eq!(host.to_bits(), want.to_bits());
+            // VSQRT.F32: +0 directly, -0 only from an exact -0 input.
+            let h = host_flush(host_flush(a).sqrt());
+            if h.to_bits() & 0x7FFF_FFFF == 0 && (h.to_bits() == 0 || a.to_bits() & 0x7FFF_FFFF == 0) {
+                assert_eq!(h.to_bits(), reference_flush(reference_flush(a).sqrt()).to_bits());
             }
         }
+        assert!(plus_zeros > 1_000 && checked_zeros > 5_000, "too few zeros: {plus_zeros} {checked_zeros}");
 
-        // Binary64 (VADD/VSUB/VMUL/VSQRT): same exact +-0 property under FZ=1/RN.
-        let flush64 = |x: f64| -> f64 {
+        // Why -0 and FMUL zeros keep their checks: the two flushes differ there.
+        let neg_tiny = f32::from_bits(0x8000_0001);
+        assert_eq!(host(neg_tiny, -3.0, mul).to_bits(), 0);
+        assert_eq!(reference(neg_tiny, -3.0, mul).to_bits(), 0x8000_0000);
+        assert!(!mul_zero_accepted(neg_tiny, -3.0));
+        assert_eq!(host(neg_tiny, neg_tiny, add).to_bits(), 0x8000_0000);
+        assert_eq!(reference(neg_tiny, neg_tiny, add).to_bits(), 0);
+        assert!(!add_sub_zero_accepted(neg_tiny, neg_tiny, true));
+        assert_eq!(host(-0.0, neg_tiny, sub).to_bits(), 0);
+        assert_eq!(reference(-0.0, neg_tiny, sub).to_bits(), 0x8000_0000);
+        assert!(!add_sub_zero_accepted(-0.0, neg_tiny, false));
+        let (m, m15) = (f32::MIN_POSITIVE, 1.5 * f32::MIN_POSITIVE);
+        assert_eq!(host(m, m15, sub).to_bits(), 0x8000_0000);
+        assert_eq!(reference(m, m15, sub).to_bits(), 0);
+        assert_eq!(host_flush(host_flush(neg_tiny).sqrt()).to_bits(), 0x8000_0000);
+        assert_eq!(reference_flush(reference_flush(neg_tiny).sqrt()).to_bits(), 0);
+
+        // Control: FDIV keeps its operand test (0 / denormal is +0 on an IEEE host, NaN here).
+        let div: fn(f32, f32) -> f32 = |a, b| a / b;
+        assert_eq!(div(0.0, f32::from_bits(1)).to_bits(), 0);
+        assert!(reference(0.0, f32::from_bits(1), div).is_nan());
+    }
+
+    /// Binary64 VADD/VSQRT: the same +0 rule (VSUB.F64/VMUL.F64 zeros take the slow path).
+    #[test]
+    fn za_zero_result_exact_f64() {
+        let host_flush = |x: f64| -> f64 {
             if x.is_subnormal() {
                 if x.is_sign_negative() { -0.0 } else { 0.0 }
             } else {
                 x
             }
         };
-        let dvals: [f64; 12] = [
-            0.0, -0.0, 1.0, -1.0, f64::from_bits(1), f64::from_bits(1 | (1u64 << 63)),
+        let reference_flush = |x: f64| -> f64 { if x.is_subnormal() { 0.0 } else { x } };
+        let mut dvals: Vec<f64> = vec![
+            0.0, -0.0, 1.0, -1.0, 3.0, -3.0, f64::from_bits(1), f64::from_bits(1 | (1u64 << 63)),
             f64::from_bits(0x000F_FFFF_FFFF_FFFF), f64::from_bits(0x800F_FFFF_FFFF_FFFF),
-            f64::MIN_POSITIVE, -f64::MIN_POSITIVE, 1e-200, -1e-200,
+            f64::MIN_POSITIVE, -f64::MIN_POSITIVE, 1.5 * f64::MIN_POSITIVE, -1.5 * f64::MIN_POSITIVE,
+            1e-200, -1e-200, 1e-160, -1e-160,
         ];
-        let dops: [fn(f64, f64) -> f64; 3] = [|a, b| a + b, |a, b| a - b, |a, b| a * b];
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..400 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let x = f64::from_bits(state);
+            if x.is_finite() {
+                dvals.push(x);
+                dvals.push(-x);
+            }
+        }
+        let dops: [fn(f64, f64) -> f64; 1] = [|a, b| a + b];
+        let mut plus_zeros = 0usize;
         for &a in &dvals {
-            let hs = a.sqrt();
-            if hs.to_bits() & 0x7FFF_FFFF_FFFF_FFFF == 0 {
-                assert_eq!(hs.to_bits(), flush64(flush64(a).sqrt()).to_bits());
+            let hs = host_flush(host_flush(a).sqrt());
+            if hs.to_bits() == 0 {
+                assert_eq!(reference_flush(reference_flush(a).sqrt()).to_bits(), 0);
             }
             for &b in &dvals {
                 for op in dops {
-                    let h = op(a, b);
-                    if h.to_bits() & 0x7FFF_FFFF_FFFF_FFFF == 0 {
-                        assert_eq!(h.to_bits(), flush64(op(flush64(a), flush64(b))).to_bits());
+                    if host_flush(op(host_flush(a), host_flush(b))).to_bits() == 0 {
+                        plus_zeros += 1;
+                        assert_eq!(reference_flush(op(reference_flush(a), reference_flush(b))).to_bits(), 0);
                     }
                 }
             }
         }
+        assert!(plus_zeros > 100, "too few +0 results: {plus_zeros}");
+        let neg_tiny = f64::from_bits(1 | (1u64 << 63));
+        assert_eq!(host_flush(host_flush(neg_tiny) * -3.0).to_bits(), 0);
+        assert_eq!(reference_flush(reference_flush(neg_tiny) * -3.0).to_bits(), 1u64 << 63);
+        assert_eq!(host_flush(-0.0 - host_flush(neg_tiny)).to_bits(), 0);
+        assert_eq!((-0.0 - reference_flush(neg_tiny)).to_bits(), 1u64 << 63);
     }
 }
