@@ -428,6 +428,12 @@ struct Machine {
 
 impl Machine {
     fn new(funcs: &[IrFunction], za_outline: bool) -> Option<Self> {
+        Self::new_with_code(funcs, za_outline, None)
+    }
+
+    /// As `new`, with the program bytes at `code.0` for folding PC-relative literals.
+    fn new_with_code(funcs: &[IrFunction], za_outline: bool, code: Option<(u32, &[u8])>) -> Option<Self> {
+        let literals = code.map(|(base, bytes)| crate::ir::LiteralImage::new(base, bytes));
         let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
         let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
         let ext_set = HashSet::new();
@@ -443,7 +449,7 @@ impl Machine {
             function_entries: &fn_entries,
             external_entries: &ext_set,
             external_access: &ext_access,
-            literal_image: None,
+            literal_image: literals.as_ref(),
             callee_flags: Some(&cf),
             program_info: Some(&pinfo),
         };
@@ -535,6 +541,21 @@ impl Machine {
         REGION_GUEST.store(guest as u64, Ordering::Relaxed);
         REGION_HOST.store(host.as_ptr() as u64, Ordering::Relaxed);
         REGION_LEN.store(host.len() as u64, Ordering::Relaxed);
+    }
+
+    /// Maps guest `[guest, guest + host.len())` for fast reads only (the program's code,
+    /// for PC-relative literals that are not folded). The runtime stubs keep `map_region`'s.
+    fn map_read_only(&mut self, guest: u32, host: &mut [u8], pages: &mut Vec<[u64; 4]>) {
+        assert!(guest & 0xFFF == 0 && host.len() % 4096 == 0 && (guest as usize & 0xFFFFF) + host.len() <= 1 << 20);
+        pages.clear();
+        pages.resize(256, [0; 4]);
+        for i in 0..host.len() / 4096 {
+            let page = (guest >> 12) as usize + i;
+            let h = host.as_mut_ptr() as u64 + 4096 * i as u64;
+            self.flat[page] = h.wrapping_sub((page as u64) << 12);
+            pages[page & 0xFF] = [h, 0, 0, h];
+        }
+        self.memory[(OFF_MEM_FAST_GROUPS / 8) as usize + (guest >> 20) as usize] = pages.as_ptr() as u64;
     }
 
     fn set_r(&mut self, i: usize, v: u32) {
@@ -1274,16 +1295,27 @@ struct Guest<'a> {
     /// Accesses at or above this address are refused unless `stack_ok` (sp-based).
     stack_from: u32,
     stack_ok: bool,
+    /// Read-only bytes at `PROGRAM_BASE` (the program, for PC-relative literals).
+    code: &'a [u8],
 }
 impl<'a> Guest<'a> {
     fn new(base: u32, bytes: &'a mut [u8]) -> Self {
-        Guest { base, bytes, stack_from: u32::MAX, stack_ok: true }
+        Guest { base, bytes, stack_from: u32::MAX, stack_ok: true, code: &[] }
+    }
+    fn in_code(&self, a: u32, n: u32) -> bool {
+        a >= PROGRAM_BASE && (a as u64 + n as u64) <= PROGRAM_BASE as u64 + self.code.len() as u64
     }
     fn inside(&self, a: u32, n: u32) -> bool {
         let end = a as u64 + n as u64;
-        a >= self.base && end <= self.base as u64 + self.bytes.len() as u64 && (self.stack_ok || end <= self.stack_from as u64)
+        self.in_code(a, n)
+            || (a >= self.base
+                && end <= self.base as u64 + self.bytes.len() as u64
+                && (self.stack_ok || end <= self.stack_from as u64))
     }
     fn read(&self, a: u32, n: u32) -> u32 {
+        if self.in_code(a, n) {
+            return (0..n).fold(0u32, |v, i| v | (self.code[(a - PROGRAM_BASE + i) as usize] as u32) << (8 * i));
+        }
         (0..n).fold(0u32, |v, i| v | (self.bytes[(a - self.base + i) as usize] as u32) << (8 * i))
     }
     fn write(&mut self, a: u32, n: u32, v: u32) {
@@ -1734,8 +1766,8 @@ const RETURN_PC: u32 = 0x00C0_FFEE;
 
 /// The fuzz region as the interpreter sees it: only sp-based accesses reach the
 /// stack at its top, so a wandering pointer never overwrites a saved lr.
-fn fuzz_guest(bytes: &mut [u8]) -> Guest<'_> {
-    Guest { stack_from: FUZZ_GUEST + 0x7C00, stack_ok: false, ..Guest::new(FUZZ_GUEST, bytes) }
+fn fuzz_guest<'a>(bytes: &'a mut [u8], code: &'a [u8]) -> Guest<'a> {
+    Guest { stack_from: FUZZ_GUEST + 0x7C00, stack_ok: false, code, ..Guest::new(FUZZ_GUEST, bytes) }
 }
 
 #[derive(Clone, Copy)]
@@ -1747,7 +1779,12 @@ enum Op {
     Skip(u32, u32),
     /// `bne` back to op `to` of the same function (the end of a counted loop).
     Back(usize),
+    /// A load with `cond` from the function's literal pool: `(cond, kind, reg, literal, byte)`.
+    Lit(u32, u32, u32, u32, u32),
 }
+
+/// The words of each function's literal pool (after its return).
+const LITERALS: usize = 4;
 
 /// One random non-branch instruction group (1 or 2 words, all with `cond`): data
 /// processing, multiply, extend, or a load or store through r9 (the region start)
@@ -2018,6 +2055,20 @@ fn random_run(rng: &mut Rng, body: &mut Vec<Op>, len: u32, k: usize, helpers: us
             _ => random_instructions(rng, cond).into_iter().map(Op::Raw).collect(),
         });
     }
+    // Some instruction slots become PC-relative loads from the function's literal pool.
+    for slot in slots.iter_mut() {
+        if matches!(slot.as_slice(), [Op::Raw(_)]) && rng.below(8) == 0 {
+            let cond = if rng.below(10) < 7 { 14 } else { rng.below(14) };
+            let kind = rng.below(7);
+            let reg = match kind {
+                5 => [0u32, 2, 4, 6][rng.below(4) as usize],                         // ldrd: an even pair
+                6 => rng.below(16),                                                  // vldr: s0-s15
+                _ => [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 12][rng.below(10) as usize],
+            };
+            let lit = rng.below(if kind == 5 { LITERALS as u32 - 1 } else { LITERALS as u32 });
+            *slot = vec![Op::Lit(cond, kind, reg, lit, rng.below(4))];
+        }
+    }
     for i in 0..slots.len() {
         if rng.below(5) == 0 {
             let n = 1 + rng.below((slots.len() - i).min(3) as u32) as usize;
@@ -2071,7 +2122,7 @@ fn random_program(rng: &mut Rng) -> Vec<u32> {
     let mut pc = PROGRAM_BASE;
     for f in &funcs {
         starts.push(pc);
-        pc += 4 * f.len() as u32;
+        pc += 4 * (f.len() + LITERALS) as u32;
     }
     let branch = |cond: u32, from: u32, to: u32| (cond << 28) | 0x0A00_0000 | ((to.wrapping_sub(from + 8) as i32 >> 2) as u32 & 0x00FF_FFFF);
     let mut code = Vec::new();
@@ -2083,6 +2134,29 @@ fn random_program(rng: &mut Rng) -> Vec<u32> {
                 Op::Call(t, cond) => branch(cond, at, starts[t]) | (1 << 24),
                 Op::Skip(cond, n) => branch(cond, at, at + 4 + 4 * n),
                 Op::Back(to) => branch(1, at, starts[k] + 4 * to as u32),
+                Op::Lit(cond, kind, reg, lit, byte) => {
+                    let off = starts[k] + 4 * (f.len() as u32 + lit) - (at + 8);
+                    let mode3 = |o: u32, bits: u32| 0x01DF_0000 | (reg << 12) | ((o & 0xF0) << 4) | bits | (o & 0xF);
+                    (cond << 28)
+                        | match kind {
+                            1 => 0x05DF_0000 | (reg << 12) | (off + byte),            // ldrb rd, [pc, #off]
+                            2 if off + 2 < 256 => mode3(off + (byte & 2), 0xB0),  // ldrh
+                            3 if off + 2 < 256 => mode3(off + (byte & 2), 0xF0),  // ldrsh
+                            4 if off + 3 < 256 => mode3(off + byte, 0xD0),        // ldrsb
+                            5 if off < 256 => mode3(off, 0xD0) & !(1 << 20),      // ldrd rd, [pc, #off]
+                            6 if off < 1024 => 0x0D9F_0A00 | ((reg >> 1) << 12) | ((reg & 1) << 22) | (off / 4), // vldr
+                            5 => 0x059F_0000 | (reg << 12) | off,        // out of reach: ldr
+                            6 => 0x059F_0000 | ((reg & 7) << 12) | off,
+                            _ => 0x059F_0000 | (reg << 12) | off,                // ldr rd, [pc, #off]
+                        }
+                }
+            });
+        }
+        for _ in 0..LITERALS {
+            code.push(match rng.below(5) {
+                0 => [0u32, 1, 0xFFFF_FFFF, 0x8000_0000, 0x3F80_0000, 0xC020_0000][rng.below(6) as usize],
+                1 => (((rng.next() as u32 as i32) >> rng.below(31)) as f32).to_bits(),
+                _ => rng.next() as u32,
             });
         }
     }
@@ -2127,7 +2201,10 @@ fn interpret(code: &[u32], r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut G
         if !condition_holds(raw >> 28, *flags) {
             continue;
         }
-        if let Some(done) = vfp_step(raw, r, flags, mem, vfp) {
+        r[15] = pc + 8; // as a base, pc reads 8 ahead
+        let vfp_done = vfp_step(raw, r, flags, mem, vfp);
+        r[15] = pc + 4;
+        if let Some(done) = vfp_done {
             done?;
         } else if raw & 0x0E00_0000 == 0x0A00_0000 {
             if raw & (1 << 24) != 0 {
@@ -2159,6 +2236,7 @@ fn interpret(code: &[u32], r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut G
         } else {
             let before15 = r[15];
             mem.stack_ok = (raw >> 16) & 0xF == 13;
+            r[15] = pc + 8; // as a base, pc reads 8 ahead
             load_store(raw, r, mem, flags[2])?;
             if raw & 0x0E10_8000 == 0x0810_8000 {
                 r[15] &= !1; // ldm with pc: a return
@@ -2196,13 +2274,19 @@ fn translated_random_programs_match_an_arm_interpreter() {
         if !funcs.iter().any(|f| f.entry == PROGRAM_BASE) {
             continue;
         }
-        let Some(mut m) = Machine::new(&funcs, true) else {
+        if bytes.len() > 4096 {
+            continue;
+        }
+        let Some(mut m) = Machine::new_with_code(&funcs, true, Some((PROGRAM_BASE, &bytes))) else {
             return;
         };
         programs += 1;
         let mut host = vec![0u8; 0x8000];
         let mut pages = Vec::new();
         m.map_region(FUZZ_GUEST, &mut host, &mut pages);
+        let (mut code_page, mut code_pages) = (vec![0u8; 4096], Vec::new());
+        code_page[..bytes.len()].copy_from_slice(&bytes);
+        m.map_read_only(PROGRAM_BASE, &mut code_page, &mut code_pages);
         for run in 0..6 {
             let x = rng.next();
             for (j, byte) in host.iter_mut().enumerate() {
@@ -2224,7 +2308,7 @@ fn translated_random_programs_match_an_arm_interpreter() {
             let mut vfp = start_vfp(&mut rng);
             let start_s = vfp.s;
             let mut want_mem = host.clone();
-            let ok = interpret(&code, &mut r, &mut flags, &mut fuzz_guest(&mut want_mem), &mut vfp);
+            let ok = interpret(&code, &mut r, &mut flags, &mut fuzz_guest(&mut want_mem, &bytes), &mut vfp);
             if ok.is_none() {
                 continue; // outside what the interpreter models
             }
@@ -2270,13 +2354,19 @@ fn run_program(code: &[u32], start: &[u32; 16], flags: [bool; 4], host: &mut Vec
     exheader[0x18..0x1C].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
     let (program, _) = discover_program(&bytes, &exheader, "title").ok()?;
     let funcs = crate::ir::build_ir_from_program(&program, &bytes, None, &HashSet::new());
-    let mut m = Machine::new(&funcs, true)?;
+    if bytes.len() > 4096 {
+        return None;
+    }
+    let mut m = Machine::new_with_code(&funcs, true, Some((PROGRAM_BASE, &bytes)))?;
+    let (mut code_page, mut code_pages) = (vec![0u8; 4096], Vec::new());
+    code_page[..bytes.len()].copy_from_slice(&bytes);
+    m.map_read_only(PROGRAM_BASE, &mut code_page, &mut code_pages);
     let mut r = *start;
     let mut f = flags;
     let mut want_mem = host.clone();
     let mut vfp = start_vfp(&mut Rng(start.iter().fold(0x9E37_79B9_7F4A_7C15, |h, &v| (h ^ v as u64).wrapping_mul(0x100_0000_01B3))));
     let start_s = vfp.s;
-    interpret(code, &mut r, &mut f, &mut fuzz_guest(&mut want_mem), &mut vfp)?;
+    interpret(code, &mut r, &mut f, &mut fuzz_guest(&mut want_mem, &bytes), &mut vfp)?;
     let mut pages = Vec::new();
     m.map_region(FUZZ_GUEST, host, &mut pages);
     m.set_start(start, flags, &start_s);
