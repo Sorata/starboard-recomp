@@ -43,6 +43,9 @@ struct CallArgs {
     x23: u64,
     w4: u64,
     fpcr: u64,
+    /// x0 at entry: 1 resumes the function at guest pc `w3` (as the run loop does).
+    x0: u64,
+    w3: u64,
 }
 
 macro_rules! trampoline {
@@ -67,7 +70,8 @@ macro_rules! trampoline {
             "ldr x22, [x0, #32]\n",
             "ldr x23, [x0, #40]\n",
             "ldr w4, [x0, #48]\n",
-            "mov x0, #0\n",
+            "ldr w3, [x0, #72]\n",
+            "ldr x0, [x0, #64]\n",
             "blr x16\n",
             "ldr x9, [sp, #96]\n",
             "msr fpcr, x9\n",
@@ -417,6 +421,8 @@ fn looped(entry: u32, raw: u32) -> IrFunction {
 /// Translated functions, loaded, with the guest structures the fast ABI points at.
 struct Machine {
     exports: HashMap<String, u64>,
+    /// `(start, end, entry)` of every block: the function that resumes a guest pc.
+    owners: Vec<(u32, u32, u32)>,
     guest: Vec<u64>,
     state: Vec<u64>,
     ctx: Vec<u64>,
@@ -464,8 +470,10 @@ impl Machine {
         let (img, _) = link_aarch64_et_dyn(&[unit]).unwrap();
         let data = vec![0u64; 1 << 17];
         let exports = load_et_dyn(&img, data.as_ptr() as u64)?;
+        let owners = funcs.iter().flat_map(|f| f.blocks.iter().map(move |b| (b.pc, b.end_pc, f.entry))).collect();
         let mut m = Machine {
             exports,
+            owners,
             guest: vec![0; 64],
             state: vec![0; 32],
             ctx: vec![0; 32],
@@ -489,35 +497,69 @@ impl Machine {
     /// Calls `entry` with guest FPSCR `fpscr` (its DN/FZ/RMode also in FPCR) and
     /// returns whether the code stayed on the native path (no runtime call).
     fn run(&mut self, entry: u32, fpscr: u32) -> bool {
+        self.run_with_budget(entry, fpscr, 1_000_000)
+    }
+
+    /// As `run`, with at most `budget` blocks per entry: a block-limit exit (or a branch
+    /// to another guest address of the program) re-enters the function that owns that pc
+    /// through its resume switch, as the run loop does, until the program returns.
+    fn run_with_budget(&mut self, entry: u32, fpscr: u32, budget: u32) -> bool {
         self.guest_words()[(OFF_GUEST_FPSCR / 4) as usize] = fpscr;
         {
             let state = unsafe { std::slice::from_raw_parts_mut(self.state.as_mut_ptr() as *mut u32, 64) };
             state[14] = 0x00C0_FFEE; // lr: where `bx lr` goes
         }
         let blocks_rem = (OFF_CTX_BLOCKS_REM / 4) as usize;
-        unsafe { std::slice::from_raw_parts_mut(self.ctx.as_mut_ptr() as *mut u32, 64)[blocks_rem] = 1_000_000 };
-        let target = *self
-            .exports
-            .get(&format!("sm3dl_afast_{entry:08x}"))
-            .unwrap_or_else(|| panic!("no translated entry for {entry:#x}"));
-        let args = CallArgs {
-            target,
-            x19: self.flat.as_ptr() as u64,
-            x20: self.ctx.as_ptr() as u64,
-            x21: self.state.as_ptr() as u64,
-            x22: self.memory.as_ptr() as u64 + OFF_MEM_FAST_GROUPS as u64,
-            x23: self.guest.as_ptr() as u64,
-            w4: 1_000_000,
-            fpcr: (fpscr & 0x03C0_0000) as u64,
-        };
         let before = SLOW_CALLS.load(Ordering::Relaxed);
         let misc_before = MISC_CALLS.load(Ordering::Relaxed);
-        let flow = unsafe { sm3dl_vfp_exec_call(&args) };
-        let flow_pc = (flow >> 32) as u32;
-        if flow & 0xFF == 1 && flow_pc != 0x00C0_FFEE && (entry & 0xFFF0_0000) == (flow_pc & 0xFFF0_0000) {
-            // A branch to the program that no translated code continues: the runtime
-            // would resume it (for example a computed jump past a table). Not modelled here.
-            MISC_CALLS.fetch_add(1, Ordering::Relaxed);
+        let (mut func, mut pc, mut resume) = (entry, entry, 0u64);
+        let mut flow = 0u64;
+        for _ in 0..200_000 {
+            let Some(&target) = self.exports.get(&format!("sm3dl_afast_{func:08x}")) else {
+                MISC_CALLS.fetch_add(1, Ordering::Relaxed);
+                break;
+            };
+            unsafe { std::slice::from_raw_parts_mut(self.ctx.as_mut_ptr() as *mut u32, 64)[blocks_rem] = budget };
+            let args = CallArgs {
+                target,
+                x19: self.flat.as_ptr() as u64,
+                x20: self.ctx.as_ptr() as u64,
+                x21: self.state.as_ptr() as u64,
+                x22: self.memory.as_ptr() as u64 + OFF_MEM_FAST_GROUPS as u64,
+                x23: self.guest.as_ptr() as u64,
+                w4: budget as u64,
+                fpcr: (fpscr & 0x03C0_0000) as u64,
+                x0: resume,
+                w3: pc as u64,
+            };
+            flow = unsafe { sm3dl_vfp_exec_call(&args) };
+            pc = (flow >> 32) as u32;
+            let kind = flow & 0xFF;
+            if kind == 0 && pc == 0 {
+                // A return without a target (`bx lr`): the run loop continues at the guest lr.
+                pc = unsafe { std::slice::from_raw_parts(self.state.as_ptr() as *const u32, 64)[14] };
+                flow |= (pc as u64) << 32;
+            }
+            if pc == 0x00C0_FFEE || MISC_CALLS.load(Ordering::Relaxed) != misc_before
+                || SLOW_CALLS.load(Ordering::Relaxed) != before
+            {
+                break;
+            }
+            if !matches!(kind, 0 | 1 | 3) {
+                break;
+            }
+            // Resume the function that owns pc (a block limit, or a return or branch to a
+            // caller's resume point); nothing resumes there: the runtime would interpret it.
+            match self.owners.iter().find(|&&(start, end, _)| start <= pc && pc < end) {
+                Some(&(_, _, owner)) => {
+                    func = owner;
+                    resume = (pc != owner) as u64;
+                }
+                None => {
+                    MISC_CALLS.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+            }
         }
         // Returned, or a branch to the guest lr (how a function that called the runtime
         // returns). After a stubbed runtime call (a skipped case) any flow is accepted: the
@@ -2377,7 +2419,9 @@ fn translated_random_programs_match_an_arm_interpreter() {
                 eprintln!("program {programs} run {run} code {code:08x?} start {start:08x?} flags {start_flags:?}");
             }
             let misc_before = MISC_CALLS.load(Ordering::Relaxed);
-            let fast = m.run(PROGRAM_BASE, FZ);
+            // Odd runs give each entry only 1-5 blocks: block-limit exits and resumes everywhere.
+            let budget = if run % 2 == 1 { 1 + rng.below(5) } else { 1_000_000 };
+            let fast = m.run_with_budget(PROGRAM_BASE, FZ, budget);
             if !fast || MISC_CALLS.load(Ordering::Relaxed) != misc_before {
                 continue; // the runtime ran (stubbed here)
             }
