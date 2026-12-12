@@ -3570,6 +3570,23 @@ struct StreamByte0Plan {
     inline_b1: Option<(u32, u32, u32)>,
 }
 
+/// CN-2: Loop-carried 1-or-2-slot write-page TLB (`wtlb`) storage assignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WtlbSlot {
+    /// Slot 0 in `(fp = x1, page_base = x2, vpn = s0)` when `x1`/`x2` are untouched in hot loop body.
+    GprX1X2,
+    /// Slot 0 fallback in `(fp = d0, page_base = d1, vpn = s2)` when an unpromoted store could touch `w2`.
+    Simd0,
+    /// Slot 1 in `(fp = d1, page_base = d2, vpn = s3)` paired with `GprX1X2` (uses `v0..v3` only).
+    Simd1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WtlbKey {
+    Reg { rn: u8, rm: u8, sh: u8, amt: u8 },
+    Imm { rn: u8 },
+}
+
 pub struct FnEmitter<'a, 'b> {
     pub func: &'a IrFunction,
     pub ctx: &'a ShardContext<'a>,
@@ -3629,6 +3646,12 @@ pub struct FnEmitter<'a, 'b> {
     pub stream_write_headers: HashSet<u32>,
     pub stream_write_body_blocks: HashSet<u32>,
     pub stream_write_insns: HashSet<u32>,
+    /// CN-2: Loop-carried 1-or-2-slot write-page TLB (`wtlb`) for non-VFP, non-call natural loops.
+    pub wtlb_headers: HashMap<u32, u8>,
+    pub wtlb_body_masks: HashMap<u32, u8>,
+    pub wtlb_insns: HashMap<u32, WtlbSlot>,
+    pub fn_wtlb_poison_mask: u8,
+    pub cur_wtlb_poison_mask: u8,
     pub(crate) pipelined_copy_blocks: HashMap<u32, crate::emitter::coalesce::PipelinedCopyLoop>,
     pub(crate) swar_read_loops: HashMap<u32, SwarReadLoop>,
     /// BS3: Per-call-site forward dirty promoted GPR/VFP masks (`call_pc -> (dirty_gpr, dirty_vfp)`).
@@ -5349,6 +5372,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             stream_write_headers,
             stream_write_body_blocks,
             stream_write_insns,
+            wtlb_headers: HashMap::new(),
+            wtlb_body_masks: HashMap::new(),
+            wtlb_insns: HashMap::new(),
+            fn_wtlb_poison_mask: 0,
+            cur_wtlb_poison_mask: 0,
             pipelined_copy_blocks,
             swar_read_loops,
             call_dirty_in,
@@ -9506,6 +9534,220 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         // Entry dispatch
         let blocks = &self.func.blocks;
+        let use_fn_wcache = self.plan.wcache_fp_reg.is_some() && !self.has_pc_switches;
+        let (fn_wcache_seeds, verified_wc_loops, fn_wcache_claimed) = if use_fn_wcache {
+            scan_fn_wcache_seeds(
+                blocks,
+                &self.rcache_forward_preds,
+                &self.rcache_loop_headers,
+                self.ctx.cfg.vfp_mode,
+            )
+        } else {
+            (HashSet::new(), HashMap::new(), HashSet::new())
+        };
+        let use_fn_rcache = self.plan.needs_mem_reads
+            && !self.has_pc_switches
+            && self.plan.stream_read_bases[0].is_none()
+            && self.plan.stream_read_bases[1].is_none();
+        let (fn_rcache_seeds, verified_rc_loops) = if use_fn_rcache {
+            scan_fn_rcache_seeds(
+                blocks,
+                &self.rcache_forward_preds,
+                &self.rcache_loop_headers,
+                self.ctx.cfg.vfp_mode,
+                if use_fn_wcache { Some(&fn_wcache_claimed) } else { None },
+            )
+        } else {
+            (HashSet::new(), HashMap::new())
+        };
+
+        // CN-2: Detect non-call, non-VFP natural loops eligible for 1-or-2-slot write-page TLB (`wtlb`),
+        // eliminating per-iteration page-table walks on uncached `STR`/`STRB`/`STRH` and paired indexed
+        // `LDR`/`LDRB` (e.g. `#1 0x001F9A24` and `#13 0x00377FD0`). Computed before resume-switch emission
+        // so `fn_wtlb_poison_mask` poisons active VPNs on mid-loop resume.
+        self.wtlb_headers.clear();
+        self.wtlb_body_masks.clear();
+        self.wtlb_insns.clear();
+        self.fn_wtlb_poison_mask = 0;
+        self.cur_wtlb_poison_mask = 0;
+        if !self.ctx.cfg.block_entry_hooks
+            && !self.has_pc_switches
+            && self.plan.needs_mem_writes
+            && !self.plan.reg_map.iter().flatten().any(|&h| h == 1 || h == 2)
+        {
+            let vfp_mode = self.ctx.cfg.vfp_mode;
+            let mut cand_hdrs: Vec<(usize, u32)> = self
+                .rcache_loop_headers
+                .iter()
+                .map(|(&hpc, lh)| (lh.body.len(), hpc))
+                .collect();
+            // Innermost-first so hot inner loops (e.g. `#1 0x001F9A24` 160-iter reverb loop) take priority.
+            cand_hdrs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            for (_, hpc) in cand_hdrs {
+                if hpc == fn_entry {
+                    continue;
+                }
+                let lh = &self.rcache_loop_headers[&hpc];
+                let hpc_ord = self.block_order[&hpc];
+                if lh.fwd_preds.is_empty()
+                    || !lh.fwd_preds.iter().all(|p| self.block_order[p] < hpc_ord)
+                    || !lh.body.iter().all(|b| self.block_order[b] >= hpc_ord)
+                {
+                    continue;
+                }
+                if lh.body.iter().any(|b| {
+                    *b == fn_entry
+                        || self.stream_copy_blocks.contains_key(b)
+                        || self.pipelined_copy_blocks.contains_key(b)
+                        || self.stream_write_body_blocks.contains(b)
+                        || self.wtlb_body_masks.contains_key(b)
+                }) {
+                    continue;
+                }
+                let wc_loop_rn = verified_wc_loops.get(&hpc).map(|&(rn, _, _)| rn);
+                let mut ok = true;
+                let mut all_stores_promoted = true;
+                let mut reg_keys: Vec<WtlbKey> = Vec::new();
+                let mut imm_keys: Vec<WtlbKey> = Vec::new();
+                let mut loop_stores: Vec<(u32, WtlbKey)> = Vec::new();
+                let mut loop_reg_loads: Vec<(u32, WtlbKey)> = Vec::new();
+                let mut body_sorted: Vec<u32> = lh.body.iter().copied().collect();
+                body_sorted.sort_by_key(|b| self.block_order[b]);
+                for bpc in &body_sorted {
+                    let blk = &blocks[self.block_order[bpc]];
+                    if has_block_copy_pair(&blk.insns) {
+                        ok = false;
+                        break;
+                    }
+                    for ins in &blk.insns {
+                        if self.plan.inlined_bl_targets.contains_key(&ins.pc) {
+                            ok = false;
+                            break;
+                        }
+                        let r = ins.raw;
+                        if (r & 0x0F00_0000) == 0x0A00_0000 && (r >> 28) != 0xF {
+                            continue;
+                        }
+                        if (r >> 28) != 0xE {
+                            ok = false;
+                            break;
+                        }
+                        let top = (r >> 26) & 3;
+                        if top == 2 || top == 3 {
+                            ok = false;
+                            break;
+                        }
+                        // Reject STRD (uses x2 in hot path) and any call/SVC/SWP/excl/PC-write.
+                        if top == 0 && (r & 0x0E10_00F0) == 0x0000_00F0 {
+                            ok = false;
+                            break;
+                        }
+                        if loop_safe_insn_gpr_writes(r, vfp_mode).is_none() {
+                            ok = false;
+                            break;
+                        }
+                        // Check if this instruction is a store (track `all_stores_promoted` + collect uncached keys).
+                        let is_str_top1 = top == 1 && (r & 0x0200_0010) != 0x0200_0010 && (r & (1 << 20)) == 0;
+                        let is_strh = top == 0 && (r & 0x0E10_00F0) == 0x0000_00B0;
+                        if is_str_top1 || is_strh {
+                            let rt = ((r >> 12) & 0xF) as usize;
+                            if rt >= 15 || self.plan.reg_map[rt].is_none() {
+                                all_stores_promoted = false;
+                            }
+                            if fn_wcache_claimed.contains(&ins.pc) {
+                                continue;
+                            }
+                            if is_str_top1 && (r & 0x0FB0_0010) == 0x0780_0000 {
+                                // Pre-index, U=1, W=0, L=0, reg offset (`STR`/`STRB rt, [rn, +rm{, sh #amt}]`)
+                                let rn = ((r >> 16) & 0xF) as u8;
+                                let rm = (r & 0xF) as u8;
+                                let sh = ((r >> 5) & 3) as u8;
+                                let amt = ((r >> 7) & 31) as u8;
+                                let can_sh = sh == 0 || ((sh == 1 || sh == 2) && amt != 0);
+                                if rn < 15 && rt < 15 && rm < 15 && can_sh {
+                                    let key = WtlbKey::Reg { rn, rm, sh, amt };
+                                    if !reg_keys.contains(&key) {
+                                        reg_keys.push(key);
+                                    }
+                                    loop_stores.push((ins.pc, key));
+                                }
+                            } else if (is_str_top1 && (r & 0x0F30_0000) == 0x0500_0000)
+                                || (is_strh && (r & 0x0F70_00F0) == 0x0140_00B0)
+                            {
+                                // Pre-index, W=0 immediate `STR`/`STRB`/`STRH`
+                                let rn = ((r >> 16) & 0xF) as u8;
+                                if rn < 15 && rt < 15 && wc_loop_rn != Some(rn) {
+                                    let key = WtlbKey::Imm { rn };
+                                    if !imm_keys.contains(&key) {
+                                        imm_keys.push(key);
+                                    }
+                                    loop_stores.push((ins.pc, key));
+                                }
+                            }
+                        } else if top == 1 && (r & 0x0FB0_0010) == 0x0790_0000 {
+                            // Pre-index, U=1, W=0, L=1, reg offset (`LDR`/`LDRB rd, [rn, +rm{, sh #amt}]`)
+                            let rn = ((r >> 16) & 0xF) as u8;
+                            let rd = ((r >> 12) & 0xF) as u8;
+                            let rm = (r & 0xF) as u8;
+                            let sh = ((r >> 5) & 3) as u8;
+                            let amt = ((r >> 7) & 31) as u8;
+                            let can_sh = sh == 0 || ((sh == 1 || sh == 2) && amt != 0);
+                            if rn < 15 && rd < 15 && rm < 15 && rd != rn && rd != rm && can_sh {
+                                loop_reg_loads.push((ins.pc, WtlbKey::Reg { rn, rm, sh, amt }));
+                            }
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+                if !ok || loop_stores.is_empty() {
+                    continue;
+                }
+                let max_slots = if all_stores_promoted { 2usize } else { 1usize };
+                let mut assigned: Vec<(WtlbKey, WtlbSlot)> = Vec::new();
+                for key in reg_keys.into_iter().chain(imm_keys.into_iter()) {
+                    if assigned.len() >= max_slots {
+                        break;
+                    }
+                    let slot = if assigned.is_empty() {
+                        if all_stores_promoted { WtlbSlot::GprX1X2 } else { WtlbSlot::Simd0 }
+                    } else {
+                        WtlbSlot::Simd1
+                    };
+                    assigned.push((key, slot));
+                }
+                if assigned.is_empty() {
+                    continue;
+                }
+                let mut mask = 0u8;
+                for &(_, slot) in &assigned {
+                    match slot {
+                        WtlbSlot::GprX1X2 => mask |= 1,
+                        WtlbSlot::Simd0 => mask |= 2,
+                        WtlbSlot::Simd1 => mask |= 4,
+                    }
+                }
+                for (spc, skey) in loop_stores {
+                    if let Some(&(_, slot)) = assigned.iter().find(|&&(k, _)| k == skey) {
+                        self.wtlb_insns.insert(spc, slot);
+                    }
+                }
+                for (lpc, lkey) in loop_reg_loads {
+                    if !fn_rcache_seeds.contains(&lpc) {
+                        if let Some(&(_, slot)) = assigned.iter().find(|&&(k, _)| k == lkey) {
+                            self.wtlb_insns.insert(lpc, slot);
+                        }
+                    }
+                }
+                self.wtlb_headers.insert(hpc, mask);
+                for bpc in body_sorted {
+                    self.wtlb_body_masks.insert(bpc, mask);
+                }
+                self.fn_wtlb_poison_mask |= mask;
+            }
+        }
+
         if self.fast_abi {
             if !extra_entries.is_empty() {
                 let resume_lbl = self.new_label();
@@ -9593,6 +9835,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if self.plan.wcache_fp_reg.is_some() || self.plan.stream_read_bases[1].is_some() {
                 self.scratch.body.movz_w(17, 0x2000, 0);
             }
+            if self.fn_wtlb_poison_mask != 0 {
+                let mask = self.fn_wtlb_poison_mask;
+                self.scratch.body.movn_w(9, 0, 0);
+                if (mask & 1) != 0 {
+                    self.scratch.body.fmov_s_w(0, 9);
+                }
+                if (mask & 2) != 0 {
+                    self.scratch.body.fmov_s_w(2, 9);
+                }
+                if (mask & 4) != 0 {
+                    self.scratch.body.fmov_s_w(3, 9);
+                }
+            }
             self.emit_pc_switch(3, &extra_entries, false);
         }
 
@@ -9609,32 +9864,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mut used_blim_tail_nf = false;
 
         let check_vcmp = self.ctx.cfg.vfp_mode != 0 && self.uses_flags;
-        let use_fn_wcache = self.plan.wcache_fp_reg.is_some() && !self.has_pc_switches;
-        let (fn_wcache_seeds, verified_wc_loops, fn_wcache_claimed) = if use_fn_wcache {
-            scan_fn_wcache_seeds(
-                blocks,
-                &self.rcache_forward_preds,
-                &self.rcache_loop_headers,
-                self.ctx.cfg.vfp_mode,
-            )
-        } else {
-            (HashSet::new(), HashMap::new(), HashSet::new())
-        };
-        let use_fn_rcache = self.plan.needs_mem_reads
-            && !self.has_pc_switches
-            && self.plan.stream_read_bases[0].is_none()
-            && self.plan.stream_read_bases[1].is_none();
-        let (fn_rcache_seeds, verified_rc_loops) = if use_fn_rcache {
-            scan_fn_rcache_seeds(
-                blocks,
-                &self.rcache_forward_preds,
-                &self.rcache_loop_headers,
-                self.ctx.cfg.vfp_mode,
-                if use_fn_wcache { Some(&fn_wcache_claimed) } else { None },
-            )
-        } else {
-            (HashSet::new(), HashMap::new())
-        };
         let mut out_rcache: HashMap<u32, (u8, i32)> = HashMap::new();
         let mut active_rc_locked: HashMap<u32, (u8, i32)> = HashMap::new();
         let mut active_rc_headers: Vec<(u32, (u8, i32))> = Vec::new();
@@ -9662,6 +9891,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             .keys()
             .chain(self.pipelined_copy_blocks.keys())
             .chain(self.stream_write_headers.iter())
+            .chain(self.wtlb_headers.keys())
             .copied()
             .collect();
         for hpc in sc_pcs {
@@ -10038,6 +10268,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.x3_gen_valid = self.hoist_x3_gen && self.x3_need.contains(&bpc);
             self.cur_in_loop = self.plan.loop_pcs.contains(&bpc)
                 || self.rcache_loop_headers.values().any(|lh| lh.body.contains(&bpc));
+            self.cur_wtlb_poison_mask = self.wtlb_body_masks.get(&bpc).copied().unwrap_or(0);
             self.flags_dirty_in_block = if self.ctx.cfg.block_entry_hooks || !self.uses_flags {
                 true
             } else {
@@ -10161,6 +10392,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 if w8_needs_fwd_reload {
                     self.scratch.body.ldr_w(8, SP, self.fpscr_spill_off as u32);
+                }
+                if let Some(&wtlb_mask) = self.wtlb_headers.get(&bpc) {
+                    self.scratch.body.movn_w(9, 0, 0);
+                    if (wtlb_mask & 1) != 0 {
+                        self.scratch.body.fmov_s_w(0, 9);
+                    }
+                    if (wtlb_mask & 2) != 0 {
+                        self.scratch.body.fmov_s_w(2, 9);
+                    }
+                    if (wtlb_mask & 4) != 0 {
+                        self.scratch.body.fmov_s_w(3, 9);
+                    }
                 }
             }
             let mut stream_byte0_plan: Option<StreamByte0Plan> = None;

@@ -50,6 +50,7 @@ pub enum ShardHelper {
     Vfp1,
     Vfp2,
     Blim,
+    WtlbResolve,
 }
 
 impl ShardHelper {
@@ -100,6 +101,7 @@ impl ShardHelper {
             Self::Vfp1 => "vfp1",
             Self::Vfp2 => "vfp2",
             Self::Blim => "blim",
+            Self::WtlbResolve => "wtlb",
         }
     }
 }
@@ -252,6 +254,7 @@ impl ShardHelperTable {
                     emit_vfp_helper(b, lbl, s, 2, sp);
                 }
                 ShardHelper::Blim => emit_blim_helper(b, lbl),
+                ShardHelper::WtlbResolve => emit_wtlb_resolve(b, lbl),
             }
             b.end_sym_size(hsym);
         }
@@ -344,6 +347,30 @@ fn emit_blim_helper(b: &mut A64ObjectBuilder, lbl: LabelId) {
     b.movz_x(0, 3, 0);
     b.orr_x_lsl(0, 0, 3, 32);
     b.mov_x(1, XZR);
+    b.ret();
+    b.cfi_endproc();
+}
+
+/// CN-2: Shared per-shard leaf writable-page resolver for loop-carried write-page TLB (`wtlb`).
+/// Input: `w13 = guest_addr`, `x22 = &mFastPageGroups[0]`.
+/// Output: `x12 = write_ptr` (0 if page not directly writable), `x0 = FastPageEntry*` (valid iff `x12 != 0`),
+/// `w10 = guest_addr & 0xfff`, `w11 = guest_addr >> 12` (20-bit VPN).
+/// Preserves `x1..x9`, `x13..x29`, and all SIMD/FP registers (`v0..v31`).
+fn emit_wtlb_resolve(b: &mut A64ObjectBuilder, lbl: LabelId) {
+    let miss = b.new_label();
+    b.bind(lbl);
+    b.cfi_startproc();
+    b.lsr_w_imm(11, 13, 20);
+    b.ldr_x_reg_lsl3(0, 22, 11);
+    b.and_w_imm(10, 13, 0xFFF);
+    b.cbz_lbl(1, 0, miss);
+    b.ubfx_x(11, 13, 12, 8);
+    b.add_x_lsl(0, 0, 11, 5);
+    b.ldr_x(12, 0, 8);
+    b.lsr_w_imm(11, 13, 12);
+    b.ret();
+    b.bind(miss);
+    b.mov_x(12, XZR);
     b.ret();
     b.cfi_endproc();
 }

@@ -640,7 +640,7 @@ pub fn plan_function_resources_ex(
                                     && ii > 0
                                     && (blk.insns[ii - 1].raw & 0xFF90_0E00) == 0xEC90_0A00
                                     && (blk.insns[ii - 1].raw & 0x0040_F0FF) == (raw & 0x0040_F0FF));
-                            if words > 0 && words <= 8 && first + words <= 32 && !is_vcopy_pair {
+                            if words > 0 && words <= 16 && first + words <= 32 && !is_vcopy_pair {
                                 for lane in first..first + words {
                                     vldm_vfp_counts[lane] += vw;
                                 }
@@ -699,7 +699,7 @@ pub fn plan_function_resources_ex(
                                     && ii > 0
                                     && (blk.insns[ii - 1].raw & 0xFF90_0E00) == 0xEC90_0A00
                                     && (blk.insns[ii - 1].raw & 0x0040_F0FF) == (raw & 0x0040_F0FF));
-                            if words > 0 && words <= 8 && first + words <= 32 && !is_vcopy_pair {
+                            if words > 0 && words <= 16 && first + words <= 32 && !is_vcopy_pair {
                                 for lane in first..first + words {
                                     vldm_vfp_counts[lane] += vw;
                                 }

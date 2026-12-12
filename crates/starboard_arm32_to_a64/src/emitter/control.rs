@@ -243,6 +243,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if self.plan.wcache_fp_reg.is_some() || self.plan.stream_read_bases[1].is_some() {
             self.scratch.cold.movz_w(17, 0x2000, 0);
         }
+        if self.fn_wtlb_poison_mask != 0 {
+            let mask = self.fn_wtlb_poison_mask;
+            self.scratch.cold.movn_w(9, 0, 0);
+            if (mask & 1) != 0 {
+                self.scratch.cold.fmov_s_w(0, 9);
+            }
+            if (mask & 2) != 0 {
+                self.scratch.cold.fmov_s_w(2, 9);
+            }
+            if (mask & 4) != 0 {
+                self.scratch.cold.fmov_s_w(3, 9);
+            }
+        }
         if load_entry {
             self.scratch.cold.load_u32(9, fn_entry);
         }

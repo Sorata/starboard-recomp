@@ -13452,4 +13452,206 @@ mod tests {
         assert!(n_flat_rd <= 1, "CM-2: only unrelated LDR [r0] may use mFlatRead, got {n_flat_rd}");
         assert!(w_rmw.contains(&0x713F_F23F), "CM-2: STR [r1, #4] must hit wcache seeded by LDR [r1, #4]");
     }
+
+    #[test]
+    fn test_batch_cn_vldm16_and_loop_wtlb() {
+        use crate::liveness::compute_interprocedural_flags_with_ext;
+        use crate::program_info::compute_asm_program_info_with_ext;
+        use std::collections::{HashMap, HashSet};
+
+        // 1. CN-1: Mtx34MulVec3-like leaf (`VLDMIA.32 r1, {s0-s11}; VLDMIA.32 r2, {s12-s14}; VMLA; BX lr`)
+        //    must promote ALL 12 matrix floats into caller-saved A64 VFP regs (0 `[x23, #0x4c..#0x74]` reloads).
+        let pc_mtx = 0x0010_C000u32;
+        let mtx_words: [u32; 13] = [
+            0xEC91_0A0C, // VLDMIA.32 r1, {s0-s11} (12 words)
+            0xEC92_6A03, // VLDMIA.32 r2, {s12-s14}
+            0xEE40_1A06, // VMLA.F32 s3, s0, s12
+            0xEE42_3A06, // VMLA.F32 s7, s4, s12
+            0xEE44_5A06, // VMLA.F32 s11, s8, s12
+            0xEE40_1AA6, // VMLA.F32 s3, s1, s13
+            0xEE42_3AA6, // VMLA.F32 s7, s5, s13
+            0xEE44_5AA6, // VMLA.F32 s11, s9, s13
+            0xEE41_1A07, // VMLA.F32 s3, s2, s14
+            0xEE43_3A07, // VMLA.F32 s7, s6, s14
+            0xEE45_5A07, // VMLA.F32 s11, s10, s14
+            0xEE00_0A10, // VMOV r0, s0
+            0xE12F_FF1E, // BX lr
+        ];
+        let fn_mtx = IrFunction {
+            entry: pc_mtx,
+            name: "fn_cn_mtx34".to_string(),
+            symbol: "fn_cn_mtx34".to_string(),
+            blocks: vec![IrBlock {
+                pc: pc_mtx,
+                end_pc: pc_mtx + (mtx_words.len() as u32) * 4,
+                insns: mtx_words
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &w)| IrInsn { pc: pc_mtx + (i as u32) * 4, raw: w })
+                    .collect(),
+                successors: vec![IrEdge {
+                    kind: EdgeKind::Return,
+                    target: None,
+                    site: pc_mtx + ((mtx_words.len() - 1) as u32) * 4,
+                    has_cond: false,
+                }],
+            }],
+            dispatch_entries: vec![pc_mtx],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // 2. CN-2: 2-array indexed RMW self-loop (like `#1 0x001F9A24`):
+        //    entry: MOV r2, #0
+        //    loop:  LDR r3, [r0, r2, LSL #2]; LDR r12, [r1, r2, LSL #2];
+        //           ADD r3, r3, r12; STR r3, [r0, r2, LSL #2]; STR r12, [r1, r2, LSL #2];
+        //           ADD r2, r2, #1; CMP r2, #160; BLO loop
+        //    exit:  BX lr
+        let pc_loop_fn = 0x0010_D000u32;
+        let pc_loop_hdr = pc_loop_fn + 4;
+        let pc_loop_exit = pc_loop_hdr + 8 * 4;
+        let fn_wtlb = IrFunction {
+            entry: pc_loop_fn,
+            name: "fn_cn_wtlb_loop".to_string(),
+            symbol: "fn_cn_wtlb_loop".to_string(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_loop_fn,
+                    end_pc: pc_loop_hdr,
+                    insns: vec![IrInsn { pc: pc_loop_fn, raw: 0xE3A0_2000 }], // MOV r2, #0
+                    successors: vec![IrEdge {
+                        kind: EdgeKind::Fallthrough,
+                        target: Some(pc_loop_hdr),
+                        site: pc_loop_fn,
+                        has_cond: false,
+                    }],
+                },
+                IrBlock {
+                    pc: pc_loop_hdr,
+                    end_pc: pc_loop_exit,
+                    insns: vec![
+                        IrInsn { pc: pc_loop_hdr,      raw: 0xE790_3102 }, // LDR r3, [r0, r2, LSL #2]
+                        IrInsn { pc: pc_loop_hdr + 4,  raw: 0xE791_C102 }, // LDR r12, [r1, r2, LSL #2]
+                        IrInsn { pc: pc_loop_hdr + 8,  raw: 0xE083_300C }, // ADD r3, r3, r12
+                        IrInsn { pc: pc_loop_hdr + 12, raw: 0xE780_3102 }, // STR r3, [r0, r2, LSL #2]
+                        IrInsn { pc: pc_loop_hdr + 16, raw: 0xE781_C102 }, // STR r12, [r1, r2, LSL #2]
+                        IrInsn { pc: pc_loop_hdr + 20, raw: 0xE282_2001 }, // ADD r2, r2, #1
+                        IrInsn { pc: pc_loop_hdr + 24, raw: 0xE352_00A0 }, // CMP r2, #160
+                        IrInsn { pc: pc_loop_hdr + 28, raw: 0x3AFF_FFF7 }, // BLO pc_loop_hdr
+                    ],
+                    successors: vec![
+                        IrEdge {
+                            kind: EdgeKind::Branch,
+                            target: Some(pc_loop_hdr),
+                            site: pc_loop_hdr + 28,
+                            has_cond: true,
+                        },
+                        IrEdge {
+                            kind: EdgeKind::Fallthrough,
+                            target: Some(pc_loop_exit),
+                            site: pc_loop_hdr + 28,
+                            has_cond: false,
+                        },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_loop_exit,
+                    end_pc: pc_loop_exit + 4,
+                    insns: vec![IrInsn { pc: pc_loop_exit, raw: 0xE12F_FF1E }], // BX lr
+                    successors: vec![IrEdge {
+                        kind: EdgeKind::Return,
+                        target: None,
+                        site: pc_loop_exit,
+                        has_cond: false,
+                    }],
+                },
+            ],
+            dispatch_entries: vec![pc_loop_fn],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        let funcs = vec![fn_mtx, fn_wtlb];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+
+        let plan_mtx = crate::planner::plan_function_resources(
+            &funcs[0], true, 2, Some(&pinfo), false, &fn_entries, &ext_access, true,
+        );
+        for lane in 0..12 {
+            assert!(
+                plan_mtx.vfp_map[lane].is_some(),
+                "CN-1: 12-word VLDM.32 leaf must promote matrix lane s{lane}"
+            );
+        }
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf, _) = compile_shard_to_elf(82, &funcs, &[1], &ctx, true, None).unwrap();
+        let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+        let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+        let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+        let mut fn_words = Vec::new();
+        let mut has_wtlb_sym = false;
+        for sec in 0..shnum {
+            let off = shoff + sec * shentsize;
+            let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+            let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+            if sh_type == 1 && (sh_flags & 4) != 0 {
+                let s_off = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                let s_sz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                let mut fn_end = s_sz;
+                for s2 in 0..shnum {
+                    let o2 = shoff + s2 * shentsize;
+                    if u32::from_le_bytes(elf[o2 + 4..o2 + 8].try_into().unwrap()) == 2 {
+                        let sym_off = u64::from_le_bytes(elf[o2 + 24..o2 + 32].try_into().unwrap()) as usize;
+                        let sym_sz = u64::from_le_bytes(elf[o2 + 32..o2 + 40].try_into().unwrap()) as usize;
+                        for k in (0..sym_sz).step_by(24) {
+                            let info = elf[sym_off + k + 4];
+                            let val = u64::from_le_bytes(elf[sym_off + k + 8..sym_off + k + 16].try_into().unwrap());
+                            let sz = u64::from_le_bytes(elf[sym_off + k + 16..sym_off + k + 24].try_into().unwrap()) as usize;
+                            if (info & 0xF) == 2 && val == 0 && sz > 0 {
+                                fn_end = sz;
+                                break;
+                            }
+                        }
+                    }
+                }
+                fn_words.extend(
+                    elf[s_off..s_off + fn_end]
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                );
+            } else if sh_type == 3 {
+                let s_off = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                let s_sz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                if elf[s_off..s_off + s_sz].windows(b"_wtlb".len()).any(|w| w == b"_wtlb") {
+                    has_wtlb_sym = true;
+                }
+            }
+        }
+        assert!(has_wtlb_sym, "CN-2: shard must emit shared `sm3dl_hlp_s82_wtlb` resolver");
+        // Both slots (s0 = 0x1E26_0009 `fmov w9, s0`, s3 = 0x1E26_0069 `fmov w9, s3`) must be probed in hot loop!
+        assert!(fn_words.contains(&0x1E26_0009), "CN-2: slot 0 (`fmov w9, s0`) must probe wtlb");
+        assert!(fn_words.contains(&0x1E26_0069), "CN-2: slot 1 (`fmov w9, s3`) must probe wtlb");
+        // Zero hot `mFlatRead` (`ldr x11, [x19, x10, lsl #3]` = 0xF86A_7A6B) or `mFastPageGroups` (`ldr x0, [x22, x11, lsl #3]` = 0xF86B_7AC0) in loop!
+        assert!(!fn_words.contains(&0xF86A_7A6B), "CN-2: paired indexed loads must not emit mFlatRead in loop");
+        assert!(!fn_words.contains(&0xF86B_7AC0), "CN-2: wtlb loop stores must not emit inline mFastPageGroups");
+    }
 }

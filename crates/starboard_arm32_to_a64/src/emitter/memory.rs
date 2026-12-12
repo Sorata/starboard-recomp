@@ -6,7 +6,7 @@ use starboard_a64_elf::encode::ShiftKind;
 
 use crate::abi::*;
 use crate::emit_ops::*;
-use crate::emitter::{emit_a64_ldr_imm, emit_a64_str_imm, rcache_delta_ok, FnEmitter};
+use crate::emitter::{emit_a64_ldr_imm, emit_a64_str_imm, rcache_delta_ok, FnEmitter, WtlbSlot};
 use crate::helpers::ShardHelper;
 
 impl<'a, 'b> FnEmitter<'a, 'b> {
@@ -168,6 +168,25 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     }
 
     /// Append a cold call to a shard memory helper (handling hi16 trampolines & cs wrappers).
+    /// CN-2: Poison active loop-carried write-page TLB VPNs in `.cold` after any cold helper call
+    /// or `w1`/`w2`-clobbering cache miss inside a `wtlb` loop body. Clobbers only `w13` (always dead).
+    pub fn emit_cold_wtlb_poison(&mut self) {
+        let mask = self.cur_wtlb_poison_mask;
+        if mask == 0 {
+            return;
+        }
+        self.scratch.cold.movn_w(13, 0, 0);
+        if (mask & 1) != 0 {
+            self.scratch.cold.fmov_s_w(0, 13);
+        }
+        if (mask & 2) != 0 {
+            self.scratch.cold.fmov_s_w(2, 13);
+        }
+        if (mask & 4) != 0 {
+            self.scratch.cold.fmov_s_w(3, 13);
+        }
+    }
+
     pub fn append_shard_mem_call(&mut self, sh: ShardHelper, pc: u32, emit_cs_save: bool) {
         if self.cur_sw_deferred_hdr.is_some() && !self.skip_cold_sw_flush {
             let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
@@ -193,6 +212,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else {
             self.scratch.cold.bl_lbl(sh_lbl);
         }
+        self.emit_cold_wtlb_poison();
     }
 
     pub fn emit_memory_fault(&mut self, pc: u32, addr_w: u32) {
@@ -337,6 +357,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
         self.scratch.cold.bl_lbl(rc_lbl);
+        self.emit_cold_wtlb_poison();
         if !is_wc_hit && self.cur_in_loop && self.in_cond_depth == 0 {
             let cpp_lbl = self.new_label();
             self.scratch.cold.cbnz_lbl(0, 12, cpp_lbl);
@@ -561,6 +582,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.scratch.cold.b_cond_lbl(CC_EQ, slow_lbl);
                 self.scratch.cold.ldr_w_uxtw(dst_w, 11, 1);
             }
+            self.emit_cold_wtlb_poison();
             self.scratch.cold.b_lbl(done_lbl);
             self.scratch.cold.bind(slow_lbl);
             self.append_shard_mem_call(sh, pc, true);
@@ -574,6 +596,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.scratch.cold.b_lbl(done_lbl);
         } else {
             self.scratch.cold.bl_lbl(rc_lbl.unwrap());
+            self.emit_cold_wtlb_poison();
             self.scratch.cold.cbz_lbl(0, 12, finish_lbl);
             self.append_shard_mem_call(sh, pc, true);
             self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
@@ -1108,6 +1131,225 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         if let Some(r_w0) = saved_w0 {
             self.scratch.cold.ldr_w(0, 21, OFF_STATE_R + (r_w0 as u32) * 4);
+        }
+        self.scratch.cold.b_lbl(done_lbl);
+    }
+
+    /// CN-2: Loop-carried write-page TLB (`wtlb`) read for indexed RMW pairs (`LDR`/`LDRB`),
+    /// eliminating per-iteration `mFlatRead` loads and pre-warming the writable page for the
+    /// paired `STR`/`STRB` in the same slot (0 page-table loads per iteration on hit).
+    pub fn emit_wtlb_read(
+        &mut self,
+        size: u32,
+        pc: u32,
+        addr_w: u32,
+        dst_w: u32,
+        slot: WtlbSlot,
+    ) {
+        debug_assert!(size == 1 || size == 4);
+        debug_assert!(self.plan.needs_mem_writes);
+        let sh = if size == 1 { ShardHelper::Rd8 } else { ShardHelper::Rd32 };
+        let wtlb_lbl = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::WtlbResolve);
+        let _ = self.scratch.helpers.get_or_alloc(self.obj, sh);
+        let had_w8 = self.w8_has_fpscr_bad;
+        self.emit_materialize_nzcv();
+        self.hw_nzcv_valid = false;
+        self.hw_nz_valid = false;
+        for r in &mut self.recent_gpr {
+            if *r == 0 {
+                *r = 0xFF;
+            }
+        }
+        let reseed_lbl = self.new_label();
+        let hot_ld_lbl = self.new_label();
+        let slow_lbl = self.new_label();
+        let done_lbl = self.new_label();
+        let (vpn_s, base_d_opt) = match slot {
+            WtlbSlot::GprX1X2 => (0u32, None),
+            WtlbSlot::Simd0 => (2u32, Some(1u32)),
+            WtlbSlot::Simd1 => (3u32, Some(2u32)),
+        };
+
+        self.hot().and_w_imm(10, addr_w, 0xFFF);
+        self.hot().lsr_w_imm(11, addr_w, 12);
+        self.hot().fmov_w_s(9, vpn_s);
+        if size > 1 {
+            self.hot().cmp_w_imm(10, 4096 - size);
+            self.hot().ccmp_w_reg(11, 9, 0, CC_LS);
+        } else {
+            self.hot().cmp_w(11, 9);
+        }
+        self.emit_cold_b(CC_NE, reseed_lbl);
+        let base_reg = if let Some(base_d) = base_d_opt {
+            self.hot().fmov_x_d(12, base_d);
+            12u32
+        } else {
+            2u32
+        };
+        self.hot().bind(hot_ld_lbl);
+        if size == 1 {
+            self.hot().ldrb_uxtw(dst_w, base_reg, 10);
+        } else {
+            self.hot().ldr_w_uxtw(dst_w, base_reg, 10);
+        }
+        self.hot().bind(done_lbl);
+
+        let fault_epi = self.fault_epilogue_label();
+        self.scratch.cold.bind(reseed_lbl);
+        if size > 1 {
+            self.scratch.cold.cmp_w_imm(10, 4096 - size);
+            self.scratch.cold.b_cond_lbl(CC_HI, slow_lbl);
+        }
+        if addr_w != 13 {
+            self.scratch.cold.mov_w(13, addr_w);
+        }
+        self.scratch.cold.bl_lbl(wtlb_lbl);
+        self.scratch.cold.cbz_lbl(1, 12, slow_lbl);
+        match slot {
+            WtlbSlot::GprX1X2 => {
+                self.scratch.cold.mov_x(1, 0);
+                self.scratch.cold.mov_x(2, 12);
+                self.scratch.cold.fmov_s_w(0, 11);
+            }
+            WtlbSlot::Simd0 => {
+                self.scratch.cold.fmov_d_x(0, 0);
+                self.scratch.cold.fmov_d_x(1, 12);
+                self.scratch.cold.fmov_s_w(2, 11);
+            }
+            WtlbSlot::Simd1 => {
+                self.scratch.cold.fmov_d_x(1, 0);
+                self.scratch.cold.fmov_d_x(2, 12);
+                self.scratch.cold.fmov_s_w(3, 11);
+            }
+        }
+        self.scratch.cold.b_lbl(hot_ld_lbl);
+
+        self.scratch.cold.bind(slow_lbl);
+        if addr_w != 1 {
+            self.scratch.cold.mov_w(1, addr_w);
+        }
+        self.append_shard_mem_call(sh, pc, true);
+        self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+        if dst_w != 0 {
+            self.scratch.cold.mov_w(dst_w, 0);
+        }
+        if had_w8 {
+            self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
+        }
+        self.scratch.cold.b_lbl(done_lbl);
+    }
+
+    /// CN-2: Loop-carried write-page TLB (`wtlb`) write (`STR`/`STRB`/`STRH`), eliminating
+    /// per-iteration 2-level `mFastPageGroups` walks (0 page-table loads per iteration on hit)
+    /// while sharing per-shard `ShardHelper::WtlbResolve` for zero cold code bloat.
+    pub fn emit_wtlb_write(
+        &mut self,
+        size: u32,
+        pc: u32,
+        addr_w: u32,
+        src_w: u32,
+        slot: WtlbSlot,
+    ) {
+        debug_assert!(matches!(size, 1 | 2 | 4));
+        debug_assert!(self.plan.needs_mem_writes);
+        debug_assert!(!matches!(addr_w, 0 | 1 | 2 | 9 | 10 | 11 | 12));
+        debug_assert!(!matches!(src_w, 0 | 1 | 2 | 9 | 10 | 11 | 12 | 13));
+        let sh = match size {
+            1 => ShardHelper::Wr8,
+            2 => ShardHelper::Wr16,
+            4 => ShardHelper::Wr32,
+            _ => unreachable!(),
+        };
+        let wtlb_lbl = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::WtlbResolve);
+        let _ = self.scratch.helpers.get_or_alloc(self.obj, sh);
+        let had_w8 = self.w8_has_fpscr_bad;
+        self.emit_materialize_nzcv();
+        self.hw_nzcv_valid = false;
+        self.hw_nz_valid = false;
+        for r in &mut self.recent_gpr {
+            if *r == 0 {
+                *r = 0xFF;
+            }
+        }
+        let reseed_lbl = self.new_label();
+        let hot_st_lbl = self.new_label();
+        let slow_lbl = self.new_label();
+        let done_lbl = self.new_label();
+        let (vpn_s, fp_base_d_opt) = match slot {
+            WtlbSlot::GprX1X2 => (0u32, None),
+            WtlbSlot::Simd0 => (2u32, Some((0u32, 1u32))),
+            WtlbSlot::Simd1 => (3u32, Some((1u32, 2u32))),
+        };
+
+        self.hot().and_w_imm(10, addr_w, 0xFFF);
+        self.hot().lsr_w_imm(11, addr_w, 12);
+        self.hot().fmov_w_s(9, vpn_s);
+        if size > 1 {
+            self.hot().cmp_w_imm(10, 4096 - size);
+            self.hot().ccmp_w_reg(11, 9, 0, CC_LS);
+        } else {
+            self.hot().cmp_w(11, 9);
+        }
+        self.emit_cold_b(CC_NE, reseed_lbl);
+        let (fp_reg, base_reg) = if let Some((fp_d, base_d)) = fp_base_d_opt {
+            self.hot().fmov_x_d(0, fp_d);
+            self.hot().fmov_x_d(12, base_d);
+            (0u32, 12u32)
+        } else {
+            (1u32, 2u32)
+        };
+        self.hot().bind(hot_st_lbl);
+        match size {
+            1 => self.hot().strb_uxtw(src_w, base_reg, 10),
+            2 => self.hot().strh_uxtw(src_w, base_reg, 10),
+            4 => self.hot().str_w_uxtw(src_w, base_reg, 10),
+            _ => unreachable!(),
+        }
+        if !self.x3_gen_valid || (self.in_cond_depth > 0 && !self.hoist_x3_gen) {
+            self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+        }
+        if self.in_cond_depth == 0 {
+            self.x3_gen_valid = true;
+        }
+        self.emit_write_gen_update(fp_reg, 1, done_lbl, true);
+
+        let fault_epi = self.fault_epilogue_label();
+        self.scratch.cold.bind(reseed_lbl);
+        if size > 1 {
+            self.scratch.cold.cmp_w_imm(10, 4096 - size);
+            self.scratch.cold.b_cond_lbl(CC_HI, slow_lbl);
+        }
+        if addr_w != 13 {
+            self.scratch.cold.mov_w(13, addr_w);
+        }
+        self.scratch.cold.bl_lbl(wtlb_lbl);
+        self.scratch.cold.cbz_lbl(1, 12, slow_lbl);
+        match slot {
+            WtlbSlot::GprX1X2 => {
+                self.scratch.cold.mov_x(1, 0);
+                self.scratch.cold.mov_x(2, 12);
+                self.scratch.cold.fmov_s_w(0, 11);
+            }
+            WtlbSlot::Simd0 => {
+                self.scratch.cold.fmov_d_x(0, 0);
+                self.scratch.cold.fmov_d_x(1, 12);
+                self.scratch.cold.fmov_s_w(2, 11);
+            }
+            WtlbSlot::Simd1 => {
+                self.scratch.cold.fmov_d_x(1, 0);
+                self.scratch.cold.fmov_d_x(2, 12);
+                self.scratch.cold.fmov_s_w(3, 11);
+            }
+        }
+        self.scratch.cold.b_lbl(hot_st_lbl);
+
+        self.scratch.cold.bind(slow_lbl);
+        self.scratch.cold.mov_w(1, addr_w);
+        self.scratch.cold.mov_w(2, src_w);
+        self.append_shard_mem_call(sh, pc, true);
+        self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
+        if had_w8 {
+            self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
         }
         self.scratch.cold.b_lbl(done_lbl);
     }
@@ -2088,6 +2330,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 self.dst_reg(0, rd)
             };
+            let wtlb_slot = if self.in_cond_depth == 0
+                && !writeback
+                && seed_wcache.is_none()
+                && seed_rcache.is_none()
+                && rd != 15
+            {
+                self.wtlb_insns.get(&pc).copied()
+            } else {
+                None
+            };
             if let Some(wc_seed) = seed_wcache {
                 self.emit_fast_read_seed_wcache(
                     if byte_xfer { 1 } else { 4 },
@@ -2098,6 +2350,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     wc_seed,
                     false,
                 );
+            } else if let Some(slot) = wtlb_slot {
+                let eff_addr_w = if matches!(addr_w, 0 | 1 | 2 | 9 | 10 | 11 | 12) {
+                    self.hot().mov_w(13, addr_w);
+                    13
+                } else {
+                    addr_w
+                };
+                self.emit_wtlb_read(if byte_xfer { 1 } else { 4 }, pc, eff_addr_w, dst_w, slot);
             } else {
                 self.emit_fast_read(if byte_xfer { 1 } else { 4 }, pc, addr_w, dst_w, None, seed_rcache, false);
             }
@@ -2145,14 +2405,32 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let will_seed = seed_wcache.is_some()
                 && self.in_cond_depth == 0
                 && self.plan.wcache_fp_reg.is_some();
-            let src_w = if addr_w != 14 && will_seed {
-                self.reg_or_load_ro(2, rd, pc)
-            } else if addr_w != 14 {
-                self.reg_or_load_ro_w14(2, rd, pc)
+            let wtlb_slot = if self.in_cond_depth == 0 && !writeback && !will_seed {
+                self.wtlb_insns.get(&pc).copied()
             } else {
-                self.reg_or_load(2, rd, pc)
+                None
             };
-            self.emit_fast_write(if byte_xfer { 1 } else { 4 }, pc, addr_w, src_w, None, seed_wcache);
+            if let Some(slot) = wtlb_slot {
+                let need_addr_move = matches!(addr_w, 0 | 1 | 2 | 9 | 10 | 11 | 12)
+                    || (addr_w == 14 && (rd >= 15 || self.plan.reg_map[rd as usize].is_none()));
+                let eff_addr_w = if need_addr_move {
+                    self.hot().mov_w(13, addr_w);
+                    13
+                } else {
+                    addr_w
+                };
+                let src_w = self.reg_or_load_ro_w14(14, rd, pc);
+                self.emit_wtlb_write(if byte_xfer { 1 } else { 4 }, pc, eff_addr_w, src_w, slot);
+            } else {
+                let src_w = if addr_w != 14 && will_seed {
+                    self.reg_or_load_ro(2, rd, pc)
+                } else if addr_w != 14 {
+                    self.reg_or_load_ro_w14(2, rd, pc)
+                } else {
+                    self.reg_or_load(2, rd, pc)
+                };
+                self.emit_fast_write(if byte_xfer { 1 } else { 4 }, pc, addr_w, src_w, None, seed_wcache);
+            }
             if let Some((prn, pimm, padd)) = deferred_postinc {
                 self.invalidate_rcache_reg(prn);
                 if pimm != 0 {
@@ -2595,14 +2873,32 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let will_seed = seed_wcache.is_some()
                 && self.in_cond_depth == 0
                 && self.plan.wcache_fp_reg.is_some();
-            let src_w = if addr_w != 14 && will_seed {
-                self.reg_or_load_ro(2, rd, pc)
-            } else if addr_w != 14 {
-                self.reg_or_load_ro_w14(2, rd, pc)
+            let wtlb_slot = if self.in_cond_depth == 0 && !writeback && !will_seed {
+                self.wtlb_insns.get(&pc).copied()
             } else {
-                self.reg_or_load(2, rd, pc)
+                None
             };
-            self.emit_fast_write(2, pc, addr_w, src_w, None, seed_wcache);
+            if let Some(slot) = wtlb_slot {
+                let need_addr_move = matches!(addr_w, 0 | 1 | 2 | 9 | 10 | 11 | 12)
+                    || (addr_w == 14 && (rd >= 15 || self.plan.reg_map[rd as usize].is_none()));
+                let eff_addr_w = if need_addr_move {
+                    self.hot().mov_w(13, addr_w);
+                    13
+                } else {
+                    addr_w
+                };
+                let src_w = self.reg_or_load_ro_w14(14, rd, pc);
+                self.emit_wtlb_write(2, pc, eff_addr_w, src_w, slot);
+            } else {
+                let src_w = if addr_w != 14 && will_seed {
+                    self.reg_or_load_ro(2, rd, pc)
+                } else if addr_w != 14 {
+                    self.reg_or_load_ro_w14(2, rd, pc)
+                } else {
+                    self.reg_or_load(2, rd, pc)
+                };
+                self.emit_fast_write(2, pc, addr_w, src_w, None, seed_wcache);
+            }
         }
 
         if let Some((prn, pimm, padd)) = deferred_postinc {
