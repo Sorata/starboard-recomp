@@ -13141,4 +13141,41 @@ mod tests {
             "CK-3: stream_write loop must emit deferred `tbnz w17, #13` write-gen flush on exit/cold"
         );
     }
+
+    #[test]
+    fn test_read_only_leaf_with_ldm_keeps_guest_regs_out_of_w2() {
+        use starboard_ctr_discover::discover::discover_program;
+        // A read-only leaf may keep a guest register in w2 (BV3), but not with an LDM: its slow
+        // path passes the register list in w2 before the csw wrapper flushes w2 to that guest
+        // register. f0: push; add r11, r9, #0x4000; bl f1; mov r0, r5; mov r3, r8; pop
+        let f0 = [0xE92D_4FF0u32, 0xE289_B901, 0xEB00_0002, 0xE1A0_0005, 0xE1A0_3008, 0xE8BD_8FF0];
+        // f1: ldmda r11, {r5, r8}; bne +2; umlals r5, r8, r6, r1; bpl +1; mvn r2, r5, ror #9;
+        //     ldmda r11, {r4}; andspl r6, r6, r2, lsl #4; nop; ldrsh r12, [r11], #24; nop; bx lr
+        let with_ldm = [
+            0xE81B_0120u32, 0x1A00_0001, 0xE0B8_5196, 0x5A00_0000, 0xE1E7_24E5, 0xE81B_0010, 0x5016_6202, 0xE1A0_0000,
+            0xE0DB_C1F8, 0xE1A0_0000, 0xE12F_FF1E,
+        ];
+        // The same leaf with the LDMs as LDRs: w2 stays available.
+        let mut with_ldr = with_ldm;
+        with_ldr[0] = 0xE51B_5004; // ldr r5, [r11, #-4]
+        with_ldr[5] = 0xE59B_4000; // ldr r4, [r11]
+        let base = 0x0010_0000u32;
+        let w2_used = |leaf: &[u32]| {
+            let code: Vec<u32> = f0.iter().chain(leaf).copied().collect();
+            let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mut exheader = vec![0u8; 0x400];
+            exheader[0x10..0x14].copy_from_slice(&base.to_le_bytes());
+            exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+            exheader[0x18..0x1C].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            let (program, _) = discover_program(&bytes, &exheader, "title").expect("discover");
+            let funcs = crate::ir::build_ir_from_program(&program, &bytes, None, &HashSet::new());
+            let entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+            let pinfo = compute_asm_program_info(&funcs, &HashSet::new(), entries.clone());
+            let leaf_fn = funcs.iter().find(|f| f.entry == base + 4 * f0.len() as u32).expect("leaf");
+            let plan = crate::planner::plan_function_resources(leaf_fn, true, 2, Some(&pinfo), false, &entries, &HashMap::new(), true);
+            plan.reg_map.contains(&Some(2))
+        };
+        assert!(w2_used(&with_ldr), "BV3 keeps a guest register in w2 in a read-only leaf without LDM");
+        assert!(!w2_used(&with_ldm), "no guest register in w2 in a read-only leaf with an LDM");
+    }
 }

@@ -1119,8 +1119,15 @@ pub fn plan_function_resources_ex(
         // BV3: In read-only integer leaves (`total_call_sites == 0 && !needs_mem_writes && !needs_guest`),
         // `w2` is never clobbered by hot code, SWAR loops, or `RcRd*`/`TryRd*` probes (only `.cold` C++
         // calls touch it, where `csgpr` is already flushed/reloaded), eliminating callee-saved spills
-        // such as `x25` in `#1 0x00292308` (`strcmp`).
-        if total_call_sites == 0 && !needs_mem_writes && !needs_guest {
+        // such as `x25` in `#1 0x00292308` (`strcmp`). Not with an LDM: its slow path passes the
+        // register list in `w2` before the `csw` wrapper flushes `csgpr`, which would store that
+        // list into the guest register held in `w2`.
+        let has_block_load = func
+            .blocks
+            .iter()
+            .flat_map(|b| b.insns.iter())
+            .any(|i| (i.raw >> 28) != 0xF && (i.raw & 0x0E10_0000) == 0x0810_0000);
+        if total_call_sites == 0 && !needs_mem_writes && !needs_guest && !has_block_load {
             csgpr_pool.push(2);
         }
     }
