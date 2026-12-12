@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process;
 
 use starboard_kit_tools::switch_setup::{
-    default_out_sd_root, find_default_nro_named, find_single_dump_in_dir, resolve_game_config,
+    default_out_sd_root, find_default_nro_named, locate_dump, resolve_game_config,
     run_switch_setup, wait_before_console_closes, SwitchSetupOptions,
 };
 use starboard_kit_tools::ui::{format_count, Theme};
@@ -39,7 +39,8 @@ fn print_usage() {
          Options:\n\
          \x20 --nro PATH           Path to dump-free runtime NRO (default: ./<nro_name> next to tool)\n\
          \x20 --out DIR            Output SD card root directory (default: ./sd, or sd next to\n\
-         \x20                      this tool when started from Explorer)\n\
+         \x20                      this tool when started from Explorer or when the dump\n\
+         \x20                      was found next to this tool)\n\
          \x20 --game-config PATH   Override built-in starboard-game.json manifest\n\
          \x20 --supported PATH     Override built-in supported.json hash table\n\
          \x20 --allow-any          Skip supported-version SHA-256 verification\n\
@@ -111,21 +112,14 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
         i += 1;
     }
 
-    let dump_path = match dump_path {
-        Some(p) => p,
-        None => {
-            let found = find_single_dump_in_dir(&cwd)?.or_else(|| {
-                exe_dir
-                    .as_deref()
-                    .and_then(|d| find_single_dump_in_dir(d).ok().flatten())
-            });
-            found.ok_or_else(|| {
-                "no game dump supplied or found in the current folder.\n\
-                 Pass your decrypted .3ds / .cci / .cia / .cxi file:\n\
-                 \x20 sm3dl-switch-setup <path-to-your-dump.3ds>"
-                    .to_string()
-            })?
-        }
+    let (dump_path, dump_next_to_tool) = match dump_path {
+        Some(p) => (p, false),
+        None => locate_dump(&cwd, exe_dir.as_deref())?.ok_or_else(|| {
+            "no game dump supplied or found in the current folder.\n\
+             Pass your decrypted .3ds / .cci / .cia / .cxi file:\n\
+             \x20 sm3dl-switch-setup <path-to-your-dump.3ds>"
+                .to_string()
+        })?,
     };
 
     if nro_path.is_none() {
@@ -134,7 +128,9 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
     }
 
     let out_sd_root =
-        out_dir.unwrap_or_else(|| default_out_sd_root(&cwd, exe_dir.as_deref(), started_by_file_manager));
+        out_dir.unwrap_or_else(|| {
+            default_out_sd_root(&cwd, exe_dir.as_deref(), started_by_file_manager || dump_next_to_tool)
+        });
     let summary = run_switch_setup(&SwitchSetupOptions {
         dump_path,
         nro_path,

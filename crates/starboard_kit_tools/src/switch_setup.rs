@@ -185,6 +185,23 @@ pub fn find_single_dump_in_dir(dir: &Path) -> Result<Option<PathBuf>, String> {
     }
 }
 
+/// The dump to use when none was named: the only one in the current folder,
+/// else the only one next to this program. `true` with the second: the
+/// output then goes next to the program too (a macOS Finder double-click
+/// starts the tool in the home folder, where `./sd` would be unexpected).
+pub fn locate_dump(cwd: &Path, exe_dir: Option<&Path>) -> Result<Option<(PathBuf, bool)>, String> {
+    if let Some(found) = find_single_dump_in_dir(cwd)? {
+        return Ok(Some((found, false)));
+    }
+    let Some(dir) = exe_dir else {
+        return Ok(None);
+    };
+    if dir == cwd {
+        return Ok(None);
+    }
+    Ok(find_single_dump_in_dir(dir).ok().flatten().map(|found| (found, true)))
+}
+
 /// Resolve `<nro_name>` from an explicit path or next to the executable / cwd.
 pub fn find_default_nro_named(exe_dir: Option<&Path>, cwd: &Path, nro_name: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
@@ -440,6 +457,40 @@ mod tests {
         // Unknown (not Windows, or no console): only a start without arguments waits.
         assert!(wait_before_console_closes(0, true));
         assert!(!wait_before_console_closes(0, false));
+    }
+
+    #[test]
+    fn a_dump_found_next_to_the_program_sends_the_output_there() {
+        let root = std::env::temp_dir().join(format!("sm3dl-setup-locate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cwd = root.join("home");
+        let exe = root.join("tool");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&exe).unwrap();
+
+        assert_eq!(locate_dump(&cwd, Some(&exe)).unwrap(), None);
+
+        // Only next to the program (Finder double-click: cwd is the home folder).
+        fs::write(exe.join("game.cci"), b"x").unwrap();
+        let (found, next_to_tool) = locate_dump(&cwd, Some(&exe)).unwrap().unwrap();
+        assert_eq!(found, exe.join("game.cci"));
+        assert!(next_to_tool);
+        assert_eq!(default_out_sd_root(&cwd, Some(&exe), next_to_tool), exe.join("sd"));
+
+        // The current folder wins, and the output stays there.
+        fs::write(cwd.join("mine.3ds"), b"x").unwrap();
+        let (found, next_to_tool) = locate_dump(&cwd, Some(&exe)).unwrap().unwrap();
+        assert_eq!(found, cwd.join("mine.3ds"));
+        assert!(!next_to_tool);
+
+        // Started in the program's own folder: that is the current folder.
+        assert_eq!(locate_dump(&exe, Some(&exe)).unwrap(), Some((exe.join("game.cci"), false)));
+
+        // Two dumps in the current folder: name one.
+        fs::write(cwd.join("other.cia"), b"x").unwrap();
+        assert!(locate_dump(&cwd, Some(&exe)).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
