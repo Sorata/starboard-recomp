@@ -885,7 +885,7 @@ fn decode_cache_events(
                         off,
                         sz,
                         post_shift: 0,
-                        clobbers: if in_same_cond_tail { 0 } else { clob },
+                        clobbers: clob,
                         allow_seed: false,
                         is_block_op: false,
                     });
@@ -894,9 +894,6 @@ fn decode_cache_events(
                     }
                     continue;
                 }
-            }
-            if in_same_cond_tail {
-                continue;
             }
             if cond_body_preserves_caches(raw) {
                 let (_, gw, _, _, _) = crate::program_info::insn_gpr_vfp_rw(raw);
@@ -6915,12 +6912,23 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             this.in_cond_depth -= 1;
         };
 
+        let mut taken_rc = pre_rc;
+        let mut taken_wc = pre_wc;
+        let mut taken_w8 = pre_w8;
+        let mut taken_x3 = pre_x3;
         if let Some(fl) = ft_arm_lbl {
             emit_arm(self, &taken_insns);
+            // Capture the post-taken-arm cache state (`out_rcache`/`out_wcache`/`blk_out_w8` are
+            // per-block and shared by BOTH the taken target and fallthrough edges, so any cache
+            // clobber or base-register writeback in `taken_insns` must invalidate outgoing caches).
+            taken_rc = self.rcache;
+            taken_wc = self.wcache;
+            taken_w8 = self.w8_has_fpscr_bad;
+            taken_x3 = self.x3_gen_valid;
             self.hot().b_lbl(tgt_lbl);
             self.hot().bind(fl);
             // BS4a + CB3: On `fl` (fallthrough arm), `taken_insns` NEVER executed, so all caches,
-            // `w8`, `x3`, and `known_u5_regs` survive identically from pre-branch entry!
+            // `w8`, `x3`, and `known_u5_regs` survive identically from pre-branch entry while emitting `ft_insns`.
             self.rcache = pre_rc;
             self.wcache = pre_wc;
             self.wcache_gen_stamped = pre_wc_stamped;
@@ -6934,6 +6942,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             if !has_ft {
                 self.emit_goto_or_branch(ft_pc);
+                if self.rcache != taken_rc {
+                    self.rcache = None;
+                }
+                if self.wcache != taken_wc {
+                    self.wcache = None;
+                    self.wcache_gen_stamped = false;
+                }
+                self.w8_has_fpscr_bad = self.w8_has_fpscr_bad && taken_w8;
+                self.x3_gen_valid = self.x3_gen_valid && taken_x3;
                 return true;
             }
         }
@@ -6962,8 +6979,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
         }
-        self.w8_has_fpscr_bad = pre_w8 && ft_preserve_w8 && self.w8_has_fpscr_bad;
-        self.x3_gen_valid = pre_x3 && self.x3_gen_valid;
+        if self.rcache != taken_rc {
+            self.rcache = None;
+        }
+        if self.wcache != taken_wc {
+            self.wcache = None;
+            self.wcache_gen_stamped = false;
+        }
+        self.w8_has_fpscr_bad = pre_w8 && ft_preserve_w8 && self.w8_has_fpscr_bad && taken_w8;
+        self.x3_gen_valid = pre_x3 && self.x3_gen_valid && taken_x3;
         true
     }
 

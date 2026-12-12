@@ -2385,6 +2385,73 @@ fn translated_flag_liveness_regressions() {
     assert!(bad.is_empty(), "flag liveness regressions differ:\n{}", bad.join("\n"));
 }
 
+/// Runs each program from 60 random starts and returns the differences found (at most two each).
+fn regression_differences(programs: &[(&str, Vec<u32>)]) -> (usize, Vec<String>) {
+    let mut rng = Rng(0x0123_4567_89AB_CDEF);
+    let (mut checked, mut bad) = (0usize, Vec::new());
+    for (name, code) in programs {
+        for _ in 0..60 {
+            let mut start = [0u32; 16];
+            for v in start.iter_mut().take(13) {
+                *v = if rng.below(4) == 0 { [0u32, 1, 31, 32, 0x8000_0000, 0xFFFF_FFFF][rng.below(6) as usize] } else { rng.next() as u32 };
+            }
+            start[9] = FUZZ_GUEST;
+            start[13] = FUZZ_GUEST + 0x7F00;
+            start[14] = RETURN_PC;
+            let x = rng.next();
+            let flags = [x & 1 != 0, x & 2 != 0, x & 4 != 0, x & 8 != 0];
+            let mut host: Vec<u8> = (0..0x8000usize).map(|j| (x.rotate_left(j as u32 % 59) as u8) ^ (j as u8).wrapping_mul(13)).collect();
+            let Some((got, want, mem_ok)) = run_program(code, &start, flags, &mut host) else {
+                continue;
+            };
+            checked += 1;
+            if (got != want || !mem_ok) && bad.iter().filter(|b: &&String| b.starts_with(name)).count() < 2 {
+                let d: Vec<String> =
+                    (0..15).filter(|&i| got[i] != want[i]).map(|i| format!("r{i} native {:#x} reference {:#x}", got[i], want[i])).collect();
+                bad.push(format!("{name}: start {start:08x?} flags {flags:?}: {} memory and VFP same {mem_ok}", d.join(", ")));
+            }
+        }
+    }
+    (checked, bad)
+}
+
+#[test]
+fn translated_slow_path_regressions() {
+    let _exclusive = exclusive();
+    let programs: [(&str, Vec<u32>); 1] = [
+        // f0: push {r4-r11, lr}; add r11, r9, #0x4000; bl f1; mov r0, r5; mov r3, r8; pop {r4-r11, pc}
+        // f1: ldmda r11, {r5, r8}; bne +2; umlals r5, r8, r6, r1; bpl +1; mvn r2, r5, ror #9;
+        //     ldmda r11, {r4}; andspl r6, r6, r2, lsl #4; nop; ldrsh r12, [r11], #24; nop; bx lr
+        // Both LDMs cross a page and take the slow path, which passes the register list in w2;
+        // the read-only leaf kept r8 in w2, and the csw wrapper flushed the list into r8.
+        ("an LDM slow path and a guest register in w2", vec![
+            0xE92D_4FF0, 0xE289_B901, 0xEB00_0002, 0xE1A0_0005, 0xE1A0_3008, 0xE8BD_8FF0, 0xE81B_0120, 0x1A00_0001,
+            0xE0B8_5196, 0x5A00_0000, 0xE1E7_24E5, 0xE81B_0010, 0x5016_6202, 0xE1A0_0000, 0xE0DB_C1F8, 0xE1A0_0000,
+            0xE12F_FF1E,
+        ]),
+    ];
+    let (checked, bad) = regression_differences(&programs);
+    assert!(checked > 40, "too few runs");
+    assert!(bad.is_empty(), "slow path regressions differ:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn translated_same_condition_tail_cache_regression() {
+    let _exclusive = exclusive();
+    let programs: [(&str, Vec<u32>); 1] = [
+        // push {r4-r11, lr}; add r11, r9, #0x4000; ldr r12, [r11, #12]!; stmdahi r11!, {r2, r3, r6};
+        // bhi +1; nop; ldmdb r11!, {r1, r5}; pop {r4-r11, pc}
+        // The STMDAHI runs only on the taken BHI edge, but the block's read cache (r11 after
+        // the LDR) was handed to the joining block, so the LDMDB read from the old r11.
+        ("a conditional STM writeback before a same-condition branch", vec![
+            0xE92D_4FF0, 0xE289_B901, 0xE5BB_C00C, 0x882B_004C, 0x8A00_0000, 0xE1A0_0000, 0xE93B_0022, 0xE8BD_8FF0,
+        ]),
+    ];
+    let (checked, bad) = regression_differences(&programs);
+    assert!(checked > 40, "too few runs");
+    assert!(bad.is_empty(), "same-condition tail cache regression differs:\n{}", bad.join("\n"));
+}
+
 /// A tool, not a check: `MIN_CODE=<comma-separated hex words> cargo test -- --ignored
 /// minimize_a_failing_program --nocapture` replaces instructions of a program that
 /// differs from the interpreter with NOPs while it still differs, and prints what is left.
