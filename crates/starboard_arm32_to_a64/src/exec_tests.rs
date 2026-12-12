@@ -669,15 +669,15 @@ impl Machine {
         for (j, &f) in flags.iter().enumerate() {
             fb[60 + j] = f as u8;
         }
-        for (i, &v) in s.iter().enumerate().take(16) {
+        for (i, &v) in s.iter().enumerate() {
             self.set_s(i, v);
         }
     }
     /// s0-s15 after a run that differ from `want`, as text. FPSCR.NZCV is not
     /// compared: a fused `vcmp; vmrs APSR_nzcv` skips it when nothing reads it later.
     fn vfp_differences(&mut self, want: &Vfp) -> String {
-        let got: Vec<u32> = (0..16).map(|i| self.s(i)).collect();
-        let out: Vec<String> = (0..16)
+        let got: Vec<u32> = (0..32).map(|i| self.s(i)).collect();
+        let out: Vec<String> = (0..32)
             .filter(|&i| got[i] != want.s[i])
             .map(|i| format!("s{i} native {:#010x} reference {:#010x}", got[i], want.s[i]))
             .collect();
@@ -2002,18 +2002,18 @@ fn random_instructions(rng: &mut Rng, cond: u32) -> Vec<u32> {
     }
 }
 
-/// One random single-precision VFP instruction group on s0-s15 (`c` = condition bits).
+/// One random single-precision VFP instruction group on s0-s31 (`c` = condition bits).
 fn random_vfp(rng: &mut Rng, c: u32) -> Vec<u32> {
     let dst = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 12];
     let src = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12];
     let sd = |d: u32| ((d >> 1) << 12) | ((d & 1) << 22);
     let sn = |n: u32| ((n >> 1) << 16) | ((n & 1) << 7);
     let sm = |m: u32| (m >> 1) | ((m & 1) << 5);
-    let (d, n, m) = (rng.below(16), rng.below(16), rng.below(16));
+    let (d, n, m) = (rng.below(32), rng.below(32), rng.below(32));
     match rng.below(10) {
         9 => {
-            // vldm / vstm of 1-4 of s0-s15: IA on r9, or IA, IA! or DB! on r11.
-            let count = 1 + rng.below(4.min(16 - d));
+            // vldm / vstm of 1-4 of s0-s31: IA on r9, or IA, IA! or DB! on r11.
+            let count = 1 + rng.below(4.min(32 - d));
             let (base, p, u, w) = if rng.below(2) == 0 {
                 (9u32, 0u32, 1u32, 0u32)
             } else {
@@ -2035,10 +2035,10 @@ fn random_vfp(rng: &mut Rng, c: u32) -> Vec<u32> {
     }
 }
 
-/// Finite starting values for s0-s15 (integers of varied size as floats, some zeros).
+/// Finite starting values for s0-s31 (integers of varied size as floats, some zeros).
 fn start_vfp(rng: &mut Rng) -> Vfp {
     let mut v = Vfp { s: [0; 32], nzcv: 0 };
-    for x in v.s.iter_mut().take(16) {
+    for x in v.s.iter_mut() {
         *x = match rng.below(5) {
             0 => [0x0000_0000, 0x8000_0000, 0x3F80_0000, 0xBF00_0000][rng.below(4) as usize],
             _ => (((rng.next() as u32 as i32) >> rng.below(31)) as f32 / (1u32 << rng.below(20)) as f32).to_bits(),
@@ -2072,6 +2072,15 @@ fn vfp_step(raw: u32, r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut Guest,
         let t = ((raw >> 12) & 0xF) as usize;
         if raw & (1 << 20) != 0 { r[t] = v.s[n] } else { v.s[n] = r[t] }
         return Some(Some(()));
+    }
+    if raw & 0x0E00_0F00 == 0x0C00_0B00 && raw & 0x0120_0000 != 0x0100_0000 && raw & 1 == 0 {
+        // vldm / vstm of d registers (vpush / vpop): the pairs of s registers they hold.
+        let first = ((raw >> 22) & 1) << 4 | ((raw >> 12) & 0xF);
+        if first >= 16 {
+            return Some(None);
+        }
+        let single = (raw & !(0x0040_F1FF)) | 0xA00 | (((2 * first) >> 1) << 12) | ((2 * first) & 1) << 22 | (raw & 0xFF);
+        return vfp_step(single, r, flags, mem, v);
     }
     if raw & 0x0E00_0F00 == 0x0C00_0A00 && raw & 0x0120_0000 != 0x0100_0000 {
         // vldm / vstm (single precision): IA, IA! or DB!.
@@ -2185,7 +2194,7 @@ fn random_switch(rng: &mut Rng) -> Vec<Op> {
 /// A straight run of `len` slots of function `k`: instruction groups, forward calls
 /// (from functions that saved lr, some conditional), conditional returns (`ret` with
 /// a condition) and conditional skips over whole slots inside the run.
-fn random_run(rng: &mut Rng, body: &mut Vec<Op>, len: u32, k: usize, helpers: usize, saves: bool, ret: u32) {
+fn random_run(rng: &mut Rng, body: &mut Vec<Op>, len: u32, k: usize, helpers: usize, saves: bool, ret: &[u32]) {
     let mut slots: Vec<Vec<Op>> = Vec::new();
     for _ in 0..len {
         let cond = if rng.below(10) < 7 { 14 } else { rng.below(14) };
@@ -2194,7 +2203,10 @@ fn random_run(rng: &mut Rng, body: &mut Vec<Op>, len: u32, k: usize, helpers: us
                 let call_cond = if rng.below(4) == 0 { rng.below(14) } else { 14 };
                 vec![Op::Call(k + 1 + rng.below((helpers - k) as u32) as usize, call_cond)]
             }
-            12 if rng.below(3) == 0 => vec![Op::Raw((rng.below(14) << 28) | (ret & 0x0FFF_FFFF))],
+            12 if rng.below(3) == 0 => {
+                let c = rng.below(14) << 28;
+                ret.iter().map(|&w| Op::Raw(c | (w & 0x0FFF_FFFF))).collect()
+            }
             13 => {
                 // A diamond: a group under a condition, then one under the opposite condition.
                 let c = rng.below(14);
@@ -2247,12 +2259,12 @@ fn random_program(rng: &mut Rng) -> Vec<u32> {
     let mut funcs: Vec<Vec<Op>> = Vec::new();
     for k in 0..=helpers {
         let saves = k == 0 || rng.below(2) == 0;
-        let ret = if k == 0 {
-            0xE8BD_8FF0 // pop {r4-r11, pc}
+        let ret: &[u32] = if k == 0 {
+            &[0xE8BD_8FF0] // pop {r4-r11, pc}
         } else if saves {
-            0xE8BD_84F0 // pop {r4-r7, r10, pc}
+            &[0xECBD_8B04, 0xE8BD_84F0] // vpop {d8-d9}; pop {r4-r7, r10, pc}
         } else {
-            0xE12F_FF1E // bx lr
+            &[0xE12F_FF1E] // bx lr
         };
         let mut body = Vec::new();
         if k == 0 {
@@ -2260,6 +2272,7 @@ fn random_program(rng: &mut Rng) -> Vec<u32> {
             body.push(Op::Raw(0xE289_B901)); // add r11, r9, #0x4000
         } else if saves {
             body.push(Op::Raw(0xE92D_44F0)); // push {r4-r7, r10, lr}
+            body.push(Op::Raw(0xED2D_8B04)); // vpush {d8-d9}
         } else {
             // Discovery takes a literal-pool code pointer as a function only when the code
             // there starts unconditionally (pointer_entry_roots), as real functions do.
@@ -2277,7 +2290,7 @@ fn random_program(rng: &mut Rng) -> Vec<u32> {
         }
         let len = 1 + rng.below(6);
         random_run(rng, &mut body, len, k, helpers, saves, ret);
-        body.push(Op::Raw(ret));
+        body.extend(ret.iter().map(|&w| Op::Raw(w)));
         funcs.push(body);
     }
     let mut starts = Vec::new();
@@ -2372,6 +2385,7 @@ fn interpret(code: &[u32], r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut G
             continue;
         }
         r[15] = pc + 8; // as a base, pc reads 8 ahead
+        mem.stack_ok = (raw >> 16) & 0xF == 13;
         let vfp_done = vfp_step(raw, r, flags, mem, vfp);
         r[15] = pc + 4;
         if let Some(done) = vfp_done {
