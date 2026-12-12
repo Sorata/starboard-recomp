@@ -247,6 +247,41 @@ fn leaf(entry: u32, op: &[u32]) -> IrFunction {
     }
 }
 
+/// The same op inside a loop that runs once (`subs r0, r0, #1; bne`, r0 = 1): the
+/// planner keeps the loop's VFP registers in host registers, a different code path.
+fn looped(entry: u32, raw: u32) -> IrFunction {
+    IrFunction {
+        name: format!("vfp_exec_loop_{entry:08x}"),
+        symbol: format!("ExecuteFunction_{entry:08X}"),
+        entry,
+        blocks: vec![
+            IrBlock {
+                pc: entry,
+                end_pc: entry + 0x0C,
+                insns: vec![
+                    IrInsn { pc: entry, raw },
+                    IrInsn { pc: entry + 4, raw: 0xE250_0001 }, // subs r0, r0, #1
+                    IrInsn { pc: entry + 8, raw: 0x1AFF_FFFC }, // bne entry
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::Branch, target: Some(entry), site: entry + 8, has_cond: true },
+                    IrEdge { kind: EdgeKind::Fallthrough, target: Some(entry + 0x0C), site: entry + 8, has_cond: true },
+                ],
+            },
+            IrBlock {
+                pc: entry + 0x0C,
+                end_pc: entry + 0x10,
+                insns: vec![IrInsn { pc: entry + 0x0C, raw: 0xE12F_FF1E }], // bx lr
+                successors: vec![IrEdge { kind: EdgeKind::Return, target: None, site: entry + 0x0C, has_cond: false }],
+            },
+        ],
+        dispatch_entries: vec![entry],
+        resume_entries: vec![],
+        direct_calls: vec![],
+        can_be_indirect_target: true,
+    }
+}
+
 /// Translated functions, loaded, with the guest structures the fast ABI points at.
 struct Machine {
     exports: HashMap<String, u64>,
@@ -315,6 +350,7 @@ impl Machine {
         self.guest_words()[(OFF_GUEST_FPSCR / 4) as usize] = fpscr;
         {
             let state = unsafe { std::slice::from_raw_parts_mut(self.state.as_mut_ptr() as *mut u32, 64) };
+            state[0] = 1; // r0: the looped variants run their loop once
             state[14] = 0x00C0_FFEE; // lr: where `bx lr` goes
         }
         let blocks_rem = (OFF_CTX_BLOCKS_REM / 4) as usize;
@@ -465,6 +501,7 @@ fn translated_vfp_results_match_the_reference_model() {
         ops32.iter().enumerate().map(|(i, &(raw, _))| leaf(0x0010_0000 + 0x100 * i as u32, &[raw])).collect();
     funcs.extend(extra.iter().map(|&(pc, ops)| leaf(pc, ops)));
     funcs.extend(more64.iter().map(|&(pc, raw)| leaf(pc, &[raw])));
+    funcs.extend(ops32.iter().enumerate().map(|(i, &(raw, _))| looped(0x0011_0000 + 0x100 * i as u32, raw)));
 
     let vals = values32();
     let mut report = Report::new();
@@ -473,8 +510,12 @@ fn translated_vfp_results_match_the_reference_model() {
             return;
         };
         for fpscr in [FZ, FZ | DN] {
-            for (i, &(_, name)) in ops32.iter().enumerate() {
-                let entry = 0x0010_0000 + 0x100 * i as u32;
+            for (i, &(_, name), base) in ops32
+                .iter()
+                .enumerate()
+                .flat_map(|(i, op)| [(i, op, 0x0010_0000u32), (i, op, 0x0011_0000u32)])
+            {
+                let entry = base + 0x100 * i as u32;
                 for (ai, &a) in vals.iter().enumerate() {
                     for &b in vals.iter().skip(ai % 3).step_by(3) {
                         let d0 = vals[(ai * 7 + b as usize) % vals.len()];
@@ -498,7 +539,7 @@ fn translated_vfp_results_match_the_reference_model() {
                         let got = m.s(0);
                         // NaNs never stay on the native path; flag one if it does.
                         let want_bits = if want.is_nan() { 0xFFFF_FFFF } else { want.to_bits() };
-                        let what = format!("{name}(d={d0:#010x}, {a:#010x}, {b:#010x}) fpscr={fpscr:#x}");
+                        let what = format!("{name}@{entry:#x}(d={d0:#010x}, {a:#010x}, {b:#010x}) fpscr={fpscr:#x}");
                         report.check(&what, fast, got as u64, want_bits as u64, 0x7FFF_FFFF);
                     }
                 }
