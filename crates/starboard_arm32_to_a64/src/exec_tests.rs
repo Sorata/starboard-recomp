@@ -724,6 +724,25 @@ fn ref_div(a: f32, b: f32) -> f32 {
     res32(a / b, a as f64 / b as f64)
 }
 
+fn ref_sub(a: f32, b: f32) -> f32 {
+    let (a, b) = (rf32(a), rf32(b));
+    res32(a - b, a as f64 - b as f64)
+}
+fn rf64(x: f64) -> f64 {
+    if x.is_subnormal() { 0.0 } else { x }
+}
+/// A binary64 result under the +0 model; `None` for a result that rounded to the
+/// smallest normal (it may have been tiny before rounding: not modelled here).
+fn res64(r: f64) -> Option<f64> {
+    if r.is_finite() && r.is_subnormal() {
+        Some(0.0)
+    } else if r.abs() == f64::MIN_POSITIVE {
+        None
+    } else {
+        Some(r)
+    }
+}
+
 fn values32() -> Vec<u32> {
     let mut v: Vec<u32> = vec![
         0x0000_0000, 0x0000_0001, 0x0000_0002, 0x0040_0000, 0x007F_FFFF, 0x0080_0000, 0x0080_0001, 0x00C0_0000,
@@ -2010,7 +2029,8 @@ fn random_vfp(rng: &mut Rng, c: u32) -> Vec<u32> {
     let sn = |n: u32| ((n >> 1) << 16) | ((n & 1) << 7);
     let sm = |m: u32| (m >> 1) | ((m & 1) << 5);
     let (d, n, m) = (rng.below(32), rng.below(32), rng.below(32));
-    match rng.below(10) {
+    match rng.below(13) {
+        10..=12 => random_vfp64(rng, c),
         9 => {
             // vldm / vstm of 1-4 of s0-s31: IA on r9, or IA, IA! or DB! on r11.
             let count = 1 + rng.below(4.min(32 - d));
@@ -2031,6 +2051,53 @@ fn random_vfp(rng: &mut Rng, c: u32) -> Vec<u32> {
             let op = [0x0E00_0A00u32, 0x0E00_0A40, 0x0E20_0A00, 0x0E20_0A40, 0x0E30_0A00, 0x0E30_0A40, 0x0E80_0A00]
                 [rng.below(7) as usize];
             vec![c | op | sd(d) | sn(n) | sm(m)]
+        }
+    }
+}
+
+/// One random double-precision VFP instruction group on d0-d7 (s0-s15 in pairs): the
+/// operations of the C++ binary64 model (`a32_vfp_binary64.cpp`) and the transfers.
+fn random_vfp64(rng: &mut Rng, c: u32) -> Vec<u32> {
+    let src = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12];
+    let dst = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 12];
+    let sd = |d: u32| ((d >> 1) << 12) | ((d & 1) << 22);
+    let sm = |m: u32| (m >> 1) | ((m & 1) << 5);
+    let (d, n, m) = (rng.below(8), rng.below(8), rng.below(8));
+    let (dd, dn, dm) = (d << 12, n << 16, m);
+    let s = rng.below(16);
+    match rng.below(12) {
+        0 => vec![c | 0x0EB7_0AC0 | dd | sm(s)], // vcvt.f64.f32 dD, sM
+        1 => vec![c | 0x0EB7_0BC0 | sd(s) | dm], // vcvt.f32.f64 sD, dM
+        2 => vec![c | 0x0EB8_0BC0 | dd | sm(s)], // vcvt.f64.s32 dD, sM
+        3 => vec![c | [0x0EBD_0BC0, 0x0EBC_0BC0][rng.below(2) as usize] | sd(s) | dm], // vcvt.s32 / .u32.f64
+        4 => vec![c | [0x0D90_0B00, 0x0D80_0B00][rng.below(2) as usize] | dd | (9 << 16) | rng.below(255)], // vldr / vstr.64 [r9]
+        5 => vec![c | [0x0EB4_0B40, 0x0EB4_0BC0][rng.below(2) as usize] | dd | dm, c | 0x0EF1_FA10], // vcmp(e).f64; vmrs
+        6 => {
+            // vmov dM, rX, rY / vmov rX, rY, dM (two different registers)
+            if rng.below(2) == 0 {
+                let (x, y) = (src[rng.below(src.len() as u32) as usize], src[rng.below(src.len() as u32) as usize]);
+                vec![c | 0x0C40_0B10 | (y << 16) | (x << 12) | dm]
+            } else {
+                let x = rng.below(dst.len() as u32) as usize;
+                let y = (x + 1 + rng.below(dst.len() as u32 - 1) as usize) % dst.len();
+                vec![c | 0x0C50_0B10 | (dst[y] << 16) | (dst[x] << 12) | dm]
+            }
+        }
+        7 => vec![c | [0x0EB1_0B40, 0x0EB1_0BC0][rng.below(2) as usize] | dd | dm], // vneg / vsqrt
+        8 => {
+            // vldm / vstm of 1-2 of d0-d7: IA on r9, or IA, IA! or DB! on r11.
+            let count = 1 + rng.below(2.min(8 - d));
+            let (base, p, u, w) = if rng.below(2) == 0 {
+                (9u32, 0u32, 1u32, 0u32)
+            } else {
+                [(11, 0, 1, 0), (11, 0, 1, 1), (11, 1, 0, 1)][rng.below(3) as usize]
+            };
+            vec![c | 0x0C00_0B00 | (p << 24) | (u << 23) | (w << 21) | (rng.below(2) << 20) | (base << 16) | dd | (2 * count)]
+        }
+        _ => {
+            // vmla, vmls, vmul, vadd, vsub, vdiv
+            let op = [0x0E00_0B00u32, 0x0E00_0B40, 0x0E20_0B00, 0x0E30_0B00, 0x0E30_0B40, 0x0E80_0B00][rng.below(6) as usize];
+            vec![c | op | dd | dn | dm]
         }
     }
 }
@@ -2060,6 +2127,9 @@ fn vfp_step(raw: u32, r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut Guest,
     let n = (((raw >> 16) & 0xF) << 1 | ((raw >> 7) & 1)) as usize;
     let m = ((raw & 0xF) << 1 | ((raw >> 5) & 1)) as usize;
     let f = |x: u32| f32::from_bits(x);
+    if raw & 0x0C00_0F00 == 0x0C00_0B00 {
+        return vfp64_step(raw, r, mem, v);
+    }
     match raw & 0x0FFF_0FFF {
         0x0EF1_0A10 if raw & 0xF000 == 0xF000 => {
             let x = v.nzcv;
@@ -2122,7 +2192,7 @@ fn vfp_step(raw: u32, r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut Guest,
     let res = match raw & 0x00B0_0000 {
         0x0000_0000 => if neg { ref_add(acc, -ref_mul(a, b)) } else { ref_add(acc, ref_mul(a, b)) }, // vmls / vmla
         0x0020_0000 => if neg { -ref_mul(a, b) } else { ref_mul(a, b) },                           // vnmul / vmul
-        0x0030_0000 => if neg { ref_add(a, -b) } else { ref_add(a, b) },                           // vsub / vadd
+        0x0030_0000 => if neg { ref_sub(a, b) } else { ref_add(a, b) },                            // vsub / vadd
         0x0080_0000 if !neg => ref_div(a, b),                                                    // vdiv
         0x00B0_0000 => {
             match (raw >> 16) & 0xF {
@@ -2130,6 +2200,16 @@ fn vfp_step(raw: u32, r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut Guest,
                     // vcmp / vcmpe: no operand flush
                     let (x, y) = (f(v.s[d]), b);
                     v.nzcv = if x.is_nan() || y.is_nan() { 0x3 } else if x == y { 0x6 } else if x < y { 0x8 } else { 0x2 } << 28;
+                    return Some(Some(()));
+                }
+                0x7 if raw & 0xC0 == 0xC0 => {
+                    // vcvt.f64.f32 dD, sM: the operand flushed, then exact
+                    let dd = (((raw >> 22) & 1) << 4 | ((raw >> 12) & 0xF)) as usize;
+                    if dd >= 16 {
+                        return Some(None);
+                    }
+                    let x = (rf32(b) as f64).to_bits();
+                    (v.s[2 * dd], v.s[2 * dd + 1]) = (x as u32, (x >> 32) as u32);
                     return Some(Some(()));
                 }
                 0x8 if raw & 0x80 != 0 => {
@@ -2146,6 +2226,121 @@ fn vfp_step(raw: u32, r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut Guest,
         _ => return Some(None),
     };
     v.s[d] = res.to_bits();
+    Some(Some(()))
+}
+
+/// The double-precision VFP instructions `random_vfp64` makes, on d0-d15 (s0-s31).
+fn vfp64_step(raw: u32, r: &mut [u32; 16], mem: &mut Guest, v: &mut Vfp) -> Option<Option<()>> {
+    let dd = (((raw >> 22) & 1) << 4 | ((raw >> 12) & 0xF)) as usize;
+    let dn = (((raw >> 7) & 1) << 4 | ((raw >> 16) & 0xF)) as usize;
+    let dm = (((raw >> 5) & 1) << 4 | (raw & 0xF)) as usize;
+    let get = |v: &Vfp, i: usize| f64::from_bits(v.s[2 * i] as u64 | (v.s[2 * i + 1] as u64) << 32);
+    let put = |v: &mut Vfp, i: usize, x: f64| {
+        let b = x.to_bits();
+        (v.s[2 * i], v.s[2 * i + 1]) = (b as u32, (b >> 32) as u32);
+    };
+    if raw & 0x0FE0_0FD0 == 0x0C40_0B10 {
+        // vmov dM, rT, rT2 / vmov rT, rT2, dM
+        let (t, t2) = (((raw >> 12) & 0xF) as usize, ((raw >> 16) & 0xF) as usize);
+        if dm >= 16 || t == 15 || t2 == 15 {
+            return Some(None);
+        }
+        if raw & (1 << 20) != 0 {
+            if t == t2 {
+                return Some(None);
+            }
+            (r[t], r[t2]) = (v.s[2 * dm], v.s[2 * dm + 1]);
+        } else {
+            (v.s[2 * dm], v.s[2 * dm + 1]) = (r[t], r[t2]);
+        }
+        return Some(Some(()));
+    }
+    if raw & 0x0F20_0F00 == 0x0D00_0B00 {
+        // vldr / vstr.64
+        let base = r[((raw >> 16) & 0xF) as usize];
+        let off = (raw & 0xFF) * 4;
+        let a = if raw & (1 << 23) != 0 { base.wrapping_add(off) } else { base.wrapping_sub(off) };
+        if dd >= 16 || a & 3 != 0 || !mem.inside(a, 8) {
+            return Some(None);
+        }
+        if raw & (1 << 20) != 0 {
+            (v.s[2 * dd], v.s[2 * dd + 1]) = (mem.read(a, 4), mem.read(a + 4, 4));
+        } else {
+            mem.write(a, 4, v.s[2 * dd]);
+            mem.write(a + 4, 4, v.s[2 * dd + 1]);
+        }
+        return Some(Some(()));
+    }
+    if raw & 0x0E00_0F00 == 0x0C00_0B00 {
+        // vldm / vstm.64: IA, IA! or DB!
+        let rn = ((raw >> 16) & 0xF) as usize;
+        let words = raw & 0xFF;
+        let (p, u, w) = (raw >> 24 & 1, raw >> 23 & 1, raw >> 21 & 1);
+        let start = match (p, u) {
+            (0, 1) => r[rn],
+            (1, 0) if w == 1 => r[rn].wrapping_sub(4 * words),
+            _ => return Some(None),
+        };
+        if words == 0 || words & 1 != 0 || dd + words as usize / 2 > 16 || start & 3 != 0 || !mem.inside(start, 4 * words) {
+            return Some(None);
+        }
+        for i in 0..words as usize {
+            let a = start + 4 * i as u32;
+            if raw & (1 << 20) != 0 { v.s[2 * dd + i] = mem.read(a, 4) } else { mem.write(a, 4, v.s[2 * dd + i]) }
+        }
+        if w == 1 {
+            r[rn] = if u == 1 { r[rn].wrapping_add(4 * words) } else { r[rn].wrapping_sub(4 * words) };
+        }
+        return Some(Some(()));
+    }
+    if raw & 0x0F00_0F10 != 0x0E00_0B00 || dd >= 16 || dn >= 16 || dm >= 16 {
+        return Some(None);
+    }
+    let (a, b, acc) = (rf64(get(v, dn)), rf64(get(v, dm)), rf64(get(v, dd)));
+    let neg = raw & (1 << 6) != 0;
+    let res = match raw & 0x00B0_0000 {
+        // vmla / vmls: the product rounded (and flushed), then the sum
+        0x0000_0000 => res64(a * b).and_then(|p| res64(acc + if neg { -p } else { p })),
+        0x0020_0000 if !neg => res64(a * b),
+        0x0030_0000 => res64(if neg { a - b } else { a + b }),
+        0x0080_0000 if !neg => res64(a / b),
+        0x00B0_0000 => match ((raw >> 16) & 0xF, (raw >> 6) & 3) {
+            (0x1, 1) => Some(-get(v, dm)), // vneg: no flush
+            (0x1, 3) => res64(b.sqrt()),
+            (0x4, _) => {
+                // vcmp / vcmpe: no operand flush
+                let (x, y) = (get(v, dd), get(v, dm));
+                v.nzcv = if x.is_nan() || y.is_nan() { 0x3 } else if x == y { 0x6 } else if x < y { 0x8 } else { 0x2 } << 28;
+                return Some(Some(()));
+            }
+            (0x7, 3) => {
+                // vcvt.f32.f64 sD, dM: tiny (before rounding) or denormal is +0
+                let sd = (((raw >> 12) & 0xF) << 1 | ((raw >> 22) & 1)) as usize;
+                let x = b as f32;
+                let tiny = b != 0.0 && b.abs() < f32::MIN_POSITIVE as f64;
+                v.s[sd] = if tiny || x.is_subnormal() { 0 } else { x.to_bits() };
+                return Some(Some(()));
+            }
+            (0x8, 3) => {
+                // vcvt.f64.s32 dD, sM
+                let sm = ((raw & 0xF) << 1 | ((raw >> 5) & 1)) as usize;
+                put(v, dd, v.s[sm] as i32 as f64);
+                return Some(Some(()));
+            }
+            (0xC | 0xD, 3) => {
+                // vcvt.u32 / .s32.f64 sD, dM: toward zero, saturating, NaN is 0
+                let sd = (((raw >> 12) & 0xF) << 1 | ((raw >> 22) & 1)) as usize;
+                v.s[sd] = if (raw >> 16) & 1 != 0 { b as i32 as u32 } else { b as u32 };
+                return Some(Some(()));
+            }
+            _ => return Some(None),
+        },
+        _ => return Some(None),
+    };
+    let Some(res) = res else {
+        return Some(None); // a result at the smallest normal
+    };
+    put(v, dd, res);
     Some(Some(()))
 }
 
@@ -2450,6 +2645,7 @@ fn translated_random_programs_match_an_arm_interpreter() {
     use starboard_ctr_discover::discover::discover_program;
     let mut rng = Rng(std::env::var("FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0xFACE_B00C_0123_4567));
     let (mut checked, mut programs, mut bad) = (0usize, 0usize, Vec::<String>::new());
+    let mut checked_f64 = 0usize; // runs of programs with double-precision VFP instructions
     let (mut functions, mut calls) = (0usize, 0usize);
     let trace = std::env::var_os("FUZZ_TRACE").is_some();
     for _ in 0..std::env::var("FUZZ_N").ok().and_then(|v| v.parse().ok()).unwrap_or(160) {
@@ -2518,6 +2714,7 @@ fn translated_random_programs_match_an_arm_interpreter() {
                 continue; // the runtime ran (stubbed here)
             }
             checked += 1;
+            checked_f64 += usize::from(code.iter().any(|&w| w & 0x0C00_0F00 == 0x0C00_0B00));
             let got: [u32; 15] = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 15) }.try_into().unwrap();
             let vfp_diff = m.vfp_differences(&vfp);
             if (got[..] != r[..15] || host != want_mem || !vfp_diff.is_empty()) && bad.len() < 6 {
@@ -2532,7 +2729,7 @@ fn translated_random_programs_match_an_arm_interpreter() {
     }
     REGION_LEN.store(0, Ordering::Relaxed);
     eprintln!(
-        "exec_tests: {checked} random-program runs checked over {programs} programs ({functions} functions, {calls} direct calls)"
+        "exec_tests: {checked} random-program runs checked over {programs} programs ({functions} functions, {calls} direct calls, {checked_f64} runs with f64)"
     );
     assert!(bad.is_empty(), "translated random programs differ from the interpreter:\n{}", bad.join("\n"));
     assert!(programs > 100 && checked > programs * 3, "too few random programs ran");
