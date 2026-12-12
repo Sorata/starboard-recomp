@@ -3531,6 +3531,10 @@ pub struct FnEmitter<'a, 'b> {
     pub call_dirty_in: HashMap<u32, (u16, u32)>,
     pub stream_copy_entry_poison: bool,
     pub block_order: HashMap<u32, usize>,
+    /// CL-1: Blocks that require an entry `cbz w4, blim; sub w4, w4, #1` check (function/dispatch/
+    /// resume entries and intra-function backedge targets). Acyclic forward-only interior blocks
+    /// elide both hot `cbz/sub` and cold `blim` stubs while preserving strict stack/loop bounds.
+    pub blim_checked_blocks: HashSet<u32>,
     pub direct_hw_blim_blocks: HashSet<u32>,
     /// BI2b: Single-infunc-pred physical fallthrough blocks entered directly with live HW NZCV.
     pub hw_ft_in_blocks: HashSet<u32>,
@@ -3577,6 +3581,8 @@ pub struct FnEmitter<'a, 'b> {
     pub epi_ret_nf_lbl: LabelId,
     pub epi_abn_lbl: LabelId,
     pub epi_raw_lbl: LabelId,
+    pub blim_raw_full_lbl: LabelId,
+    pub used_blim_raw_full: bool,
     pub vfp_slow_lbl: LabelId,
     pub vfp_slow_raw_lbl: LabelId,
     pub cs_flush_lbl: LabelId,
@@ -4344,6 +4350,43 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let small_function = range_mode != RangeMode::Large;
         let tiny_function = range_mode == RangeMode::TinyAndSmall;
 
+        // CL-1: Compute minimal block-budget check set (function/resume entries, intra-function
+        // backedge targets, and indirect-call/branch blocks). Acyclic forward-only interior blocks
+        // cannot diverge or recurse (every call/tail-call enters a checked `fn_entry`, every cycle
+        // crosses a checked backedge target, and indirect jumps are checked), so skipping their
+        // `cbz w4, blim; sub w4, w4, #1` + `.cold` blim stub keeps stack depth and loop iterations
+        // strictly bounded by `w4` while eliminating ~100k hot checks and ~10-15% of code size.
+        let mut blim_checked_blocks: HashSet<u32> = HashSet::new();
+        if cfg.block_entry_hooks || !fast_abi || has_pc_switches {
+            for b in blocks {
+                blim_checked_blocks.insert(b.pc);
+            }
+        } else {
+            blim_checked_blocks.insert(fn_entry);
+            for &e in &func.resume_entries {
+                blim_checked_blocks.insert(e);
+            }
+            for blk in blocks {
+                let src_ord = block_order[&blk.pc];
+                for edge in &blk.successors {
+                    if matches!(edge.kind, EdgeKind::IndirectCall | EdgeKind::IndirectBranch) {
+                        blim_checked_blocks.insert(blk.pc);
+                        continue;
+                    }
+                    if matches!(edge.kind, EdgeKind::DirectCall | EdgeKind::Return) {
+                        continue;
+                    }
+                    if let Some(ti) = edge.target {
+                        if let Some(&dst_ord) = block_order.get(&ti) {
+                            if dst_ord <= src_ord || ti <= blk.pc {
+                                blim_checked_blocks.insert(ti);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // BC1: Identify single-block self-loops containing exactly one coalescable block-copy
         // (`LDMIA+STMIA` / `VLDMIA+VSTMIA`) and only pure zero-memory side instructions that do
         // not clobber `rn` or `rd`. Such loops stream `x15/w16` (rcache) and `fp_c/ptr_c/w17`
@@ -5031,6 +5074,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let epi_ret_nf_lbl = obj.new_label();
         let epi_abn_lbl = obj.new_label();
         let epi_raw_lbl = obj.new_label();
+        let blim_raw_full_lbl = obj.new_label();
         let vfp_slow_lbl = obj.new_label();
         let vfp_slow_raw_lbl = obj.new_label();
         let cs_flush_lbl = obj.new_label();
@@ -5205,6 +5249,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             call_dirty_in,
             stream_copy_entry_poison,
             block_order,
+            blim_checked_blocks,
             direct_hw_blim_blocks: HashSet::new(),
             hw_ft_in_blocks: HashSet::new(),
             hw_entry_labels: HashMap::new(),
@@ -5242,6 +5287,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             epi_ret_nf_lbl,
             epi_abn_lbl,
             epi_raw_lbl,
+            blim_raw_full_lbl,
+            used_blim_raw_full: false,
             vfp_slow_lbl,
             vfp_slow_raw_lbl,
             cs_flush_lbl,
@@ -5729,7 +5776,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // Byte 0 matched: optionally check `B1` (`v == 0`) BEFORE seeding streams.
         let post_seed_pc = if let Some((v_reg, zero_pc, b2_pc)) = inline_b1 {
             let zero_lbl = self.branch_target_label(zero_pc);
-            if cold_low_w4.is_none() {
+            if cold_low_w4.is_none() && self.blim_checked_blocks.contains(&match_pc) {
                 self.hot().cbz_lbl(0, 4, match_lbl);
                 self.hot().sub_w_imm(4, 4, 1);
             }
@@ -6247,35 +6294,40 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return false;
         };
 
-        let fuse_join = self.sign_diamond_fused_joins.contains(&join_pc)
+        let arm_checked = self.blim_checked_blocks.contains(&neg_pc)
+            || self.blim_checked_blocks.contains(&pos_pc);
+        let raw_fuse_join = self.sign_diamond_fused_joins.contains(&join_pc)
             && self.next_block_pc == Some(join_pc);
+        let join_checked = self.blim_checked_blocks.contains(&join_pc);
+        let fuse_join = raw_fuse_join && (arm_checked || !join_checked);
 
-        // Emit exact `blocks_rem` (`w4`) decrement for the fused arm (+ join when fused),
-        // routing low `w4` to out-of-line `neg_lbl`/`pos_lbl` in `.cold` so `BlockLimit` is bit-exact!
-        let cold_arm_blim = self.new_label();
-        let neg_lbl = self.blk_label(neg_pc);
-        let pos_lbl = self.blk_label(pos_pc);
-        if fuse_join {
-            self.hot().subs_w_imm(4, 4, 2);
-            self.emit_cold_b(CC_LO, cold_arm_blim);
-        } else {
-            self.emit_cold_cbz(0, 4, cold_arm_blim);
-            self.hot().sub_w_imm(4, 4, 1);
-        }
+        // Emit `blocks_rem` (`w4`) decrement only when the fused arm (or fused join) is checked.
+        if arm_checked {
+            let cold_arm_blim = self.new_label();
+            let neg_lbl = self.blk_label(neg_pc);
+            let pos_lbl = self.blk_label(pos_pc);
+            if fuse_join && join_checked {
+                self.hot().subs_w_imm(4, 4, 2);
+                self.emit_cold_b(CC_LO, cold_arm_blim);
+            } else {
+                self.emit_cold_cbz(0, 4, cold_arm_blim);
+                self.hot().sub_w_imm(4, 4, 1);
+            }
 
-        self.scratch.cold.bind(cold_arm_blim);
-        if fuse_join {
-            self.scratch.cold.add_w_imm(4, 4, 2);
+            self.scratch.cold.bind(cold_arm_blim);
+            if fuse_join && join_checked {
+                self.scratch.cold.add_w_imm(4, 4, 2);
+            }
+            let cold_rx = if let Some(h) = self.plan.reg_map[r_x as usize] {
+                h as u32
+            } else {
+                self.scratch.cold.ldr_w(9, 21, OFF_STATE_R + (r_x as u32) * 4);
+                9
+            };
+            self.scratch.cold.tst_w_imm(cold_rx, 0x8000_0000);
+            self.emit_cold_b_to_cold(CC_NE, neg_lbl);
+            self.scratch.cold.b_lbl(pos_lbl);
         }
-        let cold_rx = if let Some(h) = self.plan.reg_map[r_x as usize] {
-            h as u32
-        } else {
-            self.scratch.cold.ldr_w(9, 21, OFF_STATE_R + (r_x as u32) * 4);
-            9
-        };
-        self.scratch.cold.tst_w_imm(cold_rx, 0x8000_0000);
-        self.emit_cold_b_to_cold(CC_NE, neg_lbl);
-        self.scratch.cold.b_lbl(pos_lbl);
 
         if let Some(sh) = shared_insn {
             self.emit_non_control(sh.raw, sh.pc);
@@ -9416,12 +9468,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         // Basic blocks loop
         let n_blocks = blocks.len();
-        let use_shared_blim = n_blocks >= 2;
         let fn_hi16 = ((fn_entry >> 16) & 0xFFFF) as u32;
+        let blim_raw_lbl = self.new_label();
         let blim_tail_lbl = self.new_label();
         let blim_tail_raw_lbl = self.new_label();
         let blim_tail_nf_lbl = self.new_label();
         let blim_tail_nf_raw_lbl = self.new_label();
+        let mut used_blim_raw = false;
         let mut used_blim_tail = false;
         let mut used_blim_tail_nf = false;
 
@@ -9982,6 +10035,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             let mut stream_byte0_plan: Option<StreamByte0Plan> = None;
             let mut stream_byte0_low_w4: Option<LabelId> = None;
+            let needs_blim = self.ctx.cfg.block_entry_hooks || self.blim_checked_blocks.contains(&bpc);
             if self.ctx.cfg.block_entry_hooks {
                 let hook_lbl = self.hook_labels[&bpc];
                 let hook_done = self.new_label();
@@ -10040,10 +10094,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     debug_assert!(self.pass_hw_nzcv_to_next_block);
                     self.pass_hw_nzcv_to_next_block = false;
                     let hw_lbl = self.hw_entry_label(bpc);
-                    let blim_hw = self.blim_hw_label(bpc);
                     self.scratch.body.bind(hw_lbl);
-                    self.scratch.body.cbz_lbl(0, 4, blim_hw);
-                    self.scratch.body.sub_w_imm(4, 4, 1);
+                    if needs_blim {
+                        let blim_hw = self.blim_hw_label(bpc);
+                        self.scratch.body.cbz_lbl(0, 4, blim_hw);
+                        self.scratch.body.sub_w_imm(4, 4, 1);
+                    }
                     self.scratch.body.bind(body_lbl);
                     // Cold resume enters `blk_lbl` with valid `w24`, restores HW NZCV, and joins `.hot`.
                     self.scratch.cold.bind(blk_lbl);
@@ -10057,69 +10113,80 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.flags_dirty_in_block = true;
                 } else if is_direct_hw {
                     let hw_lbl = self.hw_entry_label(bpc);
-                    let blim_hw = self.blim_hw_label(bpc);
                     self.scratch.body.bind(hw_lbl);
-                    self.scratch.body.cbz_lbl(0, 4, blim_hw);
-                    self.scratch.body.sub_w_imm(4, 4, 1);
-                    self.scratch.body.bind(body_lbl);
-                    // Cold resume enters `blk_lbl` with valid `w24` and uses plain `blim_lbl` (never `mrs`).
-                    self.scratch.cold.bind(blk_lbl);
-                    self.scratch.cold.cbz_lbl(0, 4, blim_lbl);
-                    self.scratch.cold.sub_w_imm(4, 4, 1);
-                    self.scratch.cold.b_lbl(body_lbl);
+                    if needs_blim {
+                        let blim_hw = self.blim_hw_label(bpc);
+                        self.scratch.body.cbz_lbl(0, 4, blim_hw);
+                        self.scratch.body.sub_w_imm(4, 4, 1);
+                        self.scratch.body.bind(body_lbl);
+                        // Cold resume enters `blk_lbl` with valid `w24` and uses plain `blim_lbl` (never `mrs`).
+                        self.scratch.cold.bind(blk_lbl);
+                        self.scratch.cold.cbz_lbl(0, 4, blim_lbl);
+                        self.scratch.cold.sub_w_imm(4, 4, 1);
+                        self.scratch.cold.b_lbl(body_lbl);
+                    } else {
+                        self.scratch.body.bind(blk_lbl);
+                        self.scratch.body.bind(body_lbl);
+                    }
                 } else if is_diamond_ft_join {
-                    // CK-2: Straight-line fallthrough from fused `sign_mul_asr` diamond (already
-                    // deducted `w4 -= 2` for `arm + join`); cold `blk_lbl` handles resume and `w4 == 1`.
-                    self.scratch.body.bind(body_lbl);
-                    self.scratch.cold.bind(blk_lbl);
-                    self.scratch.cold.cbz_lbl(0, 4, blim_lbl);
-                    self.scratch.cold.sub_w_imm(4, 4, 1);
-                    self.scratch.cold.b_lbl(body_lbl);
+                    // CK-2: Straight-line fallthrough from fused `sign_mul_asr` diamond.
+                    if needs_blim {
+                        self.scratch.body.bind(body_lbl);
+                        self.scratch.cold.bind(blk_lbl);
+                        self.scratch.cold.cbz_lbl(0, 4, blim_lbl);
+                        self.scratch.cold.sub_w_imm(4, 4, 1);
+                        self.scratch.cold.b_lbl(body_lbl);
+                    } else {
+                        self.scratch.body.bind(blk_lbl);
+                        self.scratch.body.bind(body_lbl);
+                    }
                 } else {
-                    stream_byte0_plan = self.plan_stream_byte0_cmp_entry(block);
+                    if needs_blim {
+                        stream_byte0_plan = self.plan_stream_byte0_cmp_entry(block);
+                    }
                     let fuse_w4_2 = stream_byte0_plan
                         .as_ref()
-                        .map_or(false, |p| p.inline_mm.is_some() && p.inline_b1.is_some());
+                        .map_or(false, |p| {
+                            p.inline_mm.is_some()
+                                && p.inline_b1.is_some()
+                                && self.blim_checked_blocks.contains(&p.match_pc)
+                        });
                     self.scratch.body.bind(blk_lbl);
-                    if fuse_w4_2 {
-                        let low_w4_lbl = self.new_label();
-                        self.scratch.body.subs_w_imm(4, 4, 2);
-                        self.scratch.body.b_cond_lbl(CC_LO, low_w4_lbl);
-                        stream_byte0_low_w4 = Some(low_w4_lbl);
-                    } else {
-                        if self.small_function {
-                            self.scratch.body.cbz_lbl(0, 4, blim_lbl);
+                    if needs_blim {
+                        if fuse_w4_2 {
+                            let low_w4_lbl = self.new_label();
+                            self.scratch.body.subs_w_imm(4, 4, 2);
+                            self.scratch.body.b_cond_lbl(CC_LO, low_w4_lbl);
+                            stream_byte0_low_w4 = Some(low_w4_lbl);
                         } else {
-                            let ok = self.new_label();
-                            self.scratch.body.cbnz_lbl(0, 4, ok);
-                            self.scratch.body.b_lbl(blim_lbl);
-                            self.scratch.body.bind(ok);
+                            if self.small_function {
+                                self.scratch.body.cbz_lbl(0, 4, blim_lbl);
+                            } else {
+                                let ok = self.new_label();
+                                self.scratch.body.cbnz_lbl(0, 4, ok);
+                                self.scratch.body.b_lbl(blim_lbl);
+                                self.scratch.body.bind(ok);
+                            }
+                            self.scratch.body.sub_w_imm(4, 4, 1);
                         }
-                        self.scratch.body.sub_w_imm(4, 4, 1);
                     }
                     self.scratch.body.bind(body_lbl);
                 }
             }
 
-            // Cold block-limit stub
+            // Cold block-limit stub (elided for unchecked acyclic interior blocks)
+            if needs_blim {
             let blim_nf = self.uses_flags
                 && !self.ctx.cfg.block_entry_hooks
                 && !self.hw_ft_in_blocks.contains(&bpc)
                 && !self.direct_hw_blim_blocks.contains(&bpc)
                 && !self.dirty_in.get(&bpc).copied().unwrap_or(true);
             if bpc == fn_entry && self.entry_not_reentered {
+                used_blim_raw = true;
                 self.scratch.cold.bind(blim_lbl);
-                self.scratch.cold.str_w(WZR, 20, OFF_CTX_BLOCKS_REM);
-                self.scratch.cold.ldr_x(9, 20, OFF_CTX_STATS);
-                self.scratch.cold.ldr_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
-                self.scratch.cold.add_x_imm(10, 10, 1);
-                self.scratch.cold.str_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
-                self.scratch.cold.load_u32(10, bpc);
-                self.scratch.cold.movz_x(0, 3, 0);
-                self.scratch.cold.orr_x_lsl(0, 0, 10, 32);
-                self.scratch.cold.mov_x(1, XZR);
-                self.scratch.cold.b_lbl(self.epi_raw_lbl);
-            } else if use_shared_blim {
+                self.scratch.cold.movz_w(3, bpc & 0xFFFF, 0);
+                self.scratch.cold.b_lbl(blim_raw_lbl);
+            } else {
                 let (bt_lbl, bt_raw) = if blim_nf {
                     used_blim_tail_nf = true;
                     self.epi_nf_reached = true;
@@ -10135,35 +10202,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.emit_cold_sw_deferred_flush(fp_c);
                 }
                 if ((bpc >> 16) & 0xFFFF) == fn_hi16 {
-                    self.scratch.cold.movz_w(1, bpc & 0xFFFF, 0);
+                    self.scratch.cold.movz_w(3, bpc & 0xFFFF, 0);
                     self.scratch.cold.b_lbl(bt_lbl);
                 } else {
-                    self.scratch.cold.load_u32(1, bpc);
+                    self.scratch.cold.load_u32(3, bpc);
                     self.scratch.cold.b_lbl(bt_raw);
                 }
-            } else {
-                let tgt_epi = if blim_nf {
-                    self.epi_nf_reached = true;
-                    self.epi_nf_lbl
-                } else {
-                    self.epi_reached = true;
-                    self.epi_lbl
-                };
-                self.scratch.cold.bind(blim_lbl);
-                if self.cur_sw_deferred_hdr.is_some() {
-                    let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
-                    self.emit_cold_sw_deferred_flush(fp_c);
-                }
-                self.scratch.cold.str_w(WZR, 20, OFF_CTX_BLOCKS_REM);
-                self.scratch.cold.ldr_x(9, 20, OFF_CTX_STATS);
-                self.scratch.cold.ldr_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
-                self.scratch.cold.add_x_imm(10, 10, 1);
-                self.scratch.cold.str_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
-                self.scratch.cold.load_u32(10, bpc);
-                self.scratch.cold.movz_x(0, 3, 0);
-                self.scratch.cold.orr_x_lsl(0, 0, 10, 32);
-                self.scratch.cold.mov_x(1, XZR);
-                self.scratch.cold.b_lbl(tgt_epi);
+            }
             }
 
             // Emit block body instructions
@@ -11078,39 +11123,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
-        // Shared blim_tail stubs
-        if used_blim_tail {
-            self.scratch.cold.bind(blim_tail_lbl);
-            if fn_hi16 != 0 {
-                self.scratch.cold.movk_w(1, fn_hi16, 16);
-            }
-            self.scratch.cold.bind(blim_tail_raw_lbl);
-            self.scratch.cold.str_w(WZR, 20, OFF_CTX_BLOCKS_REM);
-            self.scratch.cold.ldr_x(9, 20, OFF_CTX_STATS);
-            self.scratch.cold.ldr_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
-            self.scratch.cold.add_x_imm(10, 10, 1);
-            self.scratch.cold.str_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
-            self.scratch.cold.movz_x(0, 3, 0);
-            self.scratch.cold.orr_x_lsl(0, 0, 1, 32);
-            self.scratch.cold.mov_x(1, XZR);
-            self.scratch.cold.b_lbl(self.epi_lbl);
-        }
-        if used_blim_tail_nf {
-            self.scratch.cold.bind(blim_tail_nf_lbl);
-            if fn_hi16 != 0 {
-                self.scratch.cold.movk_w(1, fn_hi16, 16);
-            }
-            self.scratch.cold.bind(blim_tail_nf_raw_lbl);
-            self.scratch.cold.str_w(WZR, 20, OFF_CTX_BLOCKS_REM);
-            self.scratch.cold.ldr_x(9, 20, OFF_CTX_STATS);
-            self.scratch.cold.ldr_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
-            self.scratch.cold.add_x_imm(10, 10, 1);
-            self.scratch.cold.str_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
-            self.scratch.cold.movz_x(0, 3, 0);
-            self.scratch.cold.orr_x_lsl(0, 0, 1, 32);
-            self.scratch.cold.mov_x(1, XZR);
-            self.scratch.cold.b_lbl(self.epi_nf_lbl);
-        }
+        // Shared blim_tail stubs are emitted directly to `self.obj` after `omit_fp_lr` /
+        // `zero_frame_leaf` are finalized (via `ShardHelper::Blim`).
 
         // CK-3: Cold exit-flush thunks for deferred `stream_write` natural loops.
         self.cur_sw_deferred_hdr = None;
@@ -11129,12 +11143,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // HW entry target cold materializers
         let hw_tgts: Vec<u32> = self.hw_entry_targets.iter().copied().collect();
         for tpc in hw_tgts {
-            let hw_blim = self.blim_hw_label(tpc);
-            let blim = self.blim_label(tpc);
-            self.scratch.cold.bind(hw_blim);
-            self.scratch.cold.mrs_nzcv(24);
-            self.touched_w24 = true;
-            self.scratch.cold.b_lbl(blim);
+            if let Some(&hw_blim) = self.blim_hw_labels.get(&tpc) {
+                let blim = self.blim_label(tpc);
+                self.scratch.cold.bind(hw_blim);
+                self.scratch.cold.mrs_nzcv(24);
+                self.touched_w24 = true;
+                self.scratch.cold.b_lbl(blim);
+            }
             if self.ctx.cfg.block_entry_hooks {
                 let hw_hook = self.hook_hw_label(tpc);
                 let hook = self.hook_labels[&tpc];
@@ -11731,6 +11746,69 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.scratch.cold.flush_into_zero_frame(self.obj, fs);
         } else {
             self.scratch.cold.flush_into(self.obj);
+        }
+
+        // CL-1b: Shared per-shard `ShardHelper::Blim` tails emitted directly to `self.obj`
+        // (supports `zero_frame_leaf`, `omit_fp_lr`, and framed functions without forcing a frame).
+        if used_blim_raw || self.used_blim_raw_full || used_blim_tail || used_blim_tail_nf {
+            let blim_sh_lbl = self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Blim);
+            if used_blim_raw {
+                self.obj.bind(blim_raw_lbl);
+                if fn_hi16 != 0 {
+                    self.obj.movk_w(3, fn_hi16, 16);
+                }
+            }
+            if used_blim_raw || self.used_blim_raw_full {
+                self.obj.bind(self.blim_raw_full_lbl);
+                if zero_frame_leaf && !self.ctx.cfg.sample_profile && self.fast_abi {
+                    self.obj.b_lbl(blim_sh_lbl);
+                } else if !omit_fp_lr {
+                    self.obj.bl_lbl(blim_sh_lbl);
+                    self.obj.b_lbl(self.epi_raw_lbl);
+                } else {
+                    self.obj.cfi_remember_state();
+                    Self::emit_restore_frame(self.obj, &save_pairs, fs, true);
+                    self.obj.cfi_def_cfa_offset(0);
+                    self.obj.b_lbl(blim_sh_lbl);
+                    self.obj.cfi_restore_state();
+                }
+            }
+            if used_blim_tail {
+                self.obj.bind(blim_tail_lbl);
+                if fn_hi16 != 0 {
+                    self.obj.movk_w(3, fn_hi16, 16);
+                }
+                self.obj.bind(blim_tail_raw_lbl);
+                if omit_fp_lr {
+                    self.obj.cfi_remember_state();
+                    self.obj.stp_x_pre(29, 30, SP, -16);
+                    self.obj.cfi_def_cfa_offset(fs + 16);
+                    self.obj.bl_lbl(blim_sh_lbl);
+                    self.obj.ldp_x_post(29, 30, SP, 16);
+                    self.obj.cfi_restore_state();
+                } else {
+                    self.obj.bl_lbl(blim_sh_lbl);
+                }
+                self.obj.b_lbl(self.epi_lbl);
+            }
+            if used_blim_tail_nf {
+                self.obj.bind(blim_tail_nf_lbl);
+                if fn_hi16 != 0 {
+                    self.obj.movk_w(3, fn_hi16, 16);
+                }
+                self.obj.bind(blim_tail_nf_raw_lbl);
+                if omit_fp_lr {
+                    self.obj.cfi_remember_state();
+                    self.obj.stp_x_pre(29, 30, SP, -16);
+                    self.obj.cfi_def_cfa_offset(fs + 16);
+                    self.obj.bl_lbl(blim_sh_lbl);
+                    self.obj.ldp_x_post(29, 30, SP, 16);
+                    self.obj.cfi_restore_state();
+                } else {
+                    self.obj.bl_lbl(blim_sh_lbl);
+                }
+                self.obj.b_lbl(self.epi_nf_lbl);
+            }
         }
 
         // BN1 + BQ2: Shared VFP slow helper stub emitted directly into `self.obj` (supports

@@ -49,6 +49,7 @@ pub enum ShardHelper {
     Vfp0,
     Vfp1,
     Vfp2,
+    Blim,
 }
 
 impl ShardHelper {
@@ -98,6 +99,7 @@ impl ShardHelper {
             Self::Vfp0 => "vfp0",
             Self::Vfp1 => "vfp1",
             Self::Vfp2 => "vfp2",
+            Self::Blim => "blim",
         }
     }
 }
@@ -249,6 +251,7 @@ impl ShardHelperTable {
                     let s = self.sym(b, "sm3dl_asm_exec_vfp");
                     emit_vfp_helper(b, lbl, s, 2, sp);
                 }
+                ShardHelper::Blim => emit_blim_helper(b, lbl),
             }
             b.end_sym_size(hsym);
         }
@@ -325,6 +328,24 @@ fn emit_sp_leave(b: &mut A64ObjectBuilder, sp: Option<SampleSyms>, save_off: u32
     b.add_lo12_sym(9, 9, s.pc);
     b.ldr_w(10, SP, save_off);
     b.str_w(10, 9, 0);
+}
+
+/// CL-1b: Shared per-shard BlockLimit exit helper.
+/// Input: `x20 = ctx`, `w3 = bpc`. Output: `x0 = 3 | (bpc << 32)`, `x1 = 0`,
+/// `ctx->blocks_rem = 0`, `ctx->stats->block_limit_exits += 1`. Preserves all callee-saved regs.
+fn emit_blim_helper(b: &mut A64ObjectBuilder, lbl: LabelId) {
+    b.bind(lbl);
+    b.cfi_startproc();
+    b.str_w(WZR, 20, OFF_CTX_BLOCKS_REM);
+    b.ldr_x(9, 20, OFF_CTX_STATS);
+    b.ldr_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
+    b.add_x_imm(10, 10, 1);
+    b.str_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
+    b.movz_x(0, 3, 0);
+    b.orr_x_lsl(0, 0, 3, 32);
+    b.mov_x(1, XZR);
+    b.ret();
+    b.cfi_endproc();
 }
 
 /// AH2b: Fast single-page flat-read probe used by coalesced cold fallbacks.

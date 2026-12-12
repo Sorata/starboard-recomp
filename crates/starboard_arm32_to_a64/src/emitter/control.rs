@@ -212,6 +212,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && extra_entries.iter().any(|e| self.x3_need.contains(e));
 
         self.scratch.cold.bind(resume_lbl);
+        // CL-1: If a mid-function resume/dispatch target enters with `w4 == 0`, exit cleanly via
+        // BlockLimit(w3) when any extra entry is an unchecked acyclic interior block (4 B via shared tail).
+        if extra_entries.iter().any(|e| !self.blim_checked_blocks.contains(e)) {
+            self.used_blim_raw_full = true;
+            let lbl = self.blim_raw_full_lbl;
+            if self.small_function {
+                self.scratch.cold.cbz_lbl(0, 4, lbl);
+            } else {
+                let ok = self.new_label();
+                self.scratch.cold.cbnz_lbl(0, 4, ok);
+                self.scratch.cold.b_lbl(lbl);
+                self.scratch.cold.bind(ok);
+            }
+        }
         if self.skipped_prologue_gprs != 0 {
             let g_items = self.reload_promoted_gpr_items(self.skipped_prologue_gprs);
             Self::emit_paired_gpr_ops(&mut self.scratch.cold, &g_items, true);
@@ -1697,6 +1711,29 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let saved_blk_out = std::mem::replace(&mut self.block_live_out, leaf_liv.block_live_out);
         let saved_cur_bpc = self.cur_block_pc;
 
+        // CL-1: Only emit `inlblim` on intra-leaf backedge targets (acyclic inlined leaves
+        // cannot loop or recurse, so skipping `cbz w4; sub w4, #1` + 44 B cold stub per call
+        // site saves hot branches and code size while keeping termination bounds intact).
+        let lb_ord: HashMap<u32, usize> = l_blocks.iter().enumerate().map(|(i, b)| (b.pc, i)).collect();
+        let mut leaf_blim_checked: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        if self.ctx.cfg.block_entry_hooks || !self.fast_abi {
+            for lb in l_blocks {
+                leaf_blim_checked.insert(lb.pc);
+            }
+        } else {
+            for (src_i, lb) in l_blocks.iter().enumerate() {
+                for edge in &lb.successors {
+                    if let Some(ti) = edge.target {
+                        if let Some(&dst_i) = lb_ord.get(&ti) {
+                            if dst_i <= src_i || ti <= lb.pc {
+                                leaf_blim_checked.insert(ti);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         for (lb_idx, lb) in l_blocks.iter().enumerate() {
             let lb_pc = lb.pc;
             self.cur_block_pc = lb_pc;
@@ -1715,22 +1752,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if lb_idx > 0 {
                 self.hot().bind(lb_labels[&lb_pc]);
             }
-            let inlblim_lbl = self.new_label();
-            self.emit_cold_cbz(0, 4, inlblim_lbl);
-            self.hot().sub_w_imm(4, 4, 1);
+            if leaf_blim_checked.contains(&lb_pc) {
+                let inlblim_lbl = self.new_label();
+                self.emit_cold_cbz(0, 4, inlblim_lbl);
+                self.hot().sub_w_imm(4, 4, 1);
 
-            let fault_epi = self.fault_epilogue_label();
-            self.scratch.cold.bind(inlblim_lbl);
-            self.scratch.cold.str_w(WZR, 20, OFF_CTX_BLOCKS_REM);
-            self.scratch.cold.ldr_x(9, 20, OFF_CTX_STATS);
-            self.scratch.cold.ldr_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
-            self.scratch.cold.add_x_imm(10, 10, 1);
-            self.scratch.cold.str_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
-            self.scratch.cold.load_u32(10, lb_pc);
-            self.scratch.cold.movz_x(0, 3, 0);
-            self.scratch.cold.orr_x_lsl(0, 0, 10, 32);
-            self.scratch.cold.mov_x(1, XZR);
-            self.scratch.cold.b_lbl(fault_epi);
+                let fault_epi = self.fault_epilogue_label();
+                self.scratch.cold.bind(inlblim_lbl);
+                self.scratch.cold.str_w(WZR, 20, OFF_CTX_BLOCKS_REM);
+                self.scratch.cold.ldr_x(9, 20, OFF_CTX_STATS);
+                self.scratch.cold.ldr_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
+                self.scratch.cold.add_x_imm(10, 10, 1);
+                self.scratch.cold.str_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
+                self.scratch.cold.load_u32(10, lb_pc);
+                self.scratch.cold.movz_x(0, 3, 0);
+                self.scratch.cold.orr_x_lsl(0, 0, 10, 32);
+                self.scratch.cold.mov_x(1, XZR);
+                self.scratch.cold.b_lbl(fault_epi);
+            }
 
             let l_insns = &lb.insns;
             let term = *l_insns.last().unwrap();

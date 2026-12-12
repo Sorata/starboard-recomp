@@ -6999,13 +6999,14 @@ mod tests {
             program_info: Some(&pinfo),
         };
 
-        // Check BM1: exactly 4 `sub w4, w4, #1` (1 per block), NOT 5 (no duplicated inline blim_hw!).
+        // Check BM1 + CL-1: exactly 1 `sub w4, w4, #1` (entry/loop header `pc_bm1` only;
+        // acyclic interior blocks elide blim checks and `tgt_dead` back-edge never duplicates blim_hw!).
         let (elf_bm1, _) = compile_shard_to_elf(1, &funcs, &[0], &ctx, true, None).unwrap();
         let w_bm1 = to_words(&elf_bm1);
         let sub_w4_cnt = w_bm1.iter().filter(|&&w| w == 0x5100_0484).count();
         assert_eq!(
-            sub_w4_cnt, 4,
-            "BM1: tgt_dead back-edge must branch directly to blk_lbl without duplicating `sub w4, w4, #1` (got {sub_w4_cnt})"
+            sub_w4_cnt, 1,
+            "BM1+CL-1: only entry/loop-header block should emit `sub w4, w4, #1` (got {sub_w4_cnt})"
         );
 
         // Check BM2 + BM6 on `Mtx34::copy`:
@@ -13177,5 +13178,63 @@ mod tests {
         };
         assert!(w2_used(&with_ldr), "BV3 keeps a guest register in w2 in a read-only leaf without LDM");
         assert!(!w2_used(&with_ldm), "no guest register in w2 in a read-only leaf with an LDM");
+    }
+
+    #[test]
+    fn test_batch_cl_acyclic_blim_elision_and_shared_helper() {
+        use starboard_ctr_discover::discover::discover_program;
+        // CL-1 + CL-1b: Multi-block function with an acyclic branch diamond + a backedge loop:
+        //   B0 (entry): cmp r0, #0; beq B2
+        //   B1 (acyclic interior): add r0, r0, #1; b B3
+        //   B2 (acyclic interior): mov r0, #2
+        //   B3 (loop header, backedge target): subs r1, r1, #1; bne B3
+        //   B4 (acyclic exit): bx lr
+        // Only B0 (entry) and B3 (backedge target) should emit `sub w4, w4, #1` (2 total, not 5),
+        // and all BlockLimit exits should share a single per-shard `ShardHelper::Blim` (only 1 `str wzr, [x20, #76]`).
+        let base = 0x0010_0000u32;
+        let code: [u32; 8] = [
+            0xE350_0000, // 0x00: cmp r0, #0
+            0x0A00_0001, // 0x04: beq 0x10 (B2)
+            0xE280_0001, // 0x08: add r0, r0, #1
+            0xEA00_0000, // 0x0C: b 0x14 (B3)
+            0xE3A0_0002, // 0x10: mov r0, #2
+            0xE251_1001, // 0x14: subs r1, r1, #1 (B3 loop header)
+            0x1AFF_FFFD, // 0x18: bne 0x14 (backedge to B3)
+            0xE12F_FF1E, // 0x1C: bx lr (B4)
+        ];
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut exheader = vec![0u8; 0x400];
+        exheader[0x10..0x14].copy_from_slice(&base.to_le_bytes());
+        exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        exheader[0x18..0x1C].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        let (program, _) = discover_program(&bytes, &exheader, "title").expect("discover");
+        let funcs = crate::ir::build_ir_from_program(&program, &bytes, None, &HashSet::new());
+        assert_eq!(funcs.len(), 1);
+        assert_eq!(funcs[0].blocks.len(), 5);
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf, _) = compile_shard_to_elf(88, &funcs, &[0], &ctx, true, None).unwrap();
+        let words: Vec<u32> = elf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let sub_w4_cnt = words.iter().filter(|&&w| w == 0x5100_0484).count();
+        assert_eq!(sub_w4_cnt, 2, "CL-1: only entry + backedge loop header should emit `sub w4, w4, #1` (got {sub_w4_cnt})");
+        // `str wzr, [x20, #76]` = 0xB900_4E9F: should appear exactly once (in shared `ShardHelper::Blim`).
+        let str_blim_cnt = words.iter().filter(|&&w| w == 0xB900_4E9F).count();
+        assert_eq!(str_blim_cnt, 1, "CL-1b: expected exactly 1 shared `str wzr, [x20, #76]` in ShardHelper::Blim (got {str_blim_cnt})");
     }
 }

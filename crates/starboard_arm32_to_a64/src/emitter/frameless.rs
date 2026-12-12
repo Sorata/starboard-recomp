@@ -911,18 +911,29 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.scratch.cold.ret();
         }
 
-        // BlockLimit cold stub
+        // BlockLimit cold stub (CL-1b: tail-call shared `ShardHelper::Blim` under fast ABI -> 8 B vs 44 B)
         self.scratch.cold.bind(blim_lbl);
-        self.scratch.cold.str_w(WZR, ctx_reg, OFF_CTX_BLOCKS_REM);
-        self.scratch.cold.ldr_x(9, ctx_reg, OFF_CTX_STATS);
-        self.scratch.cold.ldr_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
-        self.scratch.cold.add_x_imm(10, 10, 1);
-        self.scratch.cold.str_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
-        self.scratch.cold.load_u32(10, fn_entry);
-        self.scratch.cold.movz_x(0, 3, 0);
-        self.scratch.cold.orr_x_lsl(0, 0, 10, 32);
-        self.scratch.cold.mov_x(1, XZR);
-        self.scratch.cold.ret();
+        if self.omit_cpp_wrapper {
+            let hi16 = ((fn_entry >> 16) & 0xFFFF) as u16;
+            let sh_lbl = if hi16 != 0 {
+                self.scratch.helpers.get_or_alloc_hi16(self.obj, ShardHelper::Blim, hi16)
+            } else {
+                self.scratch.helpers.get_or_alloc(self.obj, ShardHelper::Blim)
+            };
+            self.scratch.cold.movz_w(3, fn_entry & 0xFFFF, 0);
+            self.scratch.cold.b_lbl(sh_lbl);
+        } else {
+            self.scratch.cold.str_w(WZR, ctx_reg, OFF_CTX_BLOCKS_REM);
+            self.scratch.cold.ldr_x(9, ctx_reg, OFF_CTX_STATS);
+            self.scratch.cold.ldr_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
+            self.scratch.cold.add_x_imm(10, 10, 1);
+            self.scratch.cold.str_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
+            self.scratch.cold.load_u32(10, fn_entry);
+            self.scratch.cold.movz_x(0, 3, 0);
+            self.scratch.cold.orr_x_lsl(0, 0, 10, 32);
+            self.scratch.cold.mov_x(1, XZR);
+            self.scratch.cold.ret();
+        }
 
         // Optional block entry hook
         if self.ctx.cfg.block_entry_hooks {
