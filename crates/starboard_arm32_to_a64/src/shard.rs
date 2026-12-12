@@ -768,6 +768,40 @@ mod tests {
         .is_ok()
     }
 
+    /// A BLX to Thumb code at a block end, a hint as the code's last word and code that runs
+    /// off the end have no fall-through: both emitters leave the rest to the runtime (the C++
+    /// one stopped with an error, so a desktop build of Luigi's Mansion failed).
+    #[test]
+    fn blocks_without_a_fall_through_compile_in_both_emitters() {
+        use crate::cpp_emitter::{compile_program_to_cpp_dir, CppCompileOptions};
+        use starboard_ctr_discover::discover::discover_program;
+        let dir = std::env::temp_dir().join(format!("starboard_no_fallthrough_{}", std::process::id()));
+        for code in [
+            vec![0xE92D_4FF0u32, 0xFA00_0000, 0xE8BD_8FF0, 0x4770_2001], // push; blx thumb; pop; thumb
+            vec![0xE92D_4FF0, 0xE1A0_0000, 0xF57F_F01F],                // push; nop; clrex (last word)
+            vec![0xE92D_4FF0, 0xE1A0_0000, 0xE280_0001],                // push; nop; add (last word)
+        ] {
+            let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mut exheader = vec![0u8; 0x400];
+            exheader[0x10..0x14].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+            exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+            exheader[0x18..0x1C].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            let (disc, _) = discover_program(&bytes, &exheader, "title").unwrap();
+            let funcs = crate::ir::build_ir_from_program(&disc, &bytes, None, &HashSet::new());
+            let mut opts = CompileOptions::default();
+            opts.shard_count = 1;
+            opts.jobs = 1;
+            let asm = compile_program_to_dir(&funcs, &[], &bytes, "p", "s", &dir, &opts);
+            assert!(asm.is_ok(), "{code:08x?}: {:?}", asm.err());
+            let mut cpp = CppCompileOptions::default();
+            cpp.shard_count = 1;
+            cpp.jobs = 1;
+            let c = compile_program_to_cpp_dir(&funcs, &[], &bytes, "p", "s", &dir, &cpp);
+            assert!(c.is_ok(), "{code:08x?}: {:?}", c.err());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Arbitrary words in a program's code (data, Thumb interworking, coprocessor, system and
     /// media encodings this translator never met in SM3DL): discovery, IR building and both
     /// emitters must finish, with an error at most, never a panic. Luigi's Mansion stopped the

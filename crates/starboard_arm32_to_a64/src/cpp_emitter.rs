@@ -2039,6 +2039,14 @@ impl<'a> FnCppCtx<'a> {
             2 => {
                 if (raw & 0x0200_0000) == 0 {
                     self.emit_block_transfer(out, item)
+                } else if (raw >> 28) == 0xF {
+                    // BLX to Thumb code (not translated): the runtime takes it, as in the
+                    // AArch64 emitter.
+                    let _ = writeln!(
+                        out,
+                        "        return Sm3dlWholeAotFlow{{Sm3dlWholeAotFlowKind::Unsupported, 0x{pc:08X}U, 0x{raw:08X}U}};"
+                    );
+                    Ok(())
                 } else {
                     Err(format!("unsupported op26=2 insn 0x{raw:08X} at 0x{pc:08X}"))
                 }
@@ -2122,13 +2130,7 @@ impl<'a> FnCppCtx<'a> {
             || matches!(raw & 0xFFFF_FFF0, 0xF57F_F040 | 0xF57F_F050 | 0xF57F_F060)
         {
             self.emit_non_control(out, item, live_flags)?;
-            let ft = block
-                .successors
-                .iter()
-                .find(|e| e.kind == EdgeKind::Fallthrough)
-                .and_then(|e| e.target)
-                .ok_or_else(|| format!("hint block 0x{:08X} missing fallthrough", block.pc))?;
-            let _ = writeln!(out, "        {}", Self::goto_stmt(ft, block_pcs));
+            Self::emit_fallthrough_or_resume(out, block, pc, block_pcs);
             return Ok(());
         }
 
@@ -2326,14 +2328,22 @@ impl<'a> FnCppCtx<'a> {
 
         // Ordinary fallthrough block
         self.emit_non_control(out, item, live_flags)?;
-        let ft = block
-            .successors
-            .iter()
-            .find(|e| e.kind == EdgeKind::Fallthrough)
-            .and_then(|e| e.target)
-            .ok_or_else(|| format!("block 0x{:08X} has no unique fallthrough", block.pc))?;
-        let _ = writeln!(out, "        {}", Self::goto_stmt(ft, block_pcs));
+        Self::emit_fallthrough_or_resume(out, block, pc, block_pcs);
         Ok(())
+    }
+
+    /// Continue at the block's fall-through. A block without one (a BLX to Thumb code, or
+    /// code that runs off its function) resumes after its last instruction through the
+    /// runtime's dispatch, as the AArch64 emitter does.
+    fn emit_fallthrough_or_resume(out: &mut String, block: &IrBlock, pc: u32, block_pcs: &HashSet<u32>) {
+        match block.successors.iter().find(|e| e.kind == EdgeKind::Fallthrough).and_then(|e| e.target) {
+            Some(ft) => {
+                let _ = writeln!(out, "        {}", Self::goto_stmt(ft, block_pcs));
+            }
+            None => {
+                let _ = writeln!(out, "        return Sm3dlAotBranch(0x{:08X}U);", pc.wrapping_add(4));
+            }
+        }
     }
 }
 
