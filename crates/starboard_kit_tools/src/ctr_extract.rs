@@ -18,6 +18,8 @@ const MEDIA_UNIT: u64 = 0x200;
 const NCSD_HEADER_SIZE: usize = 0x200;
 const NCCH_HEADER_SIZE: usize = 0x200;
 const EXHEADER_SIZE: usize = 0x800;
+/// What a player is told when the dump is still encrypted.
+const ENCRYPTED_DUMP: &str = "this dump is still encrypted; decrypt it first (the port's README, \"Making a decrypted dump\", says how)";
 const EXEFS_HEADER_SIZE: usize = 0x200;
 const EXEFS_SECTION_COUNT: usize = 8;
 const COPY_CHUNK_SIZE: usize = 4 * 1024 * 1024;
@@ -214,6 +216,11 @@ fn parse_ncch(
         break;
     }
     let Some(code_offset) = code_offset else {
+        // NCCH flags[7] bit 2 (NoCrypto) is set by every decryption tool: without it the
+        // ExeFS read above was ciphertext.
+        if (header[0x18F] & 0x04) == 0 {
+            return Err(ENCRYPTED_DUMP.into());
+        }
         return Err(format!(
             "partition {partition_index} has no readable ExeFS .code section; the ROM may still be encrypted"
         ));
@@ -264,6 +271,9 @@ fn find_title_layout(r: &mut WindowReader<'_>) -> Result<NcchLayout, String> {
             Ok(layout) => return Ok(layout),
             Err(e) => failures.push(e),
         }
+    }
+    if failures.iter().any(|e| e == ENCRYPTED_DUMP) {
+        return Err(ENCRYPTED_DUMP.into());
     }
     let detail = if failures.is_empty() {
         "the partition table is empty".to_string()
@@ -320,7 +330,7 @@ fn cia_first_content(file: &mut File, file_size: u64) -> Result<(u64, u64), Stri
     let content_type = u16_be(&chunk_buf, 6);
     let size = u64_be(&chunk_buf, 8);
     if (content_type & 1) != 0 {
-        return Err("this .cia is encrypted; a decrypted dump is needed (the port's README says how to make one)".into());
+        return Err("this .cia is encrypted; a decrypted dump is needed (the port's README, \"Making a decrypted dump\", says how to make one)".into());
     }
     if size == 0 || content_offset.checked_add(size).map_or(true, |end| end > file_size) || size > content_size {
         return Err("the .cia is shorter than its first content".into());
@@ -781,7 +791,7 @@ pub fn check_only_dump(dump: &Path, supported_path: &Path) -> Result<String, Str
         };
         let layout = find_title_layout(&mut r).map_err(|e| {
             format!(
-                "cannot read {}: {e}\n(a decrypted .3ds, .cci, .cia or .cxi is needed; the port's README says how to make one)",
+                "cannot read {}: {e}\n(a decrypted .3ds, .cci, .cia or .cxi is needed; the port's README, \"Making a decrypted dump\", says how to make one)",
                 dump.display()
             )
         })?;
@@ -1012,7 +1022,7 @@ pub fn extract_dump_with_versions(
             };
             extract_from_window(&mut r, out).map_err(|e| {
                 format!(
-                    "cannot read {}: {e}\n(a decrypted .3ds, .cci, .cia or .cxi is needed; the port's README says how to make one)",
+                    "cannot read {}: {e}\n(a decrypted .3ds, .cci, .cia or .cxi is needed; the port's README, \"Making a decrypted dump\", says how to make one)",
                     dump.display()
                 )
             })
@@ -1062,6 +1072,54 @@ pub fn extract_dump_with_versions(
     let _ = fs::write(out.join(".extract-stamp.rust"), stamp.as_bytes());
     println!("dump: {name}, title '{title}'");
     Ok(())
+}
+
+#[cfg(test)]
+mod encrypted_dump_tests {
+    use super::*;
+
+    /// An NCSD whose one executable partition has an ExeFS without a `.code` name (what an
+    /// encrypted ExeFS reads as), with NCCH flags[7] (NoCrypto) as given.
+    fn ncsd(no_crypto: bool) -> Vec<u8> {
+        let mut rom = vec![0u8; 0x8000];
+        rom[0x100..0x104].copy_from_slice(b"NCSD");
+        rom[0x120..0x124].copy_from_slice(&0x20u32.to_le_bytes()); // partition 0 at 0x4000
+        rom[0x124..0x128].copy_from_slice(&0x20u32.to_le_bytes()); // 0x4000 bytes
+        let n = 0x4000;
+        rom[n + 0x100..n + 0x104].copy_from_slice(b"NCCH");
+        rom[n + 0x180..n + 0x184].copy_from_slice(&0x400u32.to_le_bytes()); // ExHeader size
+        rom[n + 0x18D] = 0x02; // executable
+        rom[n + 0x18F] = if no_crypto { 0x04 } else { 0x00 };
+        rom[n + 0x1A0..n + 0x1A4].copy_from_slice(&0x10u32.to_le_bytes()); // ExeFS at +0x2000
+        rom[n + 0x1A4..n + 0x1A8].copy_from_slice(&0x01u32.to_le_bytes());
+        for (i, b) in rom[n + 0x2000..n + 0x2200].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(97).wrapping_add(13); // no ".code" name
+        }
+        rom
+    }
+
+    fn layout_error(rom: &[u8]) -> String {
+        let dir = std::env::temp_dir().join(format!("starboard_encrypted_dump_{}_{}", std::process::id(), rom[0x418F]));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("dump.3ds");
+        fs::write(&path, rom).unwrap();
+        let mut file = File::open(&path).unwrap();
+        let size = rom.len() as u64;
+        let mut r = WindowReader { file: &mut file, base: 0, size };
+        let err = match find_title_layout(&mut r) {
+            Ok(_) => String::new(),
+            Err(e) => e,
+        };
+        let _ = fs::remove_dir_all(&dir);
+        err
+    }
+
+    #[test]
+    fn an_encrypted_partition_is_named_as_such() {
+        assert_eq!(layout_error(&ncsd(false)), ENCRYPTED_DUMP);
+        let decrypted = layout_error(&ncsd(true));
+        assert!(decrypted.contains("has no readable ExeFS .code section"), "{decrypted}");
+    }
 }
 
 #[cfg(test)]
