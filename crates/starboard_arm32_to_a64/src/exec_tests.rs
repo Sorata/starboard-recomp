@@ -3526,6 +3526,30 @@ fn run_program(code: &[u32], start: &[u32; 16], flags: [bool; 4], host: &mut Vec
     Some((got, r[..15].try_into().unwrap(), *host == want_mem && m.vfp_differences(&vfp).is_empty()))
 }
 
+/// Runs `code` natively only (no reference model): whether it called the runtime's misc
+/// helper (the stub, which leaves the instruction undone).
+fn asks_the_runtime(code: &[u32], start: &[u32; 16], host: &mut Vec<u8>) -> bool {
+    use starboard_ctr_discover::discover::discover_program;
+    let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut exheader = vec![0u8; 0x400];
+    exheader[0x10..0x14].copy_from_slice(&PROGRAM_BASE.to_le_bytes());
+    exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+    exheader[0x18..0x1C].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    let (program, _) = discover_program(&bytes, &exheader, "title").unwrap();
+    let funcs = crate::ir::build_ir_from_program(&program, &bytes, None, &HashSet::new());
+    let Some(mut m) = Machine::new_with_code(&funcs, true, Some((PROGRAM_BASE, &bytes))) else { return true };
+    let (mut code_page, mut code_pages) = (vec![0u8; 4096], Vec::new());
+    code_page[..bytes.len()].copy_from_slice(&bytes);
+    m.map_read_only(PROGRAM_BASE, &mut code_page, &mut code_pages);
+    let mut pages = Vec::new();
+    m.map_region(FUZZ_GUEST, host, &mut pages);
+    m.set_start(start, [false; 4], &[0u32; 32]);
+    let misc_before = MISC_CALLS.load(Ordering::Relaxed);
+    m.run(PROGRAM_BASE, FZ);
+    REGION_LEN.store(0, Ordering::Relaxed);
+    MISC_CALLS.load(Ordering::Relaxed) != misc_before
+}
+
 #[test]
 fn translated_flags_cross_calls() {
     let _exclusive = exclusive();
@@ -3867,6 +3891,41 @@ fn translated_blx_to_thumb_at_a_block_end_compiles() {
     let start = [0u32, 0, 0, 0, 0, 0, 0, 0, 0, FUZZ_GUEST, 0, 0, 0, FUZZ_GUEST + 0x7F00, RETURN_PC, 0];
     // The run itself goes to the runtime (stubbed) at the BLX: only the translation matters.
     let _ = run_program(&code, &start, [false; 4], &mut host);
+}
+
+/// An UNPREDICTABLE instruction goes to the runtime only when its condition holds: in the
+/// middle of a block (STRB with an r15 writeback base) and at a block end (LDM pc! with pc
+/// in the list, a terminal), a failed condition skips it natively and the code goes on.
+#[test]
+fn translated_unpredictable_with_a_failed_condition_is_skipped() {
+    let _exclusive = exclusive();
+    let programs: [&[u32]; 2] = [
+        // push; cmp r0, #0; strbne r1, [pc, #4]!; add r1, r1, #1; pop
+        &[0xE92D_4FF0, 0xE350_0000, 0x15EF_1004, 0xE281_1001, 0xE8BD_8FF0],
+        // push; cmp r0, #0; ldmne pc!, {r2, pc}; add r1, r1, #1; pop
+        &[0xE92D_4FF0, 0xE350_0000, 0x18BF_8004, 0xE281_1001, 0xE8BD_8FF0],
+    ];
+    for code in programs {
+        for r0 in [0u32, 1] {
+            let mut host = vec![0u8; 0x8000];
+            let mut start = [0u32; 16];
+            start[0] = r0;
+            start[1] = 0x1234;
+            start[9] = FUZZ_GUEST;
+            start[13] = FUZZ_GUEST + 0x7F00;
+            start[14] = RETURN_PC;
+            if r0 == 0 {
+                let misc_before = MISC_CALLS.load(Ordering::Relaxed);
+                let run = run_program(code, &start, [false; 4], &mut host);
+                let (got, want, mem_ok) = run.unwrap_or_else(|| panic!("{code:08x?}: the skipped instruction left native code"));
+                assert!(got == want && mem_ok && got[1] == 0x1235, "{code:08x?}: native {got:08x?}, reference {want:08x?}");
+                assert_eq!(MISC_CALLS.load(Ordering::Relaxed), misc_before, "{code:08x?}: the runtime ran an instruction whose condition failed");
+            } else {
+                // The reference model has no such instruction: run the native code alone.
+                assert!(asks_the_runtime(code, &start, &mut host), "{code:08x?}: the runtime was not asked to run it");
+            }
+        }
+    }
 }
 
 /// A tool, not a check: `MIN_CODE=<comma-separated hex words> cargo test -- --ignored
