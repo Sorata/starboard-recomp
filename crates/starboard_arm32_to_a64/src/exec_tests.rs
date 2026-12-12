@@ -1264,6 +1264,86 @@ fn lanes8(a: u32, b: u32, f: impl Fn(i64, i64) -> i64, ge_rule: impl Fn(i64) -> 
     (out, ge)
 }
 
+/// Every ARMv6 parallel add/subtract form (S, Q, SH, U, UQ, UH by ADD16, ASX, SAX, SUB16,
+/// ADD8, SUB8), Rd also the same as Rn or Rm: the native result and, for the S and U forms,
+/// the GE bits in the preserved CPSR. Only SEL reads GE, and SEL runs in the runtime, so the
+/// media test above never saw them.
+#[test]
+fn translated_parallel_add_subtract_match_the_arm_pseudocode() {
+    let _exclusive = exclusive();
+    let mut ops = Vec::new();
+    for op1 in [1u32, 2, 3, 5, 6, 7] {
+        for op2 in [0u32, 1, 2, 3, 4, 7] {
+            for (rd, rn, rm) in [(0u32, 2u32, 3u32), (2, 2, 3), (3, 2, 3), (0, 2, 2)] {
+                ops.push(0xE600_0F10 | (op1 << 20) | (rn << 16) | (rd << 12) | (op2 << 5) | rm);
+            }
+        }
+    }
+    let funcs: Vec<IrFunction> =
+        ops.iter().enumerate().map(|(i, &raw)| leaf(0x0030_0000 + 0x80 * i as u32, &[raw])).collect();
+    let Some(mut m) = Machine::new(&funcs, true) else {
+        return;
+    };
+    let mut st = 0x5EED_0A11_D00D_F00Du64;
+    let mut next = move || {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        st
+    };
+    let edges = [0u32, 1, 0x7F, 0x80, 0xFF, 0x7FFF, 0x8000, 0xFFFF, 0x7FFF_8000, 0x8000_7FFF, 0xFFFF_FFFF, 0x7F80_FF01];
+    let (mut checked, mut bad) = (0usize, Vec::<String>::new());
+    let mut runtime: BTreeSet<u32> = BTreeSet::new();
+    for (i, &raw) in ops.iter().enumerate() {
+        let entry = 0x0030_0000 + 0x80 * i as u32;
+        let (rd, rn, rm) = (((raw >> 12) & 0xF) as usize, ((raw >> 16) & 0xF) as usize, (raw & 0xF) as usize);
+        for k in 0..200u32 {
+            let x = next();
+            let mut r = [0u32; 8];
+            for (j, v) in r.iter_mut().enumerate() {
+                let y = x.rotate_left(11 * j as u32);
+                *v = if y % 3 == 0 { edges[(y >> 8) as usize % edges.len()] } else { y as u32 };
+            }
+            let ge_in = ((x >> 40) & 0xF) as u32;
+            {
+                let s32 = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u32, 64) };
+                s32[..16].fill(0);
+                s32[..8].copy_from_slice(&r);
+                s32[18] = ge_in << 16;
+            }
+            let misc_before = MISC_CALLS.load(Ordering::Relaxed);
+            m.run(entry, FZ);
+            if MISC_CALLS.load(Ordering::Relaxed) != misc_before {
+                runtime.insert(raw);
+                continue;
+            }
+            let s32 = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 64) };
+            let got: [u32; 8] = s32[..8].try_into().unwrap();
+            let got_ge = (s32[18] >> 16) & 0xF;
+            let (res, ge) = parallel_add_sub(raw, r[rn], r[rm]).unwrap();
+            let mut want = r;
+            want[rd] = res;
+            let want_ge = ge.unwrap_or(ge_in);
+            checked += 1;
+            if (got != want || got_ge != want_ge) && bad.len() < 8 {
+                bad.push(format!(
+                    "{raw:08x} (case {k}) in {r:08x?} ge {ge_in:x}: native {got:08x?} ge {got_ge:x}, reference {want:08x?} ge {want_ge:x}"
+                ));
+            }
+        }
+    }
+    eprintln!("exec_tests: {checked} parallel add/subtract results checked over {} instructions", ops.len());
+    assert!(bad.is_empty(), "native parallel add/subtract differs from the ARM pseudocode:\n{}", bad.join("\n"));
+    // The emitter translates all but the S and U byte forms (SADD8, SSUB8, UADD8, USUB8).
+    let native: Vec<u32> = ops
+        .iter()
+        .copied()
+        .filter(|raw| !(matches!((raw >> 20) & 7, 1 | 5) && matches!((raw >> 5) & 7, 4 | 7)))
+        .filter(|raw| runtime.contains(raw))
+        .collect();
+    assert!(native.is_empty(), "left to the runtime: {native:08x?}");
+}
+
 #[test]
 fn translated_multiply_and_media_match_the_arm_pseudocode() {
     let _exclusive = exclusive();
@@ -2159,7 +2239,8 @@ fn random_exclusive(rng: &mut Rng, c: u32) -> Vec<u32> {
 /// on random registers, any of them the same: pkhbt / pkhtb, ssat / usat (16), rev / rev16 /
 /// revsh, sxtab16 / uxtab16 (sxtb16 / uxtb16), smulxy / smlaxy / smlalxy, smulwy / smlawy,
 /// qadd / qsub / qdadd / qdsub, smuad / smusd / smlad / smlsd / smlald / smlsld, smmul /
-/// smmla / smmls (rounded or not), umaal and usad8 / usada8.
+/// smmla / smmls (rounded or not), umaal, usad8 / usada8 and the parallel add/subtract forms
+/// (SM3DL runs QADD16 at 148 sites).
 fn random_media(rng: &mut Rng, c: u32) -> u32 {
     let dst = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 12];
     let src = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12];
@@ -2174,7 +2255,12 @@ fn random_media(rng: &mut Rng, c: u32) -> u32 {
         }
         (lo, hi)
     };
-    c | match rng.below(14) {
+    c | match rng.below(16) {
+        14 | 15 => {
+            let op1 = [1u32, 2, 3, 5, 6, 7][rng.below(6) as usize];
+            let op2 = [0u32, 1, 2, 3, 4, 7][rng.below(6) as usize];
+            0x0600_0F10 | (op1 << 20) | (s(rng) << 16) | (d(rng) << 12) | (op2 << 5) | s(rng) // sadd16 .. uhsub8
+        }
         0 => 0x0680_0010 | (s(rng) << 16) | (d(rng) << 12) | (rng.below(32) << 7) | (rng.below(2) << 6) | s(rng), // pkh
         1 => 0x06A0_0010 | (rng.below(2) << 22) | (rng.below(32) << 16) | (d(rng) << 12) | (rng.below(32) << 7) | (rng.below(2) << 6) | s(rng), // ssat / usat
         2 => [0x06A0_0F30u32, 0x06E0_0F30][rng.below(2) as usize] | (rng.below(16) << 16) | (d(rng) << 12) | s(rng), // ssat16 / usat16
@@ -2952,6 +3038,55 @@ fn half(x: u32, top: bool) -> i64 {
 /// The ARMv5TE / ARMv6 media and halfword multiply instructions `random_media` makes
 /// (no GE or Q flag effects are modelled: they set none of N, Z, C, V). `None`: not one
 /// of them; `Some(None)`: an UNPREDICTABLE register choice.
+/// ARMv6 parallel add/subtract (SADD16 .. UHSUB8): `(Rd, GE)` for Rn = `n`, Rm = `m`, the GE
+/// nibble only for the S and U forms (the others leave it). `None` when `raw` is not one.
+fn parallel_add_sub(raw: u32, n: u32, m: u32) -> Option<(u32, Option<u32>)> {
+    if (raw & 0x0F80_0F10) != 0x0600_0F10 {
+        return None;
+    }
+    let (op1, op2) = ((raw >> 20) & 7, (raw >> 5) & 7);
+    let (signed, kind) = match op1 {
+        1 => (true, 'g'),  // S: wraps, sets GE
+        2 => (true, 'q'),  // Q: saturates
+        3 => (true, 'h'),  // SH: halves
+        5 => (false, 'g'), // U
+        6 => (false, 'q'), // UQ
+        7 => (false, 'h'), // UH
+        _ => return None,
+    };
+    let bits: u32 = if op2 >= 4 { 8 } else { 16 };
+    let lane = |v: u32, i: u32| {
+        let x = (v >> (bits * i)) & ((1 << bits) - 1);
+        if signed { ((x << (32 - bits)) as i32 >> (32 - bits)) as i64 } else { x as i64 }
+    };
+    // Per lane i of the result: (Rn lane, Rm lane, subtract)
+    let ops: Vec<(i64, i64, bool)> = match op2 {
+        0 => vec![(lane(n, 0), lane(m, 0), false), (lane(n, 1), lane(m, 1), false)], // add16
+        1 => vec![(lane(n, 0), lane(m, 1), true), (lane(n, 1), lane(m, 0), false)],  // asx
+        2 => vec![(lane(n, 0), lane(m, 1), false), (lane(n, 1), lane(m, 0), true)],  // sax
+        3 => vec![(lane(n, 0), lane(m, 0), true), (lane(n, 1), lane(m, 1), true)],   // sub16
+        4 => (0..4).map(|i| (lane(n, i), lane(m, i), false)).collect(),             // add8
+        7 => (0..4).map(|i| (lane(n, i), lane(m, i), true)).collect(),              // sub8
+        _ => return None,
+    };
+    let (lo, hi) = if signed { (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1) } else { (0, (1i64 << bits) - 1) };
+    let (mut out, mut ge) = (0u32, 0u32);
+    for (i, &(x, y, sub)) in ops.iter().enumerate() {
+        let r = if sub { x - y } else { x + y };
+        let v = match kind {
+            'q' => r.clamp(lo, hi),
+            'h' => r >> 1,
+            _ => r,
+        };
+        out |= ((v as u32) & ((1u32 << bits) - 1)) << (bits * i as u32);
+        let set = if signed { r >= 0 } else if sub { r >= 0 } else { r > hi };
+        if set {
+            ge |= (if bits == 16 { 3 } else { 1 }) << ((bits / 8) * i as u32);
+        }
+    }
+    Some((out, (kind == 'g').then_some(ge)))
+}
+
 fn media_step(raw: u32, r: &mut [u32; 16]) -> Option<Option<()>> {
     let reg = |shift: u32| ((raw >> shift) & 0xF) as usize;
     let (r16, r12, r8, r0) = (reg(16), reg(12), reg(8), reg(0));
@@ -2960,6 +3095,10 @@ fn media_step(raw: u32, r: &mut [u32; 16]) -> Option<Option<()>> {
         (r[lo], r[hi]) = (x as u32, (x as u64 >> 32) as u32);
     };
     let acc64 = |lo: usize, hi: usize| (((v[hi] as u64) << 32) | v[lo] as u64) as i64;
+    if let Some((x, _)) = parallel_add_sub(raw, v[r16], v[r0]) {
+        r[r12] = x;
+        return Some(Some(()));
+    }
     match raw & 0x0FF0_00F0 {
         0x0040_0090 => {
             // umaal rdlo, rdhi, rn, rm
