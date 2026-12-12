@@ -1885,7 +1885,43 @@ impl<'a> FnCppCtx<'a> {
         Ok(())
     }
 
+    /// One non-control instruction. One this emitter does not express (a media or
+    /// coprocessor form, a user-mode LDM/STM, a data-processing write of PC, ..) goes to the
+    /// runtime, which runs it and continues, as in the AArch64 emitter; before, the whole
+    /// C++ build stopped with an error. SM3DL has none.
     fn emit_non_control(
+        &mut self,
+        out: &mut String,
+        item: IrInsn,
+        live_flags: u8,
+    ) -> Result<(), String> {
+        let mut text = String::new();
+        match self.emit_non_control_inner(&mut text, item, live_flags) {
+            Ok(()) => {
+                out.push_str(&text);
+                Ok(())
+            }
+            Err(reason) => {
+                let _ = writeln!(out, "        // the runtime runs this one: {}", reason.replace('\n', " "));
+                Self::emit_runtime_exit(out, item.pc, item.raw, self.cond_header(item.raw));
+                Ok(())
+            }
+        }
+    }
+
+    /// `return {Unsupported, pc, raw}` when the instruction's condition holds (always for
+    /// the unconditional space).
+    fn emit_runtime_exit(out: &mut String, pc: u32, raw: u32, cond_header: &str) {
+        let header = if (raw >> 28) == 0xF { "{" } else { cond_header };
+        let _ = writeln!(out, "        {header}");
+        let _ = writeln!(
+            out,
+            "            return Sm3dlWholeAotFlow{{Sm3dlWholeAotFlowKind::Unsupported, 0x{pc:08X}U, 0x{raw:08X}U}};"
+        );
+        out.push_str("        }\n");
+    }
+
+    fn emit_non_control_inner(
         &mut self,
         out: &mut String,
         item: IrInsn,
@@ -2179,7 +2215,11 @@ impl<'a> FnCppCtx<'a> {
                         "const Sm3dlWholeAotFlow callFlow = Sm3dlAotCallExternal(context, 0x{target:08X}U, frame, state, commitState, reloadState);"
                     ));
                 } else {
-                    return Err(format!("direct call target 0x{target:08X} neither selected nor external"));
+                    // Neither compiled nor external: the runtime runs the call.
+                    body.push(format!("return Sm3dlAotBranch(0x{target:08X}U);"));
+                    self.emit_cond(out, raw, &body);
+                    Self::emit_fallthrough_or_resume(out, block, pc, block_pcs);
+                    return Ok(());
                 }
                 body.push(format!(
                     "if (callFlow.Kind != Sm3dlWholeAotFlowKind::Returned || callFlow.Pc != 0x{ret_pc:08X}U) {{ return callFlow; }}"
@@ -2256,7 +2296,11 @@ impl<'a> FnCppCtx<'a> {
         // ADD pc, Rn, op2
         if (raw & 0x0C00_0000) == 0 && ((raw >> 21) & 0xF) == 0x4 && ((raw >> 12) & 0xF) == 15 {
             if (raw & (1 << 20)) != 0 {
-                return Err(format!("ADD pc with S bit at 0x{pc:08X} unsupported"));
+                // ADDS pc (an exception return, UNPREDICTABLE in user mode): the runtime.
+                let _ = writeln!(out, "        // the runtime runs this one: ADDS pc");
+                Self::emit_runtime_exit(out, pc, raw, self.cond_header(raw));
+                Self::emit_fallthrough_or_resume(out, block, pc, block_pcs);
+                return Ok(());
             }
             let target = format!("({} + {})", self.reg((raw >> 16) & 0xF, Some(pc))?, self.operand2(raw, pc)?);
             let is_icall = block.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall);

@@ -806,8 +806,8 @@ mod tests {
     /// Arbitrary words in a program's code (data, Thumb interworking, coprocessor, system and
     /// media encodings this translator never met in SM3DL): discovery, IR building and both
     /// emitters must finish, with an error at most, never a panic. Luigi's Mansion stopped the
-    /// translator this way (a BLX to Thumb code at a block end). `ARBITRARY_N` programs (300)
-    /// from `ARBITRARY_SEED` (0).
+    /// translator this way (a BLX to Thumb code at a block end). The C++ emitter must also
+    /// compile every program. `ARBITRARY_N` programs (300) from `ARBITRARY_SEED` (0).
     #[test]
     fn arbitrary_code_never_panics_the_compiler() {
         let seed = std::env::var("ARBITRARY_SEED").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
@@ -852,8 +852,10 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&dir);
-        eprintln!("arbitrary code: {total} programs, {cpp_errors} the C++ emitter refused (an error, not a panic)");
         assert!(panics.is_empty(), "the compiler panicked on arbitrary code:\n{}", panics.join("\n"));
+        // What the C++ emitter does not express goes to the runtime, as in the AArch64
+        // emitter, so a desktop build never stops on an instruction.
+        assert_eq!(cpp_errors, 0, "the C++ emitter refused {cpp_errors} of {total} programs");
     }
 
     /// Encodings the arbitrary-code test found, each one the whole failing program after
