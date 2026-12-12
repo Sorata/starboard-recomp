@@ -134,6 +134,12 @@ pub struct ExternalAccess {
 pub const SM3DL_EU_V0_CODE_SHA256: &str =
     "e1d7e188ff88467df776c17cec45c44857fadf5b699944baa8cddcae7d939e64";
 
+/// SHA-256 of Super Mario 3D Land, Japan v0 (CTR-P-AREJ): Europe v0 with three
+/// words changed (the region string at 0x100698 and the title ID at 0x11AB80 and
+/// 0x11B994), so every address the built-in tables name is the same.
+pub const SM3DL_JP_V0_CODE_SHA256: &str =
+    "885dcaed5994076732b1f99e452a6f06493c23464ae0509ebbf44b8c6fd614a7";
+
 /// The external-access table and excluded literal ranges to use when no
 /// `starboard-game.json` is given: SM3DL's built-in tables for SM3DL's code
 /// (or when no code is given at all, as before), and none for any other code.
@@ -151,7 +157,9 @@ pub fn builtin_title_tables_for_code(
 
 /// Whether the built-in SM3DL tables describe the code with this SHA-256 (hex).
 pub fn builtin_title_tables_apply(code_sha256_hex: &str) -> bool {
-    code_sha256_hex.eq_ignore_ascii_case(SM3DL_EU_V0_CODE_SHA256)
+    [SM3DL_EU_V0_CODE_SHA256, SM3DL_JP_V0_CODE_SHA256]
+        .iter()
+        .any(|known| code_sha256_hex.eq_ignore_ascii_case(known))
 }
 
 /// Default SM3DL native override access table (matches `Sm3dlAotExternalStateAccessFor`).
@@ -385,6 +393,12 @@ mod tests {
     fn builtin_title_tables_only_for_sm3dl_code() {
         assert!(builtin_title_tables_apply(SM3DL_EU_V0_CODE_SHA256));
         assert!(builtin_title_tables_apply(&SM3DL_EU_V0_CODE_SHA256.to_ascii_uppercase()));
+        assert!(builtin_title_tables_apply(SM3DL_JP_V0_CODE_SHA256));
+        assert_eq!(SM3DL_JP_V0_CODE_SHA256.len(), 64);
+        // North America v3 has the same layout with the code 8 bytes earlier: these addresses do not apply.
+        assert!(!builtin_title_tables_apply(
+            "c705711154b1c514d7a0b5d133fabff42834110b198bd4cf86397d0d1c1597e9"
+        ));
         assert!(!builtin_title_tables_apply(
             "0000000000000000000000000000000000000000000000000000000000000000"
         ));

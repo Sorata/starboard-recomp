@@ -582,7 +582,20 @@ mod tests {
         assert_eq!(cfg.nro_name, "sm3dl.nro");
         assert_eq!(cfg.plugin_name, "sm3dl_title_aot.so");
         assert_eq!(cfg.default_config.len(), 10);
-        assert_eq!(cfg.supported_versions.len(), 1);
+        // The embedded tables name one release's addresses: every supported release
+        // must be one they describe (Europe v0 and Japan v0, whose addresses are the same).
+        assert!(!cfg.supported_versions.is_empty());
+        assert!(cfg
+            .supported_versions
+            .iter()
+            .any(|v| v.code_sha256.eq_ignore_ascii_case(starboard_arm32_to_a64::abi::SM3DL_EU_V0_CODE_SHA256)));
+        for version in &cfg.supported_versions {
+            assert!(
+                starboard_arm32_to_a64::abi::builtin_title_tables_apply(&version.code_sha256),
+                "{} is not a release the built-in SM3DL addresses describe",
+                version.name
+            );
+        }
         assert_eq!(cfg.external_access.len(), sm3dl_default_external_access().len());
         assert_eq!(
             cfg.excluded_literal_ranges,
