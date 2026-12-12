@@ -1361,6 +1361,30 @@ fn translated_multiply_and_media_match_the_arm_pseudocode() {
             })
         }),
         ("qadd", vec![0xE102_0053], |r| with(r, |o| o[0] = sat(r[3] as i32 as i64 + r[2] as i32 as i64, 32))),
+        // SMMUL / SMMLA / SMMLS and USAD8 / USADA8 (once compiled as loads: a media-space
+        // instruction that the emitter did not name fell through to emit_single_memory).
+        ("smmul", vec![0xE750_F413], |r| with(r, |o| o[0] = ((r[3] as i32 as i64 * r[4] as i32 as i64) >> 32) as u32)),
+        ("smmulr", vec![0xE750_F433], |r| {
+            with(r, |o| o[0] = ((r[3] as i32 as i64 * r[4] as i32 as i64 + 0x8000_0000) >> 32) as u32)
+        }),
+        ("smmla", vec![0xE750_2413], |r| {
+            with(r, |o| o[0] = (((r[2] as i64) << 32).wrapping_add(r[3] as i32 as i64 * r[4] as i32 as i64) >> 32) as u32)
+        }),
+        ("smmlsr", vec![0xE750_24F3], |r| {
+            with(r, |o| {
+                let x = ((r[2] as i64) << 32).wrapping_sub(r[3] as i32 as i64 * r[4] as i32 as i64).wrapping_add(0x8000_0000);
+                o[0] = (x >> 32) as u32
+            })
+        }),
+        ("usad8", vec![0xE780_F413], |r| {
+            with(r, |o| o[0] = (0..4).map(|i| ((r[3] >> (8 * i)) as u8).abs_diff((r[4] >> (8 * i)) as u8) as u32).sum())
+        }),
+        ("usada8", vec![0xE780_2413], |r| {
+            with(r, |o| {
+                let sum: u32 = (0..4).map(|i| ((r[3] >> (8 * i)) as u8).abs_diff((r[4] >> (8 * i)) as u8) as u32).sum();
+                o[0] = sum.wrapping_add(r[2])
+            })
+        }),
         ("qsub", vec![0xE122_0053], |r| with(r, |o| o[0] = sat(r[3] as i32 as i64 - r[2] as i32 as i64, 32))),
     ];
     let funcs: Vec<IrFunction> =
@@ -1420,6 +1444,10 @@ fn translated_multiply_and_media_match_the_arm_pseudocode() {
         eprintln!("exec_tests: left to the runtime (not checked): {runtime:?}");
     }
     assert!(bad.is_empty(), "native multiply/media results differ from the ARM pseudocode:\n{}", bad.join("\n"));
+    // These run natively; the old emitter compiled them as loads (whose addresses left the region).
+    for name in ["smmul", "smmulr", "smmla", "smmlsr", "usad8", "usada8"] {
+        assert!(!runtime.contains(name), "{name} did not run natively");
+    }
 }
 
 // ---- loads and stores (ARM ARM addressing modes 2, 3 and 4) ----

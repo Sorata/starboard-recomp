@@ -2322,6 +2322,59 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.end_cond(skip);
                     return;
                 }
+                if matches!(raw & 0x0FF0_00D0, 0x0750_0010 | 0x0750_00D0) && !((raw & 0xC0) == 0xC0 && (raw >> 12) & 0xF == 15) {
+                    // SMMUL / SMMLA / SMMLS (bit 5 rounds): the top word of (ra << 32) +/- rn * rm.
+                    let rd = ((raw >> 16) & 0xF) as u8;
+                    let ra = ((raw >> 12) & 0xF) as u8;
+                    let rm = ((raw >> 8) & 0xF) as u8;
+                    let rn = (raw & 0xF) as u8;
+                    let (n_w, m_w) = self.reg_or_load_ro2(9, rn, 10, rm, false, pc);
+                    if ra == 15 {
+                        self.hot().smull_x(11, n_w, m_w);
+                    } else {
+                        let ra_w = self.reg_or_load_ro(12, ra, pc);
+                        self.hot().lsl_x_imm(12, ra_w, 32);
+                        if (raw & 0xC0) == 0xC0 {
+                            self.hot().smsubl_x(11, n_w, m_w, 12);
+                        } else {
+                            self.hot().smaddl_x(11, n_w, m_w, 12);
+                        }
+                    }
+                    if (raw & (1 << 5)) != 0 {
+                        self.hot().movz_x(13, 0x8000, 16);
+                        self.hot().add_x(11, 11, 13);
+                    }
+                    self.hot().lsr_x_imm(11, 11, 32);
+                    self.emit_store_guest_reg(11, rd);
+                    self.end_cond(skip);
+                    return;
+                }
+                if (raw & 0x0FF0_00F0) == 0x0780_0010 {
+                    // USAD8 / USADA8: the sum of the four absolute byte differences (+ ra).
+                    let rd = ((raw >> 16) & 0xF) as u8;
+                    let ra = ((raw >> 12) & 0xF) as u8;
+                    let rm = ((raw >> 8) & 0xF) as u8;
+                    let rn = (raw & 0xF) as u8;
+                    let (n_w, m_w) = self.reg_or_load_ro2(9, rn, 10, rm, false, pc);
+                    self.hot().fmov_s_w(0, n_w);
+                    self.hot().fmov_s_w(1, m_w);
+                    self.hot().neon_3same(1, 0, 0b01110, 0, 0, 1); // uabd v0.8b, v0.8b, v1.8b
+                    self.hot().fmov_w_s(11, 0);
+                    self.hot().and_w_imm(12, 11, 0x00FF_00FF);
+                    self.hot().lsr_w_imm(11, 11, 8);
+                    self.hot().and_w_imm(11, 11, 0x00FF_00FF);
+                    self.hot().add_w(11, 11, 12); // two halfword sums
+                    self.hot().lsr_w_imm(12, 11, 16);
+                    self.hot().add_w(11, 11, 12);
+                    self.hot().and_w_imm(11, 11, 0xFFFF);
+                    if ra != 15 {
+                        let ra_w = self.reg_or_load_ro(12, ra, pc);
+                        self.hot().add_w(11, 11, ra_w);
+                    }
+                    self.emit_store_guest_reg(11, rd);
+                    self.end_cond(skip);
+                    return;
+                }
                 if (raw & 0x0F00_0010) == 0x0600_0010 {
                     let rd = ((raw >> 12) & 0xF) as u8;
                     let rm = (raw & 0xF) as u8;
@@ -2700,6 +2753,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.end_cond(skip);
                     return;
                 }
+                // Any other media-space instruction (bit 25 and bit 4 set) is not a load or
+                // store: the runtime runs it.
+                self.emit_exec_helper("sm3dl_asm_exec_misc", raw, pc, false, false, false);
+                self.end_cond(skip);
+                return;
             }
             self.emit_single_memory(raw, pc, false);
             self.end_cond(skip);
