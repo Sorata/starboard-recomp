@@ -2473,6 +2473,150 @@ fn random_run(rng: &mut Rng, body: &mut Vec<Op>, len: u32, k: usize, helpers: us
     }
 }
 
+/// `add rD, r9, #page * 0x1000; sub rD, rD, #back`: a pointer `back` bytes below the start
+/// of the region's page `page` (1-7).
+fn pointer_below_page(rd: u32, page: u32, back: u32) -> [u32; 2] {
+    [0xE289_0A00 | (rd << 12) | page, 0xE240_0000 | (rd << 16) | (rd << 12) | back]
+}
+
+/// A loop counted down in r10 (4-40 iterations) that streams through memory: one or two
+/// read pointers (r4, r5) and one or two write pointers (r6, r7), post-indexed by the
+/// element size, each starting a few elements below a page boundary so that the loop's
+/// read cache and write-page TLB change page mid-loop. Between them, ALU ops on r0-r3 and
+/// r12, a compare with a predicated store behind a write pointer, and sometimes a VLDR
+/// through a read pointer. The function saved r4-r7 and r10; `at` is where the ops go in
+/// its body (the loop branches back to an op index of the body).
+fn stream_loop(rng: &mut Rng, at: usize) -> Vec<Op> {
+    let mut out = Vec::new();
+    let n = 4 + rng.below(37);
+    let size = [1u32, 2, 4][rng.below(3) as usize];
+    let (reads, writes) = (1 + rng.below(2), 1 + rng.below(2));
+    let mut ptrs = vec![4u32];
+    if reads == 2 {
+        ptrs.push(5);
+    }
+    ptrs.push(6);
+    if writes == 2 {
+        ptrs.push(7);
+    }
+    for &rd in &ptrs {
+        // A few elements below a page (crossing it mid-loop), or below a later one.
+        let back = size * rng.below(n.min(255 / size) + 1);
+        out.extend(pointer_below_page(rd, 1 + rng.below(7), back).map(Op::Raw));
+    }
+    out.push(Op::Raw(0xE3A0_A000 | n)); // mov r10, #n
+    let start = out.len();
+    let regs = [0u32, 1, 2, 3, 12];
+    let pick = |rng: &mut Rng| regs[rng.below(regs.len() as u32) as usize];
+    // ldr / ldrb / ldrh rT, [rN], #size and the matching stores
+    let access = |load: bool, rn: u32, rt: u32| match size {
+        4 => 0xE480_0000 | ((load as u32) << 20) | (rn << 16) | (rt << 12) | 4,
+        1 => 0xE4C0_0000 | ((load as u32) << 20) | (rn << 16) | (rt << 12) | 1,
+        _ => 0xE0C0_00B2 | ((load as u32) << 20) | (rn << 16) | (rt << 12),
+    };
+    let mut body = Vec::new();
+    for &rn in ptrs.iter().filter(|&&r| r < 6) {
+        body.push(access(true, rn, pick(rng)));
+    }
+    for _ in 0..rng.below(3) {
+        // add, eor, orr, sub rD, rN, rM
+        let op = [0xE080_0000u32, 0xE020_0000, 0xE180_0000, 0xE040_0000][rng.below(4) as usize];
+        body.push(op | (pick(rng) << 16) | (pick(rng) << 12) | pick(rng));
+    }
+    if size == 4 && rng.below(3) == 0 {
+        // vldr sD, [r4, #-4]: the word just read
+        body.push(0xED14_0A01 | ((rng.below(16) >> 1) << 12) | ((rng.below(2)) << 22));
+    }
+    for &rn in ptrs.iter().filter(|&&r| r >= 6) {
+        body.push(access(false, rn, pick(rng)));
+    }
+    if rng.below(2) == 0 {
+        // cmp rA, rB; str<cond> rT, [r6, #-size] (the element just written; word or byte)
+        body.push(0xE150_0000 | (pick(rng) << 16) | pick(rng));
+        let cond = rng.below(14);
+        let (st, off) = if size == 4 { (0x0500_0000u32, 4) } else { (0x0540_0000, size) };
+        body.push((cond << 28) | st | (6 << 16) | (pick(rng) << 12) | off);
+    }
+    // Shuffle the body a little: the order of independent accesses varies in real loops.
+    if body.len() > 2 && rng.below(2) == 0 {
+        let i = rng.below(body.len() as u32 - 1) as usize;
+        if body[i] >> 28 == 0xE && body[i + 1] >> 28 == 0xE && body[i] & 0x0FF0_0000 != 0x0150_0000 {
+            body.swap(i, i + 1);
+        }
+    }
+    out.extend(body.into_iter().map(Op::Raw));
+    out.push(Op::Raw(0xE25A_A001)); // subs r10, r10, #1
+    out.push(Op::Back(at + start)); // bne start
+    out
+}
+
+/// The shape of loop the write-page TLB (`wtlb`) takes: only unconditional ALU ops and
+/// accesses without writeback, `ldr`/`ldrb rD, [r4, r5{, lsl #2}]` and `str`/`strb rT, [r6,
+/// r5{, lsl #2}]` (index r5 counting up from 0) and `str`/`strh rT, [r7, #off]` (r7 advanced
+/// by an `add` each iteration), r4/r6/r7 a few elements below page boundaries, r10 = 4-40.
+/// `at` is where the ops go in the function body.
+fn indexed_loop(rng: &mut Rng, at: usize) -> Vec<Op> {
+    let mut out = Vec::new();
+    let n = 4 + rng.below(37);
+    let word = rng.below(2) == 0;
+    let size = if word { 4 } else { 1 };
+    for rd in [4u32, 6, 7] {
+        let back = size * rng.below(n.min(255 / size) + 1);
+        out.extend(pointer_below_page(rd, 1 + rng.below(7), back).map(Op::Raw));
+    }
+    out.push(Op::Raw(0xE3A0_5000)); // mov r5, #0
+    out.push(Op::Raw(0xE3A0_A000 | n)); // mov r10, #n
+    let start = out.len();
+    let regs = [0u32, 1, 2, 3, 12];
+    let pick = |rng: &mut Rng| regs[rng.below(regs.len() as u32) as usize];
+    let scaled = if word { 2 << 7 } else { 0 }; // lsl #2 for words
+    let byte = if word { 0 } else { 1 << 22 };
+    let mut body = vec![0xE794_0005 | byte | scaled | (pick(rng) << 12)]; // ldr(b) rD, [r4, r5{, lsl #2}]
+    for _ in 0..rng.below(3) {
+        let op = [0xE080_0000u32, 0xE020_0000, 0xE180_0000, 0xE040_0000][rng.below(4) as usize];
+        body.push(op | (pick(rng) << 16) | (pick(rng) << 12) | pick(rng));
+    }
+    body.push(0xE786_0005 | byte | scaled | (pick(rng) << 12)); // str(b) rT, [r6, r5{, lsl #2}]
+    if rng.below(3) != 0 {
+        // str rT, [r7, #0-12] or strh rT, [r7, #0-6], r7 advanced by 4 (or 2) below
+        let (store, step) = if rng.below(2) == 0 {
+            (0xE587_0000 | (4 * rng.below(4)), 4)
+        } else {
+            let off = 2 * rng.below(4);
+            (0xE1C7_00B0 | (off & 0xF), 2)
+        };
+        body.push(store | (pick(rng) << 12));
+        body.push(0xE287_7000 | step); // add r7, r7, #step
+    }
+    if body.len() > 2 && rng.below(2) == 0 {
+        let i = rng.below(body.len() as u32 - 1) as usize;
+        body.swap(i, i + 1);
+    }
+    out.extend(body.into_iter().map(Op::Raw));
+    out.push(Op::Raw(0xE285_5001)); // add r5, r5, #1
+    out.push(Op::Raw(0xE25A_A001)); // subs r10, r10, #1
+    out.push(Op::Back(at + start)); // bne start
+    out
+}
+
+/// A leaf's 3x4 / 4x4 matrix: `add r12, r9, #off; vldmia r12, {s0-s(n-1)}` (12-16 words,
+/// sometimes across a page), ops on them, and the same pointer again with `vstmia r12,
+/// {...}` (the leaf VLDM promotion keeps the lanes in host registers).
+fn leaf_matrix(rng: &mut Rng) -> (Vec<Op>, Vec<Op>) {
+    let n = 12 + rng.below(5);
+    let mut pointer = Vec::new();
+    if rng.below(2) == 0 {
+        pointer.extend(pointer_below_page(12, 1 + rng.below(7), 4 * rng.below(n + 1)).map(Op::Raw));
+    } else {
+        pointer.push(Op::Raw(0xE289_C000 | (4 * rng.below(40)))); // add r12, r9, #off
+    }
+    let mut load = pointer.clone();
+    load.push(Op::Raw(0xEC9C_0A00 | n)); // vldmia r12, {s0-s(n-1)}
+    let mut store = pointer;
+    store.push(Op::Raw(0xEC8C_0A00 | n)); // vstmia r12, {s0-s(n-1)}
+    (load, store)
+}
+
 /// A random program: function 0 is the entry (saves r4-r11, lr; points r11 at the
 /// region middle); the others are called forward only (no recursion), some saving
 /// r4-r7, r10 and lr, some leaves that clobber what they like and return with
@@ -2502,8 +2646,16 @@ fn random_program(rng: &mut Rng) -> Vec<u32> {
             // there starts unconditionally (pointer_entry_roots), as real functions do.
             body.push(Op::Raw(0xE320_F000)); // nop
         }
+        let matrix = if !saves && k != 0 && rng.below(3) == 0 { Some(leaf_matrix(rng)) } else { None };
+        if let Some((load, _)) = &matrix {
+            body.extend(load.iter().cloned());
+        }
         let len = 2 + rng.below(8);
         random_run(rng, &mut body, len, k, helpers, saves, ret);
+        if saves && rng.below(3) == 0 {
+            let ops = if rng.below(2) == 0 { stream_loop(rng, body.len()) } else { indexed_loop(rng, body.len()) };
+            body.extend(ops);
+        }
         if saves && rng.below(3) == 0 {
             body.push(Op::Raw(0xE3A0_A001 + rng.below(3))); // mov r10, #1..3
             let start = body.len();
@@ -2514,6 +2666,9 @@ fn random_program(rng: &mut Rng) -> Vec<u32> {
         }
         let len = 1 + rng.below(6);
         random_run(rng, &mut body, len, k, helpers, saves, ret);
+        if let Some((_, store)) = matrix {
+            body.extend(store);
+        }
         body.extend(ret.iter().map(|&w| Op::Raw(w)));
         funcs.push(body);
     }
@@ -2677,6 +2832,7 @@ fn translated_random_programs_match_an_arm_interpreter() {
     let mut checked_f64 = 0usize; // runs of programs with double-precision VFP instructions
     let mut checked_slow = 0usize; // runs with slow pages
     let accesses_before = REGION_ACCESSES.load(Ordering::Relaxed);
+    let (mut skipped_model, mut skipped_runtime) = (0usize, 0usize);
     let (mut functions, mut calls) = (0usize, 0usize);
     let trace = std::env::var_os("FUZZ_TRACE").is_some();
     for _ in 0..std::env::var("FUZZ_N").ok().and_then(|v| v.parse().ok()).unwrap_or(160) {
@@ -2731,6 +2887,7 @@ fn translated_random_programs_match_an_arm_interpreter() {
             let mut want_mem = host.clone();
             let ok = interpret(&code, &mut r, &mut flags, &mut fuzz_guest(&mut want_mem, &bytes), &mut vfp);
             if ok.is_none() {
+                skipped_model += 1;
                 continue; // outside what the interpreter models
             }
             m.set_start(&start, start_flags, &start_s);
@@ -2752,6 +2909,7 @@ fn translated_random_programs_match_an_arm_interpreter() {
             let budget = if run % 2 == 1 { 1 + rng.below(5) } else { 1_000_000 };
             let fast = m.run_with_budget(PROGRAM_BASE, FZ, budget);
             if !fast || MISC_CALLS.load(Ordering::Relaxed) != misc_before {
+                skipped_runtime += 1;
                 continue; // the runtime ran (stubbed here)
             }
             checked += 1;
@@ -2774,7 +2932,7 @@ fn translated_random_programs_match_an_arm_interpreter() {
     }
     REGION_LEN.store(0, Ordering::Relaxed);
     eprintln!(
-        "exec_tests: {checked} random-program runs checked over {programs} programs ({functions} functions, {calls} direct calls, {checked_f64} runs with f64, {checked_slow} with slow pages, {} runtime memory accesses)",
+        "exec_tests: {checked} random-program runs checked over {programs} programs ({functions} functions, {calls} direct calls, {checked_f64} runs with f64, {checked_slow} with slow pages, {} runtime memory accesses; skipped: {skipped_model} outside the model, {skipped_runtime} runtime)",
         REGION_ACCESSES.load(Ordering::Relaxed) - accesses_before
     );
     assert!(bad.is_empty(), "translated random programs differ from the interpreter:\n{}", bad.join("\n"));
