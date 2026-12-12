@@ -2297,45 +2297,24 @@ fn emit_frameless_write_check<E: EmitA64 + ?Sized>(
 
 fn emit_frameless_gen_update(
     obj: &mut starboard_a64_elf::builder::A64ObjectBuilder,
-    cold: &mut ColdBuf,
+    _cold: &mut ColdBuf,
     pinned_fast: bool,
     count: u32,
     resume_lbl: LabelId,
 ) {
-    let wrap_lbl = obj.new_label();
     if pinned_fast {
         obj.ldur_x(10, 22, OFF_MEM_REL_RANGE_GEN);
     } else {
         obj.ldr_x(10, 5, OFF_MEM_RANGE_GEN as u32);
     }
-    if count == 1 {
-        obj.add_x_imm(10, 10, 1);
-        if pinned_fast {
-            obj.stur_x(10, 22, OFF_MEM_REL_RANGE_GEN);
-        } else {
-            obj.str_x(10, 5, OFF_MEM_RANGE_GEN as u32);
-        }
-        obj.str_x(10, 7, 16);
-        obj.cbz_lbl(1, 10, wrap_lbl);
-    } else {
-        obj.adds_x_imm(10, 10, count);
-        if pinned_fast {
-            obj.stur_x(10, 22, OFF_MEM_REL_RANGE_GEN);
-        } else {
-            obj.str_x(10, 5, OFF_MEM_RANGE_GEN as u32);
-        }
-        obj.str_x(10, 7, 16);
-        obj.b_cond_lbl(CC_CS, wrap_lbl);
-    }
-    obj.bind(resume_lbl);
-
-    cold.bind(wrap_lbl);
+    obj.add_x_imm(10, 10, count);
     if pinned_fast {
-        cold.stur_b(WZR, 22, OFF_MEM_REL_VERSIONS_VALID);
+        obj.stur_x(10, 22, OFF_MEM_REL_RANGE_GEN);
     } else {
-        cold.strb(WZR, 5, OFF_MEM_VERSIONS_VALID as u32);
+        obj.str_x(10, 5, OFF_MEM_RANGE_GEN as u32);
     }
-    cold.b_lbl(resume_lbl);
+    obj.str_x(10, 7, 16);
+    obj.bind(resume_lbl);
 }
 
 fn emit_leaf_cold_enter<E: EmitA64 + ?Sized>(

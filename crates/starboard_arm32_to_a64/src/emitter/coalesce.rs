@@ -980,7 +980,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let loop_inner_body = self.new_label();
         let reseed_dst_lbl = self.new_label();
         let dst_ok_lbl = self.new_label();
-        let wrap_lbl = self.new_label();
         let exit_flush_lbl = self.new_label();
         let exit_done_lbl = self.new_label();
         let reseed_src_lbl = self.new_label();
@@ -1082,12 +1081,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.emit_goto_or_branch(fallthrough_pc);
 
         // --- Cold paths ---
-        // (a) range_gen overflow wrap
-        self.scratch.cold.bind(wrap_lbl);
-        self.scratch.cold.stur_b(WZR, 22, OFF_MEM_REL_VERSIONS_VALID);
-        self.scratch.cold.b_lbl(dst_ok_lbl);
-
-        // (b) Fast `.cold` write-page reseed + per-page `write_generation` stamp
+        // (a) Fast `.cold` write-page reseed + per-page `write_generation` stamp
         // (preserves q0, q1, x15, w16, w4).
         self.scratch.cold.bind(reseed_dst_lbl);
         let dst_w = if let Some(h) = reg_map[rd as usize] {
@@ -1110,7 +1104,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.add_x_imm(3, 3, 1);
         self.scratch.cold.stur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
         self.scratch.cold.str_x(3, fp_c, 16);
-        self.emit_cold_cbz_to_cold(1, 3, wrap_lbl);
         self.scratch.cold.b_lbl(dst_ok_lbl);
 
         // (c) Fast `.cold` read-page reseed (preserves q0, q1, fp_c, ptr_c, w17, x3, w4)
@@ -1587,8 +1580,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         let batch_loop = self.new_label();
         let single_iter = self.new_label();
-        let batch_wrap = self.new_label();
-        let batch_wrap_done = self.new_label();
         let _ = fp_reg;
 
         // `extra = min((4096 - span - w16) >> sh, (4096 - span - w17) >> sh, cnt >> sh, w4)`
@@ -1650,14 +1641,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().str_w(11, 21, OFF_STATE_R + (r_cnt as u32) * 4);
         }
         self.hot().sub_w(4, 4, 9);
-        self.hot().adds_x_lsl(3, 3, 9, sh - 2);
-        self.emit_cold_b(CC_HS, batch_wrap);
-        self.hot().bind(batch_wrap_done);
+        self.hot().add_x_lsl(3, 3, 9, sh - 2);
         self.hot().bind(single_iter);
-
-        self.scratch.cold.bind(batch_wrap);
-        self.scratch.cold.stur_b(WZR, 22, OFF_MEM_REL_VERSIONS_VALID);
-        self.scratch.cold.b_lbl(batch_wrap_done);
     }
 
     pub fn try_emit_coalesced_block_copy(
@@ -4271,8 +4256,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.scratch.cold.add_x_imm(3, 3, 1);
             self.scratch.cold.stur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
             self.scratch.cold.str_x(3, fp_c, 16);
-            self.scratch.cold.cbnz_lbl(1, 3, store_lbl);
-            self.scratch.cold.stur_b(WZR, 22, OFF_MEM_REL_VERSIONS_VALID);
         }
         self.scratch.cold.b_lbl(store_lbl);
     }

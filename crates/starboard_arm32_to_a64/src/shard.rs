@@ -1211,10 +1211,10 @@ mod tests {
         };
         assert!(!has_word(0xAA14_03E1), "AG5: frameless fast-ABI leaf must not emit mov x1, x20");
         assert!(!has_word(0xAA15_03E2), "AG5: frameless fast-ABI leaf must not emit mov x2, x21");
-        // Verify AG1: PUSH+VPUSH total_bytes = (5+8)*4 = 0x34 -> `adds x3, x3, #13` (0xB1003463)
-        assert!(has_word(0xB100_3463), "AG1: PUSH+VPUSH should coalesce range_gen adds x3, x3, #13");
-        // Verify AG2: 3 post-inc STR [r4], #4 with interleaved ALU -> `adds x3, x3, #3` (0xB1000C63)
-        assert!(has_word(0xB100_0C63), "AG2: post-inc STR+ALU should coalesce range_gen adds x3, x3, #3");
+        // Verify AG1 + CM-1: PUSH+VPUSH total_bytes = (5+8)*4 = 0x34 -> `add x3, x3, #13` (0x91003463)
+        assert!(has_word(0x9100_3463), "AG1+CM-1: PUSH+VPUSH should coalesce range_gen add x3, x3, #13");
+        // Verify AG2 + CM-1: 3 post-inc STR [r4], #4 with interleaved ALU -> `add x3, x3, #3` (0x91000C63)
+        assert!(has_word(0x9100_0C63), "AG2+CM-1: post-inc STR+ALU should coalesce range_gen add x3, x3, #3");
         // Verify AG3: `mov r10, #0; mov r11, #0` -> `stp wzr, wzr, [x21, #40]` (0x29057EBF)
         assert!(has_word(0x2905_7EBF), "AG3: paired MOV #0 should emit stp wzr, wzr, [x21, #40]");
     }
@@ -7884,10 +7884,10 @@ mod tests {
         let (elf_co, folded) = compile_shard_to_elf(3, &funcs, &[2], &ctx, true, None).unwrap();
         let w_co = to_words(&elf_co);
         assert!(folded.contains(&(pc_co + 0x40)), "BP3: folded VLDR.32 [pc] literal must be recorded");
-        // Expect `adds x3, x3, #3` (`0xB100_0C63`) for 3 coalesced stores (STR + STR + VSTR) in ONE run!
+        // Expect `add x3, x3, #3` (`0x9100_0C63`) for 3 coalesced stores (STR + STR + VSTR) in ONE run!
         assert!(
-            w_co.contains(&0xB100_0C63),
-            "BP3: 3 stores separated by BFI/UBFX/MUL/VLDR[pc]/VMOV must coalesce into ONE `adds x3, x3, #3`"
+            w_co.contains(&0x9100_0C63),
+            "BP3+CM-1: 3 stores separated by BFI/UBFX/MUL/VLDR[pc]/VMOV must coalesce into ONE `add x3, x3, #3`"
         );
 
         // BP4: Loop `is_wc_hit` read-miss reseeds `wcache` (`ldr x9, [x22, x11, lsl #3]` in cold read miss)!
@@ -12602,7 +12602,7 @@ mod tests {
         assert_eq!(n_cbz_x7, 0, "CH2: multi-store RMW must emit 0 `cbz x7`, got {n_cbz_x7}");
         assert_eq!(n_grp, 1, "CH2: multi-store RMW must share 1 write-group lookup, got {n_grp}");
         assert_eq!(n_gen_ld, 1, "CH2: multi-store RMW must coalesce write-gen update to 1, got {n_gen_ld}");
-        assert!(w_rmw.contains(&0xB100_094A), "CH2: 2-store RMW must emit `adds x10, x10, #2`");
+        assert!(w_rmw.contains(&0x9100_094A), "CH2+CM-1: 2-store RMW must emit `add x10, x10, #2`");
         assert!(w_rmw.contains(&0xAA1F_03E0), "CH1+CH2: RMW leaf must return via `mov x0, xzr`");
     }
 
@@ -13323,5 +13323,133 @@ mod tests {
             (w[i] & 0xFFE0_FC1F) == 0x1E20_2000 && ((w[i] >> 16) & 31) == ((w[i] >> 5) & 31) && !is_b_eq(w[i + 1])
         });
         assert!(self_cmp, "vcmp of a register with itself compares it directly");
+    }
+
+    #[test]
+    fn test_batch_cm_gen_wrap_and_rmw_wcache_seed() {
+        // CM-1 + CM-2: Verify 0 hot `sturb wzr, [x22, #-0x10]` wrap stubs on stores, and verify
+        // `#4 0x0010A470` (`LDM r1, {r2, r3}; CMP r2, r3; ADDLO r3, r2, #1; STRLO r3, [r1]; STRBLO r0, [r2]; MOV pc, lr`)
+        // seeds `wcache` on `LDM` so `STRLO [r1]` hits `wcache` (only 2 total `mFastPageGroups` L1 loads:
+        // 1 for `LDM+STRLO [r1]` and 1 for `STRBLO [r2]`, and 0 `mFlatRead` loads!).
+        let pc_putc = 0x0010_A470u32;
+        let pc_rmw = 0x0010_B000u32;
+        let make_fn = |entry: u32, name: &str, words: &[u32]| IrFunction {
+            name: name.into(),
+            symbol: format!("ExecuteFunction_{entry:08X}"),
+            entry,
+            blocks: vec![IrBlock {
+                pc: entry,
+                end_pc: entry + (words.len() as u32) * 4,
+                insns: words
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &raw)| IrInsn { pc: entry + (i as u32) * 4, raw })
+                    .collect(),
+                successors: vec![IrEdge {
+                    kind: EdgeKind::Return,
+                    target: None,
+                    site: entry + (words.len() as u32 - 1) * 4,
+                    has_cond: false,
+                }],
+            }],
+            dispatch_entries: vec![entry],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+        let funcs = vec![
+            make_fn(
+                pc_putc,
+                "fn_cm_putc",
+                &[0xE891_000C, 0xE152_0003, 0x3282_3001, 0x3581_3000, 0x35C2_0000, 0xE1A0_F00E],
+            ),
+            // LDR r2, [r1, #4]; LDR r0, [r0]; ADD r2, r2, r0; STR r2, [r1, #4]; CMP r2, #0; MOVEQ r0, #1; BX lr
+            // Intervening load from unrelated base r0 prevents RW coalescing, so CM-2 wcache seeding handles it!
+            make_fn(
+                pc_rmw,
+                "fn_cm_ldr_str_rmw",
+                &[
+                    0xE591_2004,
+                    0xE590_0000,
+                    0xE082_2000,
+                    0xE581_2004,
+                    0xE352_0000,
+                    0x03A0_0001,
+                    0xE12F_FF1E,
+                ],
+            ),
+        ];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let extract_fn_text = |idx: usize| -> Vec<u32> {
+            let (elf, _) = compile_shard_to_elf(80 + idx, &funcs, &[idx], &ctx, true, None).unwrap();
+            let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+            let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+            let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+            let mut out = Vec::new();
+            for sec in 0..shnum {
+                let off = shoff + sec * shentsize;
+                let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+                let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+                if sh_type == 1 && (sh_flags & 4) != 0 {
+                    let s_off = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                    let s_sz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                    // Only inspect the function itself (before shard helpers at the end of `.text`)
+                    let mut fn_end = s_sz;
+                    for s2 in 0..shnum {
+                        let o2 = shoff + s2 * shentsize;
+                        if u32::from_le_bytes(elf[o2 + 4..o2 + 8].try_into().unwrap()) == 2 {
+                            // SHT_SYMTAB: first STT_FUNC symbol at offset 0 is our function
+                            let sym_off = u64::from_le_bytes(elf[o2 + 24..o2 + 32].try_into().unwrap()) as usize;
+                            let sym_sz = u64::from_le_bytes(elf[o2 + 32..o2 + 40].try_into().unwrap()) as usize;
+                            for k in (0..sym_sz).step_by(24) {
+                                let info = elf[sym_off + k + 4];
+                                let val = u64::from_le_bytes(elf[sym_off + k + 8..sym_off + k + 16].try_into().unwrap());
+                                let sz = u64::from_le_bytes(elf[sym_off + k + 16..sym_off + k + 24].try_into().unwrap()) as usize;
+                                if (info & 0xF) == 2 && val == 0 && sz > 0 {
+                                    fn_end = sz;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    out.extend(
+                        elf[s_off..s_off + fn_end]
+                            .chunks_exact(4)
+                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                    );
+                }
+            }
+            out
+        };
+        let w_putc = extract_fn_text(0);
+        // Zero `sturb wzr, [x22, #-0x10]` (0x381F_02DF) in hot+cold function body!
+        assert!(!w_putc.contains(&0x381F_02DF), "CM-1: fn_cm_putc must have 0 gen-wrap sturb stubs");
+        // Zero `ldr x11, [x19, x10, lsl #3]` (0xF86A_7A6B) in fn_cm_putc: LDM uses write-page seed!
+        assert!(!w_putc.contains(&0xF86A_7A6B), "CM-2: fn_cm_putc LDM must seed wcache instead of mFlatRead");
+        // `cmp w17, #0xffc` (0x713F_F23F) proves STRLO [r1] hit wcache!
+        assert!(w_putc.contains(&0x713F_F23F), "CM-2: fn_cm_putc STRLO [r1] must hit wcache (`cmp w17, #0xffc`)");
+
+        let w_rmw = extract_fn_text(1);
+        assert!(!w_rmw.contains(&0x381F_02DF), "CM-1: fn_cm_ldr_str_rmw must have 0 gen-wrap sturb stubs");
+        let n_flat_rd = w_rmw.iter().filter(|&&w| w == 0xF86A_7A6B).count();
+        assert!(n_flat_rd <= 1, "CM-2: only unrelated LDR [r0] may use mFlatRead, got {n_flat_rd}");
+        assert!(w_rmw.contains(&0x713F_F23F), "CM-2: STR [r1, #4] must hit wcache seeded by LDR [r1, #4]");
     }
 }

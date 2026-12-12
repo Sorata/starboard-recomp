@@ -417,7 +417,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().load_u32(13, addr);
                     13
                 } else {
-                    if load || self.in_cond_depth == 0 {
+                    {
                         let signed_off = if add_offset { offset as i32 } else { -(offset as i32) };
                         // BS4b: Apply affine `MOV`/`ADD`/`SUB #imm` alias when total offset fits 12-bit imm.
                         let (cache_rn, cache_off) = self

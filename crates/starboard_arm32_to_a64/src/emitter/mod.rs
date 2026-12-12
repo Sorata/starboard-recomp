@@ -894,6 +894,45 @@ fn decode_cache_events(
                     }
                     continue;
                 }
+            } else if is_write && (raw >> 28) < 0xE {
+                // CM-2: Predicated non-writeback immediate stores can hit live `wcache`
+                // inside `begin_cond` / `try_emit_cond_run` (e.g. `#4 0x0010A470` `LDM r1; CMP; ADDLO; STRLO [r1]`).
+                let top_c = (raw >> 26) & 3;
+                let mut pred_wr: Option<(u8, i32, u32)> = None;
+                if top_c == 1 && (raw & 0x0330_0000) == 0x0100_0000 {
+                    let rn = ((raw >> 16) & 0xF) as u8;
+                    let rd = ((raw >> 12) & 0xF) as u8;
+                    if rn < 15 && rd < 15 {
+                        let imm = (raw & 0xFFF) as i32;
+                        let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                        let sz = if (raw & 0x0040_0000) != 0 { 1 } else { 4 };
+                        pred_wr = Some((rn, off, sz));
+                    }
+                } else if top_c == 3 && (raw & 0x0F30_0E00) == 0x0D00_0A00 {
+                    let is_double = (raw & 0x100) != 0;
+                    let rn = ((raw >> 16) & 0xF) as u8;
+                    if rn < 15 && (!is_double || (raw & (1 << 22)) == 0) {
+                        let imm = ((raw & 0xFF) << 2) as i32;
+                        let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                        pred_wr = Some((rn, off, if is_double { 8 } else { 4 }));
+                    }
+                }
+                if let Some((rn, off, sz)) = pred_wr {
+                    out.push(CacheEvent::Access {
+                        pc: insn.pc,
+                        rn,
+                        off,
+                        sz,
+                        post_shift: 0,
+                        clobbers: 0,
+                        allow_seed: false,
+                        is_block_op: false,
+                    });
+                    if !in_same_cond_tail {
+                        out.push(CacheEvent::ClearAll);
+                    }
+                    continue;
+                }
             }
             if cond_body_preserves_caches(raw) {
                 let (_, gw, _, _, _) = crate::program_info::insn_gpr_vfp_rw(raw);
@@ -1507,6 +1546,31 @@ fn decode_cache_events(
             if cmask != 0 {
                 out.push(CacheEvent::Clobber(cmask));
             }
+            // CM-2: Non-writeback, non-PC LDM can seed `wcache` for a following same-base store
+            // (e.g. `#4 0x0010A470` `LDM r1, {r2, r3}; ...; STRLO r3, [r1]`).
+            if is_write && is_ldm && !writeback && rn < 15 && (mask & (1 << rn)) == 0 {
+                let count = mask.count_ones() as i32;
+                let byte_count = count * 4;
+                let pre_index = (raw & (1 << 24)) != 0;
+                let add_offset = (raw & (1 << 23)) != 0;
+                let start_off = if add_offset && !pre_index {
+                    0
+                } else if add_offset {
+                    4
+                } else if pre_index {
+                    -byte_count
+                } else {
+                    -byte_count + 4
+                };
+                if (-4095..=4095).contains(&start_off) {
+                    out.push(CacheEvent::SeedOnly {
+                        pc: insn.pc,
+                        rn,
+                        post_off: start_off,
+                        post_shift: 0,
+                    });
+                }
+            }
             continue;
         }
         if top == 3 && matches!(raw & 0x0FF0_0FD0, 0x0C40_0B10 | 0x0C50_0B10) {
@@ -1560,6 +1624,24 @@ fn decode_cache_events(
                 if cmask != 0 {
                     out.push(CacheEvent::Clobber(cmask));
                 }
+                // CM-2: Non-writeback immediate LDRH/LDRSB/LDRSH can seed `wcache` for a same-base store.
+                if is_write
+                    && (raw & 0x0F50_0090) == 0x0150_0090
+                    && matches!((raw >> 5) & 3, 1..=3)
+                {
+                    let rn = ((raw >> 16) & 0xF) as u8;
+                    let rd = ((raw >> 12) & 0xF) as u8;
+                    if rn < 15 && rd < 15 && rd != rn {
+                        let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
+                        let off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                        out.push(CacheEvent::SeedOnly {
+                            pc: insn.pc,
+                            rn,
+                            post_off: off,
+                            post_shift: 0,
+                        });
+                    }
+                }
             } else {
                 let op = (raw >> 21) & 0xF;
                 let rd = ((raw >> 12) & 0xF) as u8;
@@ -1590,6 +1672,28 @@ fn decode_cache_events(
                 }
                 if cmask != 0 {
                     out.push(CacheEvent::Clobber(cmask));
+                }
+                // CM-2: Non-writeback immediate LDR/LDRB can seed `wcache` for a following same-base store.
+                if is_write && (raw & 0x0330_0000) == 0x0110_0000 {
+                    let rn = ((raw >> 16) & 0xF) as u8;
+                    let rd = ((raw >> 12) & 0xF) as u8;
+                    if rn < 15 && rd < 15 && rd != rn {
+                        let imm = (raw & 0xFFF) as i32;
+                        let base_off = if (raw & 0x0080_0000) != 0 { imm } else { -imm };
+                        let (use_rn, off, alias_d) = alias_map
+                            .get(&insn.pc)
+                            .copied()
+                            .filter(|&(_, d)| (-4095..=4095).contains(&(base_off + d)))
+                            .map_or((rn, base_off, 0), |(ar, d)| (ar, base_off + d, d));
+                        if alias_d == 0 && rd != use_rn && (-4095..=4095).contains(&off) {
+                            out.push(CacheEvent::SeedOnly {
+                                pc: insn.pc,
+                                rn: use_rn,
+                                post_off: off,
+                                post_shift: 0,
+                            });
+                        }
+                    }
                 }
             }
         } else if top == 3 && ((raw & 0x0FF0_0F7F) == 0x0E10_0A10 || (raw & 0x0FFF_0FFF) == 0x0EF1_0A10) {
@@ -7313,15 +7417,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && !last_writes_flags
             && all_no_other_flag_reads;
 
+        let pre_rc = self.rcache;
+        let pre_wc = self.wcache;
+        let pre_wc_stamped = self.wcache_gen_stamped;
         let skip = self.begin_cond(raw0, preserve_nzcv);
-        if !all_preserve_caches {
-            self.clear_mem_caches();
-        } else if all_gw != 0 {
-            for r in 0..15u8 {
-                if (all_gw & (1u16 << r)) != 0 {
-                    self.invalidate_rcache_reg(r);
+        if all_preserve_caches {
+            if all_gw != 0 {
+                for r in 0..15u8 {
+                    if (all_gw & (1u16 << r)) != 0 {
+                        self.invalidate_rcache_reg(r);
+                    }
                 }
             }
+        } else {
+            // CM-2: Keep live `rcache`/`wcache` active inside the taken body of a `cond_run`
+            // so predicated loads/stores hit them (e.g. `#4 0x0010A470`), then clear after `end_cond`.
+            self.rcache = pre_rc;
+            self.wcache = pre_wc;
+            self.wcache_gen_stamped = pre_wc_stamped;
         }
         if !all_preserve_w8 {
             self.w8_has_fpscr_bad = false;
@@ -7426,6 +7539,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             ui += 1;
         }
         self.end_cond(skip);
+        if !all_preserve_caches {
+            self.clear_mem_caches();
+        } else {
+            // Restore pre-cond caches and invalidate any GPR modified inside the run so a
+            // taken-only shift (`ADDLO rn, rn, #4`) never leaks past the join with the skip path.
+            self.rcache = pre_rc;
+            self.wcache = pre_wc;
+            self.wcache_gen_stamped = pre_wc_stamped;
+            if all_gw != 0 {
+                for r in 0..15u8 {
+                    if (all_gw & (1u16 << r)) != 0 {
+                        self.invalidate_rcache_reg(r);
+                    }
+                }
+            }
+        }
         if self.uses_flags && !self.flags_dirty_in_block && (last_writes_flags || mid_cmp_orig.is_some()) {
             self.flags_dirty_in_block = true;
         }

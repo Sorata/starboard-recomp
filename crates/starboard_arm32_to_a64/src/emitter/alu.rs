@@ -20,6 +20,7 @@ pub enum CarryMode {
 pub struct CondToken {
     pub skip: LabelId,
     pub saved: Option<(bool, bool)>,
+    pub clear_caches_on_end: bool,
 }
 
 #[inline]
@@ -395,7 +396,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if cond == 0xE {
             return None;
         }
-        if crate::emitter::cond_body_preserves_caches(raw) {
+        let clear_caches_on_end = if crate::emitter::cond_body_preserves_caches(raw) {
             let (_, gw, _, _, _) = crate::program_info::insn_gpr_vfp_rw(raw);
             if gw != 0 {
                 for r in 0..15u8 {
@@ -404,9 +405,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                 }
             }
+            false
         } else {
-            self.clear_mem_caches();
-        }
+            true
+        };
         if !crate::emitter::cond_body_preserves_w8(raw, self.ctx.cfg.vfp_mode) {
             self.w8_has_fpscr_bad = false;
         }
@@ -417,7 +419,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if cond == 0xF {
             self.hot().b_lbl(skip);
             self.in_cond_depth += 1;
-            return Some(CondToken { skip, saved: None });
+            return Some(CondToken { skip, saved: None, clear_caches_on_end });
         }
         let inv = invert_cond(cond);
         if allow_preserve && self.hw_nzcv_valid {
@@ -425,7 +427,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.scratch.body.b_cond_lbl(inv, skip);
             self.clear_recent();
             self.in_cond_depth += 1;
-            return Some(CondToken { skip, saved: Some(saved) });
+            return Some(CondToken { skip, saved: Some(saved), clear_caches_on_end });
         }
         self.emit_materialize_nzcv();
         if self.hw_nzcv_valid {
@@ -450,7 +452,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.emit_branch_w24_cond(cond, skip, true, true);
         }
         self.in_cond_depth += 1;
-        Some(CondToken { skip, saved: None })
+        Some(CondToken { skip, saved: None, clear_caches_on_end })
     }
 
     /// CA3: Conditional branch wrapper when outgoing flags are dead on BOTH taken and not-taken
@@ -480,7 +482,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hw_cond_test = None;
             self.clear_recent();
             self.in_cond_depth += 1;
-            return Some(CondToken { skip, saved: None });
+            return Some(CondToken { skip, saved: None, clear_caches_on_end: true });
         }
         self.begin_cond(raw, false)
     }
@@ -495,6 +497,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.clear_recent();
         } else {
             self.hot().bind(tok.skip);
+        }
+        if tok.clear_caches_on_end {
+            self.clear_mem_caches();
         }
     }
 
