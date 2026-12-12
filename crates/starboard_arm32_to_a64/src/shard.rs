@@ -745,8 +745,8 @@ mod tests {
 
     /// Discovers `code` at 0x100000 and runs IR building and both emitters: `None` when one
     /// of them panicked, else whether the C++ emitter compiled the program (an error is
-    /// allowed, a panic is not).
-    fn compile_catching_panics(code: &[u32], dir: &std::path::Path) -> Option<bool> {
+    /// allowed, a panic is not) and how many instructions the AArch64 emitter compiled.
+    fn compile_catching_panics(code: &[u32], dir: &std::path::Path) -> Option<(bool, usize)> {
         use crate::cpp_emitter::{compile_program_to_cpp_dir, CppCompileOptions};
         use starboard_ctr_discover::discover::discover_program;
         let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -755,16 +755,17 @@ mod tests {
         exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
         exheader[0x18..0x1C].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let Ok((disc, _)) = discover_program(&bytes, &exheader, "title") else { return true };
+            let Ok((disc, _)) = discover_program(&bytes, &exheader, "title") else { return (true, 0) };
             let funcs = crate::ir::build_ir_from_program(&disc, &bytes, None, &HashSet::new());
             let mut opts = CompileOptions::default();
             opts.shard_count = 1;
             opts.jobs = 1;
-            let _ = compile_program_to_dir(&funcs, &[], &bytes, "p", "s", dir, &opts);
+            let compiled = compile_program_to_dir(&funcs, &[], &bytes, "p", "s", dir, &opts)
+                .map_or(0, |o| o.total_instructions);
             let mut cpp = CppCompileOptions::default();
             cpp.shard_count = 1;
             cpp.jobs = 1;
-            compile_program_to_cpp_dir(&funcs, &[], &bytes, "p", "s", dir, &cpp).is_ok()
+            (compile_program_to_cpp_dir(&funcs, &[], &bytes, "p", "s", dir, &cpp).is_ok(), compiled)
         }))
         .ok()
     }
@@ -822,25 +823,47 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("starboard_arbitrary_code_{}", std::process::id()));
         let mut panics = Vec::new();
         let mut cpp_errors = 0usize;
+        let mut compiled = 0usize;
         let total = std::env::var("ARBITRARY_N").ok().and_then(|v| v.parse().ok()).unwrap_or(300usize);
         for program in 0..total {
             let n = 8 + (next() % 48) as usize;
             let mut code = vec![0xE92D_4FF0u32]; // push {r4-r11, lr}
             for i in 0..n {
+                // Mostly words the decoder knows: an unknown one leaves its function open (not
+                // compiled at all), so 7 in 8 of them are drawn again.
+                let mut word = 0u32;
+                for attempt in 0..8 {
                 let x = next();
                 let r = x as u32;
-                code.push(match (x >> 32) % 20 {
-                    0..=4 => r,                                         // anything
-                    5..=6 => 0xF000_0000 | (r & 0x0FFF_FFFF),           // unconditional space
-                    7..=8 => 0xEC00_0000 | (r & 0x03FF_FFFF),           // coprocessor, svc
-                    9..=11 => 0xE600_0010 | (r & 0x01FF_FFEF),          // media space
-                    12..=13 => 0xE100_0000 | (r & 0x00FF_FFFF),         // msr/mrs, q*, smul*, swp, ldrex, bx
-                    14 => 0xEB00_0000 | ((n - i) as u32 + (r & 7)),     // bl forward (maybe past the end)
-                    15 => 0x0A00_0000 | (r & 0xF000_0000) | (r & 0x00FF_FFFF), // b<cond> anywhere
-                    16 => 0xE12F_FF1E,                                  // bx lr
-                    17 => 0xE8BD_8FF0,                                  // pop {r4-r11, pc}
-                    _ => 0xE280_0000 | (r & 0x000F_FFFF),               // add rX, rY, #imm
-                });
+                let c = if (x >> 40) % 4 == 0 { ((x >> 44) as u32 % 14) << 28 } else { 0xE000_0000 };
+                word = match (x >> 32) % 32 {
+                    0..=1 => r,                                         // anything
+                    2 => 0xF000_0000 | (r & 0x0FFF_FFFF),               // unconditional space
+                    3 => 0xEC00_0000 | (r & 0x03FF_FFFF),               // coprocessor, svc
+                    4..=6 => 0xE600_0010 | (r & 0x01FF_FFEF),           // media space
+                    7..=8 => 0xE100_0000 | (r & 0x00FF_FFFF),           // msr/mrs, q*, smul*, swp, ldrex, bx
+                    9 => 0xEB00_0000 | ((n - i) as u32 + (r & 7)),      // bl forward (maybe past the end)
+                    10 => {
+                        // b<cond> to a word of this program (or anywhere, now and then)
+                        let to = if r & 0x100 == 0 { (r >> 9) % (n as u32 + 2) } else { r };
+                        0x0A00_0000 | (r & 0xF000_0000) | (to.wrapping_sub(i as u32 + 3) & 0x00FF_FFFF)
+                    }
+                    11 => 0xE12F_FF1E,                                  // bx lr
+                    12 => 0xE8BD_8FF0,                                  // pop {r4-r11, pc}
+                    13 => 0xE280_0000 | (r & 0x000F_FFFF),              // add rX, rY, #imm
+                    14..=18 => c | (r & 0x03FF_FFFF),                   // data processing, multiplies, extra loads
+                    19..=23 => c | 0x0400_0000 | (r & 0x03FF_FFFF),     // loads and stores (and media)
+                    24..=25 => c | 0x0800_0000 | (r & 0x01FF_FFFF),     // LDM / STM
+                    26..=28 => c | 0x0E00_0A00 | (r & 0x00FF_F1FF),     // VFP data processing and moves
+                    _ => c | 0x0C00_0A00 | (r & 0x01FF_F1FF),           // VFP loads, stores, VLDM/VSTM
+                };
+                let unknown = starboard_arm32::decode::decode_arm_word(word).kind
+                    == starboard_arm32::decode::InsnKind::Unknown;
+                if !unknown || attempt == 7 || (x >> 56) % 8 == 0 {
+                    break;
+                }
+                }
+                code.push(word);
             }
             code.push(0xE8BD_8FF0); // pop {r4-r11, pc}
             for _ in 0..8 {
@@ -848,11 +871,15 @@ mod tests {
             }
             match compile_catching_panics(&code, &dir) {
                 None if panics.len() < 4 => panics.push(format!("program {program}: {code:08x?}")),
-                Some(false) => cpp_errors += 1,
-                _ => {}
+                None => {}
+                Some((cpp_ok, insns)) => {
+                    cpp_errors += !cpp_ok as usize;
+                    compiled += insns;
+                }
             }
         }
         let _ = fs::remove_dir_all(&dir);
+        eprintln!("arbitrary code: {total} programs, {compiled} instructions compiled");
         assert!(panics.is_empty(), "the compiler panicked on arbitrary code:\n{}", panics.join("\n"));
         // What the C++ emitter does not express goes to the runtime, as in the AArch64
         // emitter, so a desktop build never stops on an instruction.
@@ -875,7 +902,7 @@ mod tests {
                 vec![0xE92D_4FF0, raw, 0xE1A0_0000, 0xE8BD_8FF0],
                 vec![0xE92D_4FF0, 0xE1A0_0000, raw],
             ] {
-                assert_eq!(compile_catching_panics(&code, &dir), Some(true), "{code:08x?}");
+                assert!(matches!(compile_catching_panics(&code, &dir), Some((true, _))), "{code:08x?}");
             }
         }
         let _ = fs::remove_dir_all(&dir);
