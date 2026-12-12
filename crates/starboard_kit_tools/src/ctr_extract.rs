@@ -322,7 +322,7 @@ fn cia_first_content(file: &mut File, file_size: u64) -> Result<(u64, u64), Stri
     if (content_type & 1) != 0 {
         return Err("this .cia is encrypted; a decrypted dump is needed (the port's README says how to make one)".into());
     }
-    if size == 0 || content_offset + size > file_size || size > content_size {
+    if size == 0 || content_offset.checked_add(size).map_or(true, |end| end > file_size) || size > content_size {
         return Err("the .cia is shorter than its first content".into());
     }
     Ok((content_offset, size))
@@ -1089,5 +1089,122 @@ mod dump_message_tests {
 
         let unknown = verify_supported(&list, &"cc".repeat(32), &"dd".repeat(32), "", None).unwrap_err();
         assert!(unknown.starts_with("this copy of the game is this release, which is not supported yet"), "{unknown}");
+    }
+}
+
+/// Corrupt and truncated dumps (a bad copy, a wrong file) must give an error, never a panic.
+#[cfg(test)]
+mod corrupt_input_tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    fn temp_file(name: &str, bytes: &[u8]) -> (std::path::PathBuf, File) {
+        let path = std::env::temp_dir().join(format!("starboard-corrupt-{}-{name}", std::process::id()));
+        fs::write(&path, bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        (path, file)
+    }
+
+    /// Random words, and some that look like sizes and offsets.
+    fn noise(rng: &mut Rng, out: &mut [u8]) {
+        for chunk in out.chunks_mut(4) {
+            let v = match rng.below(4) {
+                0 => rng.next() as u32,
+                1 => rng.below(0x40) as u32,
+                2 => [0u32, 1, 0xFFFF_FFFF, 0x8000_0000, 0x200][rng.below(5) as usize],
+                _ => 0,
+            };
+            for (i, b) in chunk.iter_mut().enumerate() {
+                *b = (v >> (8 * i)) as u8;
+            }
+        }
+    }
+
+    #[test]
+    fn decompression_of_corrupt_code_never_panics() {
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        for _ in 0..20_000 {
+            let len = rng.below(300) as usize;
+            let mut buf = vec![0u8; len];
+            noise(&mut rng, &mut buf);
+            if len >= 8 && rng.below(2) == 0 {
+                // A plausible footer: header size 8-16, encoded size up to the buffer.
+                let footer = 8 + rng.below(9) as u32;
+                let encoded = (footer as u64 + rng.below(len as u64 - footer.min(len as u32) as u64 + 1)) as u32;
+                let top = (footer << 24) | encoded.min(len as u32);
+                buf[len - 8..len - 4].copy_from_slice(&top.to_le_bytes());
+                buf[len - 4..].copy_from_slice(&(rng.below(0x400) as u32).to_le_bytes());
+            }
+            let _ = decompress_exefs_code(&buf);
+        }
+    }
+
+    #[test]
+    fn corrupt_ncsd_ncch_and_cia_headers_never_panic() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for case in 0..3_000 {
+            let len = 0x200 + rng.below(0x3000) as usize;
+            let mut img = vec![0u8; len];
+            noise(&mut rng, &mut img);
+            if rng.below(2) == 0 {
+                // An NCSD whose first partition starts at 0x200 or 0x400 and holds an NCCH.
+                img[0x100..0x104].copy_from_slice(b"NCSD");
+                let base = 1 + rng.below(2) as usize;
+                img[0x120..0x124].copy_from_slice(&(base as u32).to_le_bytes());
+                if base * 0x200 + 0x200 <= len {
+                    let h = base * 0x200;
+                    img[h + 0x100..h + 0x104].copy_from_slice(b"NCCH");
+                    img[h + 0x18D] |= 2;
+                }
+            } else if rng.below(2) == 0 {
+                img[0x100..0x104].copy_from_slice(b"NCCH");
+                img[0x18D] |= 2;
+            }
+            let (path, mut file) = temp_file("rom", &img);
+            let mut reader = WindowReader { file: &mut file, base: 0, size: len as u64 };
+            let _ = find_title_layout(&mut reader);
+            drop(file);
+            let _ = fs::remove_file(&path);
+
+            // A CIA: header size 0x2020 and random section sizes, content table and sizes.
+            let mut cia = vec![0u8; 0x20 + rng.below(0x4000) as usize];
+            noise(&mut rng, &mut cia);
+            if case % 2 == 0 {
+                cia[0..4].copy_from_slice(&0x2020u32.to_le_bytes());
+            }
+            let (path, mut file) = temp_file("cia", &cia);
+            let _ = cia_first_content(&mut file, cia.len() as u64);
+            drop(file);
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn a_cia_content_size_near_the_u64_limit_is_refused() {
+        // Header 0x2020, no certificates or ticket: the title metadata starts at 0x2040 with an
+        // RSA-2048 signature, the content table at 0x2B44. Its first content declares a size that
+        // wraps around when added to the content offset.
+        let mut cia = vec![0u8; 0x3000];
+        cia[0..4].copy_from_slice(&0x2020u32.to_le_bytes());
+        cia[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
+        cia[0x2040..0x2044].copy_from_slice(&0x0001_0004u32.to_be_bytes());
+        cia[0x2B44 + 8..0x2B44 + 16].copy_from_slice(&(u64::MAX - 0x1F).to_be_bytes());
+        let (path, mut file) = temp_file("cia-wrap", &cia);
+        let result = cia_first_content(&mut file, cia.len() as u64);
+        drop(file);
+        let _ = fs::remove_file(&path);
+        assert_eq!(result, Err("the .cia is shorter than its first content".to_string()));
     }
 }
