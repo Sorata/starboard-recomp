@@ -2182,8 +2182,8 @@ impl<'a> FnCppCtx<'a> {
             return Ok(());
         }
 
-        // LDR pc, ...
-        if (raw & 0x0C00_0000) == 0x0400_0000 && ((raw >> 12) & 0xF) == 15 {
+        // LDR pc, ... (not a media instruction: SMUAD / SMMUL / USAD8 have Ra = 15 in bits 15-12)
+        if (raw & 0x0C00_0000) == 0x0400_0000 && (raw & 0x0200_0010) != 0x0200_0010 && ((raw >> 12) & 0xF) == 15 {
             self.emit_single_memory(out, item, true, Some(sorted_block_pcs))?;
             if ((raw >> 28) & 0xF) != 0xE {
                 let _ = writeln!(out, "        {}", Self::goto_stmt(pc.wrapping_add(4), block_pcs));

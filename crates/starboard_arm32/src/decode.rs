@@ -641,7 +641,7 @@ fn decode_top1(raw: u32, cond: u8) -> DecodedArm {
         let rm = raw & 0xF;
         // Signed multiply (SMLAD/SMLSD/SMUAD/SMUSD/SMLALD/SMLSLD/SMMUL/SMMLA/SMMLS) & USAD8/USADA8:
         // Note: Rd is in bits [19:16] (`rn`), while bits [15:12] (`rd`) is Ra (15 = no accumulate).
-        if (raw & 0x0F80_0010) == 0x0700_0010 {
+        if (raw & 0x0F80_0010) == 0x0700_0010 || (raw & 0x0FF0_00F0) == 0x0780_0010 {
             if rn == 15 || rm == 15 {
                 return base_insn(raw, cond, InsnKind::Unknown, SemanticCat::Unknown);
             }

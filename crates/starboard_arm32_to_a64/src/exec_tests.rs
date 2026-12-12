@@ -3532,6 +3532,23 @@ fn translated_vstm_page_cross_regression() {
     assert!(bad.is_empty(), "VSTM page-cross regressions differ:\n{}", bad.join("\n"));
 }
 
+#[test]
+fn translated_media_at_a_block_end_regression() {
+    let _exclusive = exclusive();
+    // push {r4-r11, lr}; mov r10, #2; <op> r1, r8, r9; loop: subs r10, r10, #1; bne loop; pop {r4-r11, pc}
+    // The loop target ends the block at the media op. Its bits 15-12 are Ra = 15 (none), and the
+    // block-terminal dispatch took it for `ldr pc, [...]`: a load from r1 - (r8 << r9) into pc.
+    let program = |op: u32| vec![0xE92D_4FF0, 0xE3A0_A002, op, 0xE25A_A001, 0x1AFF_FFFD, 0xE8BD_8FF0];
+    let programs: [(&str, Vec<u32>); 3] = [
+        ("smuad at a block end", program(0xE701_F918)),
+        ("smmul at a block end", program(0xE751_F918)),
+        ("usad8 at a block end", program(0xE781_F918)),
+    ];
+    let (checked, bad) = regression_differences(&programs);
+    assert!(checked > 150, "too few runs ({checked}): a media op went wild or to the runtime");
+    assert!(bad.is_empty(), "media ops at a block end differ:\n{}", bad.join("\n"));
+}
+
 /// A tool, not a check: `MIN_CODE=<comma-separated hex words> cargo test -- --ignored
 /// minimize_a_failing_program --nocapture` replaces instructions of a program that
 /// differs from the interpreter with NOPs while it still differs, and prints what is left.
