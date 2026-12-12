@@ -1249,10 +1249,17 @@ fn translated_multiply_and_media_match_the_arm_pseudocode() {
 struct Guest<'a> {
     base: u32,
     bytes: &'a mut [u8],
+    /// Accesses at or above this address are refused unless `stack_ok` (sp-based).
+    stack_from: u32,
+    stack_ok: bool,
 }
-impl Guest<'_> {
+impl<'a> Guest<'a> {
+    fn new(base: u32, bytes: &'a mut [u8]) -> Self {
+        Guest { base, bytes, stack_from: u32::MAX, stack_ok: true }
+    }
     fn inside(&self, a: u32, n: u32) -> bool {
-        a >= self.base && (a as u64 + n as u64) <= self.base as u64 + self.bytes.len() as u64
+        let end = a as u64 + n as u64;
+        a >= self.base && end <= self.base as u64 + self.bytes.len() as u64 && (self.stack_ok || end <= self.stack_from as u64)
     }
     fn read(&self, a: u32, n: u32) -> u32 {
         (0..n).fold(0u32, |v, i| v | (self.bytes[(a - self.base + i) as usize] as u32) << (8 * i))
@@ -1419,7 +1426,7 @@ fn translated_loads_and_stores_match_the_arm_pseudocode() {
             let mut want_r = r;
             let mut want_mem = host.clone();
             let carry = (x >> 33) & 1 != 0;
-            let model = load_store(raw, &mut want_r, &mut Guest { base: GUEST, bytes: &mut want_mem }, carry);
+            let model = load_store(raw, &mut want_r, &mut Guest::new(GUEST, &mut want_mem), carry);
             {
                 let s32 = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u32, 64) };
                 s32[..16].copy_from_slice(&r);
@@ -1543,7 +1550,7 @@ fn translated_memory_loops_match_the_arm_pseudocode() {
             let mut want_mem = host.clone();
             let mut ok = true;
             {
-                let mut g = Guest { base: GUEST, bytes: &mut want_mem };
+                let mut g = Guest::new(GUEST, &mut want_mem);
                 while ok && want_r[0] != 0 {
                     for &raw in body.iter() {
                         if raw & 0x0E00_0000 == 0x0200_0000 || (raw & 0x0C00_0000 == 0 && raw & 0x90 != 0x90) {
@@ -1703,23 +1710,33 @@ const PROGRAM_BASE: u32 = 0x0010_0000;
 const FUZZ_GUEST: u32 = 0x0810_0000; // r9 points here; the stack sits at its end
 const RETURN_PC: u32 = 0x00C0_FFEE;
 
+/// The fuzz region as the interpreter sees it: only sp-based accesses reach the
+/// stack at its top, so a wandering pointer never overwrites a saved lr.
+fn fuzz_guest(bytes: &mut [u8]) -> Guest<'_> {
+    Guest { stack_from: FUZZ_GUEST + 0x7C00, stack_ok: false, ..Guest::new(FUZZ_GUEST, bytes) }
+}
+
 #[derive(Clone, Copy)]
 enum Op {
     Raw(u32),
-    Call(usize),
+    /// `bl<cond>` to function `t`.
+    Call(usize, u32),
     /// `b<cond>` over the next `n` ops of the same straight run.
     Skip(u32, u32),
     /// `bne` back to op `to` of the same function (the end of a counted loop).
     Back(usize),
 }
 
-/// One random non-branch instruction (data processing, multiply, extend, a load or store).
-fn random_instruction(rng: &mut Rng, cond: u32) -> u32 {
+/// One random non-branch instruction group (1 or 2 words, all with `cond`): data
+/// processing, multiply, extend, or a load or store through r9 (the region start)
+/// or r11 (a pointer near the region middle that loads, stores, LDM and STM move).
+fn random_instructions(rng: &mut Rng, cond: u32) -> Vec<u32> {
     let dst = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 12];
     let src = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12];
     let d = |rng: &mut Rng| dst[rng.below(dst.len() as u32) as usize];
     let s = |rng: &mut Rng| src[rng.below(src.len() as u32) as usize];
-    match rng.below(9) {
+    let c = cond << 28;
+    match rng.below(12) {
         0..=4 => {
             let opcode = rng.below(16);
             let set = (8..=11).contains(&opcode) || rng.below(3) == 0;
@@ -1730,16 +1747,16 @@ fn random_instruction(rng: &mut Rng, cond: u32) -> u32 {
                 1 => (rng.below(32) << 7) | (rng.below(4) << 5) | s(rng),
                 _ => (s(rng) << 8) | (rng.below(4) << 5) | (1 << 4) | s(rng),
             };
-            (cond << 28) | (opcode << 21) | ((set as u32) << 20) | (rn << 16) | (rd << 12) | op2
+            vec![c | (opcode << 21) | ((set as u32) << 20) | (rn << 16) | (rd << 12) | op2]
         }
         5 => {
             let set = (rng.below(3) == 0) as u32;
-            match rng.below(4) {
+            vec![match rng.below(4) {
                 // mul / mla
                 0 => {
                     let acc = rng.below(2);
                     let rn = if acc == 1 { s(rng) } else { 0 };
-                    (cond << 28) | (acc << 21) | (set << 20) | (d(rng) << 16) | (rn << 12) | (s(rng) << 8) | 0x90 | s(rng)
+                    c | (acc << 21) | (set << 20) | (d(rng) << 16) | (rn << 12) | (s(rng) << 8) | 0x90 | s(rng)
                 }
                 // umull / umlal / smull / smlal (RdHi != RdLo)
                 1 => {
@@ -1748,83 +1765,145 @@ fn random_instruction(rng: &mut Rng, cond: u32) -> u32 {
                     while hi == lo {
                         hi = d(rng);
                     }
-                    (cond << 28) | 0x0080_0090 | (rng.below(4) << 21) | (set << 20) | (hi << 16) | (lo << 12) | (s(rng) << 8) | s(rng)
+                    c | 0x0080_0090 | (rng.below(4) << 21) | (set << 20) | (hi << 16) | (lo << 12) | (s(rng) << 8) | s(rng)
                 }
                 // clz
-                2 => (cond << 28) | 0x016F_0F10 | (d(rng) << 12) | s(rng),
+                2 => c | 0x016F_0F10 | (d(rng) << 12) | s(rng),
                 // sxtb / sxth / uxtb / uxth, rotated, with or without an added register
                 _ => {
                     let op = [0x06A0_0070u32, 0x06B0_0070, 0x06E0_0070, 0x06F0_0070][rng.below(4) as usize];
                     let rn = if rng.below(2) == 0 { 15 } else { s(rng) };
-                    (cond << 28) | op | (rn << 16) | (d(rng) << 12) | (rng.below(4) << 10) | s(rng)
+                    c | op | (rn << 16) | (d(rng) << 12) | (rng.below(4) << 10) | s(rng)
                 }
-            }
+            }]
         }
-        _ => {
+        6..=7 => {
             // [r9, #imm]: word / byte / halfword loads and stores.
             let rd = d(rng);
             let load = rng.below(2);
-            let raw = match rng.below(3) {
+            vec![c | match rng.below(3) {
                 0 => 0x0580_0000 | (load << 20) | (9 << 16) | (rd << 12) | (rng.below(0x400) * 4),
                 1 => 0x05C0_0000 | (load << 20) | (9 << 16) | (rd << 12) | rng.below(0x1000),
                 _ => {
                     let off = rng.below(0x80) * 2;
                     0x01C0_00B0 | (load << 20) | (9 << 16) | (rd << 12) | ((off & 0xF0) << 4) | (off & 0xF)
                 }
-            };
-            (cond << 28) | raw
+            }]
+        }
+        8 => {
+            // and r12, rX, #mask; then [r9, r12] (byte, halfword, word or word with lsl #2).
+            let rd = d(rng);
+            let load = rng.below(2);
+            let x = s(rng);
+            let and = |mask: u32| c | 0x0200_0000 | (x << 16) | (12 << 12) | mask;
+            match rng.below(4) {
+                0 => vec![and(0xEFF), c | 0x07C0_000C | (load << 20) | (9 << 16) | (rd << 12)], // & 0xFF0: byte
+                1 => vec![and(0xF7F), c | 0x0180_00BC | (load << 20) | (9 << 16) | (rd << 12)], // & 0x1FC: halfword
+                2 => vec![and(0xEFF), c | 0x0780_000C | (load << 20) | (9 << 16) | (rd << 12)], // word
+                _ => vec![and(0xFFF), c | 0x0780_010C | (load << 20) | (9 << 16) | (rd << 12)], // & 0x3FC, lsl #2
+            }
+        }
+        9 => {
+            // [r11, #+-imm] pre-indexed with writeback, or post-indexed: word, byte, halfword, signed.
+            let rd = d(rng);
+            let load = rng.below(2);
+            let u = rng.below(2);
+            let (p, w) = [(1u32, 1u32), (0, 0), (1, 0)][rng.below(3) as usize];
+            vec![c | match rng.below(3) {
+                0 => 0x0400_0000 | (p << 24) | (u << 23) | (w << 21) | (load << 20) | (11 << 16) | (rd << 12) | (rng.below(16) * 4),
+                1 => 0x0440_0000 | (p << 24) | (u << 23) | (w << 21) | (load << 20) | (11 << 16) | (rd << 12) | (rng.below(16) * 4),
+                _ => {
+                    let off = rng.below(16) * 4; // r11 stays word-aligned
+                    let sh = if load == 1 { 1 + rng.below(3) } else { 1 }; // ldrh / ldrsb / ldrsh, strh
+                    0x0040_0090 | (p << 24) | (u << 23) | (w << 21) | (load << 20) | (11 << 16) | (rd << 12)
+                        | ((off & 0xF0) << 4) | (sh << 5) | (off & 0xF)
+                }
+            }]
+        }
+        10 => {
+            // ldrd / strd through r11 (even register pair below r8, word-aligned offset).
+            let rd = [0u32, 2, 4, 6][rng.below(4) as usize];
+            let store = rng.below(2);
+            let u = rng.below(2);
+            let (p, w) = [(1u32, 1u32), (0, 0), (1, 0)][rng.below(3) as usize];
+            let off = rng.below(16) * 4;
+            vec![c | 0x0040_00D0 | (p << 24) | (u << 23) | (w << 21) | (11 << 16) | (rd << 12) | ((off & 0xF0) << 4)
+                | (store << 5) | (off & 0xF)]
+        }
+        _ => {
+            // ldm / stm r11{!}, up to four of r0-r8, r12, in any of the four modes.
+            let mut list = 0u32;
+            for _ in 0..1 + rng.below(4) {
+                list |= 1 << d(rng);
+            }
+            vec![c | 0x0800_0000 | (rng.below(4) << 23) | (rng.below(2) << 21) | (rng.below(2) << 20) | (11 << 16) | list]
         }
     }
 }
 
-/// A straight run of `len` ops of function `k`: instructions, forward calls (from
-/// functions that saved lr) and conditional skips that stay inside the run.
-fn random_run(rng: &mut Rng, body: &mut Vec<Op>, len: u32, k: usize, helpers: usize, saves: bool) {
-    // Every step adds exactly one op, so a skip never leaves the run.
-    for left in (0..len).rev() {
+/// A straight run of `len` slots of function `k`: instruction groups, forward calls
+/// (from functions that saved lr, some conditional), conditional returns (`ret` with
+/// a condition) and conditional skips over whole slots inside the run.
+fn random_run(rng: &mut Rng, body: &mut Vec<Op>, len: u32, k: usize, helpers: usize, saves: bool, ret: u32) {
+    let mut slots: Vec<Vec<Op>> = Vec::new();
+    for _ in 0..len {
         let cond = if rng.below(10) < 7 { 14 } else { rng.below(14) };
-        match rng.below(12) {
-            8..=9 if left > 0 => body.push(Op::Skip(rng.below(15), 1 + rng.below(left.min(3)))),
-            10..=11 if saves && k < helpers => body.push(Op::Call(k + 1 + rng.below((helpers - k) as u32) as usize)),
-            _ => body.push(Op::Raw(random_instruction(rng, cond))),
+        slots.push(match rng.below(14) {
+            10..=11 if saves && k < helpers => {
+                let call_cond = if rng.below(4) == 0 { rng.below(14) } else { 14 };
+                vec![Op::Call(k + 1 + rng.below((helpers - k) as u32) as usize, call_cond)]
+            }
+            12 if rng.below(3) == 0 => vec![Op::Raw((rng.below(14) << 28) | (ret & 0x0FFF_FFFF))],
+            _ => random_instructions(rng, cond).into_iter().map(Op::Raw).collect(),
+        });
+    }
+    for i in 0..slots.len() {
+        if rng.below(5) == 0 {
+            let n = 1 + rng.below((slots.len() - i).min(3) as u32) as usize;
+            let words: usize = slots[i..i + n].iter().map(Vec::len).sum();
+            body.push(Op::Skip(rng.below(15), words as u32));
         }
+        body.extend_from_slice(&slots[i]);
     }
 }
 
-/// A random program: function 0 is the entry (saves r4-r11, lr); the others are
-/// called forward only (no recursion), some saving r4-r7, r10 and lr, some leaves
-/// that clobber what they like and return with `bx lr`. Functions that save r10
-/// may run part of their body in a loop counted down in r10.
+/// A random program: function 0 is the entry (saves r4-r11, lr; points r11 at the
+/// region middle); the others are called forward only (no recursion), some saving
+/// r4-r7, r10 and lr, some leaves that clobber what they like and return with
+/// `bx lr`. Functions that save r10 may run part of their body in a loop counted
+/// down in r10.
 fn random_program(rng: &mut Rng) -> Vec<u32> {
     let helpers = 1 + rng.below(4) as usize;
     let mut funcs: Vec<Vec<Op>> = Vec::new();
     for k in 0..=helpers {
         let saves = k == 0 || rng.below(2) == 0;
-        let mut body = Vec::new();
-        if k == 0 {
-            body.push(Op::Raw(0xE92D_4FF0)); // push {r4-r11, lr}
-        } else if saves {
-            body.push(Op::Raw(0xE92D_44F0)); // push {r4-r7, r10, lr}
-        }
-        let len = 2 + rng.below(8);
-        random_run(rng, &mut body, len, k, helpers, saves);
-        if saves && rng.below(3) == 0 {
-            body.push(Op::Raw(0xE3A0_A001 + rng.below(3))); // mov r10, #1..3
-            let start = body.len();
-            let len = 2 + rng.below(6);
-            random_run(rng, &mut body, len, k, helpers, saves);
-            body.push(Op::Raw(0xE25A_A001)); // subs r10, r10, #1
-            body.push(Op::Back(start)); // bne start
-        }
-        let len = 1 + rng.below(6);
-        random_run(rng, &mut body, len, k, helpers, saves);
-        body.push(Op::Raw(if k == 0 {
+        let ret = if k == 0 {
             0xE8BD_8FF0 // pop {r4-r11, pc}
         } else if saves {
             0xE8BD_84F0 // pop {r4-r7, r10, pc}
         } else {
             0xE12F_FF1E // bx lr
-        }));
+        };
+        let mut body = Vec::new();
+        if k == 0 {
+            body.push(Op::Raw(0xE92D_4FF0)); // push {r4-r11, lr}
+            body.push(Op::Raw(0xE289_B901)); // add r11, r9, #0x4000
+        } else if saves {
+            body.push(Op::Raw(0xE92D_44F0)); // push {r4-r7, r10, lr}
+        }
+        let len = 2 + rng.below(8);
+        random_run(rng, &mut body, len, k, helpers, saves, ret);
+        if saves && rng.below(3) == 0 {
+            body.push(Op::Raw(0xE3A0_A001 + rng.below(3))); // mov r10, #1..3
+            let start = body.len();
+            let len = 2 + rng.below(6);
+            random_run(rng, &mut body, len, k, helpers, saves, ret);
+            body.push(Op::Raw(0xE25A_A001)); // subs r10, r10, #1
+            body.push(Op::Back(start)); // bne start
+        }
+        let len = 1 + rng.below(6);
+        random_run(rng, &mut body, len, k, helpers, saves, ret);
+        body.push(Op::Raw(ret));
         funcs.push(body);
     }
     let mut starts = Vec::new();
@@ -1840,7 +1919,7 @@ fn random_program(rng: &mut Rng) -> Vec<u32> {
             let at = starts[k] + 4 * i as u32;
             code.push(match *op {
                 Op::Raw(raw) => raw,
-                Op::Call(t) => 0xEB00_0000 | (branch(0, at, starts[t]) & 0x00FF_FFFF),
+                Op::Call(t, cond) => branch(cond, at, starts[t]) | (1 << 24),
                 Op::Skip(cond, n) => branch(cond, at, at + 4 + 4 * n),
                 Op::Back(to) => branch(1, at, starts[k] + 4 * to as u32),
             });
@@ -1916,6 +1995,7 @@ fn interpret(code: &[u32], r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut G
             *flags = f;
         } else {
             let before15 = r[15];
+            mem.stack_ok = (raw >> 16) & 0xF == 13;
             load_store(raw, r, mem, flags[2])?;
             if raw & 0x0E10_8000 == 0x0810_8000 {
                 r[15] &= !1; // ldm with pc: a return
@@ -1980,7 +2060,7 @@ fn translated_random_programs_match_an_arm_interpreter() {
             let start = r;
             let start_flags = flags;
             let mut want_mem = host.clone();
-            let ok = interpret(&code, &mut r, &mut flags, &mut Guest { base: FUZZ_GUEST, bytes: &mut want_mem });
+            let ok = interpret(&code, &mut r, &mut flags, &mut fuzz_guest(&mut want_mem));
             {
                 let s32 = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u32, 64) };
                 s32[..16].copy_from_slice(&start);
@@ -1989,12 +2069,15 @@ fn translated_random_programs_match_an_arm_interpreter() {
                     fb[60 + j] = f as u8;
                 }
             }
+            if ok.is_none() {
+                continue; // outside what the interpreter models
+            }
             if trace {
                 eprintln!("program {programs} run {run} code {code:08x?} start {start:08x?} flags {start_flags:?}");
             }
             let misc_before = MISC_CALLS.load(Ordering::Relaxed);
             m.run(PROGRAM_BASE, FZ);
-            if ok.is_none() || MISC_CALLS.load(Ordering::Relaxed) != misc_before {
+            if MISC_CALLS.load(Ordering::Relaxed) != misc_before {
                 continue;
             }
             checked += 1;
@@ -2028,12 +2111,12 @@ fn run_program(code: &[u32], start: &[u32; 16], flags: [bool; 4], host: &mut Vec
     let (program, _) = discover_program(&bytes, &exheader, "title").ok()?;
     let funcs = crate::ir::build_ir_from_program(&program, &bytes, None, &HashSet::new());
     let mut m = Machine::new(&funcs, true)?;
-    let mut pages = Vec::new();
-    m.map_region(FUZZ_GUEST, host, &mut pages);
     let mut r = *start;
     let mut f = flags;
     let mut want_mem = host.clone();
-    let ok = interpret(code, &mut r, &mut f, &mut Guest { base: FUZZ_GUEST, bytes: &mut want_mem });
+    interpret(code, &mut r, &mut f, &mut fuzz_guest(&mut want_mem))?;
+    let mut pages = Vec::new();
+    m.map_region(FUZZ_GUEST, host, &mut pages);
     {
         let s32 = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u32, 64) };
         s32[..16].copy_from_slice(start);
@@ -2045,7 +2128,7 @@ fn run_program(code: &[u32], start: &[u32; 16], flags: [bool; 4], host: &mut Vec
     let misc_before = MISC_CALLS.load(Ordering::Relaxed);
     m.run(PROGRAM_BASE, FZ);
     REGION_LEN.store(0, Ordering::Relaxed);
-    if ok.is_none() || MISC_CALLS.load(Ordering::Relaxed) != misc_before {
+    if MISC_CALLS.load(Ordering::Relaxed) != misc_before {
         return None;
     }
     let got: [u32; 15] = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 15) }.try_into().unwrap();
