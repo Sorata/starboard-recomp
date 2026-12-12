@@ -1948,11 +1948,7 @@ impl<'a> FnCppCtx<'a> {
         // UNPREDICTABLE register operands (r15 bases, destinations and pairs): the runtime
         // takes them, as in the AArch64 emitter, instead of the whole build failing.
         if has_unpredictable_operands(raw) {
-            self.emit_cond(
-                out,
-                raw,
-                &[format!("return Sm3dlWholeAotFlow{{Sm3dlWholeAotFlowKind::Unsupported, 0x{pc:08X}U, 0x{raw:08X}U}};")],
-            );
+            Self::emit_runtime_exit(out, pc, raw, self.cond_header(raw));
             return Ok(());
         }
 

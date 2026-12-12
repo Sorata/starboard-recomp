@@ -867,6 +867,7 @@ mod tests {
         for raw in [
             0x082F_245Bu32, 0xE17F_B5D8, 0xE744_F418, 0xE12F_C3BC, 0x99BF_1CB6, 0xE18B_E6F9,
             0xE180_F6D8, 0x77AF_FE49, 0xE1BF_38FC, 0x592F_37DB, 0x688F_81DB, 0xF57F_F01F,
+            0xF10A_EBD1,
         ] {
             for code in [
                 vec![0xE92D_4FF0, raw, 0xE8BD_8FF0],

@@ -393,11 +393,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // UNPREDICTABLE operands (LDM pc!, {.., pc}, LDRB pc, ..): the runtime executes the
         // instruction and resumes after it
         if has_unpredictable_operands(raw) {
-            let skip = self.begin_cond(raw, false);
+            // Condition 0xF is the unconditional space here, not "never".
+            let skip = if cond == 0xF { None } else { self.begin_cond(raw, false) };
             self.emit_exec_helper("sm3dl_asm_exec_misc", raw, pc, true, true, false);
             self.emit_return_flow_imm(5, pc.wrapping_add(4), 0);
             self.end_cond(skip);
-            if cond != 0xE {
+            if cond < 0xE {
                 self.emit_goto_or_branch(pc.wrapping_add(4));
             }
             return;

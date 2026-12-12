@@ -34,12 +34,17 @@ pub fn is_prefetch(raw: u32) -> bool {
 /// Register operands the ARM architecture calls UNPREDICTABLE and this emitter has no guest
 /// register for: r15 as a writeback base, a register offset or a data destination, LDRD/STRD
 /// with an odd or r14 first register, LDREXD/STREXD likewise, a long multiply with RdHi = RdLo,
-/// and LDM/STM with an r15 base or no registers. A compiler never emits them (SM3DL has none);
-/// data that discovery takes for code may. The runtime executes them, as it does other
-/// instructions this emitter does not translate.
+/// and LDM/STM with an r15 base or no registers. Also any word of the unconditional space
+/// (condition 0xF) but CLREX, the hints, the barriers and BLX: no other one there is the
+/// instruction its low bits spell (0xF10AEBD1 is no LDRD). A compiler never emits them
+/// (SM3DL has none); data that discovery takes for code may. The runtime executes them, as
+/// it does other instructions this emitter does not translate.
 pub fn has_unpredictable_operands(raw: u32) -> bool {
     if (raw >> 28) == 0xF {
-        return false;
+        return !(raw == 0xF57F_F01F
+            || is_prefetch(raw)
+            || matches!(raw & 0xFFFF_FFF0, 0xF57F_F040 | 0xF57F_F050 | 0xF57F_F060)
+            || (raw & 0x0E00_0000) == 0x0A00_0000);
     }
     let rn = (raw >> 16) & 0xF;
     let rd = (raw >> 12) & 0xF;
@@ -2003,6 +2008,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
 
         let cond = (raw >> 28) & 0xF;
+        if cond == 0xF && has_unpredictable_operands(raw) {
+            // Not a "never" condition: the unconditional space, which the runtime runs.
+            self.emit_exec_helper("sm3dl_asm_exec_misc", raw, pc, true, true, false);
+            return;
+        }
         if cond < 0xE && self.try_emit_predicated_dp_csel(raw, pc, cond) {
             return;
         }
@@ -2912,6 +2922,8 @@ mod tests {
             0xE741_1418,    // smlald r1, r1, r8, r4 (RdHi = RdLo)
             0xE7AF_FE49,    // sbfx pc, r9, #28, #16
             0xE6EF_F071,    // uxtb pc, r1
+            0xF10A_EBD1,    // the unconditional space (its low bits read as ldrd lr, pc)
+            0xF57F_F07F,    // an unallocated barrier-like hint
             0xE00F_0291,    // mul pc, r1, r2
             0xE0C1_1392,    // smull r1, r1, r2, r3 (RdHi = RdLo)
             0xE16F_FF11,    // clz pc, r1
