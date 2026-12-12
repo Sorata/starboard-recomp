@@ -303,6 +303,7 @@ fn load_et_dyn(img: &[u8], data_import: u64) -> Option<HashMap<String, u64>> {
             "sm3dl_asm_write32" => Some(write32_stub as *const ()),
             "sm3dl_asm_write64" => Some(write64_stub as *const ()),
             "sm3dl_asm_ldm" => Some(ldm_stub as *const ()),
+            "sm3dl_asm_call_external" => Some(exec_misc_stub as *const ()),
             "sm3dl_asm_stm" => Some(stm_stub as *const ()),
             _ => None,
         } {
@@ -500,10 +501,14 @@ impl Machine {
             fpcr: (fpscr & 0x03C0_0000) as u64,
         };
         let before = SLOW_CALLS.load(Ordering::Relaxed);
+        let misc_before = MISC_CALLS.load(Ordering::Relaxed);
         let flow = unsafe { sm3dl_vfp_exec_call(&args) };
-        // Returned, or a branch to the guest lr (how a function that called the runtime returns).
+        // Returned, or a branch to the guest lr (how a function that called the runtime
+        // returns). After a stubbed runtime call (a skipped case) any flow is accepted.
         assert!(
-            flow & 0xFF == 0 || (flow & 0xFF == 1 && flow >> 32 == 0x00C0_FFEE),
+            MISC_CALLS.load(Ordering::Relaxed) != misc_before
+                || flow & 0xFF == 0
+                || (flow & 0xFF == 1 && flow >> 32 == 0x00C0_FFEE),
             "translated {entry:#x} left with flow {flow:#x}"
         );
         SLOW_CALLS.load(Ordering::Relaxed) == before
@@ -1673,4 +1678,394 @@ fn translated_conditional_runs_match_the_arm_pseudocode() {
     }
     eprintln!("exec_tests: {checked} conditional-run results checked over {} sequences", cases.len());
     assert!(bad.is_empty(), "native conditional runs differ from the ARM pseudocode:\n{}", bad.join("\n"));
+}
+
+// ---- random programs: discovery + translation against an ARM interpreter ----
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u32) -> u32 {
+        (self.next() % n as u64) as u32
+    }
+}
+
+const PROGRAM_BASE: u32 = 0x0010_0000;
+const FUZZ_GUEST: u32 = 0x0810_0000; // r9 points here; the stack sits at its end
+const RETURN_PC: u32 = 0x00C0_FFEE;
+
+#[derive(Clone, Copy)]
+enum Op {
+    Raw(u32),
+    Call(usize),
+}
+
+/// A random program: function 0 is the entry (saves r4-r11, lr); the others are
+/// called forward only (no recursion), some saving r4-r7 and lr, some leaves that
+/// clobber what they like and return with `bx lr`.
+fn random_program(rng: &mut Rng) -> Vec<u32> {
+    let helpers = 1 + rng.below(4) as usize;
+    let dst = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 12];
+    let src = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12];
+    let mut funcs: Vec<Vec<Op>> = Vec::new();
+    for k in 0..=helpers {
+        let saves = k == 0 || rng.below(2) == 0;
+        let mut body = Vec::new();
+        if k == 0 {
+            body.push(Op::Raw(0xE92D_4FF0)); // push {r4-r11, lr}
+        } else if saves {
+            body.push(Op::Raw(0xE92D_40F0)); // push {r4-r7, lr}
+        }
+        for _ in 0..4 + rng.below(14) {
+            let cond = if rng.below(10) < 7 { 14 } else { rng.below(14) };
+            match rng.below(10) {
+                0..=5 => {
+                    let opcode = rng.below(16);
+                    let set = (8..=11).contains(&opcode) || rng.below(3) == 0;
+                    let rd = if (8..=11).contains(&opcode) { 0 } else { dst[rng.below(dst.len() as u32) as usize] };
+                    let rn = src[rng.below(src.len() as u32) as usize];
+                    let op2 = match rng.below(3) {
+                        0 => (1 << 25) | (rng.below(16) << 8) | rng.below(256),
+                        1 => (rng.below(32) << 7) | (rng.below(4) << 5) | src[rng.below(src.len() as u32) as usize],
+                        _ => (src[rng.below(src.len() as u32) as usize] << 8) | (rng.below(4) << 5) | (1 << 4)
+                            | src[rng.below(src.len() as u32) as usize],
+                    };
+                    body.push(Op::Raw((cond << 28) | (opcode << 21) | ((set as u32) << 20) | (rn << 16) | (rd << 12) | op2));
+                }
+                6..=7 => {
+                    // [r9, #imm]: word / byte / halfword loads and stores.
+                    let rd = dst[rng.below(dst.len() as u32) as usize];
+                    let load = rng.below(2) as u32;
+                    let raw = match rng.below(3) {
+                        0 => 0x0580_0000 | (load << 20) | (9 << 16) | (rd << 12) | (rng.below(0x400) * 4),
+                        1 => 0x05C0_0000 | (load << 20) | (9 << 16) | (rd << 12) | rng.below(0x1000),
+                        _ => {
+                            let off = rng.below(0x80) * 2;
+                            0x01C0_00B0 | (load << 20) | (9 << 16) | (rd << 12) | ((off & 0xF0) << 4) | (off & 0xF)
+                        }
+                    };
+                    body.push(Op::Raw((cond << 28) | raw));
+                }
+                _ => {
+                    // A call forward, from functions that saved lr.
+                    if saves && k < helpers {
+                        body.push(Op::Call(k + 1 + rng.below((helpers - k) as u32) as usize));
+                    }
+                }
+            }
+        }
+        body.push(Op::Raw(if k == 0 {
+            0xE8BD_8FF0 // pop {r4-r11, pc}
+        } else if saves {
+            0xE8BD_80F0 // pop {r4-r7, pc}
+        } else {
+            0xE12F_FF1E // bx lr
+        }));
+        funcs.push(body);
+    }
+    let mut starts = Vec::new();
+    let mut pc = PROGRAM_BASE;
+    for f in &funcs {
+        starts.push(pc);
+        pc += 4 * f.len() as u32;
+    }
+    let mut code = Vec::new();
+    for (k, f) in funcs.iter().enumerate() {
+        for (i, op) in f.iter().enumerate() {
+            let at = starts[k] + 4 * i as u32;
+            code.push(match *op {
+                Op::Raw(raw) => raw,
+                Op::Call(t) => 0xEB00_0000 | ((starts[t].wrapping_sub(at + 8) as i32 >> 2) as u32 & 0x00FF_FFFF),
+            });
+        }
+    }
+    code
+}
+
+/// Runs `code` from PROGRAM_BASE until it returns to RETURN_PC (None: it did not,
+/// or touched memory outside the region).
+fn interpret(code: &[u32], r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut Guest) -> Option<()> {
+    r[15] = PROGRAM_BASE;
+    for _ in 0..20_000 {
+        let pc = r[15];
+        if pc == RETURN_PC {
+            return Some(());
+        }
+        let raw = *code.get(((pc.wrapping_sub(PROGRAM_BASE)) / 4) as usize)?;
+        r[15] = pc + 4;
+        if !condition_holds(raw >> 28, *flags) {
+            continue;
+        }
+        if raw & 0x0E00_0000 == 0x0A00_0000 {
+            if raw & (1 << 24) != 0 {
+                r[14] = pc + 4;
+            }
+            r[15] = pc.wrapping_add(8).wrapping_add(((raw << 8) as i32 >> 6) as u32);
+        } else if raw & 0x0FFF_FFF0 == 0x012F_FF10 {
+            r[15] = r[(raw & 0xF) as usize] & !1;
+        } else if raw & 0x0C00_0000 == 0 && raw & 0x0E00_0090 != 0x0000_0090 {
+            let (writes, res, f) = data_processing(raw, r, *flags);
+            if writes {
+                r[((raw >> 12) & 0xF) as usize] = res;
+            }
+            *flags = f;
+        } else {
+            let before15 = r[15];
+            load_store(raw, r, mem, flags[2])?;
+            if raw & 0x0E10_8000 == 0x0810_8000 {
+                r[15] &= !1; // ldm with pc: a return
+            } else {
+                r[15] = before15;
+            }
+        }
+    }
+    None
+}
+
+/// `FUZZ_N` (program count) and `FUZZ_SEED` change the run for longer local fuzzing.
+#[test]
+#[ignore = "needs the two flag liveness fixes in emitter/mod.rs (after Batch CK)"]
+fn translated_random_programs_match_an_arm_interpreter() {
+    let _exclusive = exclusive();
+    use starboard_ctr_discover::discover::discover_program;
+    let mut rng = Rng(std::env::var("FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0xFACE_B00C_0123_4567));
+    let (mut checked, mut programs, mut bad) = (0usize, 0usize, Vec::<String>::new());
+    let (mut functions, mut calls) = (0usize, 0usize);
+    for _ in 0..std::env::var("FUZZ_N").ok().and_then(|v| v.parse().ok()).unwrap_or(160) {
+        let code = random_program(&mut rng);
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut exheader = vec![0u8; 0x400];
+        exheader[0x10..0x14].copy_from_slice(&PROGRAM_BASE.to_le_bytes());
+        exheader[0x14..0x18].copy_from_slice(&((bytes.len() as u32).div_ceil(4096)).to_le_bytes());
+        exheader[0x18..0x1C].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        let Ok((program, _)) = discover_program(&bytes, &exheader, "title") else {
+            continue;
+        };
+        let funcs = crate::ir::build_ir_from_program(&program, &bytes, None, &HashSet::new());
+        functions += funcs.len();
+        calls += funcs.iter().map(|f| f.direct_calls.len()).sum::<usize>();
+        if !funcs.iter().any(|f| f.entry == PROGRAM_BASE) {
+            continue;
+        }
+        let Some(mut m) = Machine::new(&funcs, true) else {
+            return;
+        };
+        programs += 1;
+        let mut host = vec![0u8; 0x8000];
+        let mut pages = Vec::new();
+        m.map_region(FUZZ_GUEST, &mut host, &mut pages);
+        for run in 0..6 {
+            let x = rng.next();
+            for (j, byte) in host.iter_mut().enumerate() {
+                *byte = (x.rotate_left(j as u32 % 59) as u8) ^ (j as u8).wrapping_mul(13);
+            }
+            let mut r = [0u32; 16];
+            for (j, v) in r.iter_mut().enumerate().take(13) {
+                *v = match (rng.next() % 4, j) {
+                    (0, _) => [0, 1, 31, 32, 0x8000_0000, 0xFFFF_FFFF][rng.below(6) as usize],
+                    _ => rng.next() as u32,
+                };
+            }
+            r[9] = FUZZ_GUEST;
+            r[13] = FUZZ_GUEST + 0x7F00;
+            r[14] = RETURN_PC;
+            let mut flags = [x & 1 != 0, x & 2 != 0, x & 4 != 0, x & 8 != 0];
+            let start = r;
+            let start_flags = flags;
+            let mut want_mem = host.clone();
+            let ok = interpret(&code, &mut r, &mut flags, &mut Guest { base: FUZZ_GUEST, bytes: &mut want_mem });
+            {
+                let s32 = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u32, 64) };
+                s32[..16].copy_from_slice(&start);
+                let fb = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u8, 256) };
+                for (j, &f) in start_flags.iter().enumerate() {
+                    fb[60 + j] = f as u8;
+                }
+            }
+            let misc_before = MISC_CALLS.load(Ordering::Relaxed);
+            m.run(PROGRAM_BASE, FZ);
+            if ok.is_none() || MISC_CALLS.load(Ordering::Relaxed) != misc_before {
+                continue;
+            }
+            checked += 1;
+            let got: [u32; 15] = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 15) }.try_into().unwrap();
+            if (got[..] != r[..15] || host != want_mem) && bad.len() < 6 {
+                let first_diff = host.iter().zip(&want_mem).position(|(a, b)| a != b);
+                bad.push(format!(
+                    "program {programs} run {run} code {code:08x?}\n  start {start:08x?} flags {start_flags:?}\n  native    {got:08x?}\n  reference {:08x?} memory differs at {first_diff:?}",
+                    &r[..15]
+                ));
+            }
+        }
+    }
+    REGION_LEN.store(0, Ordering::Relaxed);
+    eprintln!(
+        "exec_tests: {checked} random-program runs checked over {programs} programs ({functions} functions, {calls} direct calls)"
+    );
+    assert!(bad.is_empty(), "translated random programs differ from the interpreter:\n{}", bad.join("\n"));
+    assert!(programs > 100 && checked > programs * 3, "too few random programs ran");
+}
+
+/// Discovers and translates `code` (at PROGRAM_BASE), then runs it from `start`
+/// and from the interpreter; `None` when the case left the region or the runtime ran.
+fn run_program(code: &[u32], start: &[u32; 16], flags: [bool; 4], host: &mut Vec<u8>) -> Option<([u32; 15], [u32; 15], bool)> {
+    use starboard_ctr_discover::discover::discover_program;
+    let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut exheader = vec![0u8; 0x400];
+    exheader[0x10..0x14].copy_from_slice(&PROGRAM_BASE.to_le_bytes());
+    exheader[0x14..0x18].copy_from_slice(&((bytes.len() as u32).div_ceil(4096)).to_le_bytes());
+    exheader[0x18..0x1C].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    let (program, _) = discover_program(&bytes, &exheader, "title").ok()?;
+    let funcs = crate::ir::build_ir_from_program(&program, &bytes, None, &HashSet::new());
+    let mut m = Machine::new(&funcs, true)?;
+    let mut pages = Vec::new();
+    m.map_region(FUZZ_GUEST, host, &mut pages);
+    let mut r = *start;
+    let mut f = flags;
+    let mut want_mem = host.clone();
+    let ok = interpret(code, &mut r, &mut f, &mut Guest { base: FUZZ_GUEST, bytes: &mut want_mem });
+    {
+        let s32 = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u32, 64) };
+        s32[..16].copy_from_slice(start);
+        let fb = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u8, 256) };
+        for (j, &fl) in flags.iter().enumerate() {
+            fb[60 + j] = fl as u8;
+        }
+    }
+    let misc_before = MISC_CALLS.load(Ordering::Relaxed);
+    m.run(PROGRAM_BASE, FZ);
+    REGION_LEN.store(0, Ordering::Relaxed);
+    if ok.is_none() || MISC_CALLS.load(Ordering::Relaxed) != misc_before {
+        return None;
+    }
+    let got: [u32; 15] = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 15) }.try_into().unwrap();
+    Some((got, r[..15].try_into().unwrap(), *host == want_mem))
+}
+
+#[test]
+fn translated_flags_cross_calls() {
+    let _exclusive = exclusive();
+    // f0: push {r4-r11, lr} ... pop {r4-r11, pc}; f1 after it.
+    let programs: [(&str, Vec<u32>); 10] = [
+        // cmn r2, r3; bl f1 | f1: push {r4-r7, lr}; adc r0, r0, #0; pop {r4-r7, pc}
+        ("flags into a callee", vec![0xE92D_4FF0, 0xE172_0003, 0xEB00_0000, 0xE8BD_8FF0, 0xE92D_40F0, 0xE2A0_0000, 0xE8BD_80F0]),
+        // cmn r2, r3; cmnlt r6, r7, ror #13; bl f1 | the same f1
+        ("conditional flags into a callee", vec![
+            0xE92D_4FF0, 0xE172_0003, 0xB176_06E7, 0xEB00_0000, 0xE8BD_8FF0, 0xE92D_40F0, 0xE2A0_0000, 0xE8BD_80F0,
+        ]),
+        // bl f1; adc r0, r0, #0 | f1: push {r4-r7, lr}; cmp r2, r3; pop {r4-r7, pc}
+        ("flags out of a callee", vec![0xE92D_4FF0, 0xEB00_0001, 0xE2A0_0000, 0xE8BD_8FF0, 0xE92D_40F0, 0xE152_0003, 0xE8BD_80F0]),
+        // cmn r2, r3; bl f1 | f1: adc r0, r0, #0; bx lr
+        ("flags into a leaf", vec![0xE92D_4FF0, 0xE172_0003, 0xEB00_0000, 0xE8BD_8FF0, 0xE2A0_0000, 0xE12F_FF1E]),
+        // cmn r2, r3; str r1, [r9, #0xac0]; bl f1 | f1: push; adc r0, r0, #0; pop
+        ("flags over a store into a callee", vec![
+            0xE92D_4FF0, 0xE172_0003, 0xE589_1AC0, 0xEB00_0000, 0xE8BD_8FF0, 0xE92D_40F0, 0xE2A0_0000, 0xE8BD_80F0,
+        ]),
+        // cmn r2, r3; ldr r5, [r9, #0x40]; bl f1 | the same f1
+        ("flags over a load into a callee", vec![
+            0xE92D_4FF0, 0xE172_0003, 0xE599_5040, 0xEB00_0000, 0xE8BD_8FF0, 0xE92D_40F0, 0xE2A0_0000, 0xE8BD_80F0,
+        ]),
+        // cmn r2, r3; cmnlt r6, r7, ror #13; str r1, [r9, #0xac0]; bl f1 | the same f1
+        ("conditional flags over a store into a callee", vec![
+            0xE92D_4FF0, 0xE172_0003, 0xB176_06E7, 0xE589_1AC0, 0xEB00_0000, 0xE8BD_8FF0, 0xE92D_40F0, 0xE2A0_0000,
+            0xE8BD_80F0,
+        ]),
+        // cmn r2, r3; str r1, [r9, #0xac0]; adc r4, r4, #0 (flags still read here)
+        ("flags over a store", vec![0xE92D_4FF0, 0xE172_0003, 0xE589_1AC0, 0xE2A0_0000, 0xE8BD_8FF0]),
+        // bl f2; bl f1 | f1: push; adc r0, r0, #0; pop | f2: push; cmp r2, r3; pop
+        ("flags from one callee into the next", vec![
+            0xE92D_4FF0, 0xEB00_0004, 0xEB00_0000, 0xE8BD_8FF0, 0xE92D_40F0, 0xE2A0_0000, 0xE8BD_80F0, 0xE92D_40F0,
+            0xE152_0003, 0xE8BD_80F0,
+        ]),
+        // bl f2; bl f1 | f1: adc r0, r0, #0; bx lr | f2: cmp r2, r3; bx lr (leaves)
+        ("flags from one leaf into the next", vec![
+            0xE92D_4FF0, 0xEB00_0003, 0xEB00_0000, 0xE8BD_8FF0, 0xE2A0_0000, 0xE12F_FF1E, 0xE152_0003, 0xE12F_FF1E,
+        ]),
+    ];
+    let mut rng = Rng(0x1357_2468_ACE0_BDF1);
+    let mut bad = Vec::new();
+    let mut checked = 0usize;
+    for (name, code) in &programs {
+        for _ in 0..24 {
+            let mut start = [0u32; 16];
+            for v in start.iter_mut().take(13) {
+                *v = if rng.below(3) == 0 { [0u32, 1, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF][rng.below(5) as usize] } else { rng.next() as u32 };
+            }
+            start[9] = FUZZ_GUEST;
+            start[13] = FUZZ_GUEST + 0x7F00;
+            start[14] = RETURN_PC;
+            let flags = [rng.below(2) == 1, rng.below(2) == 1, rng.below(2) == 1, rng.below(2) == 1];
+            let mut host = vec![0u8; 0x8000];
+            let Some((got, want, _)) = run_program(code, &start, flags, &mut host) else {
+                continue;
+            };
+            checked += 1;
+            if got[0] != want[0] && bad.iter().filter(|b: &&String| b.starts_with(name)).count() < 2 {
+                bad.push(format!("{name}: r2={:#x} r3={:#x} flags_in={flags:?}: native r0={:#x}, reference r0={:#x}", start[2], start[3], got[0], want[0]));
+            }
+        }
+    }
+    eprintln!("exec_tests: {checked} flag-across-call runs checked");
+    assert!(bad.is_empty(), "flags across calls differ:\n{}", bad.join("\n"));
+}
+
+/// Programs that the random-program test found to differ, cut down to a few
+/// instructions. Both are emitter flag liveness bugs in `emitter/mod.rs`.
+#[test]
+#[ignore = "needs the two flag liveness fixes in emitter/mod.rs (after Batch CK)"]
+fn translated_flag_liveness_regressions() {
+    let _exclusive = exclusive();
+    let programs: [(&str, Vec<u32>); 2] = [
+        // f0: push {r4-r11, lr}; bl f1; pop {r4-r11, pc}
+        // f1: push {r4-r7, lr}; mvncss r0, #0xe10; rscs r2, r7, r0, ror r7; ldr r2, [r9, #0x978];
+        //     teq r5, r3, lsr r9; adc r0, r0, #0; pop {r4-r7, pc}
+        // The shift amount of the TEQ is r9 & 0xFF = 0, so TEQ keeps the C of RSCS. The block
+        // liveness treated "may write C" as "kills C", dropped the RSCS flags before the load
+        // and the ADC read a stale C.
+        ("register-shifted TEQ keeps C", vec![
+            0xE92D_4FF0, 0xEB00_0000, 0xE8BD_8FF0, 0xE92D_40F0, 0x23F7_0EE1, 0xE0F7_2770, 0xE599_2978, 0xE135_0933,
+            0xE2A0_0000, 0xE8BD_80F0,
+        ]),
+        // f0: push {r4-r11, lr}; bl f1; eorvc r5, r5, r8, lsr r8; bl f2; pop {r4-r11, pc}
+        // f1 (inlined leaf): adds r12, r8, r5, ror r8; bx lr
+        // f2: push {r4-r7, lr}; andle r3, r5, r7, lsl r3; pop {r4-r7, pc}
+        // The flags of the inlined leaf live only in w24 after it, but the next block counted
+        // them as clean, so the call to f2 did not store them and f2 read stale flags.
+        ("flags of an inlined leaf into a callee", vec![
+            0xE92D_4FF0, 0xEB00_0002, 0x7025_5838, 0xEB00_0002, 0xE8BD_8FF0, 0xE098_C875, 0xE12F_FF1E, 0xE92D_40F0,
+            0xD005_3317, 0xE8BD_80F0,
+        ]),
+    ];
+    let mut rng = Rng(0x0123_4567_89AB_CDEF);
+    let (mut checked, mut bad) = (0usize, Vec::new());
+    for (name, code) in &programs {
+        for _ in 0..60 {
+            let mut start = [0u32; 16];
+            for v in start.iter_mut().take(13) {
+                *v = if rng.below(4) == 0 { [0u32, 1, 31, 32, 0x8000_0000, 0xFFFF_FFFF][rng.below(6) as usize] } else { rng.next() as u32 };
+            }
+            start[9] = FUZZ_GUEST;
+            start[13] = FUZZ_GUEST + 0x7F00;
+            start[14] = RETURN_PC;
+            let x = rng.next();
+            let flags = [x & 1 != 0, x & 2 != 0, x & 4 != 0, x & 8 != 0];
+            let mut host: Vec<u8> = (0..0x8000usize).map(|j| (x.rotate_left(j as u32 % 59) as u8) ^ (j as u8).wrapping_mul(13)).collect();
+            let Some((got, want, mem_ok)) = run_program(code, &start, flags, &mut host) else {
+                continue;
+            };
+            checked += 1;
+            if (got != want || !mem_ok) && bad.iter().filter(|b: &&String| b.starts_with(name)).count() < 2 {
+                let d: Vec<String> =
+                    (0..15).filter(|&i| got[i] != want[i]).map(|i| format!("r{i} native {:#x} reference {:#x}", got[i], want[i])).collect();
+                bad.push(format!("{name}: start {start:08x?} flags {flags:?}: {} memory same {mem_ok}", d.join(", ")));
+            }
+        }
+    }
+    assert!(checked > 100, "too few runs");
+    assert!(bad.is_empty(), "flag liveness regressions differ:\n{}", bad.join("\n"));
 }
