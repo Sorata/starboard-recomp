@@ -1282,7 +1282,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let left = ((((raw >> 16) & 0xF) * 2) + ((raw >> 7) & 1)) as u8;
             let right = (((raw & 0xF) * 2) + ((raw >> 5) & 1)) as u8;
             let dst_off = OFF_GUEST_VFP + (dst as u32) * 4;
-            let right_off = OFF_GUEST_VFP + (right as u32) * 4;
             let unary = raw & 0x0FBF_0FD0;
 
             if matches!(unary, 0x0EB0_0AC0 | 0x0EB1_0A40) {
@@ -1346,62 +1345,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let slow_lbl = self.new_label();
                     let done_lbl = self.new_label();
                     self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
-                    let dst_p = self.plan.vfp_map[dst as usize];
-                    let rhs_p = self.plan.vfp_map[right as usize];
-                    if dst_p.is_none() && rhs_p.is_none() {
-                        if right == dst {
-                            self.hot().ldr_w(9, 23, dst_off);
-                        } else if right == dst + 1 {
-                            self.hot().ldp_w(9, 10, 23, dst_off as i32);
-                        } else if dst == right + 1 {
-                            self.hot().ldp_w(10, 9, 23, right_off as i32);
-                        } else {
-                            self.hot().ldr_w(9, 23, dst_off);
-                            self.hot().ldr_w(10, 23, right_off);
-                        }
-                    } else {
-                        if let Some(dp) = dst_p {
-                            self.hot().fmov_w_s(9, dp as u32);
-                        } else {
-                            self.hot().ldr_w(9, 23, dst_off);
-                        }
-                        if right != dst {
-                            if let Some(rp) = rhs_p {
-                                self.hot().fmov_w_s(10, rp as u32);
-                            } else {
-                                self.hot().ldr_w(10, 23, right_off);
-                            }
-                        }
-                    }
-                    self.hot().orr_w_imm(11, WZR, 0x007F_FFFF);
-                    self.hot().and_w_imm(12, 9, 0x7FFF_FFFF);
-                    self.hot().sub_w_imm(12, 12, 1);
-                    self.hot().cmp_w(12, 11);
-                    if right != dst {
-                        self.hot().and_w_imm(12, 10, 0x7FFF_FFFF);
-                        self.hot().sub_w_imm(12, 12, 1);
-                        self.hot().ccmp_w_reg(12, 11, 0, CC_HS);
-                    }
-                    self.emit_cold_b(CC_LO, slow_lbl);
-                    let s_dst = if let Some(dp) = dst_p {
-                        dp as u32
-                    } else {
-                        self.hot().fmov_s_w(0, 9);
-                        0
-                    };
-                    let s_rhs = if right == dst {
-                        s_dst
-                    } else if let Some(rp) = rhs_p {
-                        rp as u32
-                    } else {
-                        self.hot().fmov_s_w(1, 10);
-                        1
-                    };
-                    if unary == 0x0EB4_0AC0 {
-                        self.hot().fcmpe_s(s_dst, s_rhs);
-                    } else {
-                        self.hot().fcmp_s(s_dst, s_rhs);
-                    }
+                    self.emit_vcmp32_exact(dst as usize, right as usize, unary == 0x0EB4_0AC0, slow_lbl);
                     self.hot().mrs_nzcv(12);
                     if self.plan.use_fpscr_cache {
                         self.hot().ldr_w(10, 23, OFF_GUEST_FPSCR);
@@ -1744,11 +1688,85 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.emit_refresh_fpscr_cache(false);
     }
 
+    /// `FCMP(E)` of guest `s{dst}` with `s{right}`, exact against the reference model, which
+    /// never flushes VCMP operands while the host flushes them under FPCR.FZ. Flushing can
+    /// only turn an order into equality, so only an EQ result needs a look: identical bits,
+    /// or two zeros, are equal in the reference too; anything else had a denormal and goes to
+    /// `slow_lbl`. The checks run in `.cold`, which redoes the compare and comes back.
+    /// Leaves the host NZCV of the compare; uses s0, s1 and w9-w12 as scratch.
+    fn emit_vcmp32_exact(&mut self, dst: usize, right: usize, is_vcmpe: bool, slow_lbl: LabelId) {
+        let dst_off = OFF_GUEST_VFP + (dst as u32) * 4;
+        let right_off = OFF_GUEST_VFP + (right as u32) * 4;
+        let dst_p = self.plan.vfp_map[dst].map(u32::from);
+        let rhs_p = self.plan.vfp_map[right].map(u32::from);
+        let (s_dst, s_rhs) = match (dst_p, rhs_p) {
+            _ if right == dst => {
+                let s = dst_p.unwrap_or_else(|| {
+                    self.hot().ldr_s(0, 23, dst_off);
+                    0
+                });
+                (s, s)
+            }
+            (None, None) if right == dst + 1 => {
+                self.hot().ldp_s(0, 1, 23, dst_off as i32);
+                (0, 1)
+            }
+            (None, None) if dst == right + 1 => {
+                self.hot().ldp_s(1, 0, 23, right_off as i32);
+                (0, 1)
+            }
+            _ => {
+                let sd = dst_p.unwrap_or_else(|| {
+                    self.hot().ldr_s(0, 23, dst_off);
+                    0
+                });
+                let sr = rhs_p.unwrap_or_else(|| {
+                    self.hot().ldr_s(1, 23, right_off);
+                    1
+                });
+                (sd, sr)
+            }
+        };
+        // Directly into body so the hardware NZCV of the compare stays live after it.
+        if is_vcmpe {
+            self.scratch.body.fcmpe_s(s_dst, s_rhs);
+        } else {
+            self.scratch.body.fcmp_s(s_dst, s_rhs);
+        }
+        if right == dst {
+            return; // x == x holds in both models, denormal or not
+        }
+        let eq_lbl = self.new_label();
+        let same_lbl = self.new_label();
+        let back_lbl = self.new_label();
+        if self.small_function {
+            self.scratch.body.b_cond_lbl(CC_EQ, eq_lbl);
+        } else {
+            self.scratch.body.b_cond_lbl(CC_NE, back_lbl);
+            self.scratch.body.b_lbl(eq_lbl);
+        }
+        self.scratch.body.bind(back_lbl);
+        self.clear_recent();
+        self.scratch.cold.bind(eq_lbl);
+        self.scratch.cold.fmov_w_s(9, s_dst);
+        self.scratch.cold.fmov_w_s(10, s_rhs);
+        self.scratch.cold.cmp_w(9, 10);
+        self.scratch.cold.b_cond_lbl(CC_EQ, same_lbl);
+        self.scratch.cold.orr_w(12, 9, 10);
+        self.scratch.cold.tst_w_imm(12, 0x7FFF_FFFF);
+        self.emit_cold_b_to_cold(CC_NE, slow_lbl);
+        self.scratch.cold.bind(same_lbl);
+        if is_vcmpe {
+            self.scratch.cold.fcmpe_s(s_dst, s_rhs);
+        } else {
+            self.scratch.cold.fcmp_s(s_dst, s_rhs);
+        }
+        self.scratch.cold.b_lbl(back_lbl);
+    }
+
     pub fn emit_fused_vcmp_vmrs(&mut self, vcmp_raw: u32, vcmp_pc: u32, fpscr_nzcv_dead: bool) {
         let dst = ((((vcmp_raw >> 12) & 0xF) * 2) + ((vcmp_raw >> 22) & 1)) as usize;
         let right = (((vcmp_raw & 0xF) * 2) + ((vcmp_raw >> 5) & 1)) as usize;
-        let dst_off = OFF_GUEST_VFP + (dst as u32) * 4;
-        let right_off = OFF_GUEST_VFP + (right as u32) * 4;
         let is_vcmpe = (vcmp_raw & 0x0FBF_0FD0) == 0x0EB4_0AC0;
         let slow_lbl = self.new_label();
         let done_lbl = self.new_label();
@@ -1764,63 +1782,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.emit_materialize_nzcv();
         }
         self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
-        let dst_p = self.plan.vfp_map[dst];
-        let rhs_p = self.plan.vfp_map[right];
-        if dst_p.is_none() && rhs_p.is_none() {
-            if right == dst {
-                self.hot().ldr_w(9, 23, dst_off);
-            } else if right == dst + 1 {
-                self.hot().ldp_w(9, 10, 23, dst_off as i32);
-            } else if dst == right + 1 {
-                self.hot().ldp_w(10, 9, 23, right_off as i32);
-            } else {
-                self.hot().ldr_w(9, 23, dst_off);
-                self.hot().ldr_w(10, 23, right_off);
-            }
-        } else {
-            if let Some(dp) = dst_p {
-                self.hot().fmov_w_s(9, dp as u32);
-            } else {
-                self.hot().ldr_w(9, 23, dst_off);
-            }
-            if right != dst {
-                if let Some(rp) = rhs_p {
-                    self.hot().fmov_w_s(10, rp as u32);
-                } else {
-                    self.hot().ldr_w(10, 23, right_off);
-                }
-            }
-        }
-        self.hot().orr_w_imm(11, WZR, 0x007F_FFFF);
-        self.hot().and_w_imm(12, 9, 0x7FFF_FFFF);
-        self.hot().sub_w_imm(12, 12, 1);
-        self.hot().cmp_w(12, 11);
-        if right != dst {
-            self.hot().and_w_imm(12, 10, 0x7FFF_FFFF);
-            self.hot().sub_w_imm(12, 12, 1);
-            self.hot().ccmp_w_reg(12, 11, 0, CC_HS);
-        }
-        self.emit_cold_b(CC_LO, slow_lbl);
-        let s_dst = if let Some(dp) = dst_p {
-            dp as u32
-        } else {
-            self.hot().fmov_s_w(0, 9);
-            0
-        };
-        let s_rhs = if right == dst {
-            s_dst
-        } else if let Some(rp) = rhs_p {
-            rp as u32
-        } else {
-            self.hot().fmov_s_w(1, 10);
-            1
-        };
-        // Emit directly into body so hardware NZCV stays live across done_lbl.
-        if is_vcmpe {
-            self.scratch.body.fcmpe_s(s_dst, s_rhs);
-        } else {
-            self.scratch.body.fcmp_s(s_dst, s_rhs);
-        }
+        self.emit_vcmp32_exact(dst, right, is_vcmpe, slow_lbl);
         if !elide_fpscr {
             let nzcv_w = if self.uses_flags {
                 self.touched_w24 = true;

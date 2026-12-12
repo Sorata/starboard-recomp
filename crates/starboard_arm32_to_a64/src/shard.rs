@@ -13237,4 +13237,91 @@ mod tests {
         let str_blim_cnt = words.iter().filter(|&&w| w == 0xB900_4E9F).count();
         assert_eq!(str_blim_cnt, 1, "CL-1b: expected exactly 1 shared `str wzr, [x20, #76]` in ShardHelper::Blim (got {str_blim_cnt})");
     }
+
+    #[test]
+    fn test_vcmp_f32_checks_only_equal_results() {
+        // The reference model never flushes VCMP operands; the host flushes them under FZ, which
+        // can only turn an order into equality. So the hot path is `ldp s0, s1; fcmp(e) s0, s1;
+        // b.eq` and only EQ looks at the bits in `.cold` (redoing the compare there).
+        let pc0 = 0x0010_0700u32;
+        let pc1 = 0x0010_0800u32;
+        let leaf = |pc: u32, name: &str, ops: &[u32]| IrFunction {
+            name: name.into(),
+            symbol: format!("ExecuteFunction_{pc:08X}"),
+            entry: pc,
+            blocks: vec![IrBlock {
+                pc,
+                end_pc: pc + 4 * ops.len() as u32,
+                insns: ops.iter().enumerate().map(|(i, &raw)| IrInsn { pc: pc + 4 * i as u32, raw }).collect(),
+                successors: vec![IrEdge {
+                    kind: EdgeKind::Return,
+                    site: pc + 4 * (ops.len() as u32 - 1),
+                    target: None,
+                    has_cond: false,
+                }],
+            }],
+            dispatch_entries: vec![pc],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+        let funcs = vec![
+            // vcmpe.f32 s1, s2; vmrs APSR_nzcv, fpscr; movgt r0, #1; bx lr
+            leaf(pc0, "fn_vcmpe_fused", &[0xEEF4_0AC1, 0xEEF1_FA10, 0xC3A0_0001, 0xE12F_FF1E]),
+            // vcmp.f32 s3, s4; vcmp.f32 s5, s5; bx lr
+            leaf(pc1, "fn_vcmp_alone", &[0xEEF4_1A42, 0xEEF4_2A62, 0xE12F_FF1E]),
+        ];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let text = |idx: usize| -> Vec<u32> {
+            let (elf, _) = compile_shard_to_elf(77 + idx, &funcs, &[idx], &ctx, true, None).unwrap();
+            let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+            let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+            let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+            let mut out = Vec::new();
+            for sec in 0..shnum {
+                let off = shoff + sec * shentsize;
+                let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+                let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+                if sh_type == 1 && (sh_flags & 4) != 0 {
+                    let s_off = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                    let s_sz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                    out.extend(elf[s_off..s_off + s_sz].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+                }
+            }
+            out
+        };
+        let is_ldp_s = |w: u32| (w & 0xFFC0_0000) == 0x2D40_0000;
+        let is_b_eq = |w: u32| (w & 0xFF00_001F) == 0x5400_0000;
+        let old_mask = 0x3200_5BEBu32; // orr w11, wzr, #0x7fffff: the old denormal range check
+        for (idx, cmp) in [(0usize, 0x1E21_2010u32), (1, 0x1E21_2000)] {
+            let w = text(idx);
+            let hot = (1..w.len() - 1).any(|i| w[i] == cmp && is_ldp_s(w[i - 1]) && is_b_eq(w[i + 1]));
+            assert!(hot, "function {idx}: expected `ldp s0, s1, [x23, #..]; fcmp(e) s0, s1; b.eq`");
+            assert_eq!(w.iter().filter(|&&x| x == cmp).count(), 2, "function {idx}: the hot compare and its `.cold` redo");
+            assert!(!w.contains(&old_mask), "function {idx}: no denormal range check on the hot path");
+        }
+        // `vcmp s5, s5`: equal whatever the value, so `fcmp sN, sN` with no EQ check after it.
+        let w = text(1);
+        let self_cmp = (0..w.len() - 1).any(|i| {
+            (w[i] & 0xFFE0_FC1F) == 0x1E20_2000 && ((w[i] >> 16) & 31) == ((w[i] >> 5) & 31) && !is_b_eq(w[i + 1])
+        });
+        assert!(self_cmp, "vcmp of a register with itself compares it directly");
+    }
 }
