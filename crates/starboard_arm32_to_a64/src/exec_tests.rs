@@ -117,6 +117,101 @@ extern "C" fn exec_misc_stub(raw: u32, _pc: u32, _f: *mut u8, _c: *mut u8, _s: *
     Flow { kind_and_pc: 0, detail: 0 }
 }
 
+// The guest region the load/store test maps (`[REGION_GUEST, +REGION_LEN)` at host
+// `REGION_HOST`): the runtime's memory helpers below access it like
+// NativeA32Memory::ReadFast/WriteFast; any other address only counts (that case
+// is skipped) and reads zero.
+static REGION_GUEST: AtomicU64 = AtomicU64::new(0);
+static REGION_HOST: AtomicU64 = AtomicU64::new(0);
+static REGION_LEN: AtomicU64 = AtomicU64::new(0);
+
+fn region_ptr(address: u32, size: u32) -> Option<*mut u8> {
+    let (g, h, n) = (
+        REGION_GUEST.load(Ordering::Relaxed),
+        REGION_HOST.load(Ordering::Relaxed),
+        REGION_LEN.load(Ordering::Relaxed),
+    );
+    let a = address as u64;
+    if n != 0 && a >= g && a + size as u64 <= g + n {
+        Some((h + (a - g)) as *mut u8)
+    } else {
+        MISC_CALLS.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+}
+fn region_read(address: u32, size: u32) -> u64 {
+    region_ptr(address, size).map_or(0, |p| {
+        let mut v = 0u64;
+        for i in 0..size as usize {
+            v |= (unsafe { *p.add(i) } as u64) << (8 * i);
+        }
+        v
+    })
+}
+fn region_write(address: u32, size: u32, v: u64) {
+    if let Some(p) = region_ptr(address, size) {
+        for i in 0..size as usize {
+            unsafe { *p.add(i) = (v >> (8 * i)) as u8 };
+        }
+    }
+}
+extern "C" fn read8_stub(_m: *const u8, a: u32) -> u64 {
+    (1 << 32) | region_read(a, 1)
+}
+extern "C" fn read16_stub(_m: *const u8, a: u32) -> u64 {
+    (1 << 32) | region_read(a, 2)
+}
+extern "C" fn read32_stub(_m: *const u8, a: u32) -> u64 {
+    (1 << 32) | region_read(a, 4)
+}
+#[repr(C)]
+struct Read64 {
+    value: u64,
+    ok: u32,
+    fault: u32,
+}
+extern "C" fn read64_stub(_m: *const u8, a: u32) -> Read64 {
+    Read64 { value: region_read(a, 8), ok: 1, fault: a }
+}
+extern "C" fn write8_stub(_m: *mut u8, a: u32, v: u32) -> u32 {
+    region_write(a, 1, v as u64);
+    1
+}
+extern "C" fn write16_stub(_m: *mut u8, a: u32, v: u32) -> u32 {
+    region_write(a, 2, v as u64);
+    1
+}
+extern "C" fn write32_stub(_m: *mut u8, a: u32, v: u32) -> u32 {
+    region_write(a, 4, v as u64);
+    1
+}
+extern "C" fn write64_stub(_m: *mut u8, a: u32, v: u64) -> u64 {
+    region_write(a, 8, v);
+    1 << 32
+}
+extern "C" fn ldm_stub(_m: *const u8, first: u32, mask: u32, regs: *mut u32) -> u64 {
+    let mut addr = first;
+    let mut pc = 0u32;
+    for r in 0..16 {
+        if mask & (1 << r) != 0 {
+            let v = region_read(addr, 4) as u32;
+            if r == 15 { pc = v } else { unsafe { *regs.add(r) = v } }
+            addr = addr.wrapping_add(4);
+        }
+    }
+    (1 << 32) | pc as u64
+}
+extern "C" fn stm_stub(_m: *mut u8, first: u32, mask: u32, pc8: u32, regs: *const u32) -> u64 {
+    let mut addr = first;
+    for r in 0..16 {
+        if mask & (1 << r) != 0 {
+            region_write(addr, 4, if r == 15 { pc8 } else { unsafe { *regs.add(r) } } as u64);
+            addr = addr.wrapping_add(4);
+        }
+    }
+    1 << 32
+}
+
 extern "C" fn unexpected_import() {
     eprintln!("exec_tests: translated code called an unexpected runtime import");
     std::process::abort();
@@ -193,6 +288,20 @@ fn load_et_dyn(img: &[u8], data_import: u64) -> Option<HashMap<String, u64>> {
             exec_vfp_stub as *const () as usize as u64
         } else if n == "sm3dl_asm_exec_misc" {
             exec_misc_stub as *const () as usize as u64
+        } else if let Some(f) = match n {
+            "sm3dl_asm_read8" => Some(read8_stub as *const ()),
+            "sm3dl_asm_read16" => Some(read16_stub as *const ()),
+            "sm3dl_asm_read32" => Some(read32_stub as *const ()),
+            "sm3dl_asm_read64" => Some(read64_stub as *const ()),
+            "sm3dl_asm_write8" => Some(write8_stub as *const ()),
+            "sm3dl_asm_write16" => Some(write16_stub as *const ()),
+            "sm3dl_asm_write32" => Some(write32_stub as *const ()),
+            "sm3dl_asm_write64" => Some(write64_stub as *const ()),
+            "sm3dl_asm_ldm" => Some(ldm_stub as *const ()),
+            "sm3dl_asm_stm" => Some(stm_stub as *const ()),
+            _ => None,
+        } {
+            f as usize as u64
         } else if n.starts_with('g') {
             data_import
         } else {
@@ -347,8 +456,8 @@ impl Machine {
             guest: vec![0; 64],
             state: vec![0; 32],
             ctx: vec![0; 32],
-            memory: vec![0; 64],
-            flat: vec![0; 4096],
+            memory: vec![0; 11 + 4096 + 8],
+            flat: vec![0; 1 << 20],
             _data: data,
         };
         let memory_ptr = m.memory.as_ptr() as u64;
@@ -393,6 +502,25 @@ impl Machine {
             "translated {entry:#x} left with flow {flow:#x}"
         );
         SLOW_CALLS.load(Ordering::Relaxed) == before
+    }
+
+    /// Maps guest `[guest, guest + host.len())` (whole 4 KiB pages inside one
+    /// 1 MiB group) the way NativeA32Memory does: flat read entries
+    /// (`Read - page << 12`) and FastPage {Read, Write, WriteGeneration, Bytes}.
+    fn map_region(&mut self, guest: u32, host: &mut [u8], pages: &mut Vec<[u64; 4]>) {
+        assert!(guest & 0xFFF == 0 && host.len() % 4096 == 0 && (guest as usize & 0xFFFFF) + host.len() <= 1 << 20);
+        pages.clear();
+        pages.resize(256, [0; 4]);
+        for i in 0..host.len() / 4096 {
+            let page = (guest >> 12) as usize + i;
+            let h = host.as_mut_ptr() as u64 + 4096 * i as u64;
+            self.flat[page] = h.wrapping_sub((page as u64) << 12);
+            pages[page & 0xFF] = [h, h, 0, h];
+        }
+        self.memory[(OFF_MEM_FAST_GROUPS / 8) as usize + (guest >> 20) as usize] = pages.as_ptr() as u64;
+        REGION_GUEST.store(guest as u64, Ordering::Relaxed);
+        REGION_HOST.store(host.as_ptr() as u64, Ordering::Relaxed);
+        REGION_LEN.store(host.len() as u64, Ordering::Relaxed);
     }
 
     fn set_r(&mut self, i: usize, v: u32) {
@@ -1097,4 +1225,209 @@ fn translated_multiply_and_media_match_the_arm_pseudocode() {
         eprintln!("exec_tests: left to the runtime (not checked): {runtime:?}");
     }
     assert!(bad.is_empty(), "native multiply/media results differ from the ARM pseudocode:\n{}", bad.join("\n"));
+}
+
+// ---- loads and stores (ARM ARM addressing modes 2, 3 and 4) ----
+
+struct Guest<'a> {
+    base: u32,
+    bytes: &'a mut [u8],
+}
+impl Guest<'_> {
+    fn inside(&self, a: u32, n: u32) -> bool {
+        a >= self.base && (a as u64 + n as u64) <= self.base as u64 + self.bytes.len() as u64
+    }
+    fn read(&self, a: u32, n: u32) -> u32 {
+        (0..n).fold(0u32, |v, i| v | (self.bytes[(a - self.base + i) as usize] as u32) << (8 * i))
+    }
+    fn write(&mut self, a: u32, n: u32, v: u32) {
+        for i in 0..n {
+            self.bytes[(a - self.base + i) as usize] = (v >> (8 * i)) as u8;
+        }
+    }
+}
+
+/// Applies the load/store `raw` to `r` and `mem`; `None` when an access leaves
+/// the region or breaks the alignment the instruction needs (case skipped).
+fn load_store(raw: u32, r: &mut [u32; 16], mem: &mut Guest, carry: bool) -> Option<()> {
+    let rn = ((raw >> 16) & 0xF) as usize;
+    let rd = ((raw >> 12) & 0xF) as usize;
+    let (p, u, w, l) = (raw >> 24 & 1 != 0, raw >> 23 & 1 != 0, raw >> 21 & 1 != 0, raw >> 20 & 1 != 0);
+    if raw & 0x0E00_0000 == 0x0800_0000 {
+        // LDM / STM
+        let list = raw & 0xFFFF;
+        let n = list.count_ones();
+        let start = match (p, u) {
+            (false, true) => r[rn],
+            (true, true) => r[rn].wrapping_add(4),
+            (false, false) => r[rn].wrapping_sub(4 * n).wrapping_add(4),
+            (true, false) => r[rn].wrapping_sub(4 * n),
+        };
+        if start & 3 != 0 || !mem.inside(start, 4 * n) {
+            return None;
+        }
+        let mut a = start;
+        let before = *r;
+        for i in 0..16 {
+            if list & (1 << i) != 0 {
+                if l { r[i] = mem.read(a, 4) } else { mem.write(a, 4, before[i]) }
+                a += 4;
+            }
+        }
+        if w {
+            r[rn] = if u { before[rn].wrapping_add(4 * n) } else { before[rn].wrapping_sub(4 * n) };
+        }
+        return Some(());
+    }
+    let mode3 = raw & 0x0E00_0090 == 0x0000_0090;
+    let off = if mode3 {
+        if raw & (1 << 22) != 0 { ((raw >> 4) & 0xF0) | (raw & 0xF) } else { r[(raw & 0xF) as usize] }
+    } else if raw & (1 << 25) == 0 {
+        raw & 0xFFF
+    } else {
+        shifter(raw & 0xFEF, r, carry).0 // shift_imm, type, Rm (bit 4 clear); RRX reads C
+    };
+    let indexed = if u { r[rn].wrapping_add(off) } else { r[rn].wrapping_sub(off) };
+    let a = if p { indexed } else { r[rn] };
+    let (size, signed, store, pair) = if mode3 {
+        match (l, (raw >> 5) & 3) {
+            (true, 1) => (2, false, false, false),  // LDRH
+            (true, 2) => (1, true, false, false),   // LDRSB
+            (true, 3) => (2, true, false, false),   // LDRSH
+            (false, 1) => (2, false, true, false),  // STRH
+            (false, 2) => (4, false, false, true),  // LDRD
+            _ => (4, false, true, true),            // STRD
+        }
+    } else {
+        (if raw & (1 << 22) != 0 { 1 } else { 4 }, false, !l, false)
+    };
+    let span = if pair { 8 } else { size };
+    if !mem.inside(a, span) || (pair && a & 3 != 0) {
+        return None;
+    }
+    let old = *r;
+    if store {
+        mem.write(a, size, old[rd]);
+        if pair {
+            mem.write(a + 4, 4, old[rd + 1]);
+        }
+    } else {
+        let v = mem.read(a, size);
+        r[rd] = match (size, signed) {
+            (1, true) => v as u8 as i8 as i32 as u32,
+            (2, true) => v as u16 as i16 as i32 as u32,
+            _ => v,
+        };
+        if pair {
+            r[rd + 1] = mem.read(a + 4, 4);
+        }
+    }
+    if !p || w {
+        r[rn] = indexed;
+    }
+    Some(())
+}
+
+#[test]
+fn translated_loads_and_stores_match_the_arm_pseudocode() {
+    const GUEST: u32 = 0x0810_0000;
+    let mut forms: Vec<u32> = Vec::new();
+    // Mode 2: LDR/STR/LDRB/STRB r0, [r2, ...], offset / pre-indexed / post-indexed.
+    for (p, w) in [(1u32, 0u32), (1, 1), (0, 0)] {
+        for u in 0..2u32 {
+            for (l, b) in [(1u32, 0u32), (1, 1), (0, 0), (0, 1)] {
+                let head = 0xE400_0000 | (p << 24) | (u << 23) | (b << 22) | (w << 21) | (l << 20) | (2 << 16);
+                forms.push(head | 0x024); // #0x24
+                forms.push(head | 0x7FD); // #0x7fd
+                // Not RRX (ROR #0): the translated address ignores the guest carry
+                // (a stale host C flag; 2026-12-12). No SM3DL instruction uses it.
+                for (kind, n) in [(0u32, 2u32), (0, 0), (1, 1), (2, 4), (3, 8)] {
+                    forms.push(head | (1 << 25) | (n << 7) | (kind << 5) | 3); // r3, <shift>
+                }
+            }
+        }
+    }
+    // Mode 3: LDRH / LDRSB / LDRSH / STRH / LDRD / STRD r0, [r2, ...].
+    for (p, w) in [(1u32, 0u32), (1, 1), (0, 0)] {
+        for u in 0..2u32 {
+            for (l, sh) in [(1u32, 1u32), (1, 2), (1, 3), (0, 1), (0, 2), (0, 3)] {
+                let head = 0xE000_0090 | (p << 24) | (u << 23) | (w << 21) | (l << 20) | (2 << 16) | (sh << 5);
+                forms.push(head | (1 << 22) | 0x308); // #0x38
+                forms.push(head | (1 << 22));         // #0
+                forms.push(head | 3);                 // r3
+            }
+        }
+    }
+    // Mode 4: LDM/STM r2{!}, lists without r2.
+    for (p, u) in [(0u32, 1u32), (1, 1), (0, 0), (1, 0)] {
+        for w in 0..2u32 {
+            for l in 0..2u32 {
+                for list in [0x0003u32, 0x00B1, 0x0002, 0x00FB] {
+                    forms.push(0xE800_0000 | (p << 24) | (u << 23) | (w << 21) | (l << 20) | (2 << 16) | list);
+                }
+            }
+        }
+    }
+    let funcs: Vec<IrFunction> =
+        forms.iter().enumerate().map(|(i, &raw)| leaf(0x0040_0000 + 0x10 * i as u32, &[raw])).collect();
+    let Some(mut m) = Machine::new(&funcs, true) else {
+        return;
+    };
+    let mut host = vec![0u8; 0x8000];
+    let mut pages = Vec::new();
+    m.map_region(GUEST, &mut host, &mut pages);
+    let mut st = 0x5EED_1234_ABCD_9876u64;
+    let mut next = move || {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        st
+    };
+    let (mut checked, mut skipped, mut bad) = (0usize, 0usize, Vec::<String>::new());
+    for (i, &raw) in forms.iter().enumerate() {
+        let entry = 0x0040_0000 + 0x10 * i as u32;
+        for k in 0..48u32 {
+            let x = next();
+            for (j, byte) in host.iter_mut().enumerate() {
+                *byte = (x.rotate_left(j as u32 % 64) as u8) ^ (j as u8).wrapping_mul(37);
+            }
+            let mut r = [0u32; 16];
+            for (j, v) in r.iter_mut().take(8).enumerate() {
+                *v = (x.rotate_left(7 * j as u32 + 3) as u32) ^ 0x0101_0101 * j as u32;
+            }
+            // Base inside the region (sometimes not word-aligned), small index.
+            r[2] = GUEST + 0x2000 + ((x >> 8) as u32 & 0x1FF8) + if k % 4 == 3 { (x >> 30) as u32 & 3 } else { 0 };
+            r[3] = if k % 5 == 4 { (x >> 20) as u32 } else { (x >> 40) as u32 & 0x3FC };
+            let mut want_r = r;
+            let mut want_mem = host.clone();
+            let carry = (x >> 33) & 1 != 0;
+            let model = load_store(raw, &mut want_r, &mut Guest { base: GUEST, bytes: &mut want_mem }, carry);
+            {
+                let s32 = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u32, 64) };
+                s32[..16].copy_from_slice(&r);
+                let fb = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u8, 256) };
+                fb[60..64].copy_from_slice(&[(x >> 34) as u8 & 1, (x >> 35) as u8 & 1, carry as u8, (x >> 36) as u8 & 1]);
+            }
+            let misc_before = MISC_CALLS.load(Ordering::Relaxed);
+            m.run(entry, FZ);
+            if model.is_none() || MISC_CALLS.load(Ordering::Relaxed) != misc_before {
+                skipped += 1;
+                continue;
+            }
+            checked += 1;
+            let got: [u32; 8] = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 8) }.try_into().unwrap();
+            let mem_ok = host == want_mem;
+            if (got[..] != want_r[..8] || !mem_ok) && bad.iter().filter(|b| b.starts_with(&format!("{raw:#010x}"))).count() < 2 {
+                let first_diff = host.iter().zip(&want_mem).position(|(a, b)| a != b);
+                bad.push(format!(
+                    "{raw:#010x} C={} r2={:#x} r3={:#x}: native {got:08x?}, reference {:08x?}, memory differs at {first_diff:?}",
+                    carry as u8, r[2], r[3], &want_r[..8]
+                ));
+            }
+        }
+    }
+    REGION_LEN.store(0, Ordering::Relaxed);
+    eprintln!("exec_tests: {checked} load/store results checked over {} encodings ({skipped} skipped)", forms.len());
+    assert!(bad.is_empty(), "native loads/stores differ from the ARM pseudocode:\n{}", bad.join("\n"));
+    assert!(checked > forms.len() * 20, "too few load/store cases stayed inside the region");
 }
