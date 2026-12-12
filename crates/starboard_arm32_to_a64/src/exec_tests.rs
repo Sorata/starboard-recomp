@@ -2869,6 +2869,25 @@ fn translated_string_loops_match_the_interpreter() {
     assert!(bad.is_empty(), "string loops differ:\n{}", bad.join("\n"));
 }
 
+#[test]
+fn translated_vstm_page_cross_regression() {
+    let _exclusive = exclusive();
+    // f0: push {r4-r11, lr}; add r11, r9, #0x4000; bl f1; pop {r4-r11, pc}
+    // f1: 3 nops; add r2, r2, r1; add r3, r3, r2; add r4, r4, r3; add r12, r12, r4;
+    //     stmdb r11!, {r0}; vstmia r11, {s6-s9}; 6 nops; bx lr
+    // The VSTM crosses a page: its slow path calls the two-page helper, which uses x15/x16
+    // for the second page. The leaf (too long to inline) reads no memory, so the planner
+    // had put r12 in one of them. The nops keep it out of the caller.
+    let nop = 0xE320_F000;
+    let programs: [(&str, Vec<u32>); 1] = [("a VSTM across a page in a leaf without reads", vec![
+        0xE92D_4FF0, 0xE289_B901, 0xEB00_0000, 0xE8BD_8FF0, nop, nop, nop, 0xE082_2001, 0xE083_3002, 0xE084_4003,
+        0xE08C_C004, 0xE92B_0001, 0xEC8B_3A04, nop, nop, nop, nop, nop, nop, 0xE12F_FF1E,
+    ])];
+    let (checked, bad) = regression_differences(&programs);
+    assert!(checked > 40, "too few runs");
+    assert!(bad.is_empty(), "VSTM page-cross regressions differ:\n{}", bad.join("\n"));
+}
+
 /// A tool, not a check: `MIN_CODE=<comma-separated hex words> cargo test -- --ignored
 /// minimize_a_failing_program --nocapture` replaces instructions of a program that
 /// differs from the interpreter with NOPs while it still differs, and prints what is left.

@@ -1113,7 +1113,18 @@ pub fn plan_function_resources_ex(
                 csgpr_pool.extend_from_slice(&[5, 17]);
             }
         }
-        if !needs_mem_reads {
+        // Not with a VSTM / VPUSH either: its slow path calls `ShardHelper::Vstm` directly (no
+        // `csw` wrapper), and the two-page path there uses x15/x16 for the second page, which
+        // would overwrite the guest registers held in them (found by the exec_tests fuzzer).
+        let has_vfp_block_store = func
+            .blocks
+            .iter()
+            .chain(inlined_bl_targets.values().filter_map(|t| {
+                program_info.and_then(|pi| pi.inline_leaves.get(t)).map(|lf| lf.blocks.iter())
+            }).flatten())
+            .flat_map(|b| b.insns.iter())
+            .any(|i| is_vfp_block_store(i.raw));
+        if !needs_mem_reads && !has_vfp_block_store {
             csgpr_pool.extend_from_slice(&[15, 16]);
         }
         // BV3: In read-only integer leaves (`total_call_sites == 0 && !needs_mem_writes && !needs_guest`),
@@ -1522,4 +1533,13 @@ pub fn plan_function_resources_ex(
         wcache_ptr_reg,
         stream_read_bases,
     }
+}
+
+/// A VSTM / VPUSH of single or double registers (IA, IA! or DB!), not a VSTR or a
+/// two-register VMOV.
+fn is_vfp_block_store(raw: u32) -> bool {
+    let pu = (raw >> 23) & 3;
+    (raw >> 28) != 0xF
+        && (raw & 0x0E10_0E00) == 0x0C00_0A00
+        && (pu == 1 || (pu == 2 && (raw >> 21) & 1 == 1))
 }
