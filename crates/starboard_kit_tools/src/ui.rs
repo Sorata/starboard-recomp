@@ -1,6 +1,6 @@
 //! Starboard (`starboard-nx/.github`) terminal theme.
 //!
-//! Zero-dependency ANSI formatting aligned with the `starboard-nx` brand palette:
+//! Zero-dependency ANSI formatting aligned with the Starboard brand palette:
 //! - Port / Joy-Con Red:      `#FF3B4E` (left horizon segment, `X` in `[NX]`, errors)
 //! - Starboard / Joy-Con Cyan:`#00C3E3` (right horizon segment, `N` in `[NX]`, step badges)
 //! - Sail White:              `#F8FAFC` (center horizon segment, headings)

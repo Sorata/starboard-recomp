@@ -1,7 +1,7 @@
 //! Zero-dependency AArch64 instruction encoder, DWARF `.eh_frame` builder,
 //! ELF64 relocatable object (`.o`) writer, and fast `.S` assembler.
 //!
-//! Designed as a reusable code-generation backend for `starboard-nx` Switch ports
+//! Designed as a reusable code-generation backend for Starboard Switch ports
 //! (3DS, Wii, and future static AOT recompilers).
 
 pub mod builder;

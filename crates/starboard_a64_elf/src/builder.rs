@@ -1,6 +1,6 @@
 //! Zero-allocation programmatic AArch64 machine-code + DWARF `.eh_frame` + ELF64 `.o` builder.
 //!
-//! Used directly by Crate 3 (`starboard_arm32_to_a64`) and future `starboard-nx`
+//! Used directly by Crate 3 (`starboard_arm32_to_a64`) and future Starboard
 //! static AOT compilers (3DS, Wii, etc.) to emit relocatable `.o` objects in memory
 //! without ever formatting or parsing `.S` assembly text.
 

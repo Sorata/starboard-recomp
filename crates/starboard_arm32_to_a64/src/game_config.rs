@@ -1,7 +1,7 @@
 //! Zero-dependency loader for `starboard-game.json` game port manifests.
 //!
 //! Decouples `starboard-recomp` (`starboard_arm32_to_a64` + `starboard_kit_tools`)
-//! from any specific 3DS game so every title under `starboard-nx` supplies its
+//! from any specific 3DS game so every title under Starboard supplies its
 //! own supported dump hashes, native-override ABI access summaries, host-written
 //! `.text` literal exclusions, SD card paths, and default Switch config files.
 

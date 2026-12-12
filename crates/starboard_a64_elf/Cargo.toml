@@ -3,7 +3,7 @@ name = "starboard_a64_elf"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "Zero-dependency AArch64 machine-code encoder, ELF64 relocatable object writer, and fast .S assembler for starboard-nx Switch ports."
+description = "Zero-dependency AArch64 machine-code encoder, ELF64 relocatable object writer, and fast .S assembler for Starboard Switch ports."
 
 [lib]
 name = "starboard_a64_elf"

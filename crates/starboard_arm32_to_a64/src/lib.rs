@@ -2,7 +2,7 @@
 //!
 //! Game-agnostic library (`ExternalAccess` & `LiteralImage` excluded ranges are
 //! passed in via config) so it is directly reusable across all 3DS Switch ports
-//! under `starboard-nx`.
+//! under Starboard.
 
 pub mod abi;
 pub mod cpp_emitter;

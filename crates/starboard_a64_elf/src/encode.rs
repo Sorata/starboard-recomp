@@ -2,7 +2,7 @@
 //!
 //! Zero external dependencies. Covers the complete scalar integer, branch,
 //! memory (GPR + SIMD/FP S/D/Q), scalar floating-point, SIMD-scalar convert,
-//! and system register subset used by `starboard-nx` Switch ports.
+//! and system register subset used by Starboard Switch ports.
 
 #![allow(dead_code)]
 

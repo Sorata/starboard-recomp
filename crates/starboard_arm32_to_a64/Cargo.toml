@@ -3,7 +3,7 @@ name = "starboard_arm32_to_a64"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "Zero-dependency ARM32 -> AArch64 direct ELF64 .o static AOT compiler for starboard-nx Switch ports."
+description = "Zero-dependency ARM32 -> AArch64 direct ELF64 .o static AOT compiler for Starboard Switch ports."
 
 [dependencies]
 starboard_a64_elf = { path = "../starboard_a64_elf" }
