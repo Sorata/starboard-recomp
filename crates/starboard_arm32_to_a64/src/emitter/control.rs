@@ -1377,13 +1377,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         // Ordinary non-control terminal falling through (CE3b: apply CC2 dead-flag HW NZCV
         // consumption + drop dead HW-only NZCV before falling through to `ft`!).
-        let ft = block
-            .successors
-            .iter()
-            .find(|e| e.kind == EdgeKind::Fallthrough)
-            .unwrap()
-            .target
-            .unwrap();
+        let Some(ft) = block.successors.iter().find(|e| e.kind == EdgeKind::Fallthrough).and_then(|e| e.target) else {
+            // No fall-through edge: a BLX to Thumb code (cond 0xF, only a resume edge; Luigi's
+            // Mansion has them) or code that runs off its function. The instruction goes the way
+            // it goes elsewhere (the runtime takes what is not translated), then the runtime
+            // resumes after it.
+            self.emit_non_control(raw, pc);
+            self.emit_return_flow_imm(5, pc.wrapping_add(4), 0);
+            return;
+        };
         if cond < 0xE
             && self.uses_flags
             && !self.ctx.cfg.block_entry_hooks
