@@ -112,6 +112,7 @@ struct Flow {
 /// so it does no floating-point work.
 extern "C" fn exec_vfp_stub(_raw: u32, _pc: u32, _f: *mut u8, _c: *mut u8, _s: *mut u8, _m: u32) -> Flow {
     SLOW_CALLS.fetch_add(1, Ordering::Relaxed);
+    SKIPPED_WORK.fetch_add(1, Ordering::Relaxed);
     Flow { kind_and_pc: 0, detail: 0 }
 }
 
@@ -140,6 +141,7 @@ static MISC_LAST_RAW: AtomicU64 = AtomicU64::new(0);
 /// translator leaves to the runtime. Counted and left undone (that case is skipped).
 extern "C" fn exec_misc_stub(raw: u32, _pc: u32, _f: *mut u8, _c: *mut u8, _s: *mut u8) -> Flow {
     MISC_CALLS.fetch_add(1, Ordering::Relaxed);
+    SKIPPED_WORK.fetch_add(1, Ordering::Relaxed);
     MISC_LAST_RAW.store(raw as u64, Ordering::Relaxed);
     Flow { kind_and_pc: 0, detail: 0 }
 }
@@ -153,6 +155,13 @@ static REGION_HOST: AtomicU64 = AtomicU64::new(0);
 static REGION_LEN: AtomicU64 = AtomicU64::new(0);
 /// Accesses the runtime's memory helpers made inside the region.
 static REGION_ACCESSES: AtomicU64 = AtomicU64::new(0);
+/// Accesses outside it, the last such address, and how many instructions the stubs above
+/// had left undone by then (after one, the native state is no longer the program's).
+static REGION_WILD: AtomicU64 = AtomicU64::new(0);
+static REGION_WILD_ADDRESS: AtomicU64 = AtomicU64::new(0);
+static REGION_WILD_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Instructions the VFP and misc stubs left undone (they only count the call).
+static SKIPPED_WORK: AtomicU64 = AtomicU64::new(0);
 
 fn region_ptr(address: u32, size: u32) -> Option<*mut u8> {
     let (g, h, n) = (
@@ -166,8 +175,26 @@ fn region_ptr(address: u32, size: u32) -> Option<*mut u8> {
         Some((h + (a - g)) as *mut u8)
     } else {
         MISC_CALLS.fetch_add(1, Ordering::Relaxed);
+        REGION_WILD.fetch_add(1, Ordering::Relaxed);
+        REGION_WILD_ADDRESS.store(address as u64, Ordering::Relaxed);
+        REGION_WILD_SKIPPED.store(SKIPPED_WORK.load(Ordering::Relaxed), Ordering::Relaxed);
         None
     }
+}
+
+/// Whether native code reached an address outside the region (and the program's code page)
+/// since `before` = (wild accesses, skipped work) at the start of the run, with no stub having
+/// left an instruction undone first: in a run the interpreter finished inside them, a
+/// miscompiled address.
+fn went_wild(before: (u64, u64)) -> Option<u32> {
+    let wild = REGION_WILD_ADDRESS.load(Ordering::Relaxed) as u32;
+    (REGION_WILD.load(Ordering::Relaxed) != before.0
+        && REGION_WILD_SKIPPED.load(Ordering::Relaxed) == before.1
+        && !(PROGRAM_BASE..PROGRAM_BASE + 4096).contains(&wild))
+    .then_some(wild)
+}
+fn wild_mark() -> (u64, u64) {
+    (REGION_WILD.load(Ordering::Relaxed), SKIPPED_WORK.load(Ordering::Relaxed))
 }
 fn region_read(address: u32, size: u32) -> u64 {
     region_ptr(address, size).map_or(0, |p| {
@@ -3148,9 +3175,19 @@ fn translated_random_programs_match_an_arm_interpreter() {
             };
             m.set_slow_pages(FUZZ_GUEST, &mut host, &mut pages, slow_read, slow_write);
             let misc_before = MISC_CALLS.load(Ordering::Relaxed);
+            let wild_before = wild_mark();
             // Odd runs give each entry only 1-5 blocks: block-limit exits and resumes everywhere.
             let budget = if run % 2 == 1 { 1 + rng.below(5) } else { 1_000_000 };
             let fast = m.run_with_budget(PROGRAM_BASE, FZ, budget);
+            // Not a runtime path to skip: media instructions compiled as loads did this.
+            if let Some(wild) = went_wild(wild_before) {
+                if bad.len() < 6 {
+                    bad.push(format!(
+                        "program {programs} run {run} code {code:08x?}\n  start {start:08x?} flags {start_flags:?} slow pages r{slow_read:02x} w{slow_write:02x}: native code accessed {wild:#010x}, outside the region"
+                    ));
+                }
+                continue;
+            }
             if !fast || MISC_CALLS.load(Ordering::Relaxed) != misc_before {
                 skipped_runtime += 1;
                 continue; // the runtime ran (stubbed here)
@@ -3211,12 +3248,16 @@ fn run_program(code: &[u32], start: &[u32; 16], flags: [bool; 4], host: &mut Vec
     m.map_region(FUZZ_GUEST, host, &mut pages);
     m.set_start(start, flags, &start_s);
     let misc_before = MISC_CALLS.load(Ordering::Relaxed);
+    let wild_before = wild_mark();
     let fast = m.run(PROGRAM_BASE, FZ);
     REGION_LEN.store(0, Ordering::Relaxed);
+    let got: [u32; 15] = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 15) }.try_into().unwrap();
+    if went_wild(wild_before).is_some() {
+        return Some((got, r[..15].try_into().unwrap(), false)); // a failure, not a skip
+    }
     if !fast || MISC_CALLS.load(Ordering::Relaxed) != misc_before {
         return None;
     }
-    let got: [u32; 15] = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 15) }.try_into().unwrap();
     Some((got, r[..15].try_into().unwrap(), *host == want_mem && m.vfp_differences(&vfp).is_empty()))
 }
 
