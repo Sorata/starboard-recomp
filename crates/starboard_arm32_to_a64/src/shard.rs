@@ -743,6 +743,101 @@ mod tests {
     use crate::liveness::compute_interprocedural_flags;
     use crate::program_info::compute_asm_program_info;
 
+    /// Discovers `code` at 0x100000 and runs IR building and both emitters; false when one
+    /// of them panicked (an error is fine).
+    fn compiles_without_panic(code: &[u32], dir: &std::path::Path) -> bool {
+        use crate::cpp_emitter::{compile_program_to_cpp_dir, CppCompileOptions};
+        use starboard_ctr_discover::discover::discover_program;
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut exheader = vec![0u8; 0x400];
+        exheader[0x10..0x14].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        exheader[0x18..0x1C].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Ok((disc, _)) = discover_program(&bytes, &exheader, "title") else { return };
+            let funcs = crate::ir::build_ir_from_program(&disc, &bytes, None, &HashSet::new());
+            let mut opts = CompileOptions::default();
+            opts.shard_count = 1;
+            opts.jobs = 1;
+            let _ = compile_program_to_dir(&funcs, &[], &bytes, "p", "s", dir, &opts);
+            let mut cpp = CppCompileOptions::default();
+            cpp.shard_count = 1;
+            cpp.jobs = 1;
+            let _ = compile_program_to_cpp_dir(&funcs, &[], &bytes, "p", "s", dir, &cpp);
+        }))
+        .is_ok()
+    }
+
+    /// Arbitrary words in a program's code (data, Thumb interworking, coprocessor, system and
+    /// media encodings this translator never met in SM3DL): discovery, IR building and both
+    /// emitters must finish, with an error at most, never a panic. Luigi's Mansion stopped the
+    /// translator this way (a BLX to Thumb code at a block end). `ARBITRARY_N` programs (300)
+    /// from `ARBITRARY_SEED` (0).
+    #[test]
+    fn arbitrary_code_never_panics_the_compiler() {
+        let seed = std::env::var("ARBITRARY_SEED").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let mut st = 0x5DEE_CE66_D1CE_4E5Bu64 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut next = move || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
+        };
+        let dir = std::env::temp_dir().join(format!("starboard_arbitrary_code_{}", std::process::id()));
+        let mut panics = Vec::new();
+        let total = std::env::var("ARBITRARY_N").ok().and_then(|v| v.parse().ok()).unwrap_or(300usize);
+        for program in 0..total {
+            let n = 8 + (next() % 48) as usize;
+            let mut code = vec![0xE92D_4FF0u32]; // push {r4-r11, lr}
+            for i in 0..n {
+                let x = next();
+                let r = x as u32;
+                code.push(match (x >> 32) % 20 {
+                    0..=4 => r,                                         // anything
+                    5..=6 => 0xF000_0000 | (r & 0x0FFF_FFFF),           // unconditional space
+                    7..=8 => 0xEC00_0000 | (r & 0x03FF_FFFF),           // coprocessor, svc
+                    9..=11 => 0xE600_0010 | (r & 0x01FF_FFEF),          // media space
+                    12..=13 => 0xE100_0000 | (r & 0x00FF_FFFF),         // msr/mrs, q*, smul*, swp, ldrex, bx
+                    14 => 0xEB00_0000 | ((n - i) as u32 + (r & 7)),     // bl forward (maybe past the end)
+                    15 => 0x0A00_0000 | (r & 0xF000_0000) | (r & 0x00FF_FFFF), // b<cond> anywhere
+                    16 => 0xE12F_FF1E,                                  // bx lr
+                    17 => 0xE8BD_8FF0,                                  // pop {r4-r11, pc}
+                    _ => 0xE280_0000 | (r & 0x000F_FFFF),               // add rX, rY, #imm
+                });
+            }
+            code.push(0xE8BD_8FF0); // pop {r4-r11, pc}
+            for _ in 0..8 {
+                code.push(next() as u32); // a literal pool or the next function
+            }
+            if !compiles_without_panic(&code, &dir) && panics.len() < 4 {
+                panics.push(format!("program {program}: {code:08x?}"));
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(panics.is_empty(), "the compiler panicked on arbitrary code:\n{}", panics.join("\n"));
+    }
+
+    /// Encodings the arbitrary-code test found, each one the whole failing program after
+    /// minimization: UNPREDICTABLE register operands (r15 bases, destinations and pairs) in
+    /// a block and at its end, and a hint as the last word of the code.
+    #[test]
+    fn unpredictable_operands_and_last_word_hints_compile() {
+        let dir = std::env::temp_dir().join(format!("starboard_unpredictable_{}", std::process::id()));
+        for raw in [
+            0x082F_245Bu32, 0xE17F_B5D8, 0xE744_F418, 0xE12F_C3BC, 0x99BF_1CB6, 0xE18B_E6F9,
+            0xE180_F6D8, 0x77AF_FE49, 0xE1BF_38FC, 0x592F_37DB, 0x688F_81DB, 0xF57F_F01F,
+        ] {
+            for code in [
+                vec![0xE92D_4FF0, raw, 0xE8BD_8FF0],
+                vec![0xE92D_4FF0, raw, 0xE1A0_0000, 0xE8BD_8FF0],
+                vec![0xE92D_4FF0, 0xE1A0_0000, raw],
+            ] {
+                assert!(compiles_without_panic(&code, &dir), "{code:08x?}");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_stable_shard_index_matches_python() {
         assert_eq!(stable_shard_index(0x0010_0000, 16), 14);
