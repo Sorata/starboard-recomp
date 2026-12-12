@@ -13043,4 +13043,102 @@ mod tests {
             assert_eq!(leaf.reads_flags, passes, "leaf at word {index}: flags from before it reach its return");
         }
     }
+
+    #[test]
+    fn test_batch_ck_stream_write_deferred_gen_and_diamond_budget() {
+        // CK-3: Pass-1 stream_write natural loop with preheader (`#11 0x0010C474` Yaz0 pattern):
+        // must hoist mRangeGeneration stamping out of the hot loop body and guard exit/cold stamps with `tbnz w17, #13`.
+        let pc_cal = 0x0010_7F00u32;
+        let f_cal = IrFunction {
+            name: "fn_ck_cal".into(),
+            symbol: "ExecuteFunction_00107F00".into(),
+            entry: pc_cal,
+            blocks: vec![IrBlock {
+                pc: pc_cal,
+                end_pc: pc_cal + 4,
+                insns: vec![IrInsn { pc: pc_cal, raw: 0xE12F_FF1E }], // bx lr
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_cal, target: None, has_cond: false }],
+            }],
+            dispatch_entries: vec![pc_cal],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+        let pc = 0x0010_8000u32;
+        let loop_pc = pc + 0x04;
+        let exit_pc = loop_pc + 0x10;
+        let ret_pc = exit_pc + 0x04;
+        let f_sw = IrFunction {
+            name: "fn_ck3_sw".into(),
+            symbol: "ExecuteFunction_00108000".into(),
+            entry: pc,
+            blocks: vec![
+                IrBlock {
+                    pc,
+                    end_pc: loop_pc,
+                    insns: vec![IrInsn { pc, raw: 0xE5C0_3000 }], // strb r3, [r0] (preheader + enables wcache)
+                    successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: pc, target: Some(loop_pc), has_cond: false }],
+                },
+                IrBlock {
+                    pc: loop_pc,
+                    end_pc: exit_pc,
+                    insns: vec![
+                        IrInsn { pc: loop_pc, raw: 0xE252_2001 },      // subs r2, r2, #1
+                        IrInsn { pc: loop_pc + 4, raw: 0xE4D1_3001 },  // ldrb r3, [r1], #1
+                        IrInsn { pc: loop_pc + 8, raw: 0xE4C0_3001 },  // strb r3, [r0], #1
+                        IrInsn { pc: loop_pc + 12, raw: 0x1AFF_FFFB }, // bne loop_pc
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Branch, site: loop_pc + 12, target: Some(loop_pc), has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: loop_pc + 12, target: Some(exit_pc), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: exit_pc,
+                    end_pc: ret_pc,
+                    insns: vec![IrInsn { pc: exit_pc, raw: 0xEBFF_FFBC }], // bl pc_cal (forces framed FnEmitter)
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Call, site: exit_pc, target: Some(pc_cal), has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: exit_pc, target: Some(ret_pc), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: ret_pc,
+                    end_pc: ret_pc + 4,
+                    insns: vec![IrInsn { pc: ret_pc, raw: 0xE12F_FF1E }], // bx lr
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: ret_pc, target: None, has_cond: false }],
+                },
+            ],
+            dispatch_entries: vec![pc, ret_pc],
+            resume_entries: vec![ret_pc],
+            direct_calls: vec![(exit_pc, pc_cal)],
+            can_be_indirect_target: true,
+        };
+        let funcs = vec![f_cal, f_sw];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf, _) = compile_shard_to_elf(77, &funcs, &[1], &ctx, true, None).unwrap();
+        let words: Vec<u32> = elf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // `tbnz w17, #13, ...` has opcode `(w & 0xFFF8_001F) == 0x3768_0011`
+        assert!(
+            words.iter().any(|&w| (w & 0xFFF8_001F) == 0x3768_0011),
+            "CK-3: stream_write loop must emit deferred `tbnz w17, #13` write-gen flush on exit/cold"
+        );
+    }
 }

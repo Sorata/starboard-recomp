@@ -96,6 +96,33 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.emit_write_page_resolve_into(addr_w, span, slow_lbl, fp_scratch, 10)
     }
 
+    /// CK-3: Emit `.cold` deferred stream-write page stamp when `w17` bit 13 is clear
+    /// (meaning `fp_c` holds an active page written since the last stamp/poison).
+    /// Preserves NZCV flags and all GPRs except `x3`.
+    pub fn emit_cold_sw_deferred_flush(&mut self, fp_c: u32) {
+        let skip = self.new_label();
+        self.scratch.cold.tbnz_lbl(17, 13, skip);
+        self.scratch.cold.add_x_imm(3, 3, 1);
+        self.scratch.cold.stur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+        self.scratch.cold.str_x(3, fp_c, 16);
+        self.scratch.cold.cbnz_lbl(1, 3, skip);
+        self.scratch.cold.stur_b(WZR, 22, OFF_MEM_REL_VERSIONS_VALID);
+        self.scratch.cold.bind(skip);
+    }
+
+    /// CK-3: Emit inline `.hot` deferred stream-write page stamp on a loop fallthrough exit edge.
+    /// Preserves NZCV flags and all GPRs except `x3`.
+    pub fn emit_hot_sw_deferred_flush(&mut self, fp_c: u32) {
+        let skip = self.new_label();
+        self.hot().tbnz_lbl(17, 13, skip);
+        self.hot().add_x_imm(3, 3, 1);
+        self.hot().stur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+        self.hot().str_x(3, fp_c, 16);
+        self.hot().cbnz_lbl(1, 3, skip);
+        self.hot().stur_b(WZR, 22, OFF_MEM_REL_VERSIONS_VALID);
+        self.hot().bind(skip);
+    }
+
     pub fn emit_write_gen_update(
         &mut self,
         fp_reg: u32,
@@ -153,6 +180,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
     /// Append a cold call to a shard memory helper (handling hi16 trampolines & cs wrappers).
     pub fn append_shard_mem_call(&mut self, sh: ShardHelper, pc: u32, emit_cs_save: bool) {
+        if self.cur_sw_deferred_hdr.is_some() && !self.skip_cold_sw_flush {
+            let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
+            self.emit_cold_sw_deferred_flush(fp_c);
+        }
         let lo16 = pc & 0xFFFF;
         let hi16 = ((pc >> 16) & 0xFFFF) as u16;
         // Register shard helper + optional hi16 trampoline
@@ -181,6 +212,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mat = epi == self.epi_lbl && self.nzcv_in_hw_only;
         self.hot().b_lbl(lbl);
         self.scratch.cold.bind(lbl);
+        if self.cur_sw_deferred_hdr.is_some() && !self.skip_cold_sw_flush {
+            let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
+            self.emit_cold_sw_deferred_flush(fp_c);
+        }
         if mat {
             self.scratch.cold.mrs_nzcv(24);
             self.touched_w24 = true;
@@ -1593,15 +1628,23 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().add_w_imm(9, 9, imm);
                     self.hot().str_w(9, 21, OFF_STATE_R + (rn as u32) * 4);
                 }
-                if !self.x3_gen_valid {
-                    self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
-                    self.x3_gen_valid = true;
+                let defer_sw_gen = self.cur_sw_deferred_hdr.is_some();
+                if defer_sw_gen {
+                    self.hot().bind(done_lbl);
+                } else {
+                    if !self.x3_gen_valid {
+                        self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+                        self.x3_gen_valid = true;
+                    }
+                    self.emit_write_gen_update(fp_c, 1, done_lbl, true);
                 }
-                self.emit_write_gen_update(fp_c, 1, done_lbl, true);
                 self.clear_recent();
 
                 // Cold fast-reseed for write page (preserves src_w, x3)
                 self.scratch.cold.bind(reseed_lbl);
+                if defer_sw_gen {
+                    self.emit_cold_sw_deferred_flush(fp_c);
+                }
                 let dst_w_cold = if let Some(h) = self.plan.reg_map[rn as usize] {
                     h as u32
                 } else {
@@ -1637,7 +1680,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if size == 1 {
                     self.scratch.cold.and_w_imm(2, 2, 0xFF);
                 }
+                self.skip_cold_sw_flush = defer_sw_gen;
                 self.append_shard_mem_call(sh, pc, true);
+                self.skip_cold_sw_flush = false;
                 self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
                 self.scratch.cold.movz_w(17, 0x2000, 0);
                 if let Some(h) = self.plan.reg_map[rn as usize] {

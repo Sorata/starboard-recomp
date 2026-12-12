@@ -3625,6 +3625,14 @@ pub struct FnEmitter<'a, 'b> {
     pub cur_in_loop: bool,
     pub skip_vfp_fpscr_guard: bool,
     pub x3_gen_valid: bool,
+    /// CK-3: Deferred write-generation hoisting for pure `stream_write` natural loops.
+    pub sw_deferred_blk_to_hdr: HashMap<u32, u32>,
+    pub sw_exit_thunks: BTreeMap<(u32, u32), LabelId>,
+    pub cur_sw_deferred_hdr: Option<u32>,
+    pub skip_cold_sw_flush: bool,
+    /// CK-2: Join blocks whose sole preds are a fused `sign_mul_asr` diamond's deferred arms.
+    pub sign_diamond_fused_joins: HashSet<u32>,
+    pub pending_sign_diamond_fallthrough_join: Option<u32>,
     pub flags_dirty_in_block: bool,
     pub hw_entry_targets: BTreeSet<u32>,
     pub uses_vfp_slow: bool,
@@ -3905,7 +3913,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 for blk in blocks {
                     let bpc = blk.pc;
                     if (dirty_in[&bpc] || b_writes[&bpc])
-                        && liveness.block_live_out.get(&bpc).copied().unwrap_or(0xF) != 0
+                        && (liveness.block_live_out.get(&bpc).copied().unwrap_or(0xF) != 0
+                            || plan.inlined_bl_targets.contains_key(&bpc))
                     {
                         for &s in &b_succs[&bpc] {
                             if !dirty_in[&s]
@@ -5277,6 +5286,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             cur_in_loop: false,
             skip_vfp_fpscr_guard: false,
             x3_gen_valid: false,
+            sw_deferred_blk_to_hdr: HashMap::new(),
+            sw_exit_thunks: BTreeMap::new(),
+            cur_sw_deferred_hdr: None,
+            skip_cold_sw_flush: false,
+            sign_diamond_fused_joins: HashSet::new(),
+            pending_sign_diamond_fallthrough_join: None,
             flags_dirty_in_block: true,
             hw_entry_targets: BTreeSet::new(),
             uses_vfp_slow: false,
@@ -6046,28 +6061,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.clear_recent();
     }
 
-    /// CF2: Branchless if-conversion of signed `(a * x) / 2^k` and `x / 2^k` CFG diamonds:
-    /// `CMP r_x, #0; BGE/BLT` splitting into two single-exit blocks converging at `join_pc`
-    /// (`[shared insn]; RSB r_d, r_x, #0; [MUL r_d, r_m, r_d;] ASR r_d, r_d, #k; RSB r_d, r_d, #0`
-    /// vs `[shared insn]; [MUL r_d, r_m, r_x;] ASR r_d, r_d, #k`), eliminating 50%-entropy sign
-    /// branch mispredicts (e.g. `#3 0x001F9A24` DSP reverb inner loop) while preserving exact
-    /// `blocks_rem` (`w4`) parity via `cbz w4, cold_arm_blim; sub w4, w4, #1`.
-    fn try_emit_sign_mul_asr_diamond(
-        &mut self,
+    /// CK-2: Match a fusible `CMP r_x, #0; BGE/BLT` signed `(a * x) / 2^k` or `x / 2^k` CFG diamond.
+    /// Returns `(r_x, neg_pc, pos_pc, join_pc, shared_insn, r_d, opt_rm, shift_k, mul_pc)`.
+    fn match_sign_mul_asr_diamond(
+        &self,
         block: &IrBlock,
         cmp_insn: IrInsn,
         br_insn: IrInsn,
-    ) -> bool {
+    ) -> Option<(u8, u32, u32, u32, Option<IrInsn>, u8, Option<u8>, u32, u32)> {
         if (cmp_insn.raw & 0xFFF0_FFFF) != 0xE350_0000 {
-            return false;
+            return None;
         }
         let r_x = ((cmp_insn.raw >> 16) & 0xF) as u8;
         if r_x >= 15 {
-            return false;
+            return None;
         }
         let br_hi = br_insn.raw >> 24;
         if br_hi != 0xAA && br_hi != 0xBA {
-            return false;
+            return None;
         }
         let alt_pc = branch_target(br_insn.pc, br_insn.raw);
         let ft_pc = br_insn.pc.wrapping_add(4);
@@ -6082,12 +6093,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             || self.hw_ft_in_blocks.contains(&neg_pc)
             || self.hw_ft_in_blocks.contains(&pos_pc)
         {
-            return false;
+            return None;
         }
         let (Some(&neg_bi), Some(&pos_bi)) =
             (self.block_order.get(&neg_pc), self.block_order.get(&pos_pc))
         else {
-            return false;
+            return None;
         };
         let neg_blk = &self.func.blocks[neg_bi];
         let pos_blk = &self.func.blocks[pos_bi];
@@ -6103,14 +6114,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         };
         let (Some(j_neg), Some(j_pos)) = (single_exit(neg_blk), single_exit(pos_blk)) else {
-            return false;
+            return None;
         };
         if j_neg != j_pos
             || !self.block_pcs.contains(&j_neg)
             || self.hw_ft_in_blocks.contains(&j_neg)
             || self.block_live_in.get(&j_neg).copied().unwrap_or(0xF) != 0
         {
-            return false;
+            return None;
         }
         let join_pc = j_neg;
 
@@ -6153,14 +6164,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let p0 = pos_s[0].raw;
             let p1 = pos_s[1].raw;
             if (n0 & 0xFFFF_0FFF) != (0xE260_0000 | ((r_x as u32) << 16)) {
-                return false;
+                return None;
             }
             let rd = ((n0 >> 12) & 0xF) as u8;
             if rd >= 15 || rd == 13 {
-                return false;
+                return None;
             }
             if (n1 & 0xFFFF_F0F0) != (0xE000_0090 | ((rd as u32) << 16)) {
-                return false;
+                return None;
             }
             let n1_rs = ((n1 >> 8) & 0xF) as u8;
             let n1_rm = (n1 & 0xF) as u8;
@@ -6169,10 +6180,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else if n1_rm == rd {
                 n1_rs
             } else {
-                return false;
+                return None;
             };
             if r_m >= 15 || r_m == rd || r_m == r_x {
-                return false;
+                return None;
             }
             let k = (n2 >> 7) & 31;
             if k == 0
@@ -6180,15 +6191,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 || n3 != (0xE260_0000 | ((rd as u32) << 16) | ((rd as u32) << 12))
                 || p1 != n2
             {
-                return false;
+                return None;
             }
             if (p0 & 0xFFFF_F0F0) != (0xE000_0090 | ((rd as u32) << 16)) {
-                return false;
+                return None;
             }
             let p0_rs = ((p0 >> 8) & 0xF) as u8;
             let p0_rm = (p0 & 0xF) as u8;
             if !((p0_rs == r_m && p0_rm == r_x) || (p0_rs == r_x && p0_rm == r_m)) {
-                return false;
+                return None;
             }
             (rd, Some(r_m), k, neg_s[1].pc)
         } else if neg_s.len() == 3 && pos_s.len() == 1 {
@@ -6197,11 +6208,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let n2 = neg_s[2].raw;
             let p0 = pos_s[0].raw;
             if (n0 & 0xFFFF_0FFF) != (0xE260_0000 | ((r_x as u32) << 16)) {
-                return false;
+                return None;
             }
             let rd = ((n0 >> 12) & 0xF) as u8;
             if rd >= 15 || rd == 13 {
-                return false;
+                return None;
             }
             let k = (n1 >> 7) & 31;
             if k == 0
@@ -6209,22 +6220,56 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 || n2 != (0xE260_0000 | ((rd as u32) << 16) | ((rd as u32) << 12))
                 || p0 != (0xE1A0_0040 | ((rd as u32) << 12) | (k << 7) | (r_x as u32))
             {
-                return false;
+                return None;
             }
             (rd, None, k, neg_s[1].pc)
         } else {
+            return None;
+        };
+
+        Some((r_x, neg_pc, pos_pc, join_pc, shared_insn, r_d, opt_rm, shift_k, mul_pc))
+    }
+
+    /// CF2 + CK-2: Branchless if-conversion of signed `(a * x) / 2^k` and `x / 2^k` CFG diamonds:
+    /// `CMP r_x, #0; BGE/BLT` splitting into two single-exit blocks converging at `join_pc`
+    /// (`[shared insn]; RSB r_d, r_x, #0; [MUL r_d, r_m, r_d;] ASR r_d, r_d, #k; RSB r_d, r_d, #0`
+    /// vs `[shared insn]; [MUL r_d, r_m, r_x;] ASR r_d, r_d, #k`), eliminating 50%-entropy sign
+    /// branch mispredicts (e.g. `#2 0x001F9A24` DSP reverb inner loop) while preserving exact
+    /// `blocks_rem` (`w4`) parity. When `neg_pc`/`pos_pc` are deferred out-of-line and `join_pc`
+    /// immediately follows as sole-diamond fallthrough, fuse `arm + join` budget (`subs w4, w4, #2`)
+    /// and fall straight through into `body_lbl(join_pc)` with 0 unconditional jump and 0 dead inline arms!
+    fn try_emit_sign_mul_asr_diamond(
+        &mut self,
+        block: &IrBlock,
+        cmp_insn: IrInsn,
+        br_insn: IrInsn,
+    ) -> bool {
+        let Some((r_x, neg_pc, pos_pc, join_pc, shared_insn, r_d, opt_rm, shift_k, mul_pc)) =
+            self.match_sign_mul_asr_diamond(block, cmp_insn, br_insn)
+        else {
             return false;
         };
 
-        // Emit exact `blocks_rem` (`w4`) decrement for the fused arm block, routing `w4 == 0`
-        // to the exact arm block (`neg_lbl` or `pos_lbl`) in `.cold` so `BlockLimit` is bit-exact!
+        let fuse_join = self.sign_diamond_fused_joins.contains(&join_pc)
+            && self.next_block_pc == Some(join_pc);
+
+        // Emit exact `blocks_rem` (`w4`) decrement for the fused arm (+ join when fused),
+        // routing low `w4` to out-of-line `neg_lbl`/`pos_lbl` in `.cold` so `BlockLimit` is bit-exact!
         let cold_arm_blim = self.new_label();
         let neg_lbl = self.blk_label(neg_pc);
         let pos_lbl = self.blk_label(pos_pc);
-        self.emit_cold_cbz(0, 4, cold_arm_blim);
-        self.hot().sub_w_imm(4, 4, 1);
+        if fuse_join {
+            self.hot().subs_w_imm(4, 4, 2);
+            self.emit_cold_b(CC_LO, cold_arm_blim);
+        } else {
+            self.emit_cold_cbz(0, 4, cold_arm_blim);
+            self.hot().sub_w_imm(4, 4, 1);
+        }
 
         self.scratch.cold.bind(cold_arm_blim);
+        if fuse_join {
+            self.scratch.cold.add_w_imm(4, 4, 2);
+        }
         let cold_rx = if let Some(h) = self.plan.reg_map[r_x as usize] {
             h as u32
         } else {
@@ -6259,7 +6304,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hw_nz_valid = false;
         self.nzcv_in_hw_only = false;
         self.hw_cond_test = None;
-        self.emit_goto_or_branch(join_pc);
+        if fuse_join {
+            self.pending_sign_diamond_fallthrough_join = Some(join_pc);
+        } else {
+            self.emit_goto_or_branch(join_pc);
+        }
         true
     }
 
@@ -7695,15 +7744,27 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     }
 
     #[inline]
-    pub fn branch_target_label(&self, target: u32) -> LabelId {
+    pub fn raw_branch_target_label_from(&self, from_pc: u32, target: u32) -> LabelId {
         if let Some(&fwd_lbl) = self.loop_fwd_labels.get(&target) {
-            let cur_ord = self.block_order.get(&self.cur_block_pc).copied().unwrap_or(0);
+            let cur_ord = self.block_order.get(&from_pc).copied().unwrap_or(0);
             let tgt_ord = self.block_order.get(&target).copied().unwrap_or(0);
             if cur_ord < tgt_ord {
                 return fwd_lbl;
             }
         }
         self.blk_label(target)
+    }
+
+    #[inline]
+    pub fn branch_target_label(&self, target: u32) -> LabelId {
+        if let Some(hpc) = self.cur_sw_deferred_hdr {
+            if self.sw_deferred_blk_to_hdr.get(&target) != Some(&hpc) {
+                if let Some(&thunk) = self.sw_exit_thunks.get(&(hpc, target)) {
+                    return thunk;
+                }
+            }
+        }
+        self.raw_branch_target_label_from(self.cur_block_pc, target)
     }
 
     #[inline]
@@ -8962,7 +9023,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
     pub fn emit_goto_or_branch(&mut self, target: u32) {
         if self.block_pcs.contains(&target) {
+            let need_sw_exit = self.cur_sw_deferred_hdr.map_or(false, |hpc| {
+                self.sw_deferred_blk_to_hdr.get(&target) != Some(&hpc)
+            });
             if self.next_block_pc == Some(target) {
+                if need_sw_exit {
+                    let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
+                    self.emit_hot_sw_deferred_flush(fp_c);
+                }
                 return;
             }
             let lbl = self.branch_target_label(target);
@@ -9065,7 +9133,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if eff.predicated {
                 live |= eff.flag_reads;
             } else {
-                live = (live & !eff.flag_writes) | eff.flag_reads;
+                live = (live & !eff.flag_kills) | eff.flag_reads;
             }
             live_before[i] = live;
         }
@@ -9466,11 +9534,188 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.ctx.cfg.block_entry_hooks,
         );
 
+        // CK-3: Identify pure Pass-1 `stream_write` natural loops eligible for deferred write-gen
+        // hoisting (removes `add/stur/str/cbz` from the hot byte/word loop; stamps `[fp_c, #0x10]`
+        // and `[x22, #-0x20]` once per 4 KiB page crossing in `.cold`, on cold read/blim/fault,
+        // and once on loop exit — e.g. `#11 0x0010C474` Yaz0, `memset`, buffer fills!).
+        self.sw_deferred_blk_to_hdr.clear();
+        self.sw_exit_thunks.clear();
+        self.cur_sw_deferred_hdr = None;
+        self.skip_cold_sw_flush = false;
+        if self.hoist_x3_gen
+            && self.small_function
+            && !self.ctx.cfg.block_entry_hooks
+            && self.plan.wcache_fp_reg.is_some()
+            && self.plan.wcache_ptr_reg.is_some()
+        {
+            let mut wc_loop_blocks: HashSet<u32> = HashSet::new();
+            for &whpc in verified_wc_loops.keys() {
+                if let Some(lh) = self.rcache_loop_headers.get(&whpc) {
+                    wc_loop_blocks.extend(lh.body.iter().copied());
+                }
+            }
+            let sw_hdrs: Vec<u32> = self.stream_write_headers.iter().copied().collect();
+            for hpc in sw_hdrs {
+                if hpc == fn_entry || !self.loop_fwd_labels.contains_key(&hpc) {
+                    continue;
+                }
+                let Some(lh) = self.rcache_loop_headers.get(&hpc) else { continue };
+                let hpc_ord = self.block_order[&hpc];
+                let max_body_ord = lh
+                    .body
+                    .iter()
+                    .map(|b| self.block_order[b])
+                    .max()
+                    .unwrap_or(hpc_ord);
+                let mut ok = true;
+                let mut exit_tgts: BTreeSet<u32> = BTreeSet::new();
+                for &bpc in &lh.body {
+                    if bpc == fn_entry
+                        || wc_loop_blocks.contains(&bpc)
+                        || !self.x3_need.contains(&bpc)
+                        || self.hw_ft_in_blocks.contains(&bpc)
+                        || self.direct_hw_blim_blocks.contains(&bpc)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    let blk = &blocks[self.block_order[&bpc]];
+                    for e in &blk.successors {
+                        if !matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough) {
+                            ok = false;
+                            break;
+                        }
+                        let Some(t) = e.target else {
+                            ok = false;
+                            break;
+                        };
+                        if !self.block_pcs.contains(&t) {
+                            ok = false;
+                            break;
+                        }
+                        if !lh.body.contains(&t) {
+                            if self.loop_fwd_labels.contains_key(&t) {
+                                let t_ord = self.block_order[&t];
+                                if t_ord > hpc_ord && t_ord <= max_body_ord {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            exit_tgts.insert(t);
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                for &bpc in &lh.body {
+                    self.sw_deferred_blk_to_hdr.insert(bpc, hpc);
+                }
+                for t in exit_tgts {
+                    let lbl = self.new_label();
+                    self.sw_exit_thunks.insert((hpc, t), lbl);
+                }
+            }
+        }
+
+        // CK-2: Pre-detect fusible `sign_mul_asr` diamonds whose sole-pred arms can be moved
+        // out-of-line to the end of `.body` (eliminating `b join_pc` and 64 B of dead arms
+        // from hot loop I-cache, plus fusing `arm + join` budget `subs w4, w4, #2` when `join_pc`
+        // has sole preds `{neg_pc, pos_pc}` and directly follows `hdr_pc` in `emit_order`).
+        self.sign_diamond_fused_joins.clear();
+        self.pending_sign_diamond_fallthrough_join = None;
+        let mut sign_diamond_deferred_arms: Vec<usize> = Vec::new();
+        let mut sign_diamond_deferred_set: HashSet<u32> = HashSet::new();
+        if !self.ctx.cfg.block_entry_hooks && self.small_function {
+            let mut in_preds: HashMap<u32, Vec<u32>> = HashMap::new();
+            for blk in blocks {
+                for e in &blk.successors {
+                    if let Some(t) = e.target {
+                        if self.block_pcs.contains(&t) {
+                            in_preds.entry(t).or_default().push(blk.pc);
+                        }
+                    }
+                }
+            }
+            for blk in blocks {
+                let n = blk.insns.len();
+                if n < 2 {
+                    continue;
+                }
+                if blk.successors.len() == 1 && blk.successors[0].kind == EdgeKind::Fallthrough {
+                    continue;
+                }
+                let cmp_insn = blk.insns[n - 2];
+                let br_insn = blk.insns[n - 1];
+                let Some((_, neg_pc, pos_pc, join_pc, _, _, _, _, _)) =
+                    self.match_sign_mul_asr_diamond(blk, cmp_insn, br_insn)
+                else {
+                    continue;
+                };
+                if neg_pc == fn_entry
+                    || pos_pc == fn_entry
+                    || sign_diamond_deferred_set.contains(&neg_pc)
+                    || sign_diamond_deferred_set.contains(&pos_pc)
+                    || sign_diamond_deferred_set.contains(&blk.pc)
+                    || self.loop_fwd_labels.contains_key(&neg_pc)
+                    || self.loop_fwd_labels.contains_key(&pos_pc)
+                    || self.direct_hw_blim_blocks.contains(&neg_pc)
+                    || self.direct_hw_blim_blocks.contains(&pos_pc)
+                    || self.sw_deferred_blk_to_hdr.contains_key(&neg_pc)
+                    || self.sw_deferred_blk_to_hdr.contains_key(&pos_pc)
+                {
+                    continue;
+                }
+                let neg_sole = in_preds
+                    .get(&neg_pc)
+                    .map_or(false, |ps| ps.len() == 1 && ps[0] == blk.pc);
+                let pos_sole = in_preds
+                    .get(&pos_pc)
+                    .map_or(false, |ps| ps.len() == 1 && ps[0] == blk.pc);
+                if !neg_sole || !pos_sole {
+                    continue;
+                }
+                sign_diamond_deferred_set.insert(neg_pc);
+                sign_diamond_deferred_set.insert(pos_pc);
+                sign_diamond_deferred_arms.push(self.block_order[&neg_pc]);
+                sign_diamond_deferred_arms.push(self.block_order[&pos_pc]);
+                if join_pc != fn_entry
+                    && !self.loop_fwd_labels.contains_key(&join_pc)
+                    && !self.hw_ft_in_blocks.contains(&join_pc)
+                    && !self.direct_hw_blim_blocks.contains(&join_pc)
+                    && !self.sw_deferred_blk_to_hdr.contains_key(&join_pc)
+                    && !sign_diamond_deferred_set.contains(&join_pc)
+                {
+                    let join_sole = in_preds.get(&join_pc).map_or(false, |ps| {
+                        ps.len() == 2
+                            && ((ps[0] == neg_pc && ps[1] == pos_pc)
+                                || (ps[0] == pos_pc && ps[1] == neg_pc))
+                    });
+                    if join_sole {
+                        self.sign_diamond_fused_joins.insert(join_pc);
+                    }
+                }
+            }
+        }
+        let mut emit_order: Vec<usize> = Vec::with_capacity(n_blocks);
         for idx in 0..n_blocks {
+            if !sign_diamond_deferred_set.contains(&blocks[idx].pc) {
+                emit_order.push(idx);
+            }
+        }
+        emit_order.extend_from_slice(&sign_diamond_deferred_arms);
+        debug_assert_eq!(emit_order.len(), n_blocks);
+
+        for emit_pos in 0..n_blocks {
+            let idx = emit_order[emit_pos];
             let block = &blocks[idx];
             let bpc = block.pc;
             self.cur_block_pc = bpc;
-            self.next_block_pc = blocks.get(idx + 1).map(|b| b.pc);
+            self.next_block_pc = emit_order.get(emit_pos + 1).map(|&ni| blocks[ni].pc);
+            self.cur_sw_deferred_hdr = self.sw_deferred_blk_to_hdr.get(&bpc).copied();
             self.known_u5_regs = known_u5_in.get(&bpc).copied().unwrap_or(0);
             let mut rc_locked = false;
             let mut rc_needs_fwd_poison = false;
@@ -9766,6 +10011,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 let is_hw_ft_in = self.small_function && self.hw_ft_in_blocks.contains(&bpc);
                 let is_direct_hw = self.small_function && self.direct_hw_blim_blocks.contains(&bpc);
+                let is_diamond_ft_join = self.pending_sign_diamond_fallthrough_join.take() == Some(bpc);
                 if is_hw_ft_in {
                     debug_assert!(self.pass_hw_nzcv_to_next_block);
                     self.pass_hw_nzcv_to_next_block = false;
@@ -9793,6 +10039,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.scratch.body.sub_w_imm(4, 4, 1);
                     self.scratch.body.bind(body_lbl);
                     // Cold resume enters `blk_lbl` with valid `w24` and uses plain `blim_lbl` (never `mrs`).
+                    self.scratch.cold.bind(blk_lbl);
+                    self.scratch.cold.cbz_lbl(0, 4, blim_lbl);
+                    self.scratch.cold.sub_w_imm(4, 4, 1);
+                    self.scratch.cold.b_lbl(body_lbl);
+                } else if is_diamond_ft_join {
+                    // CK-2: Straight-line fallthrough from fused `sign_mul_asr` diamond (already
+                    // deducted `w4 -= 2` for `arm + join`); cold `blk_lbl` handles resume and `w4 == 1`.
+                    self.scratch.body.bind(body_lbl);
                     self.scratch.cold.bind(blk_lbl);
                     self.scratch.cold.cbz_lbl(0, 4, blim_lbl);
                     self.scratch.cold.sub_w_imm(4, 4, 1);
@@ -9852,6 +10106,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     (blim_tail_lbl, blim_tail_raw_lbl)
                 };
                 self.scratch.cold.bind(blim_lbl);
+                if self.cur_sw_deferred_hdr.is_some() {
+                    let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
+                    self.emit_cold_sw_deferred_flush(fp_c);
+                }
                 if ((bpc >> 16) & 0xFFFF) == fn_hi16 {
                     self.scratch.cold.movz_w(1, bpc & 0xFFFF, 0);
                     self.scratch.cold.b_lbl(bt_lbl);
@@ -9868,6 +10126,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.epi_lbl
                 };
                 self.scratch.cold.bind(blim_lbl);
+                if self.cur_sw_deferred_hdr.is_some() {
+                    let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
+                    self.emit_cold_sw_deferred_flush(fp_c);
+                }
                 self.scratch.cold.str_w(WZR, 20, OFF_CTX_BLOCKS_REM);
                 self.scratch.cold.ldr_x(9, 20, OFF_CTX_STATS);
                 self.scratch.cold.ldr_x(10, 9, OFF_STATS_BLOCK_LIMIT_EXITS);
@@ -10614,7 +10876,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         continue;
                     }
                 }
-                // CF2: Branchless if-conversion of signed `(a * x) / 2^k` / `x / 2^k` CFG diamonds
+                // CF2 + CK-2: Branchless if-conversion of signed `(a * x) / 2^k` / `x / 2^k` CFG diamonds
                 // (`CMP r_x, #0; BGE/BLT` -> `[shared insn]; RSB #0; [MUL;] ASR #k; RSB #0` vs
                 // `[shared insn]; [MUL;] ASR #k`), eliminating 50%-entropy PCM sign branch mispredicts.
                 if n_body < n_insns
@@ -10824,6 +11086,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.scratch.cold.orr_x_lsl(0, 0, 1, 32);
             self.scratch.cold.mov_x(1, XZR);
             self.scratch.cold.b_lbl(self.epi_nf_lbl);
+        }
+
+        // CK-3: Cold exit-flush thunks for deferred `stream_write` natural loops.
+        self.cur_sw_deferred_hdr = None;
+        let sw_thunks: Vec<((u32, u32), LabelId)> =
+            self.sw_exit_thunks.iter().map(|(&k, &v)| (k, v)).collect();
+        if !sw_thunks.is_empty() {
+            let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
+            for ((hpc, tgt), thunk_lbl) in sw_thunks {
+                self.scratch.cold.bind(thunk_lbl);
+                self.emit_cold_sw_deferred_flush(fp_c);
+                let real_tgt = self.raw_branch_target_label_from(hpc, tgt);
+                self.scratch.cold.b_lbl(real_tgt);
+            }
         }
 
         // HW entry target cold materializers

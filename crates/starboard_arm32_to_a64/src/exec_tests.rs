@@ -2010,7 +2010,6 @@ fn interpret(code: &[u32], r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut G
 /// `FUZZ_N` (program count) and `FUZZ_SEED` change the run for longer local fuzzing;
 /// `FUZZ_TRACE` prints each program before it runs (to find one that crashes).
 #[test]
-#[ignore = "needs the two flag liveness fixes in emitter/mod.rs (after Batch CK)"]
 fn translated_random_programs_match_an_arm_interpreter() {
     let _exclusive = exclusive();
     use starboard_ctr_discover::discover::discover_program;
@@ -2210,7 +2209,6 @@ fn translated_flags_cross_calls() {
 /// Programs that the random-program test found to differ, cut down to a few
 /// instructions. Both are emitter flag liveness bugs in `emitter/mod.rs`.
 #[test]
-#[ignore = "needs the two flag liveness fixes in emitter/mod.rs (after Batch CK)"]
 fn translated_flag_liveness_regressions() {
     let _exclusive = exclusive();
     let programs: [(&str, Vec<u32>); 2] = [
