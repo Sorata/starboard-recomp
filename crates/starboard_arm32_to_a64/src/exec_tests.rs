@@ -1563,3 +1563,103 @@ fn translated_memory_loops_match_the_arm_pseudocode() {
     assert!(bad.is_empty(), "native memory loops differ from the ARM pseudocode:\n{}", bad.join("\n"));
     assert!(checked > bodies.len() * 40, "too few memory loop cases stayed inside the region");
 }
+
+// ---- conditional execution (ARM ARM A3.2 condition codes) ----
+
+fn condition_holds(cond: u32, [n, z, c, v]: [bool; 4]) -> bool {
+    let base = match cond >> 1 {
+        0 => z,
+        1 => c,
+        2 => n,
+        3 => v,
+        4 => c && !z,
+        5 => n == v,
+        6 => !z && n == v,
+        _ => true,
+    };
+    if cond == 14 { true } else if cond & 1 != 0 { !base } else { base }
+}
+
+#[test]
+fn translated_conditional_runs_match_the_arm_pseudocode() {
+    // cmp r2, r3 (or cmn / tst / teq), then conditional data processing on r1, r4..r7.
+    let compares = [0xE152_0003u32, 0xE172_0003, 0xE112_0003, 0xE132_0003, 0xE152_0000 /* cmp r2, r0 */];
+    let mut runs: Vec<Vec<u32>> = Vec::new();
+    for cond in 0..14u32 {
+        let c = cond << 28;
+        let inv = (cond ^ 1) << 28;
+        runs.push(vec![c | 0x03A0_1001]); // movCC r1, #1
+        runs.push(vec![c | 0x03A0_1001, inv | 0x03A0_1002]); // movCC r1, #1; mov!CC r1, #2
+        runs.push(vec![c | 0x0284_4001, inv | 0x0244_4001, c | 0x0185_5006]); // addCC r4,#1; sub!CC r4,#1; orrCC r5,r5,r6
+        runs.push(vec![c | 0x0087_7004, c | 0x0287_7003, inv | 0x01A0_7006]); // addCC r7,r7,r4; addCC r7,#3; mov!CC r7,r6
+        runs.push(vec![c | 0x0291_1005, c | 0x0246_6001]); // addsCC r1,r1,#5; subCC r6,r6,#1 (flags change mid-run)
+    }
+    let mut funcs = Vec::new();
+    let mut cases: Vec<(u32, Vec<u32>)> = Vec::new();
+    for &cmp in &compares {
+        for run in &runs {
+            let mut body = vec![cmp];
+            body.extend(run);
+            let entry = 0x0060_0000 + 0x20 * cases.len() as u32;
+            funcs.push(leaf(entry, &body));
+            cases.push((entry, body));
+        }
+    }
+    let Some(mut m) = Machine::new(&funcs, true) else {
+        return;
+    };
+    let mut st = 0x7777_1234_DEAD_0001u64;
+    let mut next = move || {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        st
+    };
+    let small = [0u32, 1, 2, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF];
+    let (mut checked, mut bad) = (0usize, Vec::<String>::new());
+    for (entry, body) in &cases {
+        for k in 0..48u32 {
+            let x = next();
+            let mut r = [0u32; 16];
+            for (j, v) in r.iter_mut().take(8).enumerate() {
+                *v = x.rotate_left(11 * j as u32 + 2) as u32;
+            }
+            if k % 3 == 0 {
+                r[3] = r[2]; // equal operands
+            } else if k % 3 == 1 {
+                r[2] = small[(x >> 5) as usize % small.len()];
+                r[3] = small[(x >> 9) as usize % small.len()];
+            }
+            let flags_in = [x & 1 != 0, x & 2 != 0, x & 4 != 0, x & 8 != 0];
+            // The model.
+            let mut want = r;
+            let mut f = flags_in;
+            for &raw in body {
+                if !condition_holds(raw >> 28, f) {
+                    continue;
+                }
+                let (writes, res, nf) = data_processing(raw, &want, f);
+                if writes {
+                    want[((raw >> 12) & 0xF) as usize] = res;
+                }
+                f = nf;
+            }
+            {
+                let s32 = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u32, 64) };
+                s32[..16].copy_from_slice(&r);
+                let fb = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u8, 256) };
+                for (j, &fl) in flags_in.iter().enumerate() {
+                    fb[60 + j] = fl as u8;
+                }
+            }
+            m.run(*entry, FZ);
+            checked += 1;
+            let got: [u32; 8] = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 8) }.try_into().unwrap();
+            if got[..] != want[..8] && bad.iter().filter(|b| b.starts_with(&format!("{:08x?}", body))).count() < 2 {
+                bad.push(format!("{:08x?} r2={:#x} r3={:#x}: native {got:08x?}, reference {:08x?}", body, r[2], r[3], &want[..8]));
+            }
+        }
+    }
+    eprintln!("exec_tests: {checked} conditional-run results checked over {} sequences", cases.len());
+    assert!(bad.is_empty(), "native conditional runs differ from the ARM pseudocode:\n{}", bad.join("\n"));
+}
