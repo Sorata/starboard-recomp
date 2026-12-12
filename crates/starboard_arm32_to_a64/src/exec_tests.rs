@@ -1426,9 +1426,8 @@ fn translated_loads_and_stores_match_the_arm_pseudocode() {
                 let head = 0xE400_0000 | (p << 24) | (u << 23) | (b << 22) | (w << 21) | (l << 20) | (2 << 16);
                 forms.push(head | 0x024); // #0x24
                 forms.push(head | 0x7FD); // #0x7fd
-                // Not RRX (ROR #0): the translated address ignores the guest carry
-                // (a stale host C flag; 2026-12-12). No SM3DL instruction uses it.
-                for (kind, n) in [(0u32, 2u32), (0, 0), (1, 1), (2, 4), (3, 8)] {
+                // (3, 0) is RRX: the address reads the guest carry.
+                for (kind, n) in [(0u32, 2u32), (0, 0), (1, 1), (2, 4), (3, 8), (3, 0)] {
                     forms.push(head | (1 << 25) | (n << 7) | (kind << 5) | 3); // r3, <shift>
                 }
             }

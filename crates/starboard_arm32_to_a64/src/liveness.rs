@@ -195,6 +195,9 @@ pub const fn instruction_effects_raw(raw: u32) -> InsnEffects {
         if (raw & (1 << 25)) == 0 {
             gpr_reads |= reg_bit(raw & 0xF);
         }
+        if (raw & (1 << 25)) != 0 && (raw & 0xFF0) == 0x060 {
+            flag_reads |= FLAG_C; // RRX offset
+        }
         if (raw & (1 << 20)) != 0 {
             gpr_writes |= reg_bit(dest);
         } else {
