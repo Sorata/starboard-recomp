@@ -151,6 +151,8 @@ extern "C" fn exec_misc_stub(raw: u32, _pc: u32, _f: *mut u8, _c: *mut u8, _s: *
 static REGION_GUEST: AtomicU64 = AtomicU64::new(0);
 static REGION_HOST: AtomicU64 = AtomicU64::new(0);
 static REGION_LEN: AtomicU64 = AtomicU64::new(0);
+/// Accesses the runtime's memory helpers made inside the region.
+static REGION_ACCESSES: AtomicU64 = AtomicU64::new(0);
 
 fn region_ptr(address: u32, size: u32) -> Option<*mut u8> {
     let (g, h, n) = (
@@ -160,6 +162,7 @@ fn region_ptr(address: u32, size: u32) -> Option<*mut u8> {
     );
     let a = address as u64;
     if n != 0 && a >= g && a + size as u64 <= g + n {
+        REGION_ACCESSES.fetch_add(1, Ordering::Relaxed);
         Some((h + (a - g)) as *mut u8)
     } else {
         MISC_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -641,6 +644,19 @@ impl Machine {
         REGION_GUEST.store(guest as u64, Ordering::Relaxed);
         REGION_HOST.store(host.as_ptr() as u64, Ordering::Relaxed);
         REGION_LEN.store(host.len() as u64, Ordering::Relaxed);
+    }
+
+    /// Makes pages of a region mapped by `map_region` slow, as the runtime leaves observed
+    /// (write) or trapped (read and write) pages: bit i of `slow_write` / `slow_read` is the
+    /// region's page i, and the translated code then calls the runtime's helpers for them.
+    fn set_slow_pages(&mut self, guest: u32, host: &mut [u8], pages: &mut [[u64; 4]], slow_read: u32, slow_write: u32) {
+        for i in 0..host.len() / 4096 {
+            let page = (guest >> 12) as usize + i;
+            let h = host.as_mut_ptr() as u64 + 4096 * i as u64;
+            let (read, write) = (slow_read & (1 << i) == 0, slow_write & (1 << i) == 0);
+            self.flat[page] = if read { h.wrapping_sub((page as u64) << 12) } else { 0 };
+            pages[page & 0xFF] = [if read { h } else { 0 }, if write { h } else { 0 }, 0, h];
+        }
     }
 
     /// Maps guest `[guest, guest + host.len())` for fast reads only (the program's code,
@@ -2659,6 +2675,8 @@ fn translated_random_programs_match_an_arm_interpreter() {
     let mut rng = Rng(std::env::var("FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0xFACE_B00C_0123_4567));
     let (mut checked, mut programs, mut bad) = (0usize, 0usize, Vec::<String>::new());
     let mut checked_f64 = 0usize; // runs of programs with double-precision VFP instructions
+    let mut checked_slow = 0usize; // runs with slow pages
+    let accesses_before = REGION_ACCESSES.load(Ordering::Relaxed);
     let (mut functions, mut calls) = (0usize, 0usize);
     let trace = std::env::var_os("FUZZ_TRACE").is_some();
     for _ in 0..std::env::var("FUZZ_N").ok().and_then(|v| v.parse().ok()).unwrap_or(160) {
@@ -2719,6 +2737,16 @@ fn translated_random_programs_match_an_arm_interpreter() {
             if trace {
                 eprintln!("program {programs} run {run} code {code:08x?} start {start:08x?} flags {start_flags:?}");
             }
+            // A third of the runs make some pages write-slow, some of those also read-slow (a page
+            // is never read-slow but write-fast in the runtime): the cold paths and the runtime's
+            // memory helpers (stubbed over the same region) do those accesses.
+            let (slow_read, slow_write) = if rng.below(3) == 0 {
+                let w = 1 + rng.below(255);
+                (w & rng.below(256), w)
+            } else {
+                (0, 0)
+            };
+            m.set_slow_pages(FUZZ_GUEST, &mut host, &mut pages, slow_read, slow_write);
             let misc_before = MISC_CALLS.load(Ordering::Relaxed);
             // Odd runs give each entry only 1-5 blocks: block-limit exits and resumes everywhere.
             let budget = if run % 2 == 1 { 1 + rng.below(5) } else { 1_000_000 };
@@ -2727,6 +2755,7 @@ fn translated_random_programs_match_an_arm_interpreter() {
                 continue; // the runtime ran (stubbed here)
             }
             checked += 1;
+            checked_slow += usize::from(slow_write != 0);
             // (not counting the helpers' vpush / vpop of d8-d9)
             checked_f64 += usize::from(
                 code.iter().any(|&w| w & 0x0C00_0F00 == 0x0C00_0B00 && !matches!(w, 0xED2D_8B04 | 0xECBD_8B04)),
@@ -2736,7 +2765,7 @@ fn translated_random_programs_match_an_arm_interpreter() {
             if (got[..] != r[..15] || host != want_mem || !vfp_diff.is_empty()) && bad.len() < 6 {
                 let first_diff = host.iter().zip(&want_mem).position(|(a, b)| a != b);
                 bad.push(format!(
-                    "program {programs} run {run} code {code:08x?}\n  start {start:08x?} flags {start_flags:?} s {:08x?}\n  native    {got:08x?}\n  reference {:08x?} memory differs at {first_diff:?} vfp {vfp_diff}",
+                    "program {programs} run {run} code {code:08x?}\n  start {start:08x?} flags {start_flags:?} slow pages r{slow_read:02x} w{slow_write:02x} s {:08x?}\n  native    {got:08x?}\n  reference {:08x?} memory differs at {first_diff:?} vfp {vfp_diff}",
                     &start_s[..16],
                     &r[..15]
                 ));
@@ -2745,7 +2774,8 @@ fn translated_random_programs_match_an_arm_interpreter() {
     }
     REGION_LEN.store(0, Ordering::Relaxed);
     eprintln!(
-        "exec_tests: {checked} random-program runs checked over {programs} programs ({functions} functions, {calls} direct calls, {checked_f64} runs with f64)"
+        "exec_tests: {checked} random-program runs checked over {programs} programs ({functions} functions, {calls} direct calls, {checked_f64} runs with f64, {checked_slow} with slow pages, {} runtime memory accesses)",
+        REGION_ACCESSES.load(Ordering::Relaxed) - accesses_before
     );
     assert!(bad.is_empty(), "translated random programs differ from the interpreter:\n{}", bad.join("\n"));
     assert!(programs > 100 && checked > programs * 3, "too few random programs ran");
