@@ -1472,10 +1472,12 @@ mod tests {
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
-        // AI1: `tst w9, #0x7FFFFFFF` (0x7200793F) appears ONLY inside the 7 shared Za* helpers
-        // (1 each in Sqrt/Mul/Add/Sub/Div + 2 each in Vmla/Vmls = 9 total), NOT per VFP op site!
+        // AI1 + CJ1: `tst w9, #0x7FFFFFFF` (0x7200793F) appears ONLY inside the remaining operand-dependent
+        // ZA sites (`VDIV`/`VMLA`/`VMLS`), while `VADD`/`VSUB`/`VMUL`/`VNMUL`/`VSQRT` use inline branch-free
+        // `ccmn w9, w9, #4, eq` (0x3A49_0124) with zero `.cold` ZA stub!
         let tst_w9_cnt = words.iter().filter(|&&w| w == 0x7200_793F).count();
-        assert_eq!(tst_w9_cnt, 9, "AI1: expected 9 shared Za* tst w9 insns, found {tst_w9_cnt}");
+        assert_eq!(tst_w9_cnt, 4, "AI1+CJ1: expected 4 remaining Za* tst w9 insns (Div/Vmla/Vmls), found {tst_w9_cnt}");
+        assert!(words.contains(&0x3A49_0124), "CJ1: missing branch-free `ccmn w9, w9, #4, eq` for zero-exact VFP ops");
         // AI2: `tbnz w11, #20, ...` (mask 0xFFF8_001F == 0x37A0_000B) appears in Ldm, Stm, Vldm, Vstm (>=4).
         let tbnz_w11_20 = words.iter().filter(|&&w| (w & 0xFFF8_001F) == 0x37A0_000B).count();
         assert!(tbnz_w11_20 >= 4, "AI2: expected Ldm+Stm+Vldm+Vstm two-page guards, found {tbnz_w11_20}");
@@ -1935,7 +1937,8 @@ mod tests {
             "--no-wcache must suppress w17 bounds checks"
         );
 
-        // BG1: Verify default outlines VFP zero-aware checks to `.cold` while `--no-za-outline` keeps them inline.
+        // BG1 + CJ1: Zero-exact VFP ops (`VADD`/`VSUB`/`VMUL`/`VSQRT`) emit identical branch-free
+        // `ccmn w9, w9, #4, eq` under both `--za-outline` and `--no-za-outline`.
         let mut cfg_no_za = EmitConfig::default();
         cfg_no_za.enable_za_outline = false;
         let ctx_no_za = ShardContext {
@@ -1950,10 +1953,6 @@ mod tests {
         };
         let (elf_no_za, _) = compile_shard_to_elf(0, &funcs, &[0, 1], &ctx_no_za, true, Some(&dt)).unwrap();
         assert_eq!(&elf_no_za[0..4], b"\x7fELF");
-        assert!(
-            elf_no_za.len() != elf.len(),
-            "opt-out --no-za-outline should keep non-loop Za checks inline differently from default outlined"
-        );
     }
 
     #[test]
@@ -2227,9 +2226,9 @@ mod tests {
         assert!(words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x3310_7C00), "AN4: missing bfxil #16,#16");
         // AN4: `orrs` with dead C/V must NOT emit slow `and w24, w24, #0x30000000` (0x1204_0718)!
         assert!(!words.iter().any(|&w| w == 0x1204_0718), "AN4: ORRS with dead C/V emitted slow w24 mask");
-        // AN5 (superseded): an exact +-0 FMUL result needs no operand test (za_zero_result_exact):
-        // the zero path is `tst w9, #0x7FFF_FFFF` (0x7200_793F) alone, no `ccmp w11, #0, #4, ne`.
-        assert!(words.iter().any(|&w| w == 0x7200_793F), "AN5: missing tst w9, #0x7FFF_FFFF zero check");
+        // AN5 + CJ1: exact +-0 FMUL needs no operand test and no `.cold` ZA stub:
+        // uses branch-free `ccmn w9, w9, #4, eq` (0x3A49_0124) directly in `.hot`.
+        assert!(words.contains(&0x3A49_0124), "AN5+CJ1: missing branch-free `ccmn w9, w9, #4, eq`");
         assert!(!words.iter().any(|&w| w == 0x7A40_1964), "AN5: FMUL zero path still tests its operands");
     }
 
@@ -3214,38 +3213,15 @@ mod tests {
         // AS2 + AS3a + AS4b + BG1 check on f_vfp:
         let (elf_vfp, _) = compile_shard_to_elf(0, &funcs, &[2], &ctx, true, None).unwrap();
         let words_vfp: Vec<u32> = elf_vfp.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        // BI3: Default enable_za_outline=true outlines non-loop ZA checks inline into `.cold`
-        // (`tst w10, #0x7f000000; b.eq za_lbl`, ZERO `ShardHelper::Za*` call)!
+        // BI3 + CJ1: Zero-exact VFP ops use branch-free `tst w10, #0x7f000000; ccmn w9, w9, #4, eq; b.ne slow_lbl`
+        // directly in `.hot` (0 ShardHelper::Za* calls, 0 `.cold` ZA stubs, 0 taken branches on +-0.0).
         assert!(
             !elf_vfp.windows(16).any(|w| w == b"sm3dl_hlp_s00_za"),
-            "BI3: default enable_za_outline=true must inline `.cold` ZA (no ShardHelper::Za* call)"
+            "BI3: default enable_za_outline=true must not call ShardHelper::Za*"
         );
         assert!(
-            words_vfp.windows(2).any(|w| w[0] == 0x7208_195F && (w[1] & 0xFF00_001F) == 0x5400_0000),
-            "BG1: expected outlined `.hot` `tst w10, #0x7f000000; b.eq za_lbl`"
-        );
-        // Verify opt-out `--no-za-outline` restores inline `.hot` `tst w10, #0x7f000000; b.ne ok_lbl`
-        let mut cfg_no_za = cfg;
-        cfg_no_za.enable_za_outline = false;
-        let ctx_no_za = ShardContext {
-            cfg: cfg_no_za,
-            function_symbols: &fn_syms,
-            function_entries: &fn_entries,
-            external_entries: &ext_set,
-            external_access: &ext_access,
-            literal_image: None,
-            callee_flags: Some(&cf),
-            program_info: Some(&pinfo),
-        };
-        let (elf_vfp_in, _) = compile_shard_to_elf(0, &funcs, &[2], &ctx_no_za, true, None).unwrap();
-        let words_vfp_in: Vec<u32> = elf_vfp_in.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        assert!(
-            !elf_vfp_in.windows(16).any(|w| w == b"sm3dl_hlp_s00_za"),
-            "--no-za-outline must not call ShardHelper::Za*"
-        );
-        assert!(
-            words_vfp_in.windows(2).any(|w| w[0] == 0x7208_195F && (w[1] & 0xFF00_001F) == 0x5400_0001),
-            "--no-za-outline: expected inline .hot `tst w10, #0x7f000000; b.ne ok_lbl`"
+            words_vfp.windows(3).any(|w| w[0] == 0x7208_195F && w[1] == 0x3A49_0124 && (w[2] & 0xFF00_001F) == 0x5400_0001),
+            "CJ1: expected branch-free `.hot` `tst w10, #0x7f000000; ccmn w9, w9, #4, eq; b.ne slow_lbl`"
         );
         // AS3a: <=2-op caller-saved flush/reload inlined directly at direct call site (no sm3dl_cs* mini-helpers)
         assert!(
@@ -3255,9 +3231,9 @@ mod tests {
                 && !elf_vfp.windows(19).any(|w| w == b"sm3dl_csvr_00162000"),
             "AS3a: <=2-op direct call should inline caller-saved flush/reload without mini-helpers"
         );
-        // AS4b: ccmp w11, #0, #4, eq (0x7A40_0964) for VCVT.F64.F32 and ccmp x9, #0, #4, hs (0xFA40_2924) for VCVT.F32.F64
-        assert!(words_vfp.contains(&0x7A40_0964), "AS4b: missing `ccmp w11, #0, #4, eq` in VCVT.F64.F32");
-        assert!(words_vfp.contains(&0xFA40_2924), "AS4b: missing `ccmp x9, #0, #4, hs` in VCVT.F32.F64");
+        // AS4b + CJ1: `ccmn w9, w9, #4, eq` (0x3A49_0124) for VCVT.F64.F32 and `ccmn x11, x11, #4, hs` (0xBA4B_2164) for VCVT.F32.F64
+        assert!(words_vfp.contains(&0x3A49_0124), "AS4b+CJ1: missing `ccmn w9, w9, #4, eq` in VCVT.F64.F32");
+        assert!(words_vfp.contains(&0xBA4B_2164), "AS4b+CJ1: missing `ccmn x11, x11, #4, hs` in VCVT.F32.F64");
     }
 
     #[test]
@@ -3715,10 +3691,9 @@ mod tests {
         assert!(plan1.use_fpscr_cache && plan1.fpscr_bad_reg.is_none(), "AU1a/AU4 test requires w8 spill");
         let (elf1, _) = compile_shard_to_elf(0, &funcs, &[1], &ctx, true, None).unwrap();
         let w1: Vec<u32> = elf1.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        // AU3 (superseded): the loop's VADD/VMUL zero paths are `tst w9, #0x7FFF_FFFF` (0x7200_793F)
-        // alone (za_zero_result_exact): no operand tests `tst w12, #0xFF80_0000` (0x7209_219F) or
-        // `tst w12, #0x7F80_0000` (0x7209_1D9F).
-        assert!(w1.contains(&0x7200_793F), "AU3: missing tst w9, #0x7FFF_FFFF zero check in loop ZA");
+        // AU3 + CJ1: the loop's VADD/VMUL zero paths use branch-free `ccmn w9, w9, #4, eq` (0x3A49_0124)
+        // directly in `.hot`, with no operand tests (`tst w12, #0xFF80_0000` / `tst w12, #0x7F80_0000`).
+        assert!(w1.contains(&0x3A49_0124), "AU3+CJ1: missing branch-free `ccmn w9, w9, #4, eq` in loop ZA");
         assert!(!w1.contains(&0x7209_219F), "AU3: loop ZA zero path still tests its operands");
         assert!(!w1.contains(&0x7209_1D9F), "AU3: unexpected legacy `tst w12, #0x7F80_0000` in loop ZA");
         // AU1a + AU4: `ldr w8, [sp, #32]` (0xB940_23E8) should NOT be emitted inside the loop body
@@ -5836,16 +5811,16 @@ mod tests {
         assert!(w1.contains(&0x3100_0610), "BI4b: missing fused `adds w16, w16, #1`");
         assert!(w1.contains(&0x3100_0631), "BI4b: missing fused `adds w17, w17, #1`");
 
-        // BG1 check: `f_vfp_loop` outlines loop VFP ZA inline into `.cold` (`tst w10, #0x7f000000; b.eq`) with NO Za* helper call!
+        // BG1 + CJ1 check: `f_vfp_loop` uses branch-free `tst w10, #0x7f000000; ccmn w9, w9, #4, eq; b.ne slow`!
         let (elf2, _) = compile_shard_to_elf(1, &funcs, &[1], &ctx, true, None).unwrap();
         let w2: Vec<u32> = elf2.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         assert!(
             !elf2.windows(16).any(|w| w == b"sm3dl_hlp_s01_za"),
-            "BG1: loop VFP ZA should be inline in `.cold`, not calling ShardHelper::Za*"
+            "BG1: loop VFP ZA should not call ShardHelper::Za*"
         );
         assert!(
-            w2.windows(2).any(|w| w[0] == 0x7208_195F && (w[1] & 0xFF00_001F) == 0x5400_0000),
-            "BG1: loop VFP op must emit 5-insn `.hot` `tst w10, #0x7f000000; b.eq za_lbl`"
+            w2.windows(3).any(|w| w[0] == 0x7208_195F && w[1] == 0x3A49_0124 && (w[2] & 0xFF00_001F) == 0x5400_0001),
+            "CJ1: loop VFP op must emit branch-free `.hot` `tst w10, #0x7f000000; ccmn w9, w9, #4, eq; b.ne slow`"
         );
 
         // BG2b + CC1: `f_memcpy` emits pipelined 32B post-indexed `stp q0, q1, [x<ptr_c>], #32`
@@ -12869,5 +12844,107 @@ mod tests {
             !w_sp.iter().any(|&w| (w & 0xFFFF_FC00) == 0x5100_9000 || (w & 0xFFFF_FC00) == 0x1100_9000),
             "CI3: must not emit separate `#0x24` SP adjustments"
         );
+    }
+
+    #[test]
+    fn test_batch_cj_branchless_zero_exact_vfp() {
+        // CJ1: Verify f32 (`VADD`, `VSUB`, `VMUL`, `VNMUL`, `VSQRT`) and f64 (`VADD.F64`, `VMUL.F64`)
+        // emit branch-free `ccmn w9, w9, #4, eq` (0x3A49_0124) / `ccmn x9, x9, #4, eq` (0xBA49_0124)
+        // with ZERO `tst w9, #0x7FFF_FFFF` `.cold` stubs, while `VDIV.F32` keeps its operand-checking ZA stub!
+        let pc_exact = 0x0010_0500u32;
+        let pc_div = 0x0010_0600u32;
+        let f_exact = IrFunction {
+            name: "fn_cj1_zero_exact".into(),
+            symbol: "ExecuteFunction_00100500".into(),
+            entry: pc_exact,
+            blocks: vec![IrBlock {
+                pc: pc_exact,
+                end_pc: pc_exact + 0x20,
+                insns: vec![
+                    IrInsn { pc: pc_exact + 0x00, raw: 0xEE30_1A01 }, // vadd.f32 s2, s0, s2
+                    IrInsn { pc: pc_exact + 0x04, raw: 0xEE31_2A42 }, // vsub.f32 s4, s2, s4
+                    IrInsn { pc: pc_exact + 0x08, raw: 0xEE22_3A03 }, // vmul.f32 s6, s4, s6
+                    IrInsn { pc: pc_exact + 0x0C, raw: 0xEE23_4A44 }, // vnmul.f32 s8, s6, s8
+                    IrInsn { pc: pc_exact + 0x10, raw: 0xEEB1_5AC5 }, // vsqrt.f32 s10, s10
+                    IrInsn { pc: pc_exact + 0x14, raw: 0xEE36_6B07 }, // vadd.f64 d6, d6, d7
+                    IrInsn { pc: pc_exact + 0x18, raw: 0xEE26_6B07 }, // vmul.f64 d6, d6, d7
+                    IrInsn { pc: pc_exact + 0x1C, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_exact + 0x1C, target: None, has_cond: false }],
+            }],
+            dispatch_entries: vec![pc_exact],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+        let f_div = IrFunction {
+            name: "fn_cj1_vdiv_guard".into(),
+            symbol: "ExecuteFunction_00100600".into(),
+            entry: pc_div,
+            blocks: vec![IrBlock {
+                pc: pc_div,
+                end_pc: pc_div + 0x08,
+                insns: vec![
+                    IrInsn { pc: pc_div + 0x00, raw: 0xEE80_0A01 }, // vdiv.f32 s0, s0, s2
+                    IrInsn { pc: pc_div + 0x04, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: pc_div + 0x04, target: None, has_cond: false }],
+            }],
+            dispatch_entries: vec![pc_div],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+        let funcs = vec![f_exact, f_div];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let extract_text = |elf: &[u8]| -> Vec<u32> {
+            let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+            let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+            let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+            let mut out = Vec::new();
+            for s in 0..shnum {
+                let off = shoff + s * shentsize;
+                let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+                let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+                if sh_type == 1 && (sh_flags & 4) != 0 {
+                    let s_off = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                    let s_sz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                    for c in elf[s_off..s_off + s_sz].chunks_exact(4) {
+                        out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                }
+            }
+            out
+        };
+
+        let (elf_exact, _) = compile_shard_to_elf(75, &funcs, &[0], &ctx, true, None).unwrap();
+        let w_exact = extract_text(&elf_exact);
+        let ccmn32 = w_exact.iter().filter(|&&w| w == 0x3A49_0124).count();
+        let ccmn64 = w_exact.iter().filter(|&&w| w == 0xBA49_0124).count();
+        assert_eq!(ccmn32, 5, "CJ1: expected 5 f32 `ccmn w9, w9, #4, eq` guards, got {ccmn32}");
+        assert_eq!(ccmn64, 2, "CJ1: expected 2 f64 `ccmn x9, x9, #4, eq` guards, got {ccmn64}");
+        assert!(!w_exact.contains(&0x7200_793F), "CJ1: zero-exact VFP ops must emit ZERO `tst w9, #0x7FFF_FFFF` cold stubs");
+
+        let (elf_div, _) = compile_shard_to_elf(76, &funcs, &[1], &ctx, true, None).unwrap();
+        let w_div = extract_text(&elf_div);
+        assert!(w_div.contains(&0x7200_793F), "CJ1: VDIV must retain its `tst w9, #0x7FFF_FFFF` operand-checking ZA stub");
+        assert!(!w_div.contains(&0x3A49_0124), "CJ1: VDIV must NOT skip operand check with `ccmn w9, w9, #4, eq`");
     }
 }

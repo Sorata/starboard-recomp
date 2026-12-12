@@ -1114,11 +1114,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     } else {
                         self.hot().ldr_w(9, 23, OFF_GUEST_VFP + (right_s as u32) * 4);
                     }
-                    // AS4b: Branch-free ccmp guard — normal and ±0.0f fall straight through (0 taken branches).
-                    self.hot().and_w_imm(11, 9, 0x7FFF_FFFF);
+                    // AS4b + CJ1: Branch-free ccmn guard — normal and ±0.0f fall straight through (0 taken branches, -1 insn).
                     self.hot().add_w_imm(10, 9, 0x0080_0000);
                     self.hot().tst_w_imm(10, 0x7F00_0000);
-                    self.hot().ccmp_w_imm(11, 0, 4, CC_EQ);
+                    self.hot().ccmn_w_reg(9, 9, 4, CC_EQ);
                     self.emit_cold_b(CC_NE, slow_lbl);
                     let s_src = if let Some(sp) = src_p {
                         sp as u32
@@ -1142,12 +1141,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let done_lbl = self.new_label();
                     self.emit_vfp_fpscr_mode_guard(slow_lbl, true);
                     self.hot().ldur_x(11, 23, right_off);
-                    // AS4b: Branch-free ccmp guard — normal in-range double and ±0.0 fall straight through.
-                    self.hot().and_x_imm(9, 11, 0x7FFF_FFFF_FFFF_FFFF);
+                    // AS4b + CJ1: Branch-free ccmn guard — normal in-range double and ±0.0 fall straight through (-1 insn).
                     self.hot().ubfx_x(10, 11, 52, 11);
                     self.hot().sub_w_imm(10, 10, 897);
                     self.hot().cmp_w_imm(10, 253);
-                    self.hot().ccmp_x_imm(9, 0, 4, CC_HS);
+                    self.hot().ccmn_x_reg(11, 11, 4, CC_HS);
                     self.emit_cold_b(CC_NE, slow_lbl);
                     self.hot().fmov_d_x(0, 11);
                     let dst_reg = self.plan.vfp_map[dst_s].map_or(1u32, |dp| dp as u32);
@@ -1255,12 +1253,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             }
                         }
                     }
-                    // Verify normal finite double exponent (1..=2046); ±0/subnormal/Inf/NaN -> slow
+                    // Verify normal finite double exponent (1..=2046); for zero-exact ops in vfp_mode 2
+                    // (VADD/VSUB/VMUL/VSQRT), ±0.0 also falls straight through via `ccmn x9, x9, #4, eq` (CJ1).
                     self.hot().fmov_x_d(9, 2);
                     self.hot().ubfx_x(10, 9, 52, 11);
                     self.hot().add_w_imm(10, 10, 1);
                     self.hot().tst_w_imm(10, 0x7FE);
-                    self.emit_cold_b(CC_EQ, slow_lbl);
+                    let f64_zero_exact = self.ctx.cfg.vfp_mode == 2
+                        && (unary == 0x0EB1_0BC0
+                            || matches!(ternary, 0x0E30_0B00 | 0x0E30_0B40 | 0x0E20_0B00));
+                    if f64_zero_exact {
+                        self.hot().ccmn_x_reg(9, 9, 4, CC_EQ);
+                        self.emit_cold_b(CC_NE, slow_lbl);
+                    } else {
+                        self.emit_cold_b(CC_EQ, slow_lbl);
+                    }
                     self.hot().stur_d(2, 23, dst_off);
                     self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
                     return;
@@ -1494,6 +1501,23 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().fmov_w_s(9, res_s);
                     self.hot().add_w_imm(10, 9, 0x0080_0000);
                     self.hot().tst_w_imm(10, 0x7F00_0000);
+                    if use_za && matches!(za_kind, ZaKind::Add | ZaKind::Sub | ZaKind::Mul | ZaKind::Sqrt) {
+                        // CJ1: Exact ±0.0 from FADD/FSUB/FMUL/FNMUL/VSQRT matches FZ=1/RN guest bits
+                        // unconditionally (see `za_zero_result_exact`). `ccmn w9, w9, #4, eq` sets Z=1
+                        // for normal floats and ±0.0 (w9+w9 == 0) and Z=0 only for subnormals/Inf/NaN:
+                        // 0 taken branches on ±0.0 and 0 `.cold` ZA stub!
+                        self.hot().ccmn_w_reg(9, 9, 4, CC_EQ);
+                        self.emit_cold_b(CC_NE, slow_lbl);
+                        if let Some(dp) = dst_p {
+                            if res_s != dp as u32 {
+                                self.hot().mov_v16b(dp as u32, res_s);
+                            }
+                        } else {
+                            self.hot().str_s(res_s, 23, dst_off);
+                        }
+                        self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
+                        return;
+                    }
                     if use_za {
                         // BG1 (B59 settled on native ARM64): Outline zero-aware checks to `.cold` by
                         // default so `.hot` stays 5 straight-line insns with 0 taken branches on
@@ -2110,5 +2134,43 @@ mod tests {
         let tiny = f32::from_bits(1);
         assert_eq!(div(0.0, tiny).to_bits(), 0);
         assert!(guest(0.0, tiny, div).is_nan());
+
+        // VSQRT.F32: exact +-0 result occurs iff input is +-0, matching FZ=1/RN bit-for-bit.
+        for &a in &values {
+            let host = a.sqrt();
+            if host.to_bits() & 0x7FFF_FFFF == 0 {
+                let want = flush(flush(a).sqrt());
+                assert_eq!(host.to_bits(), want.to_bits());
+            }
+        }
+
+        // Binary64 (VADD/VSUB/VMUL/VSQRT): same exact +-0 property under FZ=1/RN.
+        let flush64 = |x: f64| -> f64 {
+            if x.is_subnormal() {
+                if x.is_sign_negative() { -0.0 } else { 0.0 }
+            } else {
+                x
+            }
+        };
+        let dvals: [f64; 12] = [
+            0.0, -0.0, 1.0, -1.0, f64::from_bits(1), f64::from_bits(1 | (1u64 << 63)),
+            f64::from_bits(0x000F_FFFF_FFFF_FFFF), f64::from_bits(0x800F_FFFF_FFFF_FFFF),
+            f64::MIN_POSITIVE, -f64::MIN_POSITIVE, 1e-200, -1e-200,
+        ];
+        let dops: [fn(f64, f64) -> f64; 3] = [|a, b| a + b, |a, b| a - b, |a, b| a * b];
+        for &a in &dvals {
+            let hs = a.sqrt();
+            if hs.to_bits() & 0x7FFF_FFFF_FFFF_FFFF == 0 {
+                assert_eq!(hs.to_bits(), flush64(flush64(a).sqrt()).to_bits());
+            }
+            for &b in &dvals {
+                for op in dops {
+                    let h = op(a, b);
+                    if h.to_bits() & 0x7FFF_FFFF_FFFF_FFFF == 0 {
+                        assert_eq!(h.to_bits(), flush64(op(flush64(a), flush64(b))).to_bits());
+                    }
+                }
+            }
+        }
     }
 }

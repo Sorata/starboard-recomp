@@ -490,6 +490,7 @@ pub trait A64EmitExt: EmitA64 {
     #[inline] fn ccmp_x_reg(&mut self, rn: u32, rm: u32, nzcv: u32, cond: u32) { self.word(enc_ccmp_reg(1, 1, rn, rm, nzcv, cond)); }
     #[inline] fn ccmn_w_imm(&mut self, rn: u32, imm5: u32, nzcv: u32, cond: u32) { self.word(enc_ccmp_imm(0, 0, rn, imm5, nzcv, cond)); }
     #[inline] fn ccmn_w_reg(&mut self, rn: u32, rm: u32, nzcv: u32, cond: u32) { self.word(enc_ccmp_reg(0, 0, rn, rm, nzcv, cond)); }
+    #[inline] fn ccmn_x_reg(&mut self, rn: u32, rm: u32, nzcv: u32, cond: u32) { self.word(enc_ccmp_reg(1, 0, rn, rm, nzcv, cond)); }
 
     // Control
     #[inline] fn br(&mut self, rn: u32) { self.word(enc_br_blr_ret(0, rn)); }
