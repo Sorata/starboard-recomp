@@ -222,8 +222,16 @@ fn run() -> Result<(), String> {
 
     if let Some(ref cfg_path) = game_config_path {
         let cfg = load_game_config(cfg_path)?;
-        opts.external_access = cfg.external_access;
-        opts.excluded_literal_ranges = cfg.excluded_literal_ranges;
+        if code_bytes.is_empty() {
+            opts.external_access = cfg.external_access;
+            opts.excluded_literal_ranges = cfg.excluded_literal_ranges;
+        } else {
+            // A supported release with its own addresses (another region) uses its tables.
+            let (external, excluded) =
+                cfg.tables_for_code_sha256(&starboard_arm32::sha256::sha256_hex(&code_bytes));
+            opts.external_access = external;
+            opts.excluded_literal_ranges = excluded;
+        }
     } else if let Some((external, excluded)) =
         builtin_title_tables_for_code(&code_bytes).filter(|_| use_sm3dl_defaults)
     {

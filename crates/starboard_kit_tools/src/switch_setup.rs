@@ -391,8 +391,11 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     compile_opts.code_base = segs.text.address;
     compile_opts.jobs = opts.jobs.max(1);
     compile_opts.emit.sample_profile = opts.sample_profile;
-    compile_opts.external_access = game_cfg.external_access.clone();
-    compile_opts.excluded_literal_ranges = game_cfg.excluded_literal_ranges.clone();
+    // The matched release's own tables when its addresses differ (another region).
+    let (external, excluded) =
+        game_cfg.tables_for_code_sha256(&starboard_arm32::sha256::sha256_hex(&code_bytes));
+    compile_opts.external_access = external;
+    compile_opts.excluded_literal_ranges = excluded;
 
     let literal_bytes: &[u8] = if segs.text.size > 0 && segs.text.size <= code_bytes.len() {
         &code_bytes[..segs.text.size]
@@ -582,19 +585,21 @@ mod tests {
         assert_eq!(cfg.nro_name, "sm3dl.nro");
         assert_eq!(cfg.plugin_name, "sm3dl_title_aot.so");
         assert_eq!(cfg.default_config.len(), 10);
-        // The embedded tables name one release's addresses: every supported release
-        // must be one they describe (Europe v0 and Japan v0, whose addresses are the same).
-        assert!(!cfg.supported_versions.is_empty());
+        // Each supported release's tables (its own, or the top-level ones) are the
+        // built-in tables for its code: a release whose addresses differ must carry them.
         assert!(cfg
             .supported_versions
             .iter()
             .any(|v| v.code_sha256.eq_ignore_ascii_case(starboard_arm32_to_a64::abi::SM3DL_EU_V0_CODE_SHA256)));
         for version in &cfg.supported_versions {
-            assert!(
-                starboard_arm32_to_a64::abi::builtin_title_tables_apply(&version.code_sha256),
-                "{} is not a release the built-in SM3DL addresses describe",
-                version.name
-            );
+            let (builtin_external, mut builtin_excluded) =
+                starboard_arm32_to_a64::abi::builtin_title_tables_for_sha256(&version.code_sha256)
+                    .unwrap_or_else(|| panic!("{} has no built-in SM3DL tables", version.name));
+            let (external, mut excluded) = cfg.tables_for_code_sha256(&version.code_sha256);
+            assert_eq!(external, builtin_external, "{}: external_access", version.name);
+            excluded.sort_unstable();
+            builtin_excluded.sort_unstable();
+            assert_eq!(excluded, builtin_excluded, "{}: excluded_literal_ranges", version.name);
         }
         assert_eq!(cfg.external_access.len(), sm3dl_default_external_access().len());
         assert_eq!(

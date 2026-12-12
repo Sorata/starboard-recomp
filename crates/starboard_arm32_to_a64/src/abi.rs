@@ -120,7 +120,7 @@ pub const fn is_prefetch(raw: u32) -> bool {
 /// Known native-override external function ABI access summary.
 /// Passed in by the game-specific CLI so `starboard_arm32_to_a64` remains
 /// 100% game-agnostic and reusable across all 3DS ports.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExternalAccess {
     pub in_gpr_mask: u16,
     pub out_gpr_mask: u16,
@@ -140,6 +140,13 @@ pub const SM3DL_EU_V0_CODE_SHA256: &str =
 pub const SM3DL_JP_V0_CODE_SHA256: &str =
     "885dcaed5994076732b1f99e452a6f06493c23464ae0509ebbf44b8c6fd614a7";
 
+/// SHA-256 of Super Mario 3D Land, North America v3 (CTR-P-AREE, title version
+/// 0.3.0): the same segment layout as Europe v0 with the text 8 bytes shorter
+/// before 0x1CF4C0, so every code address the built-in tables name is 8 lower;
+/// the read-only data (0x3CC430) is where it is in Europe v0.
+pub const SM3DL_US_V3_CODE_SHA256: &str =
+    "c705711154b1c514d7a0b5d133fabff42834110b198bd4cf86397d0d1c1597e9";
+
 /// The external-access table and excluded literal ranges to use when no
 /// `starboard-game.json` is given: SM3DL's built-in tables for SM3DL's code
 /// (or when no code is given at all, as before), and none for any other code.
@@ -149,17 +156,52 @@ pub const SM3DL_JP_V0_CODE_SHA256: &str =
 pub fn builtin_title_tables_for_code(
     code: &[u8],
 ) -> Option<(HashMap<u32, ExternalAccess>, Vec<(u32, u32)>)> {
-    if !code.is_empty() && !builtin_title_tables_apply(&starboard_arm32::sha256::sha256_hex(code)) {
-        return None;
+    if code.is_empty() {
+        return Some((sm3dl_default_external_access(), sm3dl_default_excluded_literal_ranges()));
     }
-    Some((sm3dl_default_external_access(), sm3dl_default_excluded_literal_ranges()))
+    builtin_title_tables_for_sha256(&starboard_arm32::sha256::sha256_hex(code))
 }
 
-/// Whether the built-in SM3DL tables describe the code with this SHA-256 (hex).
+/// The built-in tables for the code.bin with this SHA-256 (hex): Europe v0 and
+/// Japan v0 share one set, North America v3 has its own; None for other code.
+pub fn builtin_title_tables_for_sha256(
+    code_sha256_hex: &str,
+) -> Option<(HashMap<u32, ExternalAccess>, Vec<(u32, u32)>)> {
+    let is = |known: &str| code_sha256_hex.eq_ignore_ascii_case(known);
+    if is(SM3DL_EU_V0_CODE_SHA256) || is(SM3DL_JP_V0_CODE_SHA256) {
+        Some((sm3dl_default_external_access(), sm3dl_default_excluded_literal_ranges()))
+    } else if is(SM3DL_US_V3_CODE_SHA256) {
+        Some((sm3dl_us_v3_external_access(), sm3dl_us_v3_excluded_literal_ranges()))
+    } else {
+        None
+    }
+}
+
+/// Whether built-in SM3DL tables describe the code with this SHA-256 (hex).
 pub fn builtin_title_tables_apply(code_sha256_hex: &str) -> bool {
-    [SM3DL_EU_V0_CODE_SHA256, SM3DL_JP_V0_CODE_SHA256]
-        .iter()
-        .any(|known| code_sha256_hex.eq_ignore_ascii_case(known))
+    builtin_title_tables_for_sha256(code_sha256_hex).is_some()
+}
+
+/// North America v3: the Europe v0 table with each function 8 bytes lower
+/// (located by its instruction words; the same functions and register use).
+pub fn sm3dl_us_v3_external_access() -> HashMap<u32, ExternalAccess> {
+    sm3dl_default_external_access()
+        .into_iter()
+        .map(|(address, access)| (address - 8, access))
+        .collect()
+}
+
+/// North America v3: the two host-written words in the text 8 bytes lower; the
+/// read-only data word and the five addresses past the end of code.bin (dead in
+/// both builds) unchanged.
+pub fn sm3dl_us_v3_excluded_literal_ranges() -> Vec<(u32, u32)> {
+    sm3dl_default_excluded_literal_ranges()
+        .into_iter()
+        .map(|(start, len)| match start {
+            0x002F_0404 | 0x002F_0410 => (start - 8, len),
+            _ => (start, len),
+        })
+        .collect()
 }
 
 /// Default SM3DL native override access table (matches `Sm3dlAotExternalStateAccessFor`).
@@ -395,10 +437,17 @@ mod tests {
         assert!(builtin_title_tables_apply(&SM3DL_EU_V0_CODE_SHA256.to_ascii_uppercase()));
         assert!(builtin_title_tables_apply(SM3DL_JP_V0_CODE_SHA256));
         assert_eq!(SM3DL_JP_V0_CODE_SHA256.len(), 64);
-        // North America v3 has the same layout with the code 8 bytes earlier: these addresses do not apply.
-        assert!(!builtin_title_tables_apply(
-            "c705711154b1c514d7a0b5d133fabff42834110b198bd4cf86397d0d1c1597e9"
-        ));
+        // North America v3: its own tables, each code address 8 lower than Europe v0's.
+        let (us_external, us_excluded) =
+            builtin_title_tables_for_sha256(SM3DL_US_V3_CODE_SHA256).expect("US tables");
+        let mut us_entries: Vec<u32> = us_external.keys().copied().collect();
+        us_entries.sort_unstable();
+        assert_eq!(us_entries, vec![0x0030_7BD0, 0x0036_C16C, 0x0037_221C, 0x003A_0D30]);
+        assert_eq!(us_external[&0x0036_C16C], sm3dl_default_external_access()[&0x0036_C174]);
+        assert!(us_excluded.contains(&(0x002F_03FC, 4)) && us_excluded.contains(&(0x002F_0408, 4)));
+        assert!(us_excluded.contains(&(0x003C_C430, 4)));
+        assert!(!us_excluded.contains(&(0x002F_0404, 4)));
+        assert_eq!(us_excluded.len(), sm3dl_default_excluded_literal_ranges().len());
         assert!(!builtin_title_tables_apply(
             "0000000000000000000000000000000000000000000000000000000000000000"
         ));

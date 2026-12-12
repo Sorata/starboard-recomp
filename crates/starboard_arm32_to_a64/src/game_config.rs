@@ -17,6 +17,11 @@ pub struct SupportedGameVersion {
     pub name: String,
     pub code_sha256: String,
     pub exheader_sha256: String,
+    /// This release's own `external_access` table, when its addresses differ
+    /// from the top-level one (another region's build of the same game).
+    pub external_access: Option<HashMap<u32, ExternalAccess>>,
+    /// This release's own `excluded_literal_ranges`, likewise.
+    pub excluded_literal_ranges: Option<Vec<(u32, u32)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +60,90 @@ fn parse_u32_val(v: &JVal, field: &str) -> Result<u32, String> {
 fn parse_u16_val(v: &JVal, field: &str) -> Result<u16, String> {
     let n = parse_u32_val(v, field)?;
     u16::try_from(n).map_err(|_| format!("value 0x{n:x} out of u16 range for '{field}'"))
+}
+
+fn parse_external_access(
+    arr_val: &JVal,
+    label: &str,
+    field: &str,
+) -> Result<HashMap<u32, ExternalAccess>, String> {
+    let mut external_access = HashMap::new();
+    let arr = arr_val
+        .as_arr()
+        .ok_or_else(|| format!("{label}: '{field}' must be an array"))?;
+    for (idx, item) in arr.iter().enumerate() {
+        let addr_val = item
+            .get("address")
+            .ok_or_else(|| format!("{label}: {field}[{idx}] missing 'address'"))?;
+        let address = parse_u32_val(addr_val, "external_access.address")?;
+        let in_gpr_mask = match item.get("in_gpr_mask") {
+            Some(v) => parse_u16_val(v, "external_access.in_gpr_mask")?,
+            None => 0xFFFF,
+        };
+        let out_gpr_mask = match item.get("out_gpr_mask") {
+            Some(v) => parse_u16_val(v, "external_access.out_gpr_mask")?,
+            None => 0xFFFF,
+        };
+        let in_flags = item.get("in_flags").and_then(|v| v.as_bool()).unwrap_or(false);
+        let out_flags = item.get("out_flags").and_then(|v| v.as_bool()).unwrap_or(false);
+        let touches_vfp = item.get("touches_vfp").and_then(|v| v.as_bool()).unwrap_or(false);
+        external_access.insert(
+            address,
+            ExternalAccess {
+                in_gpr_mask,
+                out_gpr_mask,
+                in_flags,
+                out_flags,
+                touches_vfp,
+            },
+        );
+    }
+    Ok(external_access)
+}
+
+fn parse_excluded_literal_ranges(
+    arr_val: &JVal,
+    label: &str,
+    field: &str,
+) -> Result<Vec<(u32, u32)>, String> {
+    let arr = arr_val
+        .as_arr()
+        .ok_or_else(|| format!("{label}: '{field}' must be an array"))?;
+    let mut ranges = Vec::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let start_val = item
+            .get("start")
+            .ok_or_else(|| format!("{label}: {field}[{idx}] missing 'start'"))?;
+        let len_val = item
+            .get("len")
+            .ok_or_else(|| format!("{label}: {field}[{idx}] missing 'len'"))?;
+        let start = parse_u32_val(start_val, "excluded_literal_ranges.start")?;
+        let len = parse_u32_val(len_val, "excluded_literal_ranges.len")?;
+        ranges.push((start, len));
+    }
+    Ok(ranges)
+}
+
+impl StarboardGameConfig {
+    /// The external-access table and excluded literal ranges for the code.bin
+    /// with this SHA-256 (hex): a supported release's own tables where its
+    /// entry has them, otherwise the top-level ones.
+    pub fn tables_for_code_sha256(
+        &self,
+        code_sha256: &str,
+    ) -> (HashMap<u32, ExternalAccess>, Vec<(u32, u32)>) {
+        let version = self
+            .supported_versions
+            .iter()
+            .find(|v| v.code_sha256.eq_ignore_ascii_case(code_sha256));
+        let external = version
+            .and_then(|v| v.external_access.clone())
+            .unwrap_or_else(|| self.external_access.clone());
+        let excluded = version
+            .and_then(|v| v.excluded_literal_ranges.clone())
+            .unwrap_or_else(|| self.excluded_literal_ranges.clone());
+        (external, excluded)
+    }
 }
 
 fn validate_safe_rel_path(value: &str, field: &str) -> Result<(), String> {
@@ -176,74 +265,40 @@ pub fn parse_game_config_str(text: &str, label: &str) -> Result<StarboardGameCon
                     format!("{label}: supported_versions[{idx}] missing 'exheader_sha256'")
                 })?
                 .to_ascii_lowercase();
+            let external_access = match item.get("external_access") {
+                Some(v) => Some(parse_external_access(
+                    v,
+                    label,
+                    &format!("supported_versions[{idx}].external_access"),
+                )?),
+                None => None,
+            };
+            let excluded_literal_ranges = match item.get("excluded_literal_ranges") {
+                Some(v) => Some(parse_excluded_literal_ranges(
+                    v,
+                    label,
+                    &format!("supported_versions[{idx}].excluded_literal_ranges"),
+                )?),
+                None => None,
+            };
             supported_versions.push(SupportedGameVersion {
                 name,
                 code_sha256,
                 exheader_sha256,
+                external_access,
+                excluded_literal_ranges,
             });
         }
     }
 
-    let mut external_access = HashMap::new();
-    if let Some(arr_val) = root.get("external_access") {
-        let arr = arr_val
-            .as_arr()
-            .ok_or_else(|| format!("{label}: 'external_access' must be an array"))?;
-        for (idx, item) in arr.iter().enumerate() {
-            let addr_val = item
-                .get("address")
-                .ok_or_else(|| format!("{label}: external_access[{idx}] missing 'address'"))?;
-            let address = parse_u32_val(addr_val, "external_access.address")?;
-            let in_gpr_mask = match item.get("in_gpr_mask") {
-                Some(v) => parse_u16_val(v, "external_access.in_gpr_mask")?,
-                None => 0xFFFF,
-            };
-            let out_gpr_mask = match item.get("out_gpr_mask") {
-                Some(v) => parse_u16_val(v, "external_access.out_gpr_mask")?,
-                None => 0xFFFF,
-            };
-            let in_flags = item
-                .get("in_flags")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let out_flags = item
-                .get("out_flags")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let touches_vfp = item
-                .get("touches_vfp")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            external_access.insert(
-                address,
-                ExternalAccess {
-                    in_gpr_mask,
-                    out_gpr_mask,
-                    in_flags,
-                    out_flags,
-                    touches_vfp,
-                },
-            );
-        }
-    }
-
-    let mut excluded_literal_ranges = Vec::new();
-    if let Some(arr_val) = root.get("excluded_literal_ranges") {
-        let arr = arr_val
-            .as_arr()
-            .ok_or_else(|| format!("{label}: 'excluded_literal_ranges' must be an array"))?;
-        for (idx, item) in arr.iter().enumerate() {
-            let start_val = item
-                .get("start")
-                .ok_or_else(|| format!("{label}: excluded_literal_ranges[{idx}] missing 'start'"))?;
-            let len_val = item
-                .get("len")
-                .ok_or_else(|| format!("{label}: excluded_literal_ranges[{idx}] missing 'len'"))?;
-            let start = parse_u32_val(start_val, "excluded_literal_ranges.start")?;
-            let len = parse_u32_val(len_val, "excluded_literal_ranges.len")?;
-            excluded_literal_ranges.push((start, len));
-        }
-    }
+    let external_access = match root.get("external_access") {
+        Some(v) => parse_external_access(v, label, "external_access")?,
+        None => HashMap::new(),
+    };
+    let excluded_literal_ranges = match root.get("excluded_literal_ranges") {
+        Some(v) => parse_excluded_literal_ranges(v, label, "excluded_literal_ranges")?,
+        None => Vec::new(),
+    };
 
     let mut default_config = Vec::new();
     if let Some(cfg_val) = root.get("default_config") {
@@ -384,5 +439,42 @@ mod tests {
 
         let bad_nro = r#"{ "slug": "x", "nro_name": "sub/x.nro" }"#;
         assert!(parse_game_config_str(bad_nro, "nro").is_err());
+    }
+
+    #[test]
+    fn a_release_can_carry_its_own_tables() {
+        let text = r#"{
+            "schema_version": 1, "slug": "demo", "display_name": "Demo",
+            "sd_dir": "switch/demo", "nro_name": "demo.nro", "plugin_name": "demo.so",
+            "supported_versions": [
+                {"name": "A", "code_sha256": "AA", "exheader_sha256": "a1"},
+                {"name": "B", "code_sha256": "bb", "exheader_sha256": "b1",
+                 "external_access": [{"address": "0x1000", "in_gpr_mask": "0x4001", "out_gpr_mask": "0x0001"}]},
+                {"name": "C", "code_sha256": "cc", "exheader_sha256": "c1",
+                 "excluded_literal_ranges": [{"start": "0x2004", "len": 4}]}
+            ],
+            "external_access": [{"address": "0x1008", "in_gpr_mask": "0x4001", "out_gpr_mask": "0x0001"}],
+            "excluded_literal_ranges": [{"start": "0x200C", "len": 4}]
+        }"#;
+        let cfg = parse_game_config_str(text, "test").expect("parse");
+        let (a_ext, a_excl) = cfg.tables_for_code_sha256("aa");
+        assert_eq!(a_ext.keys().copied().collect::<Vec<_>>(), vec![0x1008]);
+        assert_eq!(a_excl, vec![(0x200C, 4)]);
+        let (b_ext, b_excl) = cfg.tables_for_code_sha256("BB");
+        assert_eq!(b_ext.keys().copied().collect::<Vec<_>>(), vec![0x1000]);
+        assert_eq!(b_excl, vec![(0x200C, 4)], "B keeps the top-level ranges");
+        let (c_ext, c_excl) = cfg.tables_for_code_sha256("cc");
+        assert_eq!(c_ext.keys().copied().collect::<Vec<_>>(), vec![0x1008], "C keeps the top-level table");
+        assert_eq!(c_excl, vec![(0x2004, 4)]);
+        let (other_ext, other_excl) = cfg.tables_for_code_sha256("dd");
+        assert_eq!(other_ext.len(), 1);
+        assert_eq!(other_excl, vec![(0x200C, 4)]);
+        assert!(parse_game_config_str(
+            &text.replace(r#""excluded_literal_ranges": [{"start": "0x2004", "len": 4}]"#,
+                          r#""excluded_literal_ranges": {"start": 1}"#),
+            "test"
+        )
+        .unwrap_err()
+        .contains("supported_versions[2].excluded_literal_ranges"));
     }
 }
