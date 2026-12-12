@@ -3526,6 +3526,29 @@ fn run_program(code: &[u32], start: &[u32; 16], flags: [bool; 4], host: &mut Vec
     Some((got, r[..15].try_into().unwrap(), *host == want_mem && m.vfp_differences(&vfp).is_empty()))
 }
 
+/// STR pc ending a block (the next word is a branch target) stores and falls through: the
+/// terminal emitter took any Rt = 15 single transfer for LDR pc, which leaves its block.
+#[test]
+fn translated_str_pc_at_a_block_end_falls_through() {
+    let _exclusive = exclusive();
+    // push; cmp r0, #0; beq L; str pc, [r9]; L: add r1, r1, #1; pop
+    let code = [0xE92D_4FF0, 0xE350_0000, 0x0A00_0000, 0xE589_F000, 0xE281_1001, 0xE8BD_8FF0];
+    for r0 in [0u32, 1] {
+        let mut host = vec![0u8; 0x8000];
+        let mut start = [0u32; 16];
+        start[0] = r0;
+        start[1] = 7;
+        start[9] = FUZZ_GUEST;
+        start[13] = FUZZ_GUEST + 0x7F00;
+        start[14] = RETURN_PC;
+        let (got, want, mem_ok) = run_program(&code, &start, [false; 4], &mut host)
+            .unwrap_or_else(|| panic!("r0={r0}: the run left native code"));
+        assert!(got == want && mem_ok && got[1] == 8, "r0={r0}: native {got:08x?}, reference {want:08x?}, memory {mem_ok}");
+        let stored = u32::from_le_bytes(host[..4].try_into().unwrap());
+        assert_eq!(stored, if r0 == 0 { 0 } else { PROGRAM_BASE + 12 + 8 }, "r0={r0}: STR pc stores its address + 8");
+    }
+}
+
 /// Runs `code` natively only (no reference model): whether it called the runtime's misc
 /// helper (the stub, which leaves the instruction undone).
 fn asks_the_runtime(code: &[u32], start: &[u32; 16], host: &mut Vec<u8>) -> bool {

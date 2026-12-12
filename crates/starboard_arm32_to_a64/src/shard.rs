@@ -781,6 +781,7 @@ mod tests {
             vec![0xE92D_4FF0u32, 0xFA00_0000, 0xE8BD_8FF0, 0x4770_2001], // push; blx thumb; pop; thumb
             vec![0xE92D_4FF0, 0xE1A0_0000, 0xF57F_F01F],                // push; nop; clrex (last word)
             vec![0xE92D_4FF0, 0xE1A0_0000, 0xE280_0001],                // push; nop; add (last word)
+            vec![0xE92D_4FF0, 0xE350_0000, 0x0A00_0000, 0xE589_F000, 0xE281_1001, 0xE8BD_8FF0], // str pc at a block end
         ] {
             let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
             let mut exheader = vec![0u8; 0x400];

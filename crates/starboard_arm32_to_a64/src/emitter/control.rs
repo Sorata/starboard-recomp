@@ -1352,7 +1352,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         // LDR pc, ... (not a media instruction, bits 25 and 4 set, whose bits 15-12 are Ra: 15 there
         // means no accumulator, as in SMUAD / SMMUL / USAD8 at the end of a block)
-        if (raw & 0x0C00_0000) == 0x0400_0000 && (raw & 0x0200_0010) != 0x0200_0010 && ((raw >> 12) & 0xF) == 15 {
+        // (a load: STR pc at a block end does not leave the block and goes the ordinary way)
+        if (raw & 0x0C00_0000) == 0x0400_0000
+            && (raw & 0x0200_0010) != 0x0200_0010
+            && (raw & (1 << 20)) != 0
+            && ((raw >> 12) & 0xF) == 15
+        {
             let skip = if self.terminal_outgoing_flags_dead(block) {
                 self.begin_cond_dead_flags(raw)
             } else {
