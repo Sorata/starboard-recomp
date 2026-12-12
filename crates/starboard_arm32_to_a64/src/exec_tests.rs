@@ -540,6 +540,28 @@ impl Machine {
     fn set_r(&mut self, i: usize, v: u32) {
         unsafe { std::slice::from_raw_parts_mut(self.state.as_mut_ptr() as *mut u32, 64)[i] = v };
     }
+    /// Guest r0-r15, the flag bytes and s0-s15 before a run.
+    fn set_start(&mut self, r: &[u32; 16], flags: [bool; 4], s: &[u32; 32]) {
+        let s32 = unsafe { std::slice::from_raw_parts_mut(self.state.as_mut_ptr() as *mut u32, 64) };
+        s32[..16].copy_from_slice(r);
+        let fb = unsafe { std::slice::from_raw_parts_mut(self.state.as_mut_ptr() as *mut u8, 256) };
+        for (j, &f) in flags.iter().enumerate() {
+            fb[60 + j] = f as u8;
+        }
+        for (i, &v) in s.iter().enumerate().take(16) {
+            self.set_s(i, v);
+        }
+    }
+    /// s0-s15 after a run that differ from `want`, as text. FPSCR.NZCV is not
+    /// compared: a fused `vcmp; vmrs APSR_nzcv` skips it when nothing reads it later.
+    fn vfp_differences(&mut self, want: &Vfp) -> String {
+        let got: Vec<u32> = (0..16).map(|i| self.s(i)).collect();
+        let out: Vec<String> = (0..16)
+            .filter(|&i| got[i] != want.s[i])
+            .map(|i| format!("s{i} native {:#010x} reference {:#010x}", got[i], want.s[i]))
+            .collect();
+        out.join(", ")
+    }
     fn s(&mut self, i: usize) -> u32 {
         self.guest_words()[(OFF_GUEST_VFP / 4) as usize + i]
     }
@@ -1736,7 +1758,8 @@ fn random_instructions(rng: &mut Rng, cond: u32) -> Vec<u32> {
     let d = |rng: &mut Rng| dst[rng.below(dst.len() as u32) as usize];
     let s = |rng: &mut Rng| src[rng.below(src.len() as u32) as usize];
     let c = cond << 28;
-    match rng.below(12) {
+    match rng.below(14) {
+        12..=13 => random_vfp(rng, c),
         0..=4 => {
             let opcode = rng.below(16);
             let set = (8..=11).contains(&opcode) || rng.below(3) == 0;
@@ -1839,6 +1862,112 @@ fn random_instructions(rng: &mut Rng, cond: u32) -> Vec<u32> {
             vec![c | 0x0800_0000 | (rng.below(4) << 23) | (rng.below(2) << 21) | (rng.below(2) << 20) | (11 << 16) | list]
         }
     }
+}
+
+/// One random single-precision VFP instruction group on s0-s15 (`c` = condition bits).
+fn random_vfp(rng: &mut Rng, c: u32) -> Vec<u32> {
+    let dst = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 12];
+    let src = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12];
+    let sd = |d: u32| ((d >> 1) << 12) | ((d & 1) << 22);
+    let sn = |n: u32| ((n >> 1) << 16) | ((n & 1) << 7);
+    let sm = |m: u32| (m >> 1) | ((m & 1) << 5);
+    let (d, n, m) = (rng.below(16), rng.below(16), rng.below(16));
+    match rng.below(9) {
+        0 => vec![c | 0x0E00_0A10 | sn(n) | (src[rng.below(src.len() as u32) as usize] << 12)], // vmov sN, rX
+        1 => vec![c | 0x0E10_0A10 | sn(n) | (dst[rng.below(dst.len() as u32) as usize] << 12)], // vmov rX, sN
+        2 => vec![c | [0x0EB8_0AC0, 0x0EBD_0AC0][rng.below(2) as usize] | sd(d) | sm(m)], // vcvt.f32.s32 / vcvt.s32.f32
+        3 => vec![c | [0x0D90_0A00, 0x0D80_0A00][rng.below(2) as usize] | sd(d) | (9 << 16) | rng.below(256)], // vldr / vstr [r9]
+        4 => vec![c | [0x0EB4_0A40, 0x0EB4_0AC0][rng.below(2) as usize] | sd(d) | sm(m), c | 0x0EF1_FA10], // vcmp(e); vmrs APSR_nzcv
+        _ => {
+            // vmla, vmls, vmul, vnmul, vadd, vsub, vdiv
+            let op = [0x0E00_0A00u32, 0x0E00_0A40, 0x0E20_0A00, 0x0E20_0A40, 0x0E30_0A00, 0x0E30_0A40, 0x0E80_0A00]
+                [rng.below(7) as usize];
+            vec![c | op | sd(d) | sn(n) | sm(m)]
+        }
+    }
+}
+
+/// Finite starting values for s0-s15 (integers of varied size as floats, some zeros).
+fn start_vfp(rng: &mut Rng) -> Vfp {
+    let mut v = Vfp { s: [0; 32], nzcv: 0 };
+    for x in v.s.iter_mut().take(16) {
+        *x = match rng.below(5) {
+            0 => [0x0000_0000, 0x8000_0000, 0x3F80_0000, 0xBF00_0000][rng.below(4) as usize],
+            _ => (((rng.next() as u32 as i32) >> rng.below(31)) as f32 / (1u32 << rng.below(20)) as f32).to_bits(),
+        };
+    }
+    v
+}
+
+/// The interpreter's VFP state: single-precision registers and FPSCR.NZCV (bits 31..28).
+struct Vfp {
+    s: [u32; 32],
+    nzcv: u32,
+}
+
+/// The VFP instructions `random_vfp` makes (FPSCR.FZ=1, round to nearest, the +0 model).
+/// `None`: not one of them.
+fn vfp_step(raw: u32, r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut Guest, v: &mut Vfp) -> Option<Option<()>> {
+    let d = (((raw >> 12) & 0xF) << 1 | ((raw >> 22) & 1)) as usize;
+    let n = (((raw >> 16) & 0xF) << 1 | ((raw >> 7) & 1)) as usize;
+    let m = ((raw & 0xF) << 1 | ((raw >> 5) & 1)) as usize;
+    let f = |x: u32| f32::from_bits(x);
+    match raw & 0x0FFF_0FFF {
+        0x0EF1_0A10 if raw & 0xF000 == 0xF000 => {
+            let x = v.nzcv;
+            *flags = [x >> 31 & 1 != 0, x >> 30 & 1 != 0, x >> 29 & 1 != 0, x >> 28 & 1 != 0];
+            return Some(Some(()));
+        }
+        _ => {}
+    }
+    if raw & 0x0FE0_0F7F == 0x0E00_0A10 {
+        let t = ((raw >> 12) & 0xF) as usize;
+        if raw & (1 << 20) != 0 { r[t] = v.s[n] } else { v.s[n] = r[t] }
+        return Some(Some(()));
+    }
+    if raw & 0x0F20_0F00 == 0x0D00_0A00 {
+        let base = r[((raw >> 16) & 0xF) as usize];
+        let off = (raw & 0xFF) * 4;
+        let a = if raw & (1 << 23) != 0 { base.wrapping_add(off) } else { base.wrapping_sub(off) };
+        if a & 3 != 0 || !mem.inside(a, 4) {
+            return Some(None);
+        }
+        if raw & (1 << 20) != 0 { v.s[d] = mem.read(a, 4) } else { mem.write(a, 4, v.s[d]) }
+        return Some(Some(()));
+    }
+    if raw & 0x0F00_0E10 != 0x0E00_0A00 {
+        return None;
+    }
+    let (a, b, acc) = (f(v.s[n]), f(v.s[m]), f(v.s[d]));
+    let neg = raw & (1 << 6) != 0;
+    let res = match raw & 0x00B0_0000 {
+        0x0000_0000 => if neg { ref_add(acc, -ref_mul(a, b)) } else { ref_add(acc, ref_mul(a, b)) }, // vmls / vmla
+        0x0020_0000 => if neg { -ref_mul(a, b) } else { ref_mul(a, b) },                           // vnmul / vmul
+        0x0030_0000 => if neg { ref_add(a, -b) } else { ref_add(a, b) },                           // vsub / vadd
+        0x0080_0000 if !neg => ref_div(a, b),                                                    // vdiv
+        0x00B0_0000 => {
+            match (raw >> 16) & 0xF {
+                0x4 => {
+                    // vcmp / vcmpe: no operand flush
+                    let (x, y) = (f(v.s[d]), b);
+                    v.nzcv = if x.is_nan() || y.is_nan() { 0x3 } else if x == y { 0x6 } else if x < y { 0x8 } else { 0x2 } << 28;
+                    return Some(Some(()));
+                }
+                0x8 if raw & 0x80 != 0 => {
+                    v.s[d] = ((v.s[m] as i32) as f32).to_bits();
+                    return Some(Some(()));
+                }
+                0xD if raw & 0x80 != 0 => {
+                    v.s[d] = rf32(b) as i32 as u32; // round toward zero, saturating
+                    return Some(Some(()));
+                }
+                _ => return Some(None),
+            }
+        }
+        _ => return Some(None),
+    };
+    v.s[d] = res.to_bits();
+    Some(Some(()))
 }
 
 /// A straight run of `len` slots of function `k`: instruction groups, forward calls
@@ -1954,7 +2083,7 @@ fn multiply(raw: u32, r: &mut [u32; 16], flags: &mut [bool; 4]) {
     }
 }
 
-fn interpret(code: &[u32], r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut Guest) -> Option<()> {
+fn interpret(code: &[u32], r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut Guest, vfp: &mut Vfp) -> Option<()> {
     r[15] = PROGRAM_BASE;
     for _ in 0..20_000 {
         let pc = r[15];
@@ -1966,7 +2095,9 @@ fn interpret(code: &[u32], r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut G
         if !condition_holds(raw >> 28, *flags) {
             continue;
         }
-        if raw & 0x0E00_0000 == 0x0A00_0000 {
+        if let Some(done) = vfp_step(raw, r, flags, mem, vfp) {
+            done?;
+        } else if raw & 0x0E00_0000 == 0x0A00_0000 {
             if raw & (1 << 24) != 0 {
                 r[14] = pc + 4;
             }
@@ -2058,33 +2189,30 @@ fn translated_random_programs_match_an_arm_interpreter() {
             let mut flags = [x & 1 != 0, x & 2 != 0, x & 4 != 0, x & 8 != 0];
             let start = r;
             let start_flags = flags;
+            let mut vfp = start_vfp(&mut rng);
+            let start_s = vfp.s;
             let mut want_mem = host.clone();
-            let ok = interpret(&code, &mut r, &mut flags, &mut fuzz_guest(&mut want_mem));
-            {
-                let s32 = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u32, 64) };
-                s32[..16].copy_from_slice(&start);
-                let fb = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u8, 256) };
-                for (j, &f) in start_flags.iter().enumerate() {
-                    fb[60 + j] = f as u8;
-                }
-            }
+            let ok = interpret(&code, &mut r, &mut flags, &mut fuzz_guest(&mut want_mem), &mut vfp);
             if ok.is_none() {
                 continue; // outside what the interpreter models
             }
+            m.set_start(&start, start_flags, &start_s);
             if trace {
                 eprintln!("program {programs} run {run} code {code:08x?} start {start:08x?} flags {start_flags:?}");
             }
             let misc_before = MISC_CALLS.load(Ordering::Relaxed);
-            m.run(PROGRAM_BASE, FZ);
-            if MISC_CALLS.load(Ordering::Relaxed) != misc_before {
-                continue;
+            let fast = m.run(PROGRAM_BASE, FZ);
+            if !fast || MISC_CALLS.load(Ordering::Relaxed) != misc_before {
+                continue; // the runtime ran (stubbed here)
             }
             checked += 1;
             let got: [u32; 15] = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 15) }.try_into().unwrap();
-            if (got[..] != r[..15] || host != want_mem) && bad.len() < 6 {
+            let vfp_diff = m.vfp_differences(&vfp);
+            if (got[..] != r[..15] || host != want_mem || !vfp_diff.is_empty()) && bad.len() < 6 {
                 let first_diff = host.iter().zip(&want_mem).position(|(a, b)| a != b);
                 bad.push(format!(
-                    "program {programs} run {run} code {code:08x?}\n  start {start:08x?} flags {start_flags:?}\n  native    {got:08x?}\n  reference {:08x?} memory differs at {first_diff:?}",
+                    "program {programs} run {run} code {code:08x?}\n  start {start:08x?} flags {start_flags:?} s {:08x?}\n  native    {got:08x?}\n  reference {:08x?} memory differs at {first_diff:?} vfp {vfp_diff}",
+                    &start_s[..16],
                     &r[..15]
                 ));
             }
@@ -2100,6 +2228,7 @@ fn translated_random_programs_match_an_arm_interpreter() {
 
 /// Discovers and translates `code` (at PROGRAM_BASE), then runs it from `start`
 /// and from the interpreter; `None` when the case left the region or the runtime ran.
+/// The flag says whether memory and s0-s15 also match.
 fn run_program(code: &[u32], start: &[u32; 16], flags: [bool; 4], host: &mut Vec<u8>) -> Option<([u32; 15], [u32; 15], bool)> {
     use starboard_ctr_discover::discover::discover_program;
     let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -2113,25 +2242,20 @@ fn run_program(code: &[u32], start: &[u32; 16], flags: [bool; 4], host: &mut Vec
     let mut r = *start;
     let mut f = flags;
     let mut want_mem = host.clone();
-    interpret(code, &mut r, &mut f, &mut fuzz_guest(&mut want_mem))?;
+    let mut vfp = start_vfp(&mut Rng(start.iter().fold(0x9E37_79B9_7F4A_7C15, |h, &v| (h ^ v as u64).wrapping_mul(0x100_0000_01B3))));
+    let start_s = vfp.s;
+    interpret(code, &mut r, &mut f, &mut fuzz_guest(&mut want_mem), &mut vfp)?;
     let mut pages = Vec::new();
     m.map_region(FUZZ_GUEST, host, &mut pages);
-    {
-        let s32 = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u32, 64) };
-        s32[..16].copy_from_slice(start);
-        let fb = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u8, 256) };
-        for (j, &fl) in flags.iter().enumerate() {
-            fb[60 + j] = fl as u8;
-        }
-    }
+    m.set_start(start, flags, &start_s);
     let misc_before = MISC_CALLS.load(Ordering::Relaxed);
-    m.run(PROGRAM_BASE, FZ);
+    let fast = m.run(PROGRAM_BASE, FZ);
     REGION_LEN.store(0, Ordering::Relaxed);
-    if MISC_CALLS.load(Ordering::Relaxed) != misc_before {
+    if !fast || MISC_CALLS.load(Ordering::Relaxed) != misc_before {
         return None;
     }
     let got: [u32; 15] = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 15) }.try_into().unwrap();
-    Some((got, r[..15].try_into().unwrap(), *host == want_mem))
+    Some((got, r[..15].try_into().unwrap(), *host == want_mem && m.vfp_differences(&vfp).is_empty()))
 }
 
 #[test]
