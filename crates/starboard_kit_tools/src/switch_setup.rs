@@ -202,6 +202,44 @@ pub fn locate_dump(cwd: &Path, exe_dir: Option<&Path>) -> Result<Option<(PathBuf
     Ok(find_single_dump_in_dir(dir).ok().flatten().map(|found| (found, true)))
 }
 
+/// Whether `dir` is a folder that an archive program unpacks a single file to
+/// when that file is opened from inside the archive: Windows Explorer
+/// (`%TEMP%\Temp1_<archive>.zip\...`), 7-Zip (`%TEMP%\7zO<hex>`), WinRAR
+/// (`%TEMP%\Rar$EX...`) or GNOME File Roller (`/tmp/.fr-...`). The runtime NRO
+/// and the user's dump are then not next to the program.
+pub fn inside_archive_temp_dir(dir: &Path) -> bool {
+    dir.components().any(|c| {
+        let name = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+        let explorer = name
+            .strip_prefix("temp")
+            .and_then(|rest| rest.split_once('_'))
+            .is_some_and(|(n, archive)| {
+                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && archive.ends_with(".zip")
+            });
+        let seven_zip = name
+            .strip_prefix("7zo")
+            .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        explorer || seven_zip || name.starts_with("rar$ex") || name.starts_with(".fr-")
+    })
+}
+
+/// The error when no dump was named and none was found.
+pub fn no_dump_found_message(exe_dir: Option<&Path>) -> String {
+    if let Some(dir) = exe_dir.filter(|d| inside_archive_temp_dir(d)) {
+        return format!(
+            "this program was started from inside the downloaded archive, so only the\n\
+             program itself was unpacked (to {}).\n\
+             Extract the whole archive first (on Windows: right-click it, then Extract All),\n\
+             put your decrypted dump in the extracted folder and run sm3dl-switch-setup there.",
+            dir.display()
+        );
+    }
+    "no game dump supplied or found in the current folder.\n\
+     Pass your decrypted .3ds / .cci / .cia / .cxi file:\n\
+     \x20 sm3dl-switch-setup <path-to-your-dump.3ds>"
+        .to_string()
+}
+
 /// Resolve `<nro_name>` from an explicit path or next to the executable / cwd.
 pub fn find_default_nro_named(exe_dir: Option<&Path>, cwd: &Path, nro_name: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
@@ -491,6 +529,36 @@ mod tests {
         assert!(locate_dump(&cwd, Some(&exe)).is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_program_opened_inside_an_archive_says_to_extract_it() {
+        let temp = Path::new("Users").join("me").join("AppData").join("Local").join("Temp");
+        for unpacked in [
+            temp.join("Temp1_sm3dl-switch-1.0.0-windows-x64.zip"),
+            temp.join("Temp2_SM3DL.ZIP").join("sm3dl-switch-windows-x64"),
+            temp.join("7zO8A1B2C3D"),
+            temp.join("Rar$EXa1234.5678"),
+            Path::new("tmp").join(".fr-AbC123"),
+        ] {
+            assert!(inside_archive_temp_dir(&unpacked), "{}", unpacked.display());
+            let message = no_dump_found_message(Some(&unpacked));
+            assert!(message.contains("Extract the whole archive first"), "{message}");
+            assert!(message.contains(&unpacked.display().to_string()), "{message}");
+        }
+        for extracted in [
+            Path::new("Users").join("me").join("Downloads").join("sm3dl-switch-1.0.0-windows-x64"),
+            temp.clone(),
+            temp.join("Temp_sm3dl.zip"),
+            temp.join("Templates_old.zip"),
+            temp.join("7zip"),
+            Path::new("home").join("me").join("7zO-notes"),
+        ] {
+            assert!(!inside_archive_temp_dir(&extracted), "{}", extracted.display());
+            let message = no_dump_found_message(Some(&extracted));
+            assert!(message.starts_with("no game dump supplied"), "{message}");
+        }
+        assert!(no_dump_found_message(None).starts_with("no game dump supplied"));
     }
 
     #[test]

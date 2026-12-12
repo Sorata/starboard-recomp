@@ -13,8 +13,8 @@ use std::path::PathBuf;
 use std::process;
 
 use starboard_kit_tools::switch_setup::{
-    default_out_sd_root, find_default_nro_named, locate_dump, resolve_game_config,
-    run_switch_setup, wait_before_console_closes, SwitchSetupOptions,
+    default_out_sd_root, find_default_nro_named, locate_dump, no_dump_found_message,
+    resolve_game_config, run_switch_setup, wait_before_console_closes, SwitchSetupOptions,
 };
 use starboard_kit_tools::ui::{format_count, Theme};
 
@@ -114,12 +114,8 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
 
     let (dump_path, dump_next_to_tool) = match dump_path {
         Some(p) => (p, false),
-        None => locate_dump(&cwd, exe_dir.as_deref())?.ok_or_else(|| {
-            "no game dump supplied or found in the current folder.\n\
-             Pass your decrypted .3ds / .cci / .cia / .cxi file:\n\
-             \x20 sm3dl-switch-setup <path-to-your-dump.3ds>"
-                .to_string()
-        })?,
+        None => locate_dump(&cwd, exe_dir.as_deref())?
+            .ok_or_else(|| no_dump_found_message(exe_dir.as_deref()))?,
     };
 
     if nro_path.is_none() {
