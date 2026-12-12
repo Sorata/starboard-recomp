@@ -1872,7 +1872,17 @@ fn random_vfp(rng: &mut Rng, c: u32) -> Vec<u32> {
     let sn = |n: u32| ((n >> 1) << 16) | ((n & 1) << 7);
     let sm = |m: u32| (m >> 1) | ((m & 1) << 5);
     let (d, n, m) = (rng.below(16), rng.below(16), rng.below(16));
-    match rng.below(9) {
+    match rng.below(10) {
+        9 => {
+            // vldm / vstm of 1-4 of s0-s15: IA on r9, or IA, IA! or DB! on r11.
+            let count = 1 + rng.below(4.min(16 - d));
+            let (base, p, u, w) = if rng.below(2) == 0 {
+                (9u32, 0u32, 1u32, 0u32)
+            } else {
+                [(11, 0, 1, 0), (11, 0, 1, 1), (11, 1, 0, 1)][rng.below(3) as usize]
+            };
+            vec![c | 0x0C00_0A00 | (p << 24) | (u << 23) | (w << 21) | (rng.below(2) << 20) | (base << 16) | sd(d) | count]
+        }
         0 => vec![c | 0x0E00_0A10 | sn(n) | (src[rng.below(src.len() as u32) as usize] << 12)], // vmov sN, rX
         1 => vec![c | 0x0E10_0A10 | sn(n) | (dst[rng.below(dst.len() as u32) as usize] << 12)], // vmov rX, sN
         2 => vec![c | [0x0EB8_0AC0, 0x0EBD_0AC0][rng.below(2) as usize] | sd(d) | sm(m)], // vcvt.f32.s32 / vcvt.s32.f32
@@ -1923,6 +1933,28 @@ fn vfp_step(raw: u32, r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut Guest,
     if raw & 0x0FE0_0F7F == 0x0E00_0A10 {
         let t = ((raw >> 12) & 0xF) as usize;
         if raw & (1 << 20) != 0 { r[t] = v.s[n] } else { v.s[n] = r[t] }
+        return Some(Some(()));
+    }
+    if raw & 0x0E00_0F00 == 0x0C00_0A00 && raw & 0x0120_0000 != 0x0100_0000 {
+        // vldm / vstm (single precision): IA, IA! or DB!.
+        let rn = ((raw >> 16) & 0xF) as usize;
+        let count = raw & 0xFF;
+        let (p, u, w) = (raw >> 24 & 1, raw >> 23 & 1, raw >> 21 & 1);
+        let start = match (p, u) {
+            (0, 1) => r[rn],
+            (1, 0) if w == 1 => r[rn].wrapping_sub(4 * count),
+            _ => return Some(None),
+        };
+        if count == 0 || d + count as usize > 32 || start & 3 != 0 || !mem.inside(start, 4 * count) {
+            return Some(None);
+        }
+        for i in 0..count as usize {
+            let a = start + 4 * i as u32;
+            if raw & (1 << 20) != 0 { v.s[d + i] = mem.read(a, 4) } else { mem.write(a, 4, v.s[d + i]) }
+        }
+        if w == 1 {
+            r[rn] = if u == 1 { r[rn].wrapping_add(4 * count) } else { r[rn].wrapping_sub(4 * count) };
+        }
         return Some(Some(()));
     }
     if raw & 0x0F20_0F00 == 0x0D00_0A00 {
