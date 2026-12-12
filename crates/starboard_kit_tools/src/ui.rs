@@ -1,4 +1,4 @@
-//! Starboard NX (`starboard-nx/.github`) terminal theme.
+//! Starboard (`starboard-nx/.github`) terminal theme.
 //!
 //! Zero-dependency ANSI formatting aligned with the `starboard-nx` brand palette:
 //! - Port / Joy-Con Red:      `#FF3B4E` (left horizon segment, `X` in `[NX]`, errors)
@@ -205,7 +205,7 @@ impl Theme {
         self.fg("\x1b[38;2;52;211;153m", "\x1b[38;5;79m")
     }
 
-    /// 3-segment Starboard NX horizon bar: Port Red / Sail White / Starboard Cyan.
+    /// 3-segment Starboard horizon bar: Port Red / Sail White / Starboard Cyan.
     pub fn format_rule(&self) -> String {
         if self.unicode {
             format!(
