@@ -91,6 +91,11 @@ extern "C" {
 }
 
 static SLOW_CALLS: AtomicU64 = AtomicU64::new(0);
+/// The runtime stubs share counters and the mapped region: one execution test at a time.
+static EXEC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+    EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[repr(C)]
 struct Flow {
@@ -619,6 +624,7 @@ impl Report {
 
 #[test]
 fn translated_vfp_results_match_the_reference_model() {
+    let _exclusive = exclusive();
     let ops32: [(u32, &str); 10] = [
         (0xEE30_0A81, "vadd"),
         (0xEE30_0AC1, "vsub"),
@@ -892,6 +898,7 @@ fn data_processing(raw: u32, r: &[u32; 16], flags: [bool; 4]) -> (bool, u32, [bo
 
 #[test]
 fn translated_data_processing_matches_the_arm_pseudocode() {
+    let _exclusive = exclusive();
     // dp r0, r2, <op2 with r3 / r12>; then r1 = Z | N<<1 | C<<2 | V<<3 from the flags.
     let capture: [u32; 5] = [0xE3A0_1000, 0x0381_1001, 0x4381_1002, 0x2381_1004, 0x6381_1008];
     let mut forms: Vec<u32> = Vec::new();
@@ -1022,6 +1029,7 @@ fn lanes8(a: u32, b: u32, f: impl Fn(i64, i64) -> i64, ge_rule: impl Fn(i64) -> 
 
 #[test]
 fn translated_multiply_and_media_match_the_arm_pseudocode() {
+    let _exclusive = exclusive();
     // Inputs r0..r7 (r5 = all ones, r6 = 0 for SEL); every case returns the expected r0..r7.
     type Model = fn(&[u32; 8]) -> [u32; 8];
     const SEL: u32 = 0xE685_1FB6; // sel r1, r5, r6: r1 = the GE mask as bytes
@@ -1330,6 +1338,7 @@ fn load_store(raw: u32, r: &mut [u32; 16], mem: &mut Guest, carry: bool) -> Opti
 
 #[test]
 fn translated_loads_and_stores_match_the_arm_pseudocode() {
+    let _exclusive = exclusive();
     const GUEST: u32 = 0x0810_0000;
     let mut forms: Vec<u32> = Vec::new();
     // Mode 2: LDR/STR/LDRB/STRB r0, [r2, ...], offset / pre-indexed / post-indexed.
@@ -1471,6 +1480,7 @@ fn counted_loop(entry: u32, body: &[u32]) -> IrFunction {
 
 #[test]
 fn translated_memory_loops_match_the_arm_pseudocode() {
+    let _exclusive = exclusive();
     const GUEST: u32 = 0x0810_0000;
     // (name, body, r5 relative to r2: None = a separate buffer)
     let bodies: [(&str, &[u32], Option<i32>); 11] = [
@@ -1582,6 +1592,7 @@ fn condition_holds(cond: u32, [n, z, c, v]: [bool; 4]) -> bool {
 
 #[test]
 fn translated_conditional_runs_match_the_arm_pseudocode() {
+    let _exclusive = exclusive();
     // cmp r2, r3 (or cmn / tst / teq), then conditional data processing on r1, r4..r7.
     let compares = [0xE152_0003u32, 0xE172_0003, 0xE112_0003, 0xE132_0003, 0xE152_0000 /* cmp r2, r0 */];
     let mut runs: Vec<Vec<u32>> = Vec::new();
