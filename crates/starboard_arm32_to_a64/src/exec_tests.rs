@@ -1,9 +1,11 @@
-//! Runs translated VFP code on an AArch64 host and checks every result the native
-//! fast path keeps against the reference model the runtime must match bit for bit
-//! (starboard-ctr `upstream/recomp/a32_vfp_scalar.cpp` / `a32_vfp_binary64.cpp`: with
-//! FPSCR.FZ=1, denormal operands and tiny results become +0; ARMv8 keeps the sign).
-//! A result handed to `sm3dl_asm_exec_vfp` (the runtime's software model) is not
-//! checked here: the stub below only counts those calls.
+//! Runs translated guest code on an AArch64 host and checks it against reference
+//! models: every result the native VFP fast path keeps against the model the
+//! runtime must match bit for bit (starboard-ctr `upstream/recomp/a32_vfp_scalar.cpp`
+//! / `a32_vfp_binary64.cpp`: with FPSCR.FZ=1, denormal operands and tiny results
+//! become +0; ARMv8 keeps the sign), and ARM data-processing instructions (result
+//! and NZCV) against the ARM ARM pseudocode. A VFP result handed to
+//! `sm3dl_asm_exec_vfp` (the runtime's software model) is not checked: the stub
+//! below only counts those calls.
 //!
 //! Runs where the tests run on AArch64: natively on an Apple Silicon Mac, or with
 //! `qemu-aarch64` and `cargo test --target aarch64-unknown-linux-musl` (linker
@@ -104,7 +106,7 @@ extern "C" fn exec_vfp_stub(_raw: u32, _pc: u32, _f: *mut u8, _c: *mut u8, _s: *
 }
 
 extern "C" fn unexpected_import() {
-    eprintln!("vfp_exec_tests: translated code called an unexpected runtime import");
+    eprintln!("exec_tests: translated code called an unexpected runtime import");
     std::process::abort();
 }
 
@@ -132,7 +134,7 @@ fn load_et_dyn(img: &[u8], data_import: u64) -> Option<HashMap<String, u64>> {
     let span = ((span + 0xFFFF) & !0xFFFF) as usize;
     let base = unsafe { mmap(std::ptr::null_mut(), span, 7, MAP_FLAGS, -1, 0) };
     if base.is_null() || base as isize == -1 {
-        eprintln!("vfp_exec_tests: no executable memory on this host (mmap of {span} bytes failed); skipped");
+        eprintln!("exec_tests: no executable memory on this host (mmap of {span} bytes failed); skipped");
         return None;
     }
     #[cfg(target_os = "macos")]
@@ -350,7 +352,6 @@ impl Machine {
         self.guest_words()[(OFF_GUEST_FPSCR / 4) as usize] = fpscr;
         {
             let state = unsafe { std::slice::from_raw_parts_mut(self.state.as_mut_ptr() as *mut u32, 64) };
-            state[0] = 1; // r0: the looped variants run their loop once
             state[14] = 0x00C0_FFEE; // lr: where `bx lr` goes
         }
         let blocks_rem = (OFF_CTX_BLOCKS_REM / 4) as usize;
@@ -375,6 +376,9 @@ impl Machine {
         SLOW_CALLS.load(Ordering::Relaxed) == before
     }
 
+    fn set_r(&mut self, i: usize, v: u32) {
+        unsafe { std::slice::from_raw_parts_mut(self.state.as_mut_ptr() as *mut u32, 64)[i] = v };
+    }
     fn s(&mut self, i: usize) -> u32 {
         self.guest_words()[(OFF_GUEST_VFP / 4) as usize + i]
     }
@@ -522,6 +526,7 @@ fn translated_vfp_results_match_the_reference_model() {
                         m.set_s(0, d0);
                         m.set_s(1, a);
                         m.set_s(2, b);
+                        m.set_r(0, 1); // the looped variants run their loop once
                         let fast = m.run(entry, fpscr);
                         let (fa, fb, fd) = (f32::from_bits(a), f32::from_bits(b), f32::from_bits(d0));
                         let want = match name {
@@ -647,4 +652,179 @@ fn translated_vfp_results_match_the_reference_model() {
     );
     assert!(report.bad.is_empty(), "native results differ from the reference:\n{}", report.bad.join("\n"));
     assert!(report.checked > 100_000 && report.zeros > 1_000, "too few native results checked");
+}
+
+// ---- ARM data processing (ARM ARM A5.1 shifter operands, A4 instructions) ----
+
+/// The shifter operand and its carry out, for `raw` with registers `r` and carry in `c`.
+fn shifter(raw: u32, r: &[u32; 16], c: bool) -> (u32, bool) {
+    if raw & (1 << 25) != 0 {
+        let rot = ((raw >> 8) & 0xF) * 2;
+        let v = (raw & 0xFF).rotate_right(rot);
+        return (v, if rot == 0 { c } else { v >> 31 != 0 });
+    }
+    let rm = r[(raw & 0xF) as usize];
+    let kind = (raw >> 5) & 3;
+    let bit = |n: u32| (rm >> n) & 1 != 0;
+    if raw & (1 << 4) == 0 {
+        let n = (raw >> 7) & 31;
+        return match (kind, n) {
+            (0, 0) => (rm, c),
+            (0, n) => (rm << n, bit(32 - n)),
+            (1, 0) => (0, bit(31)),
+            (1, n) => (rm >> n, bit(n - 1)),
+            (2, 0) => (if bit(31) { u32::MAX } else { 0 }, bit(31)),
+            (2, n) => (((rm as i32) >> n) as u32, bit(n - 1)),
+            (_, 0) => (((c as u32) << 31) | (rm >> 1), bit(0)), // RRX
+            (_, n) => (rm.rotate_right(n), bit(n - 1)),
+        };
+    }
+    let s = r[((raw >> 8) & 0xF) as usize] & 0xFF;
+    match kind {
+        0 => match s {
+            0 => (rm, c),
+            1..=31 => (rm << s, bit(32 - s)),
+            32 => (0, bit(0)),
+            _ => (0, false),
+        },
+        1 => match s {
+            0 => (rm, c),
+            1..=31 => (rm >> s, bit(s - 1)),
+            32 => (0, bit(31)),
+            _ => (0, false),
+        },
+        2 => match s {
+            0 => (rm, c),
+            1..=31 => (((rm as i32) >> s) as u32, bit(s - 1)),
+            _ => (if bit(31) { u32::MAX } else { 0 }, bit(31)),
+        },
+        _ => {
+            if s == 0 {
+                (rm, c)
+            } else if s & 31 == 0 {
+                (rm, bit(31))
+            } else {
+                (rm.rotate_right(s & 31), bit((s & 31) - 1))
+            }
+        }
+    }
+}
+
+fn add_with_carry(x: u32, y: u32, carry: bool) -> (u32, bool, bool) {
+    let wide = x as u64 + y as u64 + carry as u64;
+    let res = wide as u32;
+    let v = ((x ^ res) & (y ^ res)) >> 31 != 0;
+    (res, wide >> 32 != 0, v)
+}
+
+/// `(Rd written?, Rd, N, Z, C, V)` after the data-processing instruction `raw`.
+fn data_processing(raw: u32, r: &[u32; 16], flags: [bool; 4]) -> (bool, u32, [bool; 4]) {
+    let [n0, z0, c0, v0] = flags;
+    let (op2, sc) = shifter(raw, r, c0);
+    let rn = r[((raw >> 16) & 0xF) as usize];
+    let opcode = (raw >> 21) & 0xF;
+    let set = raw & (1 << 20) != 0;
+    let (res, c, v) = match opcode {
+        0 | 8 => (rn & op2, sc, v0),
+        1 | 9 => (rn ^ op2, sc, v0),
+        2 | 10 => add_with_carry(rn, !op2, true),
+        3 => add_with_carry(op2, !rn, true),
+        4 | 11 => add_with_carry(rn, op2, false),
+        5 => add_with_carry(rn, op2, c0),
+        6 => add_with_carry(rn, !op2, c0),
+        7 => add_with_carry(op2, !rn, c0),
+        12 => (rn | op2, sc, v0),
+        13 => (op2, sc, v0),
+        14 => (rn & !op2, sc, v0),
+        _ => (!op2, sc, v0),
+    };
+    let writes = !(8..=11).contains(&opcode);
+    let flags = if set { [res >> 31 != 0, res == 0, c, v] } else { [n0, z0, c0, v0] };
+    (writes, res, flags)
+}
+
+#[test]
+fn translated_data_processing_matches_the_arm_pseudocode() {
+    // dp r0, r2, <op2 with r3 / r12>; then r1 = Z | N<<1 | C<<2 | V<<3 from the flags.
+    let capture: [u32; 5] = [0xE3A0_1000, 0x0381_1001, 0x4381_1002, 0x2381_1004, 0x6381_1008];
+    let mut forms: Vec<u32> = Vec::new();
+    for rot_imm in [0x000u32, 0x0FF, 0x480, 0x4FF, 0xF01, 0x2C3] {
+        forms.push((1 << 25) | rot_imm);
+    }
+    for kind in 0..4u32 {
+        for n in [0u32, 1, 4, 15, 31] {
+            forms.push((n << 7) | (kind << 5) | 3); // Rm = r3
+        }
+        forms.push((12 << 8) | (kind << 5) | (1 << 4) | 3); // shift by r12
+    }
+    let mut funcs = Vec::new();
+    let mut cases: Vec<(u32, u32)> = Vec::new(); // (entry, raw)
+    for opcode in 0..16u32 {
+        for set in [false, true] {
+            if (8..=11).contains(&opcode) && !set {
+                continue;
+            }
+            for &form in &forms {
+                let raw = 0xE000_0000 | (opcode << 21) | ((set as u32) << 20) | (2 << 16) | form;
+                let entry = 0x0020_0000 + 0x40 * cases.len() as u32;
+                let mut ops = vec![raw];
+                ops.extend_from_slice(&capture);
+                funcs.push(leaf(entry, &ops));
+                cases.push((entry, raw));
+            }
+        }
+    }
+    let Some(mut m) = Machine::new(&funcs, true) else {
+        return;
+    };
+    let mut state = 0x1234_5678_9ABC_DEF1u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let interesting = [0u32, 1, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF, 0x8000_0001, 31, 32, 33, 0x100, 0x120];
+    let (mut checked, mut bad) = (0usize, Vec::<String>::new());
+    let mut failing: BTreeMap<u32, usize> = BTreeMap::new();
+    for &(entry, raw) in &cases {
+        for k in 0..160u32 {
+            let x = next();
+            let pick = |v: u64, i: u32| if v % 5 == 0 { interesting[(i as usize + v as usize) % interesting.len()] } else { v as u32 };
+            let mut r = [0u32; 16];
+            r[0] = 0xDEAD_BEEF;
+            r[2] = pick(x, k);
+            r[3] = pick(x >> 13, k + 3);
+            r[12] = if k % 3 == 0 { (x >> 40) as u32 & 0x3F } else { pick(x >> 27, k + 7) };
+            let flags = [x & 1 != 0, x & 2 != 0, x & 4 != 0, x & 8 != 0];
+            {
+                let st = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u32, 64) };
+                st[..16].copy_from_slice(&r);
+                let fb = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u8, 256) };
+                for (i, &f) in flags.iter().enumerate() {
+                    fb[60 + i] = f as u8;
+                }
+            }
+            m.run(entry, FZ);
+            let st = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 64) };
+            let (writes, res, f) = data_processing(raw, &r, flags);
+            let want_r0 = if writes { res } else { r[0] };
+            let want_r1 = (f[1] as u32) | ((f[0] as u32) << 1) | ((f[2] as u32) << 2) | ((f[3] as u32) << 3);
+            checked += 1;
+            if st[0] != want_r0 || st[1] != want_r1 {
+                *failing.entry(raw).or_insert(0usize) += 1;
+            }
+            if (st[0] != want_r0 || st[1] != want_r1) && bad.iter().filter(|b| b.starts_with(&format!("{raw:#010x}"))).count() < 2 {
+                bad.push(format!(
+                    "{raw:#010x} r2={:#x} r3={:#x} r12={:#x} nzcv_in={:?}: native r0={:#x} flags={:#x}, reference r0={want_r0:#x} flags={want_r1:#x}",
+                    r[2], r[3], r[12], flags, st[0], st[1]
+                ));
+            }
+        }
+    }
+    eprintln!("exec_tests: {checked} data-processing results checked over {} encodings", cases.len());
+    for (raw, n) in &failing {
+        eprintln!("exec_tests: {raw:#010x} differs in {n} of 160 cases");
+    }
+    assert!(bad.is_empty(), "native data processing differs from the ARM pseudocode:\n{}", bad.join("\n"));
 }

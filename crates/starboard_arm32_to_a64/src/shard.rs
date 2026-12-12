@@ -733,8 +733,8 @@ fn write_if_changed(path: &Path, data: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(all(test, target_arch = "aarch64"))]
-#[path = "vfp_exec_tests.rs"]
-mod vfp_exec_tests;
+#[path = "exec_tests.rs"]
+mod exec_tests;
 
 #[cfg(test)]
 mod tests {
