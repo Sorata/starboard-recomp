@@ -2308,7 +2308,25 @@ fn random_vfp(rng: &mut Rng, c: u32) -> Vec<u32> {
     let sn = |n: u32| ((n >> 1) << 16) | ((n & 1) << 7);
     let sm = |m: u32| (m >> 1) | ((m & 1) << 5);
     let (d, n, m) = (rng.below(32), rng.below(32), rng.below(32));
-    match rng.below(15) {
+    match rng.below(17) {
+        15 => {
+            // vmov sN, rX; vcvt.f32.s32 / .u32 sD, sN (often D = N): an int-to-float pair, the
+            // shape Batch CO fuses (scvtf / ucvtf from a general register)
+            let d = if rng.below(2) == 0 { n } else { d };
+            vec![
+                c | 0x0E00_0A10 | sn(n) | (src[rng.below(src.len() as u32) as usize] << 12),
+                c | [0x0EB8_0AC0, 0x0EB8_0A40][rng.below(2) as usize] | sd(d) | sm(n),
+            ]
+        }
+        16 => {
+            // vcvt.s32 / .u32.f32 sD, sM (often D = M); vmov rY, sD: a float-to-int pair
+            // (SM3DL has 598 of them and no VCVTR)
+            let d = if rng.below(2) == 0 { m } else { d };
+            vec![
+                c | [0x0EBD_0AC0, 0x0EBC_0AC0][rng.below(2) as usize] | sd(d) | sm(m),
+                c | 0x0E10_0A10 | sn(d) | (dst[rng.below(dst.len() as u32) as usize] << 12),
+            ]
+        }
         10..=12 => random_vfp64(rng, c),
         13 => vec![c | [0x0EB0_0A40, 0x0EB0_0AC0, 0x0EB1_0A40, 0x0EB1_0AC0][rng.below(4) as usize] | sd(d) | sm(m)], // vmov, vabs, vneg, vsqrt
         14 => {
