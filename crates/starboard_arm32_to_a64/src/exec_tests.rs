@@ -1931,7 +1931,8 @@ fn random_instructions(rng: &mut Rng, cond: u32) -> Vec<u32> {
     let d = |rng: &mut Rng| dst[rng.below(dst.len() as u32) as usize];
     let s = |rng: &mut Rng| src[rng.below(src.len() as u32) as usize];
     let c = cond << 28;
-    match rng.below(14) {
+    match rng.below(15) {
+        14 => vec![random_media(rng, c)],
         12..=13 => random_vfp(rng, c),
         0..=4 => {
             let opcode = rng.below(16);
@@ -2033,6 +2034,65 @@ fn random_instructions(rng: &mut Rng, cond: u32) -> Vec<u32> {
                 list |= 1 << d(rng);
             }
             vec![c | 0x0800_0000 | (rng.below(4) << 23) | (rng.below(2) << 21) | (rng.below(2) << 20) | (11 << 16) | list]
+        }
+    }
+}
+
+/// One random ARMv5TE / ARMv6 media or halfword multiply instruction (`c` = condition bits)
+/// on random registers, any of them the same: pkhbt / pkhtb, ssat / usat (16), rev / rev16 /
+/// revsh, sxtab16 / uxtab16 (sxtb16 / uxtb16), smulxy / smlaxy / smlalxy, smulwy / smlawy,
+/// qadd / qsub / qdadd / qdsub, smuad / smusd / smlad / smlsd / smlald / smlsld, smmul /
+/// smmla / smmls (rounded or not), umaal and usad8 / usada8.
+fn random_media(rng: &mut Rng, c: u32) -> u32 {
+    let dst = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 12];
+    let src = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12];
+    let d = |rng: &mut Rng| dst[rng.below(dst.len() as u32) as usize];
+    let s = |rng: &mut Rng| src[rng.below(src.len() as u32) as usize];
+    // Two different destination registers (the long forms).
+    let pair = |rng: &mut Rng| {
+        let lo = d(rng);
+        let mut hi = d(rng);
+        while hi == lo {
+            hi = d(rng);
+        }
+        (lo, hi)
+    };
+    c | match rng.below(14) {
+        0 => 0x0680_0010 | (s(rng) << 16) | (d(rng) << 12) | (rng.below(32) << 7) | (rng.below(2) << 6) | s(rng), // pkh
+        1 => 0x06A0_0010 | (rng.below(2) << 22) | (rng.below(32) << 16) | (d(rng) << 12) | (rng.below(32) << 7) | (rng.below(2) << 6) | s(rng), // ssat / usat
+        2 => [0x06A0_0F30u32, 0x06E0_0F30][rng.below(2) as usize] | (rng.below(16) << 16) | (d(rng) << 12) | s(rng), // ssat16 / usat16
+        3 => [0x06BF_0F30u32, 0x06BF_0FB0, 0x06FF_0FB0][rng.below(3) as usize] | (d(rng) << 12) | s(rng), // rev, rev16, revsh
+        4 => {
+            let rn = if rng.below(2) == 0 { 15 } else { s(rng) };
+            [0x0680_0070u32, 0x06C0_0070][rng.below(2) as usize] | (rn << 16) | (d(rng) << 12) | (rng.below(4) << 10) | s(rng) // sxtab16 / uxtab16
+        }
+        5 => 0x0100_0080 | [0x0000_0000u32, 0x0060_0000][rng.below(2) as usize] | (d(rng) << 16) | (s(rng) << 12) | (s(rng) << 8) | (rng.below(4) << 5) | s(rng), // smlaxy / smulxy
+        6 => {
+            let (lo, hi) = pair(rng);
+            0x0140_0080 | (hi << 16) | (lo << 12) | (s(rng) << 8) | (rng.below(4) << 5) | s(rng) // smlalxy
+        }
+        7 => 0x0120_0080 | (d(rng) << 16) | (s(rng) << 12) | (s(rng) << 8) | (rng.below(2) << 6) | (rng.below(2) << 5) | s(rng), // smlawy / smulwy
+        8 => 0x0100_0050 | (rng.below(4) << 21) | (s(rng) << 16) | (d(rng) << 12) | s(rng), // qadd, qsub, qdadd, qdsub
+        9 => {
+            let ra = if rng.below(2) == 0 { 15 } else { s(rng) };
+            0x0700_0010 | (rng.below(2) << 6) | (d(rng) << 16) | (ra << 12) | (s(rng) << 8) | (rng.below(2) << 5) | s(rng) // smlad / smlsd
+        }
+        10 => {
+            let (lo, hi) = pair(rng);
+            0x0740_0010 | (rng.below(2) << 6) | (hi << 16) | (lo << 12) | (s(rng) << 8) | (rng.below(2) << 5) | s(rng) // smlald / smlsld
+        }
+        11 => {
+            let ra = if rng.below(2) == 0 { 15 } else { s(rng) };
+            let sub = if ra != 15 && rng.below(2) == 0 { 0xC0 } else { 0 };
+            0x0750_0010 | sub | (d(rng) << 16) | (ra << 12) | (s(rng) << 8) | (rng.below(2) << 5) | s(rng) // smmul / smmla / smmls
+        }
+        12 => {
+            let (lo, hi) = pair(rng);
+            0x0040_0090 | (hi << 16) | (lo << 12) | (s(rng) << 8) | s(rng) // umaal
+        }
+        _ => {
+            let ra = if rng.below(2) == 0 { 15 } else { s(rng) };
+            0x0780_0010 | (d(rng) << 16) | (ra << 12) | (s(rng) << 8) | s(rng) // usad8 / usada8
         }
     }
 }
@@ -2751,6 +2811,159 @@ fn multiply(raw: u32, r: &mut [u32; 16], flags: &mut [bool; 4]) {
     }
 }
 
+/// `v` saturated to a signed `bits`-bit value (1-32), as its 32-bit pattern.
+fn sat_signed(v: i64, bits: u32) -> u32 {
+    let (lo, hi) = (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1);
+    v.clamp(lo, hi) as u32
+}
+/// `v` saturated to an unsigned `bits`-bit value (0-31).
+fn sat_unsigned(v: i64, bits: u32) -> u32 {
+    v.clamp(0, (1i64 << bits) - 1) as u32
+}
+fn half(x: u32, top: bool) -> i64 {
+    (if top { x >> 16 } else { x & 0xFFFF }) as u16 as i16 as i64
+}
+
+/// The ARMv5TE / ARMv6 media and halfword multiply instructions `random_media` makes
+/// (no GE or Q flag effects are modelled: they set none of N, Z, C, V). `None`: not one
+/// of them; `Some(None)`: an UNPREDICTABLE register choice.
+fn media_step(raw: u32, r: &mut [u32; 16]) -> Option<Option<()>> {
+    let reg = |shift: u32| ((raw >> shift) & 0xF) as usize;
+    let (r16, r12, r8, r0) = (reg(16), reg(12), reg(8), reg(0));
+    let v = *r;
+    let long = |r: &mut [u32; 16], lo: usize, hi: usize, x: i64| {
+        (r[lo], r[hi]) = (x as u32, (x as u64 >> 32) as u32);
+    };
+    let acc64 = |lo: usize, hi: usize| (((v[hi] as u64) << 32) | v[lo] as u64) as i64;
+    match raw & 0x0FF0_00F0 {
+        0x0040_0090 => {
+            // umaal rdlo, rdhi, rn, rm
+            if r12 == r16 {
+                return Some(None);
+            }
+            let x = v[r0] as u64 * v[r8] as u64 + v[r12] as u64 + v[r16] as u64;
+            long(r, r12, r16, x as i64);
+            return Some(Some(()));
+        }
+        0x0780_0010 => {
+            // usad8 / usada8 rd, rn, rm, ra
+            let sum: u32 = (0..4).map(|i| ((v[r0] >> (8 * i)) as u8).abs_diff((v[r8] >> (8 * i)) as u8) as u32).sum();
+            r[r16] = if r12 == 15 { sum } else { sum.wrapping_add(v[r12]) };
+            return Some(Some(()));
+        }
+        _ => {}
+    }
+    match raw & 0x0FF0_0090 {
+        0x0100_0080 | 0x0140_0080 | 0x0160_0080 => {
+            let p = half(v[r0], raw & 0x20 != 0) * half(v[r8], raw & 0x40 != 0);
+            match raw & 0x0FF0_0000 {
+                0x0100_0000 => r[r16] = (p as u32).wrapping_add(v[r12]), // smlaxy
+                0x0160_0000 => r[r16] = p as u32,                         // smulxy
+                _ => {
+                    // smlalxy
+                    if r12 == r16 {
+                        return Some(None);
+                    }
+                    long(r, r12, r16, acc64(r12, r16).wrapping_add(p));
+                }
+            }
+            return Some(Some(()));
+        }
+        0x0120_0080 => {
+            // smlawy (bit 5 clear) / smulwy (bit 5 set)
+            let p = ((v[r0] as i32 as i64 * half(v[r8], raw & 0x40 != 0)) >> 16) as u32;
+            r[r16] = if raw & 0x20 != 0 { p } else { p.wrapping_add(v[r12]) };
+            return Some(Some(()));
+        }
+        _ => {}
+    }
+    match raw & 0x0FF0_0FF0 {
+        0x0100_0050 | 0x0120_0050 | 0x0140_0050 | 0x0160_0050 => {
+            // qadd / qsub / qdadd / qdsub rd, rm, rn
+            let (m, n) = (v[r0] as i32 as i64, v[r16] as i32 as i64);
+            let n = if raw & 0x0040_0000 != 0 { sat_signed(2 * n, 32) as i32 as i64 } else { n };
+            r[r12] = sat_signed(if raw & 0x0020_0000 != 0 { m - n } else { m + n }, 32);
+            return Some(Some(()));
+        }
+        0x06A0_0F30 | 0x06E0_0F30 => {
+            // ssat16 / usat16 rd, #sat, rn
+            let bits = (raw >> 16) & 0xF;
+            let one = |h: i64| if raw & 0x0040_0000 != 0 { sat_unsigned(h, bits) } else { sat_signed(h, bits + 1) } & 0xFFFF;
+            r[r12] = one(half(v[r0], false)) | (one(half(v[r0], true)) << 16);
+            return Some(Some(()));
+        }
+        _ => {}
+    }
+    match raw & 0x0FFF_0FF0 {
+        0x06BF_0F30 => r[r12] = v[r0].swap_bytes(),                                          // rev
+        0x06BF_0FB0 => r[r12] = ((v[r0] & 0x00FF_00FF) << 8) | ((v[r0] >> 8) & 0x00FF_00FF), // rev16
+        0x06FF_0FB0 => r[r12] = ((((v[r0] & 0xFF) << 8) | ((v[r0] >> 8) & 0xFF)) as u16 as i16 as i32) as u32, // revsh
+        _ => match raw & 0x0FF0_0030 {
+            0x0680_0010 => {
+                // pkhbt / pkhtb rd, rn, rm, shift
+                let imm = (raw >> 7) & 31;
+                r[r12] = if raw & 0x40 == 0 {
+                    (v[r16] & 0xFFFF) | ((v[r0] << imm) & 0xFFFF_0000)
+                } else {
+                    (v[r16] & 0xFFFF_0000) | (((v[r0] as i32) >> if imm == 0 { 31 } else { imm }) as u32 & 0xFFFF)
+                };
+            }
+            0x06A0_0010 | 0x06B0_0010 | 0x06E0_0010 | 0x06F0_0010 => {
+                // ssat / usat rd, #sat, rn{, shift}
+                let imm = (raw >> 7) & 31;
+                let operand = if raw & 0x40 != 0 {
+                    (v[r0] as i32 >> if imm == 0 { 31 } else { imm }) as i64
+                } else {
+                    (v[r0] << imm) as i32 as i64
+                };
+                let bits = (raw >> 16) & 31;
+                r[r12] = if raw & 0x0040_0000 != 0 { sat_unsigned(operand, bits) } else { sat_signed(operand, bits + 1) };
+            }
+            _ => match raw & 0x0FF0_03F0 {
+                0x0680_0070 | 0x06C0_0070 => {
+                    // sxtab16 / uxtab16 (sxtb16 / uxtb16 with rn = pc)
+                    let x = v[r0].rotate_right(((raw >> 10) & 3) * 8);
+                    let ext = |b: u32| if raw & 0x0040_0000 != 0 { b & 0xFF } else { (b as u8 as i8 as i16 as u16) as u32 };
+                    let (mut lo, mut hi) = (ext(x & 0xFF), ext((x >> 16) & 0xFF));
+                    if r16 != 15 {
+                        lo = lo.wrapping_add(v[r16]) & 0xFFFF;
+                        hi = hi.wrapping_add(v[r16] >> 16) & 0xFFFF;
+                    }
+                    r[r12] = lo | (hi << 16);
+                }
+                _ => match raw & 0x0FF0_00D0 {
+                    0x0700_0010 | 0x0700_0050 | 0x0740_0010 | 0x0740_0050 => {
+                        // smlad / smlsd (smuad / smusd with ra = pc), smlald / smlsld
+                        let m = if raw & 0x20 != 0 { v[r8].rotate_right(16) } else { v[r8] };
+                        let (p1, p2) = (half(v[r0], false) * half(m, false), half(v[r0], true) * half(m, true));
+                        let p = if raw & 0x40 != 0 { p1 - p2 } else { p1 + p2 };
+                        if raw & 0x0040_0000 != 0 {
+                            if r12 == r16 {
+                                return Some(None);
+                            }
+                            long(r, r12, r16, acc64(r12, r16).wrapping_add(p));
+                        } else {
+                            r[r16] = if r12 == 15 { p as u32 } else { (p as u32).wrapping_add(v[r12]) };
+                        }
+                    }
+                    0x0750_0010 | 0x0750_00D0 => {
+                        // smmla / smmls (smmul with ra = pc), R rounds
+                        let p = v[r0] as i32 as i64 * v[r8] as i32 as i64;
+                        let a = if r12 == 15 { 0 } else { (v[r12] as i64) << 32 };
+                        let mut x = if raw & 0xC0 == 0xC0 { a.wrapping_sub(p) } else { a.wrapping_add(p) };
+                        if raw & 0x20 != 0 {
+                            x = x.wrapping_add(0x8000_0000);
+                        }
+                        r[r16] = (x >> 32) as u32;
+                    }
+                    _ => return None,
+                },
+            },
+        },
+    }
+    Some(Some(()))
+}
+
 fn interpret(code: &[u32], r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut Guest, vfp: &mut Vfp) -> Option<()> {
     r[15] = PROGRAM_BASE;
     for _ in 0..20_000 {
@@ -2784,6 +2997,8 @@ fn interpret(code: &[u32], r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut G
             }
             r[14] = pc + 4;
             r[15] = target;
+        } else if let Some(done) = media_step(raw, r) {
+            done?;
         } else if raw & 0x0F00_00F0 == 0x0000_0090 {
             multiply(raw, r, flags);
         } else if raw & 0x0FFF_0FF0 == 0x016F_0F10 {
