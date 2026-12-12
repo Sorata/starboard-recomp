@@ -488,6 +488,15 @@ fn extract_smdh_title(smdh: &[u8]) -> String {
     }
 }
 
+/// The dump's title from its SMDH, or empty when the SMDH is too short to hold one.
+fn dump_title_from_smdh(smdh: &[u8]) -> String {
+    if smdh.len() >= 8 + 0x200 + 0x80 && &smdh[0..4] == b"SMDH" {
+        extract_smdh_title(smdh)
+    } else {
+        String::new()
+    }
+}
+
 fn write_icon_and_title(out: &Path) -> Result<String, String> {
     let icon_path = out.join("exefs").join("icon");
     if !icon_path.is_file() {
@@ -620,6 +629,7 @@ fn verify_supported(
     exheader_hash: &str,
     regions: &str,
     program_id: Option<u64>,
+    title: &str,
 ) -> Result<String, String> {
     if let Some(v) = supported
         .iter()
@@ -642,9 +652,20 @@ fn verify_supported(
     } else {
         format!("the release for {regions}")
     };
-    let title = program_id.map(|id| format!(", title {id:016X}")).unwrap_or_default();
+    if let Some(id) = program_id {
+        // A title ID that no supported release has: another game, not another version of this one.
+        let hex = format!("{id:016X}");
+        if !supported.iter().any(|v| v.name.contains(&hex)) {
+            let named = if title.is_empty() { String::new() } else { format!("'{title}' ") };
+            return Err(format!(
+                "this dump is {named}({which}, title {hex}), a different game from the one this port runs;\nsupported: {}",
+                sup_names.join("; ")
+            ));
+        }
+    }
+    let title_id = program_id.map(|id| format!(", title {id:016X}")).unwrap_or_default();
     Err(format!(
-        "this copy of the game is {which}{title}, which is not supported yet (code.bin sha256 {code_hash});\nsupported: {}",
+        "this copy of the game is {which}{title_id}, which is not supported yet (code.bin sha256 {code_hash});\nsupported: {}",
         sup_names.join("; ")
     ))
 }
@@ -718,7 +739,7 @@ pub fn check_only_dump(dump: &Path, supported_path: &Path) -> Result<String, Str
         ));
     }
     let supported = load_supported_versions(supported_path)?;
-    let (code_hash, exheader_hash, regions, program_id) = if dump.is_dir() {
+    let (code_hash, exheader_hash, regions, program_id, title) = if dump.is_dir() {
         for req in ["code.bin", "exheader.bin", "romfs.bin"] {
             if !dump.join(req).is_file() {
                 return Err(format!("{} has no {req}", dump.display()));
@@ -739,6 +760,7 @@ pub fn check_only_dump(dump: &Path, supported_path: &Path) -> Result<String, Str
             sha256_file(&dump.join("exheader.bin"))?,
             regions,
             fs::read(dump.join("exheader.bin")).ok().as_deref().and_then(program_id_from_exheader),
+            dump_title_from_smdh(&icon_bytes),
         )
     } else {
         let mut f = File::open(dump).map_err(|e| format!("open {}: {e}", dump.display()))?;
@@ -792,9 +814,10 @@ pub fn check_only_dump(dump: &Path, supported_path: &Path) -> Result<String, Str
         let icon_bytes = icon_bytes.ok_or("the dump has no ExeFS icon file (exefs/icon)")?;
         check_icon_smdh(&icon_bytes)?;
         let regions = release_regions_from_smdh(&icon_bytes);
-        (sha256_hex(&code), sha256_hex(&exheader), regions, program_id_from_exheader(&exheader))
+        let title = dump_title_from_smdh(&icon_bytes);
+        (sha256_hex(&code), sha256_hex(&exheader), regions, program_id_from_exheader(&exheader), title)
     };
-    let name = verify_supported(&supported, &code_hash, &exheader_hash, &regions, program_id)?;
+    let name = verify_supported(&supported, &code_hash, &exheader_hash, &regions, program_id, &title)?;
     println!("dump check ok: {name}");
     Ok(name)
 }
@@ -882,7 +905,7 @@ fn try_reuse_extraction(
         return None;
     }
     let name = match supported {
-        Some(list) => verify_supported(list, s_code, s_exh, "", None).ok()?,
+        Some(list) => verify_supported(list, s_code, s_exh, "", None, "").ok()?,
         None => "any-title".to_string(),
     };
     if sha256_file(&out.join("code.bin")).ok()? != s_code {
@@ -1003,9 +1026,8 @@ pub fn extract_dump_with_versions(
 
     let code_hash = sha256_file(&out.join("code.bin"))?;
     let exheader_hash = sha256_file(&out.join("exheader.bin"))?;
-    let regions = fs::read(out.join("exefs").join("icon"))
-        .map(|b| release_regions_from_smdh(&b))
-        .unwrap_or_default();
+    let icon = fs::read(out.join("exefs").join("icon")).unwrap_or_default();
+    let regions = release_regions_from_smdh(&icon);
     let name = match supported {
         Some(list) => match verify_supported(
             list,
@@ -1013,6 +1035,7 @@ pub fn extract_dump_with_versions(
             &exheader_hash,
             &regions,
             fs::read(out.join("exheader.bin")).ok().as_deref().and_then(program_id_from_exheader),
+            &dump_title_from_smdh(&icon),
         ) {
             Ok(n) => n,
             Err(e) => {
@@ -1074,20 +1097,28 @@ mod dump_message_tests {
     #[test]
     fn unsupported_messages_say_what_the_file_is() {
         let list = supported();
-        let ok = verify_supported(&list, &"aa".repeat(32), &"bb".repeat(32), "Europe", None);
+        let ok = verify_supported(&list, &"aa".repeat(32), &"bb".repeat(32), "Europe", None, "");
         assert_eq!(ok.unwrap(), list[0].name);
 
-        let update = verify_supported(&list, &"cc".repeat(32), &"dd".repeat(32), "Europe", Some(0x0004_000E_0005_3F00))
+        let update = verify_supported(&list, &"cc".repeat(32), &"dd".repeat(32), "Europe", Some(0x0004_000E_0005_3F00), "")
             .unwrap_err();
         assert!(update.contains("an update package (title 0004000E00053F00)"), "{update}");
         assert!(update.contains("not the game itself"), "{update}");
 
-        let other_game = verify_supported(&list, &"cc".repeat(32), &"dd".repeat(32), "USA", Some(0x0004_0000_0007_6400))
-            .unwrap_err();
-        assert!(other_game.contains("the release for USA, title 0004000000076400"), "{other_game}");
+        let other_game =
+            verify_supported(&list, &"cc".repeat(32), &"dd".repeat(32), "USA", Some(0x0004_0000_0007_6400), "Other Game")
+                .unwrap_err();
+        assert!(other_game.starts_with("this dump is 'Other Game' (the release for USA, title 0004000000076400)"), "{other_game}");
+        assert!(other_game.contains("a different game"), "{other_game}");
         assert!(other_game.contains("supported: Europe, v0"), "{other_game}");
 
-        let unknown = verify_supported(&list, &"cc".repeat(32), &"dd".repeat(32), "", None).unwrap_err();
+        // The same title in a version or region not in the list: not yet supported.
+        let other_version =
+            verify_supported(&list, &"cc".repeat(32), &"dd".repeat(32), "Europe", Some(0x0004_0000_0005_3F00), "Mario")
+                .unwrap_err();
+        assert!(other_version.starts_with("this copy of the game is the release for Europe, title 0004000000053F00, which is not supported yet"), "{other_version}");
+
+        let unknown = verify_supported(&list, &"cc".repeat(32), &"dd".repeat(32), "", None, "").unwrap_err();
         assert!(unknown.starts_with("this copy of the game is this release, which is not supported yet"), "{unknown}");
     }
 }
