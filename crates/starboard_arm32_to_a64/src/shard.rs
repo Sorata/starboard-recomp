@@ -13014,4 +13014,33 @@ mod tests {
             "partial carry update must clear w24's low bits: `and w24, w24, #0xf0000000; and w24, w24, #0xdfffffff`"
         );
     }
+
+    #[test]
+    fn test_inline_leaf_passing_flags_through_reads_them() {
+        use starboard_ctr_discover::discover::discover_program;
+        // f0: push {r4-r11, lr}; bl f1; bl f2; bl f3; bl f4; pop {r4-r11, pc}
+        // f1: teq r3, #0x6d; bx lr        writes N, Z: C and V pass through
+        // f2: cmp r0, r1; bx lr           writes N, Z, C, V
+        // f3: movs r0, r0, lsl r1; bx lr  writes N, Z and maybe C: C and V pass through
+        // f4: adds r0, r0, r1; bx lr      writes N, Z, C, V
+        let code: [u32; 14] = [
+            0xE92D_4FF0, 0xEB00_0003, 0xEB00_0004, 0xEB00_0005, 0xEB00_0006, 0xE8BD_8FF0, 0xE333_006D, 0xE12F_FF1E,
+            0xE150_0001, 0xE12F_FF1E, 0xE1B0_0110, 0xE12F_FF1E, 0xE090_0001, 0xE12F_FF1E,
+        ];
+        let base = 0x0010_0000u32;
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut exheader = vec![0u8; 0x400];
+        exheader[0x10..0x14].copy_from_slice(&base.to_le_bytes());
+        exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        exheader[0x18..0x1C].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        let (program, _) = discover_program(&bytes, &exheader, "title").expect("discover");
+        let funcs = crate::ir::build_ir_from_program(&program, &bytes, None, &HashSet::new());
+        let entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let pinfo = compute_asm_program_info(&funcs, &HashSet::new(), entries);
+        for (index, passes) in [(6u32, true), (8, false), (10, true), (12, false)] {
+            let leaf = pinfo.inline_leaves.get(&(base + 4 * index)).expect("inlineable leaf");
+            assert!(leaf.writes_flags, "leaf at word {index} writes flags");
+            assert_eq!(leaf.reads_flags, passes, "leaf at word {index}: flags from before it reach its return");
+        }
+    }
 }

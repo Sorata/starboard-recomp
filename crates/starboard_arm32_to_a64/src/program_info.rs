@@ -981,6 +981,15 @@ fn classify_inline_leaf(func: &IrFunction, external_entries: &HashSet<u32>) -> O
         }
     }
 
+    // The flags before the leaf reach its return when it writes only some of them,
+    // or writes them on some paths only: for the caller's flag liveness that is a read.
+    if writes_flags && !reads_flags {
+        let liv = crate::liveness::compute_inline_leaf_liveness(&leaf_blocks, crate::liveness::FLAG_NZCV);
+        if liv.block_live_in.get(&func.entry).copied().unwrap_or(crate::liveness::FLAG_NZCV) != 0 {
+            reads_flags = true;
+        }
+    }
+
     let mut gc15 = [0u32; 15];
     gc15.copy_from_slice(&gpr_counts[..15]);
     Some(InlineLeafInfo {
