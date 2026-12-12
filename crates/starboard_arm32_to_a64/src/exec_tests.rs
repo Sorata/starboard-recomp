@@ -12,7 +12,7 @@
 //! `rust-lld`, `-C link-self-contained=yes -C linker-flavor=ld.lld`).
 
 use super::*;
-use crate::abi::{OFF_CTX_BLOCKS_REM, OFF_GUEST_FPSCR, OFF_GUEST_VFP, OFF_MEM_FAST_GROUPS, OFF_MEM_FLAT_READ};
+use crate::abi::{OFF_CTX_BLOCKS_REM, OFF_CTX_STATS, OFF_GUEST_FPSCR, OFF_GUEST_VFP, OFF_MEM_FAST_GROUPS, OFF_MEM_FLAT_READ};
 use crate::ir::{EdgeKind, IrBlock, IrEdge, IrInsn};
 use starboard_a64_elf::elf64::{STB_GLOBAL, STV_DEFAULT};
 use std::collections::BTreeSet;
@@ -420,6 +420,7 @@ struct Machine {
     guest: Vec<u64>,
     state: Vec<u64>,
     ctx: Vec<u64>,
+    stats: Vec<u64>,
     memory: Vec<u64>,
     flat: Vec<u64>,
     _data: Vec<u64>,
@@ -464,10 +465,13 @@ impl Machine {
             ctx: vec![0; 32],
             memory: vec![0; 11 + 4096 + 8],
             flat: vec![0; 1 << 20],
+            stats: vec![0; 64],
             _data: data,
         };
         let memory_ptr = m.memory.as_ptr() as u64;
         m.ctx[0] = memory_ptr; // OFF_CTX_MEMORY
+        // The block-limit exit counts itself in the stats block.
+        m.ctx[(OFF_CTX_STATS / 8) as usize] = m.stats.as_ptr() as u64;
         m.memory[(OFF_MEM_FLAT_READ / 8) as usize] = m.flat.as_ptr() as u64;
         Some(m)
     }
@@ -1703,15 +1707,96 @@ const RETURN_PC: u32 = 0x00C0_FFEE;
 enum Op {
     Raw(u32),
     Call(usize),
+    /// `b<cond>` over the next `n` ops of the same straight run.
+    Skip(u32, u32),
+    /// `bne` back to op `to` of the same function (the end of a counted loop).
+    Back(usize),
+}
+
+/// One random non-branch instruction (data processing, multiply, extend, a load or store).
+fn random_instruction(rng: &mut Rng, cond: u32) -> u32 {
+    let dst = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 12];
+    let src = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12];
+    let d = |rng: &mut Rng| dst[rng.below(dst.len() as u32) as usize];
+    let s = |rng: &mut Rng| src[rng.below(src.len() as u32) as usize];
+    match rng.below(9) {
+        0..=4 => {
+            let opcode = rng.below(16);
+            let set = (8..=11).contains(&opcode) || rng.below(3) == 0;
+            let rd = if (8..=11).contains(&opcode) { 0 } else { d(rng) };
+            let rn = s(rng);
+            let op2 = match rng.below(3) {
+                0 => (1 << 25) | (rng.below(16) << 8) | rng.below(256),
+                1 => (rng.below(32) << 7) | (rng.below(4) << 5) | s(rng),
+                _ => (s(rng) << 8) | (rng.below(4) << 5) | (1 << 4) | s(rng),
+            };
+            (cond << 28) | (opcode << 21) | ((set as u32) << 20) | (rn << 16) | (rd << 12) | op2
+        }
+        5 => {
+            let set = (rng.below(3) == 0) as u32;
+            match rng.below(4) {
+                // mul / mla
+                0 => {
+                    let acc = rng.below(2);
+                    let rn = if acc == 1 { s(rng) } else { 0 };
+                    (cond << 28) | (acc << 21) | (set << 20) | (d(rng) << 16) | (rn << 12) | (s(rng) << 8) | 0x90 | s(rng)
+                }
+                // umull / umlal / smull / smlal (RdHi != RdLo)
+                1 => {
+                    let lo = d(rng);
+                    let mut hi = d(rng);
+                    while hi == lo {
+                        hi = d(rng);
+                    }
+                    (cond << 28) | 0x0080_0090 | (rng.below(4) << 21) | (set << 20) | (hi << 16) | (lo << 12) | (s(rng) << 8) | s(rng)
+                }
+                // clz
+                2 => (cond << 28) | 0x016F_0F10 | (d(rng) << 12) | s(rng),
+                // sxtb / sxth / uxtb / uxth, rotated, with or without an added register
+                _ => {
+                    let op = [0x06A0_0070u32, 0x06B0_0070, 0x06E0_0070, 0x06F0_0070][rng.below(4) as usize];
+                    let rn = if rng.below(2) == 0 { 15 } else { s(rng) };
+                    (cond << 28) | op | (rn << 16) | (d(rng) << 12) | (rng.below(4) << 10) | s(rng)
+                }
+            }
+        }
+        _ => {
+            // [r9, #imm]: word / byte / halfword loads and stores.
+            let rd = d(rng);
+            let load = rng.below(2);
+            let raw = match rng.below(3) {
+                0 => 0x0580_0000 | (load << 20) | (9 << 16) | (rd << 12) | (rng.below(0x400) * 4),
+                1 => 0x05C0_0000 | (load << 20) | (9 << 16) | (rd << 12) | rng.below(0x1000),
+                _ => {
+                    let off = rng.below(0x80) * 2;
+                    0x01C0_00B0 | (load << 20) | (9 << 16) | (rd << 12) | ((off & 0xF0) << 4) | (off & 0xF)
+                }
+            };
+            (cond << 28) | raw
+        }
+    }
+}
+
+/// A straight run of `len` ops of function `k`: instructions, forward calls (from
+/// functions that saved lr) and conditional skips that stay inside the run.
+fn random_run(rng: &mut Rng, body: &mut Vec<Op>, len: u32, k: usize, helpers: usize, saves: bool) {
+    // Every step adds exactly one op, so a skip never leaves the run.
+    for left in (0..len).rev() {
+        let cond = if rng.below(10) < 7 { 14 } else { rng.below(14) };
+        match rng.below(12) {
+            8..=9 if left > 0 => body.push(Op::Skip(rng.below(15), 1 + rng.below(left.min(3)))),
+            10..=11 if saves && k < helpers => body.push(Op::Call(k + 1 + rng.below((helpers - k) as u32) as usize)),
+            _ => body.push(Op::Raw(random_instruction(rng, cond))),
+        }
+    }
 }
 
 /// A random program: function 0 is the entry (saves r4-r11, lr); the others are
-/// called forward only (no recursion), some saving r4-r7 and lr, some leaves that
-/// clobber what they like and return with `bx lr`.
+/// called forward only (no recursion), some saving r4-r7, r10 and lr, some leaves
+/// that clobber what they like and return with `bx lr`. Functions that save r10
+/// may run part of their body in a loop counted down in r10.
 fn random_program(rng: &mut Rng) -> Vec<u32> {
     let helpers = 1 + rng.below(4) as usize;
-    let dst = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 12];
-    let src = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12];
     let mut funcs: Vec<Vec<Op>> = Vec::new();
     for k in 0..=helpers {
         let saves = k == 0 || rng.below(2) == 0;
@@ -1719,50 +1804,24 @@ fn random_program(rng: &mut Rng) -> Vec<u32> {
         if k == 0 {
             body.push(Op::Raw(0xE92D_4FF0)); // push {r4-r11, lr}
         } else if saves {
-            body.push(Op::Raw(0xE92D_40F0)); // push {r4-r7, lr}
+            body.push(Op::Raw(0xE92D_44F0)); // push {r4-r7, r10, lr}
         }
-        for _ in 0..4 + rng.below(14) {
-            let cond = if rng.below(10) < 7 { 14 } else { rng.below(14) };
-            match rng.below(10) {
-                0..=5 => {
-                    let opcode = rng.below(16);
-                    let set = (8..=11).contains(&opcode) || rng.below(3) == 0;
-                    let rd = if (8..=11).contains(&opcode) { 0 } else { dst[rng.below(dst.len() as u32) as usize] };
-                    let rn = src[rng.below(src.len() as u32) as usize];
-                    let op2 = match rng.below(3) {
-                        0 => (1 << 25) | (rng.below(16) << 8) | rng.below(256),
-                        1 => (rng.below(32) << 7) | (rng.below(4) << 5) | src[rng.below(src.len() as u32) as usize],
-                        _ => (src[rng.below(src.len() as u32) as usize] << 8) | (rng.below(4) << 5) | (1 << 4)
-                            | src[rng.below(src.len() as u32) as usize],
-                    };
-                    body.push(Op::Raw((cond << 28) | (opcode << 21) | ((set as u32) << 20) | (rn << 16) | (rd << 12) | op2));
-                }
-                6..=7 => {
-                    // [r9, #imm]: word / byte / halfword loads and stores.
-                    let rd = dst[rng.below(dst.len() as u32) as usize];
-                    let load = rng.below(2) as u32;
-                    let raw = match rng.below(3) {
-                        0 => 0x0580_0000 | (load << 20) | (9 << 16) | (rd << 12) | (rng.below(0x400) * 4),
-                        1 => 0x05C0_0000 | (load << 20) | (9 << 16) | (rd << 12) | rng.below(0x1000),
-                        _ => {
-                            let off = rng.below(0x80) * 2;
-                            0x01C0_00B0 | (load << 20) | (9 << 16) | (rd << 12) | ((off & 0xF0) << 4) | (off & 0xF)
-                        }
-                    };
-                    body.push(Op::Raw((cond << 28) | raw));
-                }
-                _ => {
-                    // A call forward, from functions that saved lr.
-                    if saves && k < helpers {
-                        body.push(Op::Call(k + 1 + rng.below((helpers - k) as u32) as usize));
-                    }
-                }
-            }
+        let len = 2 + rng.below(8);
+        random_run(rng, &mut body, len, k, helpers, saves);
+        if saves && rng.below(3) == 0 {
+            body.push(Op::Raw(0xE3A0_A001 + rng.below(3))); // mov r10, #1..3
+            let start = body.len();
+            let len = 2 + rng.below(6);
+            random_run(rng, &mut body, len, k, helpers, saves);
+            body.push(Op::Raw(0xE25A_A001)); // subs r10, r10, #1
+            body.push(Op::Back(start)); // bne start
         }
+        let len = 1 + rng.below(6);
+        random_run(rng, &mut body, len, k, helpers, saves);
         body.push(Op::Raw(if k == 0 {
             0xE8BD_8FF0 // pop {r4-r11, pc}
         } else if saves {
-            0xE8BD_80F0 // pop {r4-r7, pc}
+            0xE8BD_84F0 // pop {r4-r7, r10, pc}
         } else {
             0xE12F_FF1E // bx lr
         }));
@@ -1774,21 +1833,48 @@ fn random_program(rng: &mut Rng) -> Vec<u32> {
         starts.push(pc);
         pc += 4 * f.len() as u32;
     }
+    let branch = |cond: u32, from: u32, to: u32| (cond << 28) | 0x0A00_0000 | ((to.wrapping_sub(from + 8) as i32 >> 2) as u32 & 0x00FF_FFFF);
     let mut code = Vec::new();
     for (k, f) in funcs.iter().enumerate() {
         for (i, op) in f.iter().enumerate() {
             let at = starts[k] + 4 * i as u32;
             code.push(match *op {
                 Op::Raw(raw) => raw,
-                Op::Call(t) => 0xEB00_0000 | ((starts[t].wrapping_sub(at + 8) as i32 >> 2) as u32 & 0x00FF_FFFF),
+                Op::Call(t) => 0xEB00_0000 | (branch(0, at, starts[t]) & 0x00FF_FFFF),
+                Op::Skip(cond, n) => branch(cond, at, at + 4 + 4 * n),
+                Op::Back(to) => branch(1, at, starts[k] + 4 * to as u32),
             });
         }
     }
     code
 }
 
-/// Runs `code` from PROGRAM_BASE until it returns to RETURN_PC (None: it did not,
-/// or touched memory outside the region).
+/// MUL, MLA and the long multiplies (ARMv6: S sets N and Z, C and V stay).
+fn multiply(raw: u32, r: &mut [u32; 16], flags: &mut [bool; 4]) {
+    let (rm, rs) = (r[(raw & 0xF) as usize], r[((raw >> 8) & 0xF) as usize]);
+    let (hi, lo) = (((raw >> 16) & 0xF) as usize, ((raw >> 12) & 0xF) as usize);
+    let set = raw & (1 << 20) != 0;
+    if raw & (1 << 23) == 0 {
+        let mut v = rm.wrapping_mul(rs);
+        if raw & (1 << 21) != 0 {
+            v = v.wrapping_add(r[lo]);
+        }
+        r[hi] = v;
+        if set {
+            (flags[0], flags[1]) = (v >> 31 != 0, v == 0);
+        }
+    } else {
+        let mut v = if raw & (1 << 22) != 0 { (rm as i32 as i64 * rs as i32 as i64) as u64 } else { rm as u64 * rs as u64 };
+        if raw & (1 << 21) != 0 {
+            v = v.wrapping_add(((r[hi] as u64) << 32) | r[lo] as u64);
+        }
+        (r[lo], r[hi]) = (v as u32, (v >> 32) as u32);
+        if set {
+            (flags[0], flags[1]) = (v >> 63 != 0, v == 0);
+        }
+    }
+}
+
 fn interpret(code: &[u32], r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut Guest) -> Option<()> {
     r[15] = PROGRAM_BASE;
     for _ in 0..20_000 {
@@ -1808,6 +1894,20 @@ fn interpret(code: &[u32], r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut G
             r[15] = pc.wrapping_add(8).wrapping_add(((raw << 8) as i32 >> 6) as u32);
         } else if raw & 0x0FFF_FFF0 == 0x012F_FF10 {
             r[15] = r[(raw & 0xF) as usize] & !1;
+        } else if raw & 0x0F00_00F0 == 0x0000_0090 {
+            multiply(raw, r, flags);
+        } else if raw & 0x0FFF_0FF0 == 0x016F_0F10 {
+            r[((raw >> 12) & 0xF) as usize] = r[(raw & 0xF) as usize].leading_zeros();
+        } else if matches!(raw & 0x0FF0_03F0, 0x06A0_0070 | 0x06B0_0070 | 0x06E0_0070 | 0x06F0_0070) {
+            let v = r[(raw & 0xF) as usize].rotate_right(((raw >> 10) & 3) * 8);
+            let ext = match (raw >> 20) & 0xFF {
+                0x6A => v as u8 as i8 as i32 as u32,
+                0x6B => v as u16 as i16 as i32 as u32,
+                0x6E => v & 0xFF,
+                _ => v & 0xFFFF,
+            };
+            let rn = ((raw >> 16) & 0xF) as usize;
+            r[((raw >> 12) & 0xF) as usize] = if rn == 15 { ext } else { r[rn].wrapping_add(ext) };
         } else if raw & 0x0C00_0000 == 0 && raw & 0x0E00_0090 != 0x0000_0090 {
             let (writes, res, f) = data_processing(raw, r, *flags);
             if writes {
@@ -1827,7 +1927,8 @@ fn interpret(code: &[u32], r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut G
     None
 }
 
-/// `FUZZ_N` (program count) and `FUZZ_SEED` change the run for longer local fuzzing.
+/// `FUZZ_N` (program count) and `FUZZ_SEED` change the run for longer local fuzzing;
+/// `FUZZ_TRACE` prints each program before it runs (to find one that crashes).
 #[test]
 #[ignore = "needs the two flag liveness fixes in emitter/mod.rs (after Batch CK)"]
 fn translated_random_programs_match_an_arm_interpreter() {
@@ -1836,6 +1937,7 @@ fn translated_random_programs_match_an_arm_interpreter() {
     let mut rng = Rng(std::env::var("FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0xFACE_B00C_0123_4567));
     let (mut checked, mut programs, mut bad) = (0usize, 0usize, Vec::<String>::new());
     let (mut functions, mut calls) = (0usize, 0usize);
+    let trace = std::env::var_os("FUZZ_TRACE").is_some();
     for _ in 0..std::env::var("FUZZ_N").ok().and_then(|v| v.parse().ok()).unwrap_or(160) {
         let code = random_program(&mut rng);
         let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -1886,6 +1988,9 @@ fn translated_random_programs_match_an_arm_interpreter() {
                 for (j, &f) in start_flags.iter().enumerate() {
                     fb[60 + j] = f as u8;
                 }
+            }
+            if trace {
+                eprintln!("program {programs} run {run} code {code:08x?} start {start:08x?} flags {start_flags:?}");
             }
             let misc_before = MISC_CALLS.load(Ordering::Relaxed);
             m.run(PROGRAM_BASE, FZ);
@@ -1951,7 +2056,7 @@ fn run_program(code: &[u32], start: &[u32; 16], flags: [bool; 4], host: &mut Vec
 fn translated_flags_cross_calls() {
     let _exclusive = exclusive();
     // f0: push {r4-r11, lr} ... pop {r4-r11, pc}; f1 after it.
-    let programs: [(&str, Vec<u32>); 10] = [
+    let programs: [(&str, Vec<u32>); 11] = [
         // cmn r2, r3; bl f1 | f1: push {r4-r7, lr}; adc r0, r0, #0; pop {r4-r7, pc}
         ("flags into a callee", vec![0xE92D_4FF0, 0xE172_0003, 0xEB00_0000, 0xE8BD_8FF0, 0xE92D_40F0, 0xE2A0_0000, 0xE8BD_80F0]),
         // cmn r2, r3; cmnlt r6, r7, ror #13; bl f1 | the same f1
@@ -1985,6 +2090,11 @@ fn translated_flags_cross_calls() {
         // bl f2; bl f1 | f1: adc r0, r0, #0; bx lr | f2: cmp r2, r3; bx lr (leaves)
         ("flags from one leaf into the next", vec![
             0xE92D_4FF0, 0xEB00_0003, 0xEB00_0000, 0xE8BD_8FF0, 0xE2A0_0000, 0xE12F_FF1E, 0xE152_0003, 0xE12F_FF1E,
+        ]),
+        // cmn r2, r3; bl f1; bl f2 | f1: teq r3, #0x6d; bx lr (writes N and Z only) | f2: adc r0, r0, #0; bx lr
+        ("flags through a leaf that writes only N and Z", vec![
+            0xE92D_4FF0, 0xE172_0003, 0xEB00_0001, 0xEB00_0002, 0xE8BD_8FF0, 0xE333_006D, 0xE12F_FF1E, 0xE2A0_0000,
+            0xE12F_FF1E,
         ]),
     ];
     let mut rng = Rng(0x1357_2468_ACE0_BDF1);
@@ -2068,4 +2178,64 @@ fn translated_flag_liveness_regressions() {
     }
     assert!(checked > 100, "too few runs");
     assert!(bad.is_empty(), "flag liveness regressions differ:\n{}", bad.join("\n"));
+}
+
+/// A tool, not a check: `MIN_CODE=<comma-separated hex words> cargo test -- --ignored
+/// minimize_a_failing_program --nocapture` replaces instructions of a program that
+/// differs from the interpreter with NOPs while it still differs, and prints what is left.
+#[test]
+#[ignore = "a tool: set MIN_CODE"]
+fn minimize_a_failing_program() {
+    let _exclusive = exclusive();
+    let Ok(text) = std::env::var("MIN_CODE") else { return };
+    let mut code: Vec<u32> = text.split(',').map(|w| u32::from_str_radix(w.trim().trim_start_matches("0x"), 16).unwrap()).collect();
+    let count = |code: &[u32], show: bool| -> (usize, usize) {
+        let mut rng = Rng(0x0123_4567_89AB_CDEF);
+        let (mut n, mut bad) = (0, 0);
+        for _ in 0..40 {
+            let mut start = [0u32; 16];
+            for v in start.iter_mut().take(13) {
+                *v = if rng.below(4) == 0 { [0u32, 1, 31, 32, 0x8000_0000, 0xFFFF_FFFF][rng.below(6) as usize] } else { rng.next() as u32 };
+            }
+            start[9] = FUZZ_GUEST;
+            start[13] = FUZZ_GUEST + 0x7F00;
+            start[14] = RETURN_PC;
+            let x = rng.next();
+            let flags = [x & 1 != 0, x & 2 != 0, x & 4 != 0, x & 8 != 0];
+            let mut host: Vec<u8> = (0..0x8000usize).map(|j| (x.rotate_left(j as u32 % 59) as u8) ^ (j as u8).wrapping_mul(13)).collect();
+            if let Some((got, want, mem_ok)) = run_program(code, &start, flags, &mut host) {
+                n += 1;
+                if got != want || !mem_ok {
+                    bad += 1;
+                    if show && bad <= 3 {
+                        let d: Vec<String> = (0..15).filter(|&i| got[i] != want[i]).map(|i| format!("r{i} got {:08x} want {:08x}", got[i], want[i])).collect();
+                        eprintln!("  start {:08x?} flags {flags:?} mem_ok {mem_ok}: {}", &start[..13], d.join(", "));
+                    }
+                }
+            }
+        }
+        (n, bad)
+    };
+    eprintln!("MIN start {:?}", count(&code, false));
+    let keep = |w: u32| (w & 0x0F00_0000) == 0x0B00_0000 || w == 0xE12F_FF1E || (w & 0xFFFF_0000) == 0xE92D_0000 || (w & 0xFFFF_0000) == 0xE8BD_0000 || (w & 0x0E00_0000) == 0x0A00_0000;
+    loop {
+        let mut changed = false;
+        for i in 0..code.len() {
+            if keep(code[i]) || code[i] == 0xE1A0_0000 {
+                continue;
+            }
+            let old = code[i];
+            code[i] = 0xE1A0_0000;
+            let (n, bad) = count(&code, false);
+            if n > 10 && bad > 0 {
+                changed = true;
+            } else {
+                code[i] = old;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    eprintln!("MIN result {:?} code {:08x?}", count(&code, true), code);
 }
