@@ -232,4 +232,26 @@ mod tests {
         // Blocks that run past .text stop at its end.
         assert!(thumb_interworking_report(&arm_only, &segs, [(0x0010_0038u32, 64usize)]).is_empty());
     }
+
+    /// A load that reads its own function's first words: marking them as literal data hides
+    /// the load, which drops the marks, and so on. Discovery stops at its iteration cap with
+    /// the walk that keeps the code (it panicked before).
+    #[test]
+    fn literal_marks_that_hide_their_load_keep_the_code() {
+        let words = [
+            0xE1A0_0000u32, // nop
+            0xE1A0_0000,
+            0xE1A0_0000,
+            0xE1A0_0000,
+            0xE1A0_0000,
+            0x5D1F_9B07, // vldrpl d9, [pc, #-28]: the first two words
+            0xE12F_FF1E, // bx lr
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let ex = make_exheader(0x0010_0000, code.len() as u32, 0x0010_1000, 0);
+        let (prog, _) = discover_program(&code, &ex, "test").unwrap();
+        let reached: usize = prog.blocks.iter().map(|b| b.instruction_count).sum();
+        assert_eq!(reached, words.len());
+        assert_eq!(prog.literal_words_count, 0);
+    }
 }

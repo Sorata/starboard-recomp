@@ -945,13 +945,27 @@ fn fixed_point_flow(
             sources.retain(|&w, _| img.pc_to_slot(w).map(|s| new_lits[s]).unwrap_or(false));
             return (flow, new_lits, sources, iter + 1);
         }
+        if iter == 32 {
+            // No fixed point: literal marks hide the code that refers to them, which drops the
+            // marks (a load that reads its own function's code does this). Keep the walk with
+            // fewer marks, so code stays code; a load from an unmarked word is an ordinary load.
+            let marks = |l: &[bool]| l.iter().filter(|&&b| b).count();
+            let (flow, lits) = if marks(&new_lits) < marks(&literal_data) {
+                (walk_cfg(img, &entries, &new_lits), new_lits)
+            } else {
+                (flow, literal_data)
+            };
+            let (_, mut sources, _) = literal_targets(img, emb, &flow.reachable, true);
+            sources.retain(|&w, _| img.pc_to_slot(w).map(|s| lits[s]).unwrap_or(false));
+            return (flow, lits, sources, iter);
+        }
         last_lits = Some(new_lits.clone());
         last_reach = Some(flow.reachable);
         last_dyn = Some(new_dyn.clone());
         literal_data = new_lits;
         dynamic_entries = new_dyn;
     }
-    panic!("literal/CFG fixed point did not converge in 32 iterations");
+    unreachable!("the 32nd iteration returns");
 }
 
 fn pointer_entry_roots(
