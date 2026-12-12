@@ -1431,3 +1431,135 @@ fn translated_loads_and_stores_match_the_arm_pseudocode() {
     assert!(bad.is_empty(), "native loads/stores differ from the ARM pseudocode:\n{}", bad.join("\n"));
     assert!(checked > forms.len() * 20, "too few load/store cases stayed inside the region");
 }
+
+/// `body` then `subs r0, r0, #1; bne entry`, then `bx lr`: a loop run r0 times.
+fn counted_loop(entry: u32, body: &[u32]) -> IrFunction {
+    let mut insns: Vec<IrInsn> = body.iter().enumerate().map(|(i, &raw)| IrInsn { pc: entry + 4 * i as u32, raw }).collect();
+    let subs_pc = entry + 4 * body.len() as u32;
+    let bne_pc = subs_pc + 4;
+    let back = (entry.wrapping_sub(bne_pc + 8) as i32 >> 2) as u32 & 0x00FF_FFFF;
+    insns.push(IrInsn { pc: subs_pc, raw: 0xE250_0001 });
+    insns.push(IrInsn { pc: bne_pc, raw: 0x1A00_0000 | back });
+    let exit = bne_pc + 4;
+    IrFunction {
+        name: format!("exec_loop_{entry:08x}"),
+        symbol: format!("ExecuteFunction_{entry:08X}"),
+        entry,
+        blocks: vec![
+            IrBlock {
+                pc: entry,
+                end_pc: exit,
+                insns,
+                successors: vec![
+                    IrEdge { kind: EdgeKind::Branch, target: Some(entry), site: bne_pc, has_cond: true },
+                    IrEdge { kind: EdgeKind::Fallthrough, target: Some(exit), site: bne_pc, has_cond: true },
+                ],
+            },
+            IrBlock {
+                pc: exit,
+                end_pc: exit + 4,
+                insns: vec![IrInsn { pc: exit, raw: 0xE12F_FF1E }],
+                successors: vec![IrEdge { kind: EdgeKind::Return, target: None, site: exit, has_cond: false }],
+            },
+        ],
+        dispatch_entries: vec![entry],
+        resume_entries: vec![],
+        direct_calls: vec![],
+        can_be_indirect_target: true,
+    }
+}
+
+#[test]
+fn translated_memory_loops_match_the_arm_pseudocode() {
+    const GUEST: u32 = 0x0810_0000;
+    // (name, body, r5 relative to r2: None = a separate buffer)
+    let bodies: [(&str, &[u32], Option<i32>); 11] = [
+        ("sum words", &[0xE492_4004, 0xE086_6004], None),
+        ("copy words", &[0xE492_4004, 0xE485_4004], None),
+        ("copy bytes", &[0xE4D2_4001, 0xE4C5_4001], None),
+        ("copy halves", &[0xE0D2_40B2, 0xE0C5_40B2], None),
+        ("indexed sum", &[0xE792_4103, 0xE283_3001, 0xE086_6004], None),
+        ("ldm sum", &[0xE8B2_0030, 0xE086_6004], None),
+        ("stmdb", &[0xE922_0030], None),
+        ("signed bytes", &[0xE0D2_40D1, 0xE086_6004], None),
+        ("pre-indexed", &[0xE532_4004, 0xE5A5_6004], None),
+        ("read own write", &[0xE492_4004, 0xE582_4000], None), // ldr r4, [r2], #4; str r4, [r2]
+        ("overlapping bytes", &[0xE4D5_4001, 0xE4C2_4001], Some(-1)), // r2 = r5 + 1
+    ];
+    let funcs: Vec<IrFunction> =
+        bodies.iter().enumerate().map(|(i, (_, body, _))| counted_loop(0x0050_0000 + 0x40 * i as u32, body)).collect();
+    let Some(mut m) = Machine::new(&funcs, true) else {
+        return;
+    };
+    let mut host = vec![0u8; 0x8000];
+    let mut pages = Vec::new();
+    m.map_region(GUEST, &mut host, &mut pages);
+    let mut st = 0x0BAD_F00D_1357_9BDFu64;
+    let mut next = move || {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        st
+    };
+    let (mut checked, mut bad) = (0usize, Vec::<String>::new());
+    for (i, (name, body, r5_rel)) in bodies.iter().enumerate() {
+        let entry = 0x0050_0000 + 0x40 * i as u32;
+        for k in 0..64u32 {
+            let x = next();
+            for (j, byte) in host.iter_mut().enumerate() {
+                *byte = (x.rotate_left(j as u32 % 61) as u8) ^ (j as u8).wrapping_mul(29);
+            }
+            let mut r = [0u32; 16];
+            for (j, v) in r.iter_mut().take(8).enumerate() {
+                *v = (x.rotate_left(5 * j as u32 + 1) as u32) ^ 0x0303_0303 * j as u32;
+            }
+            r[0] = 1 + (k % 9); // iterations
+            r[2] = GUEST + 0x2000 + ((x >> 8) as u32 & 0x0FFC) + if k % 3 == 2 { (x >> 20) as u32 & 3 } else { 0 };
+            r[3] = 0;
+            r[5] = match r5_rel {
+                Some(rel) => (r[2] as i64 - *rel as i64) as u32,
+                None => GUEST + 0x5000 + ((x >> 24) as u32 & 0x0FFC),
+            };
+            let mut want_r = r;
+            let mut want_mem = host.clone();
+            let mut ok = true;
+            {
+                let mut g = Guest { base: GUEST, bytes: &mut want_mem };
+                while ok && want_r[0] != 0 {
+                    for &raw in body.iter() {
+                        if raw & 0x0E00_0000 == 0x0200_0000 || (raw & 0x0C00_0000 == 0 && raw & 0x90 != 0x90) {
+                            let (_, res, _) = data_processing(raw, &want_r, [false; 4]);
+                            want_r[((raw >> 12) & 0xF) as usize] = res;
+                        } else if load_store(raw, &mut want_r, &mut g, false).is_none() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    want_r[0] = want_r[0].wrapping_sub(1);
+                }
+            }
+            {
+                let s32 = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u32, 64) };
+                s32[..16].copy_from_slice(&r);
+            }
+            let misc_before = MISC_CALLS.load(Ordering::Relaxed);
+            m.run(entry, FZ);
+            if !ok || MISC_CALLS.load(Ordering::Relaxed) != misc_before {
+                continue;
+            }
+            checked += 1;
+            let got: [u32; 8] = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 8) }.try_into().unwrap();
+            if (got[..] != want_r[..8] || host != want_mem) && bad.iter().filter(|b| b.starts_with(name)).count() < 3 {
+                let first_diff = host.iter().zip(&want_mem).position(|(a, b)| a != b);
+                bad.push(format!(
+                    "{name} x{} r2={:#x} r5={:#x}: native {got:08x?}, reference {:08x?}, memory differs at {first_diff:?}",
+                    r[0], r[2], r[5], &want_r[..8]
+                ));
+            }
+        }
+    }
+    REGION_LEN.store(0, Ordering::Relaxed);
+    eprintln!("exec_tests: {checked} memory loop results checked over {} loops", bodies.len());
+    assert!(bad.is_empty(), "native memory loops differ from the ARM pseudocode:\n{}", bad.join("\n"));
+    assert!(checked > bodies.len() * 40, "too few memory loop cases stayed inside the region");
+}
