@@ -4817,6 +4817,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 | EdgeKind::Branch
                                 | EdgeKind::Resume
                                 | EdgeKind::IndirectBranch
+                                | EdgeKind::SwitchCase
                         ) {
                             if let Some(t) = e.target {
                                 if let Some(&ti) = pc_to_bi.get(&t) {

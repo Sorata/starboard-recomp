@@ -2110,9 +2110,7 @@ fn random_run(rng: &mut Rng, body: &mut Vec<Op>, len: u32, k: usize, helpers: us
                 v.extend(other.into_iter().map(Op::Raw));
                 v
             }
-            // Off by default until emitter/mod.rs follows SwitchCase edges in its BS3 call-site
-            // dirty dataflow (translated_jump_table_dirty_regression); FUZZ_JUMP_TABLES=1 turns them on.
-            14 if std::env::var_os("FUZZ_JUMP_TABLES").is_some() => random_switch(rng),
+            14 => random_switch(rng),
             _ => random_instructions(rng, cond).into_iter().map(Op::Raw).collect(),
         });
     }
@@ -2638,7 +2636,6 @@ fn translated_same_condition_tail_cache_regression() {
 }
 
 #[test]
-#[ignore = "needs SwitchCase edges in the BS3 call-site dirty dataflow in emitter/mod.rs"]
 fn translated_jump_table_dirty_regression() {
     let _exclusive = exclusive();
     let programs: [(&str, Vec<u32>); 1] = [
