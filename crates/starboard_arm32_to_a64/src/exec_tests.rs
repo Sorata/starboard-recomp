@@ -116,6 +116,24 @@ extern "C" fn exec_vfp_stub(_raw: u32, _pc: u32, _f: *mut u8, _c: *mut u8, _s: *
 }
 
 static MISC_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// `(guest pc, owner entry, host entry)` of the running machine's dispatch entries, for
+/// `sm3dl_afast_find_entry` (the runtime's Sm3dlHostRustAotFindEntry).
+static DISPATCH_ENTRIES: std::sync::Mutex<Vec<(u32, u32, u64)>> = std::sync::Mutex::new(Vec::new());
+/// The resolved entry it returns: `{u32 pc, u32 owner}` then the host entry.
+static RESOLVED_ENTRY: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+extern "C" fn find_entry_stub(pc: u32) -> *const u8 {
+    let entries = DISPATCH_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
+    match entries.iter().find(|&&(p, _, _)| p == pc) {
+        Some(&(p, owner, execute)) => {
+            RESOLVED_ENTRY[0].store(p as u64 | (owner as u64) << 32, Ordering::Relaxed);
+            RESOLVED_ENTRY[1].store(execute, Ordering::Relaxed);
+            RESOLVED_ENTRY.as_ptr() as *const u8
+        }
+        None => std::ptr::null(),
+    }
+}
 static MISC_LAST_RAW: AtomicU64 = AtomicU64::new(0);
 
 /// `sm3dl_asm_exec_misc(raw, pc, frame, context, state)`: an instruction the
@@ -308,6 +326,7 @@ fn load_et_dyn(img: &[u8], data_import: u64) -> Option<HashMap<String, u64>> {
             "sm3dl_asm_write64" => Some(write64_stub as *const ()),
             "sm3dl_asm_ldm" => Some(ldm_stub as *const ()),
             "sm3dl_asm_call_external" => Some(exec_misc_stub as *const ()),
+            "sm3dl_afast_find_entry" => Some(find_entry_stub as *const ()),
             "sm3dl_asm_stm" => Some(stm_stub as *const ()),
             _ => None,
         } {
@@ -423,6 +442,8 @@ struct Machine {
     exports: HashMap<String, u64>,
     /// `(start, end, entry)` of every block: the function that resumes a guest pc.
     owners: Vec<(u32, u32, u32)>,
+    /// `(guest pc, owner entry, host entry)` for indirect calls through the dispatcher.
+    dispatch_entries: Vec<(u32, u32, u64)>,
     guest: Vec<u64>,
     state: Vec<u64>,
     ctx: Vec<u64>,
@@ -444,8 +465,12 @@ impl Machine {
         let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
         let ext_set = HashSet::new();
         let ext_access = HashMap::new();
-        let cf = compute_interprocedural_flags_with_ext(funcs, &ext_set, &ext_access, false);
-        let pinfo = compute_asm_program_info_with_ext(funcs, &ext_set, &ext_access, fn_entries.clone());
+        // The harness calls the program's entry from outside, as the runtime calls an entry
+        // point: what it returns is live, whatever the program's own indirect call sites need.
+        let called_from_outside: HashSet<u32> =
+            if code.is_some() { [PROGRAM_BASE].into_iter().collect() } else { HashSet::new() };
+        let cf = compute_interprocedural_flags_with_ext(funcs, &called_from_outside, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(funcs, &called_from_outside, &ext_access, fn_entries.clone());
         let mut cfg = EmitConfig::default();
         cfg.omit_cpp_wrapper = true;
         cfg.enable_za_outline = za_outline;
@@ -460,18 +485,42 @@ impl Machine {
             program_info: Some(&pinfo),
         };
         let indices: Vec<usize> = (0..funcs.len()).collect();
-        let (mut unit, _) = compile_shard_to_unit(1, funcs, &indices, &ctx, false, None).unwrap();
+        // Shard 0 with the fast dispatcher (`sm3dl_afast_indirect`) and its tables, as the
+        // game build has them: indirect calls and branches find translated entries.
+        let dispatch = crate::registry::build_dispatch_table_data(funcs);
+        let (mut unit, _) = compile_shard_to_unit(0, funcs, &indices, &ctx, true, Some(&dispatch)).unwrap();
         for s in &mut unit.symbols {
             if s.name.starts_with("sm3dl_afast_") && s.sec_idx.is_some() {
                 s.binding = STB_GLOBAL;
                 s.visibility = STV_DEFAULT;
             }
         }
+        // The runtime owns the dispatcher's entry cache; here it is a zeroed section of the unit,
+        // page-aligned like the runtime's (the probe indexes the ADRP page without a :lo12: add).
+        if let Some(sym) = unit.symbols.iter_mut().find(|s| s.name == "gSm3dlAotFastEntryCache" && s.sec_idx.is_none()) {
+            sym.sec_idx = Some(unit.sections.len());
+            sym.value = 0;
+            sym.size = 1 << 16;
+            unit.sections.push(starboard_a64_elf::elf64::ElfSection {
+                name: ".data.exec_tests_entry_cache".into(),
+                sh_type: 1,    // SHT_PROGBITS
+                sh_flags: 3,   // SHF_WRITE | SHF_ALLOC
+                align: 4096,
+                data: vec![0; 1 << 16],
+                relocs: Vec::new(),
+            });
+        }
         let (img, _) = link_aarch64_et_dyn(&[unit]).unwrap();
         let data = vec![0u64; 1 << 17];
         let exports = load_et_dyn(&img, data.as_ptr() as u64)?;
         let owners = funcs.iter().flat_map(|f| f.blocks.iter().map(move |b| (b.pc, b.end_pc, f.entry))).collect();
+        let dispatch_entries = dispatch
+            .entries
+            .iter()
+            .filter_map(|&(pc, owner)| exports.get(&format!("sm3dl_afast_{owner:08x}")).map(|&e| (pc, owner, e)))
+            .collect();
         let mut m = Machine {
+            dispatch_entries,
             exports,
             owners,
             guest: vec![0; 64],
@@ -504,6 +553,7 @@ impl Machine {
     /// to another guest address of the program) re-enters the function that owns that pc
     /// through its resume switch, as the run loop does, until the program returns.
     fn run_with_budget(&mut self, entry: u32, fpscr: u32, budget: u32) -> bool {
+        *DISPATCH_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()) = self.dispatch_entries.clone();
         self.guest_words()[(OFF_GUEST_FPSCR / 4) as usize] = fpscr;
         {
             let state = unsafe { std::slice::from_raw_parts_mut(self.state.as_mut_ptr() as *mut u32, 64) };
@@ -1830,6 +1880,8 @@ enum Op {
     Back(usize),
     /// A load with `cond` from the function's literal pool: `(cond, kind, reg, literal, byte)`.
     Lit(u32, u32, u32, u32, u32),
+    /// `ldr r12, =f_t` from an address literal after the pool (for an indirect call).
+    FnLit(usize),
 }
 
 /// The words of each function's literal pool (after its return).
@@ -2152,6 +2204,12 @@ fn random_run(rng: &mut Rng, body: &mut Vec<Op>, len: u32, k: usize, helpers: us
                 v
             }
             14 => random_switch(rng),
+            15 if saves && k < helpers => {
+                // An indirect call through the dispatcher: ldr r12, =f_t; blx<cond> r12.
+                let target = k + 1 + rng.below((helpers - k) as u32) as usize;
+                let call_cond = if rng.below(4) == 0 { rng.below(14) } else { 14 };
+                vec![Op::FnLit(target), Op::Raw((call_cond << 28) | 0x012F_FF3C)]
+            }
             _ => random_instructions(rng, cond).into_iter().map(Op::Raw).collect(),
         });
     }
@@ -2202,6 +2260,10 @@ fn random_program(rng: &mut Rng) -> Vec<u32> {
             body.push(Op::Raw(0xE289_B901)); // add r11, r9, #0x4000
         } else if saves {
             body.push(Op::Raw(0xE92D_44F0)); // push {r4-r7, r10, lr}
+        } else {
+            // Discovery takes a literal-pool code pointer as a function only when the code
+            // there starts unconditionally (pointer_entry_roots), as real functions do.
+            body.push(Op::Raw(0xE320_F000)); // nop
         }
         let len = 2 + rng.below(8);
         random_run(rng, &mut body, len, k, helpers, saves, ret);
@@ -2220,13 +2282,15 @@ fn random_program(rng: &mut Rng) -> Vec<u32> {
     }
     let mut starts = Vec::new();
     let mut pc = PROGRAM_BASE;
+    let fn_lits = |f: &Vec<Op>| f.iter().filter(|op| matches!(op, Op::FnLit(_))).count();
     for f in &funcs {
         starts.push(pc);
-        pc += 4 * (f.len() + LITERALS) as u32;
+        pc += 4 * (f.len() + LITERALS + fn_lits(f)) as u32;
     }
     let branch = |cond: u32, from: u32, to: u32| (cond << 28) | 0x0A00_0000 | ((to.wrapping_sub(from + 8) as i32 >> 2) as u32 & 0x00FF_FFFF);
     let mut code = Vec::new();
     for (k, f) in funcs.iter().enumerate() {
+        let mut addr_lits = Vec::new();
         for (i, op) in f.iter().enumerate() {
             let at = starts[k] + 4 * i as u32;
             code.push(match *op {
@@ -2234,6 +2298,11 @@ fn random_program(rng: &mut Rng) -> Vec<u32> {
                 Op::Call(t, cond) => branch(cond, at, starts[t]) | (1 << 24),
                 Op::Skip(cond, n) => branch(cond, at, at + 4 + 4 * n),
                 Op::Back(to) => branch(1, at, starts[k] + 4 * to as u32),
+                Op::FnLit(t) => {
+                    let off = starts[k] + 4 * (f.len() + LITERALS + addr_lits.len()) as u32 - (at + 8);
+                    addr_lits.push(starts[t]);
+                    0xE59F_C000 | off // ldr r12, [pc, #off]
+                }
                 Op::Lit(cond, kind, reg, lit, byte) => {
                     let off = starts[k] + 4 * (f.len() as u32 + lit) - (at + 8);
                     let mode3 = |o: u32, bits: u32| 0x01DF_0000 | (reg << 12) | ((o & 0xF0) << 4) | bits | (o & 0xF);
@@ -2259,6 +2328,7 @@ fn random_program(rng: &mut Rng) -> Vec<u32> {
                 _ => rng.next() as u32,
             });
         }
+        code.extend(addr_lits);
     }
     code
 }
@@ -2313,6 +2383,14 @@ fn interpret(code: &[u32], r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut G
             r[15] = pc.wrapping_add(8).wrapping_add(((raw << 8) as i32 >> 6) as u32);
         } else if raw & 0x0FFF_FFF0 == 0x012F_FF10 {
             r[15] = r[(raw & 0xF) as usize] & !1;
+        } else if raw & 0x0FFF_FFF0 == 0x012F_FF30 {
+            // blx rm (ARM targets only)
+            let target = r[(raw & 0xF) as usize];
+            if target & 1 != 0 {
+                return None;
+            }
+            r[14] = pc + 4;
+            r[15] = target;
         } else if raw & 0x0F00_00F0 == 0x0000_0090 {
             multiply(raw, r, flags);
         } else if raw & 0x0FFF_0FF0 == 0x016F_0F10 {
