@@ -15,6 +15,7 @@ use super::*;
 use crate::abi::{OFF_CTX_BLOCKS_REM, OFF_GUEST_FPSCR, OFF_GUEST_VFP, OFF_MEM_FAST_GROUPS, OFF_MEM_FLAT_READ};
 use crate::ir::{EdgeKind, IrBlock, IrEdge, IrInsn};
 use starboard_a64_elf::elf64::{STB_GLOBAL, STV_DEFAULT};
+use std::collections::BTreeSet;
 use std::sync::atomic::AtomicU64;
 
 #[cfg(target_os = "macos")]
@@ -105,6 +106,17 @@ extern "C" fn exec_vfp_stub(_raw: u32, _pc: u32, _f: *mut u8, _c: *mut u8, _s: *
     Flow { kind_and_pc: 0, detail: 0 }
 }
 
+static MISC_CALLS: AtomicU64 = AtomicU64::new(0);
+static MISC_LAST_RAW: AtomicU64 = AtomicU64::new(0);
+
+/// `sm3dl_asm_exec_misc(raw, pc, frame, context, state)`: an instruction the
+/// translator leaves to the runtime. Counted and left undone (that case is skipped).
+extern "C" fn exec_misc_stub(raw: u32, _pc: u32, _f: *mut u8, _c: *mut u8, _s: *mut u8) -> Flow {
+    MISC_CALLS.fetch_add(1, Ordering::Relaxed);
+    MISC_LAST_RAW.store(raw as u64, Ordering::Relaxed);
+    Flow { kind_and_pc: 0, detail: 0 }
+}
+
 extern "C" fn unexpected_import() {
     eprintln!("exec_tests: translated code called an unexpected runtime import");
     std::process::abort();
@@ -179,9 +191,12 @@ fn load_et_dyn(img: &[u8], data_import: u64) -> Option<HashMap<String, u64>> {
     let resolve = |n: &str| -> u64 {
         if n == "sm3dl_asm_exec_vfp" {
             exec_vfp_stub as *const () as usize as u64
+        } else if n == "sm3dl_asm_exec_misc" {
+            exec_misc_stub as *const () as usize as u64
         } else if n.starts_with('g') {
             data_import
         } else {
+            eprintln!("exec_tests: import {n} has no stub");
             unexpected_import as *const () as usize as u64
         }
     };
@@ -372,7 +387,11 @@ impl Machine {
         };
         let before = SLOW_CALLS.load(Ordering::Relaxed);
         let flow = unsafe { sm3dl_vfp_exec_call(&args) };
-        assert_eq!(flow & 0xFF, 0, "translated {entry:#x} left with flow {flow:#x}");
+        // Returned, or a branch to the guest lr (how a function that called the runtime returns).
+        assert!(
+            flow & 0xFF == 0 || (flow & 0xFF == 1 && flow >> 32 == 0x00C0_FFEE),
+            "translated {entry:#x} left with flow {flow:#x}"
+        );
         SLOW_CALLS.load(Ordering::Relaxed) == before
     }
 
@@ -827,4 +846,255 @@ fn translated_data_processing_matches_the_arm_pseudocode() {
         eprintln!("exec_tests: {raw:#010x} differs in {n} of 160 cases");
     }
     assert!(bad.is_empty(), "native data processing differs from the ARM pseudocode:\n{}", bad.join("\n"));
+}
+
+// ---- ARMv6 multiplies and media instructions ----
+
+fn h(v: u32, top: bool) -> i32 {
+    (if top { v >> 16 } else { v }) as u16 as i16 as i32
+}
+fn sat(v: i64, bits: u32) -> u32 {
+    let (lo, hi) = (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1);
+    v.clamp(lo, hi) as i32 as u32
+}
+fn usat(v: i64, bits: u32) -> u32 {
+    v.clamp(0, (1i64 << bits) - 1) as u32
+}
+/// Per halfword: `f(a_half, b_half)` (signed or unsigned as `signed`) packed back.
+fn lanes16(a: u32, b: u32, signed: bool, f: impl Fn(i64, i64) -> i64) -> (u32, u32) {
+    let mut out = 0u32;
+    let mut ge = 0u32;
+    for (i, sh) in [0u32, 16].iter().enumerate() {
+        let (x, y) = if signed {
+            (((a >> sh) as u16 as i16) as i64, ((b >> sh) as u16 as i16) as i64)
+        } else {
+            (((a >> sh) & 0xFFFF) as i64, ((b >> sh) & 0xFFFF) as i64)
+        };
+        let r = f(x, y);
+        out |= ((r as u32) & 0xFFFF) << sh;
+        let set = if signed { r >= 0 } else { r >= 0x1_0000 || r < 0 };
+        if set {
+            ge |= 0xFFFF << (16 * i as u32);
+        }
+    }
+    (out, ge)
+}
+fn lanes8(a: u32, b: u32, f: impl Fn(i64, i64) -> i64, ge_rule: impl Fn(i64) -> bool) -> (u32, u32) {
+    let (mut out, mut ge) = (0u32, 0u32);
+    for i in 0..4u32 {
+        let (x, y) = (((a >> (8 * i)) & 0xFF) as i64, ((b >> (8 * i)) & 0xFF) as i64);
+        let r = f(x, y);
+        out |= ((r as u32) & 0xFF) << (8 * i);
+        if ge_rule(r) {
+            ge |= 0xFF << (8 * i);
+        }
+    }
+    (out, ge)
+}
+
+#[test]
+fn translated_multiply_and_media_match_the_arm_pseudocode() {
+    // Inputs r0..r7 (r5 = all ones, r6 = 0 for SEL); every case returns the expected r0..r7.
+    type Model = fn(&[u32; 8]) -> [u32; 8];
+    const SEL: u32 = 0xE685_1FB6; // sel r1, r5, r6: r1 = the GE mask as bytes
+    const FLAGS: [u32; 5] = [0xE3A0_7000, 0x0387_7001, 0x4387_7002, 0x2387_7004, 0x6387_7008]; // r7 = Z|N<<1|C<<2|V<<3
+    fn with(r: &[u32; 8], f: impl FnOnce(&mut [u32; 8])) -> [u32; 8] {
+        let mut o = *r;
+        f(&mut o);
+        o
+    }
+    fn nz_flags(r: &[u32; 8], n: bool, z: bool) -> u32 {
+        // r7 holds the incoming C and V (bits 2, 3) for the model: see the loop below.
+        (z as u32) | ((n as u32) << 1) | (r[7] & 0xC)
+    }
+    let cases: Vec<(&str, Vec<u32>, Model)> = vec![
+        ("mul", vec![0xE000_0493], |r| with(r, |o| o[0] = r[3].wrapping_mul(r[4]))),
+        ("muls", [&[0xE010_0493u32][..], &FLAGS].concat(), |r| {
+            with(r, |o| {
+                o[0] = r[3].wrapping_mul(r[4]);
+                o[7] = nz_flags(r, o[0] >> 31 != 0, o[0] == 0);
+            })
+        }),
+        ("mla", vec![0xE020_2493], |r| with(r, |o| o[0] = r[3].wrapping_mul(r[4]).wrapping_add(r[2]))),
+        ("umull", vec![0xE081_0493], |r| {
+            with(r, |o| {
+                let p = r[3] as u64 * r[4] as u64;
+                (o[0], o[1]) = (p as u32, (p >> 32) as u32);
+            })
+        }),
+        ("umlal", vec![0xE0A1_0493], |r| {
+            with(r, |o| {
+                let p = (r[3] as u64 * r[4] as u64).wrapping_add(((r[1] as u64) << 32) | r[0] as u64);
+                (o[0], o[1]) = (p as u32, (p >> 32) as u32);
+            })
+        }),
+        ("smull", vec![0xE0C1_0493], |r| {
+            with(r, |o| {
+                let p = (r[3] as i32 as i64 * r[4] as i32 as i64) as u64;
+                (o[0], o[1]) = (p as u32, (p >> 32) as u32);
+            })
+        }),
+        ("smlals", [&[0xE0F1_0493u32][..], &FLAGS].concat(), |r| {
+            with(r, |o| {
+                let acc = ((r[1] as u64) << 32) | r[0] as u64;
+                let p = ((r[3] as i32 as i64 * r[4] as i32 as i64) as u64).wrapping_add(acc);
+                (o[0], o[1]) = (p as u32, (p >> 32) as u32);
+                o[7] = nz_flags(r, p >> 63 != 0, p == 0);
+            })
+        }),
+        ("smulbb", vec![0xE160_0483], |r| with(r, |o| o[0] = (h(r[3], false) * h(r[4], false)) as u32)),
+        ("smultb", vec![0xE160_04A3], |r| with(r, |o| o[0] = (h(r[3], true) * h(r[4], false)) as u32)),
+        ("smulbt", vec![0xE160_04C3], |r| with(r, |o| o[0] = (h(r[3], false) * h(r[4], true)) as u32)),
+        ("smultt", vec![0xE160_04E3], |r| with(r, |o| o[0] = (h(r[3], true) * h(r[4], true)) as u32)),
+        ("smlabb", vec![0xE100_2483], |r| {
+            with(r, |o| o[0] = ((h(r[3], false) * h(r[4], false)) as u32).wrapping_add(r[2]))
+        }),
+        ("smlatt", vec![0xE100_24E3], |r| {
+            with(r, |o| o[0] = ((h(r[3], true) * h(r[4], true)) as u32).wrapping_add(r[2]))
+        }),
+        ("smulwb", vec![0xE120_04A3], |r| {
+            with(r, |o| o[0] = ((r[3] as i32 as i64 * h(r[4], false) as i64) >> 16) as u32)
+        }),
+        ("smulwt", vec![0xE120_04E3], |r| {
+            with(r, |o| o[0] = ((r[3] as i32 as i64 * h(r[4], true) as i64) >> 16) as u32)
+        }),
+        ("smlawb", vec![0xE120_2483], |r| {
+            with(r, |o| o[0] = (((r[3] as i32 as i64 * h(r[4], false) as i64) >> 16) as u32).wrapping_add(r[2]))
+        }),
+        ("clz", vec![0xE16F_0F13], |r| with(r, |o| o[0] = r[3].leading_zeros())),
+        ("sxtb", vec![0xE6AF_0073], |r| with(r, |o| o[0] = r[3] as u8 as i8 as i32 as u32)),
+        ("sxtb ror8", vec![0xE6AF_0473], |r| with(r, |o| o[0] = r[3].rotate_right(8) as u8 as i8 as i32 as u32)),
+        ("sxth ror16", vec![0xE6BF_0873], |r| with(r, |o| o[0] = r[3].rotate_right(16) as u16 as i16 as i32 as u32)),
+        ("uxtb ror24", vec![0xE6EF_0C73], |r| with(r, |o| o[0] = r[3].rotate_right(24) & 0xFF)),
+        ("uxth", vec![0xE6FF_0073], |r| with(r, |o| o[0] = r[3] & 0xFFFF)),
+        ("sxtab ror8", vec![0xE6A2_0473], |r| {
+            with(r, |o| o[0] = r[2].wrapping_add(r[3].rotate_right(8) as u8 as i8 as i32 as u32))
+        }),
+        ("uxtah", vec![0xE6F2_0073], |r| with(r, |o| o[0] = r[2].wrapping_add(r[3] & 0xFFFF))),
+        ("uxtb16 ror8", vec![0xE6CF_0473], |r| with(r, |o| o[0] = r[3].rotate_right(8) & 0x00FF_00FF)),
+        ("sxtb16", vec![0xE68F_0073], |r| {
+            with(r, |o| {
+                o[0] = (r[3] as u8 as i8 as i16 as u16 as u32) | (((r[3] >> 16) as u8 as i8 as i16 as u16 as u32) << 16)
+            })
+        }),
+        ("rev", vec![0xE6BF_0F33], |r| with(r, |o| o[0] = r[3].swap_bytes())),
+        ("rev16", vec![0xE6BF_0FB3], |r| with(r, |o| o[0] = ((r[3] & 0x00FF_00FF) << 8) | ((r[3] >> 8) & 0x00FF_00FF))),
+        ("revsh", vec![0xE6FF_0FB3], |r| {
+            with(r, |o| o[0] = ((((r[3] & 0xFF) << 8) | ((r[3] >> 8) & 0xFF)) as u16 as i16 as i32) as u32)
+        }),
+        ("pkhbt lsl8", vec![0xE682_0413], |r| with(r, |o| o[0] = (r[2] & 0xFFFF) | ((r[3] << 8) & 0xFFFF_0000))),
+        ("pkhtb asr16", vec![0xE682_0853], |r| {
+            with(r, |o| o[0] = (r[2] & 0xFFFF_0000) | (((r[3] as i32) >> 16) as u32 & 0xFFFF))
+        }),
+        ("pkhtb asr32", vec![0xE682_0053], |r| {
+            with(r, |o| o[0] = (r[2] & 0xFFFF_0000) | (((r[3] as i32) >> 31) as u32 & 0xFFFF))
+        }),
+        ("ssat 8", vec![0xE6A7_0013], |r| with(r, |o| o[0] = sat(r[3] as i32 as i64, 8))),
+        ("ssat 16 asr4", vec![0xE6AF_0253], |r| with(r, |o| o[0] = sat((r[3] as i32 >> 4) as i64, 16))),
+        ("usat 8", vec![0xE6E8_0013], |r| with(r, |o| o[0] = usat(r[3] as i32 as i64, 8))),
+        ("usat 15 lsl2", vec![0xE6EF_0113], |r| with(r, |o| o[0] = usat((r[3] << 2) as i32 as i64, 15))),
+        ("sadd16", vec![0xE612_0F13, SEL], |r| {
+            with(r, |o| (o[0], o[1]) = lanes16(r[2], r[3], true, |x, y| x + y))
+        }),
+        ("ssub16", vec![0xE612_0F73, SEL], |r| {
+            with(r, |o| (o[0], o[1]) = lanes16(r[2], r[3], true, |x, y| x - y))
+        }),
+        ("qadd16", vec![0xE622_0F13], |r| {
+            with(r, |o| o[0] = lanes16(r[2], r[3], true, |x, y| (x + y).clamp(-32768, 32767)).0)
+        }),
+        ("qsub16", vec![0xE622_0F73], |r| {
+            with(r, |o| o[0] = lanes16(r[2], r[3], true, |x, y| (x - y).clamp(-32768, 32767)).0)
+        }),
+        ("shadd16", vec![0xE632_0F13], |r| with(r, |o| o[0] = lanes16(r[2], r[3], true, |x, y| (x + y) >> 1).0)),
+        ("qasx", vec![0xE622_0F33], |r| {
+            with(r, |o| {
+                let (alo, ahi, blo, bhi) = (h(r[2], false) as i64, h(r[2], true) as i64, h(r[3], false) as i64, h(r[3], true) as i64);
+                let lo = (alo - bhi).clamp(-32768, 32767) as u32 & 0xFFFF;
+                let hi = (ahi + blo).clamp(-32768, 32767) as u32 & 0xFFFF;
+                o[0] = lo | (hi << 16);
+            })
+        }),
+        ("uadd8", vec![0xE652_0F93, SEL], |r| {
+            with(r, |o| (o[0], o[1]) = lanes8(r[2], r[3], |x, y| x + y, |s| s >= 0x100))
+        }),
+        ("usub8", vec![0xE652_0FF3, SEL], |r| {
+            with(r, |o| (o[0], o[1]) = lanes8(r[2], r[3], |x, y| x - y, |s| s >= 0))
+        }),
+        ("uhadd8", vec![0xE672_0F93], |r| with(r, |o| o[0] = lanes8(r[2], r[3], |x, y| (x + y) >> 1, |_| false).0)),
+        ("smlad", vec![0xE700_2413], |r| {
+            with(r, |o| {
+                let p = h(r[3], false) as i64 * h(r[4], false) as i64 + h(r[3], true) as i64 * h(r[4], true) as i64;
+                o[0] = (p as u32).wrapping_add(r[2]);
+            })
+        }),
+        ("smuad", vec![0xE700_F413], |r| {
+            with(r, |o| {
+                o[0] = (h(r[3], false) as i64 * h(r[4], false) as i64 + h(r[3], true) as i64 * h(r[4], true) as i64) as u32
+            })
+        }),
+        ("smusd", vec![0xE700_F453], |r| {
+            with(r, |o| {
+                o[0] = (h(r[3], false) as i64 * h(r[4], false) as i64 - h(r[3], true) as i64 * h(r[4], true) as i64) as u32
+            })
+        }),
+        ("qadd", vec![0xE102_0053], |r| with(r, |o| o[0] = sat(r[3] as i32 as i64 + r[2] as i32 as i64, 32))),
+        ("qsub", vec![0xE122_0053], |r| with(r, |o| o[0] = sat(r[3] as i32 as i64 - r[2] as i32 as i64, 32))),
+    ];
+    let funcs: Vec<IrFunction> =
+        cases.iter().enumerate().map(|(i, (_, ops, _))| leaf(0x0030_0000 + 0x80 * i as u32, ops)).collect();
+    let Some(mut m) = Machine::new(&funcs, true) else {
+        return;
+    };
+    let mut st = 0xC0FF_EE12_3456_789Bu64;
+    let mut next = move || {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        st
+    };
+    let edges = [0u32, 1, 0x7FFF, 0x8000, 0xFFFF, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF, 0x0080_0080, 0x7F7F_8080, 0xFF00_FF00];
+    let (mut checked, mut bad) = (0usize, Vec::<String>::new());
+    let mut runtime: BTreeSet<&str> = BTreeSet::new();
+    for (i, (name, _, model)) in cases.iter().enumerate() {
+        let entry = 0x0030_0000 + 0x80 * i as u32;
+        for k in 0..400u32 {
+            let x = next();
+            let mut r = [0u32; 8];
+            for (j, v) in r.iter_mut().enumerate() {
+                let y = x.rotate_left(9 * j as u32);
+                *v = if y % 4 == 0 { edges[(y >> 8) as usize % edges.len()] } else { y as u32 };
+            }
+            r[5] = u32::MAX;
+            r[6] = 0;
+            let flags = [x & 1 != 0, x & 2 != 0, x & 4 != 0, x & 8 != 0];
+            r[7] = ((flags[2] as u32) << 2) | ((flags[3] as u32) << 3); // incoming C, V for the model
+            let mut full = [0u32; 16];
+            full[..8].copy_from_slice(&r);
+            {
+                let s32 = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u32, 64) };
+                s32[..16].copy_from_slice(&full);
+                let fb = unsafe { std::slice::from_raw_parts_mut(m.state.as_mut_ptr() as *mut u8, 256) };
+                for (j, &f) in flags.iter().enumerate() {
+                    fb[60 + j] = f as u8;
+                }
+            }
+            let misc_before = MISC_CALLS.load(Ordering::Relaxed);
+            m.run(entry, FZ);
+            if MISC_CALLS.load(Ordering::Relaxed) != misc_before {
+                runtime.insert(*name);
+                continue;
+            }
+            let got: [u32; 8] = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 8) }.try_into().unwrap();
+            let want = model(&r);
+            checked += 1;
+            if got != want && bad.iter().filter(|b| b.starts_with(name)).count() < 3 {
+                bad.push(format!("{name} (case {k}) in {r:08x?}: native {got:08x?}, reference {want:08x?}"));
+            }
+        }
+    }
+    eprintln!("exec_tests: {checked} multiply/media results checked over {} instructions", cases.len());
+    if !runtime.is_empty() {
+        eprintln!("exec_tests: left to the runtime (not checked): {runtime:?}");
+    }
+    assert!(bad.is_empty(), "native multiply/media results differ from the ARM pseudocode:\n{}", bad.join("\n"));
 }
