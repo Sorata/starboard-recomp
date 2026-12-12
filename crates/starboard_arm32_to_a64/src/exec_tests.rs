@@ -2029,8 +2029,14 @@ fn random_vfp(rng: &mut Rng, c: u32) -> Vec<u32> {
     let sn = |n: u32| ((n >> 1) << 16) | ((n & 1) << 7);
     let sm = |m: u32| (m >> 1) | ((m & 1) << 5);
     let (d, n, m) = (rng.below(32), rng.below(32), rng.below(32));
-    match rng.below(13) {
+    match rng.below(15) {
         10..=12 => random_vfp64(rng, c),
+        13 => vec![c | [0x0EB0_0A40, 0x0EB0_0AC0, 0x0EB1_0A40, 0x0EB1_0AC0][rng.below(4) as usize] | sd(d) | sm(m)], // vmov, vabs, vneg, vsqrt
+        14 => {
+            // vldr / vstr [r11, #+-imm]: r11 points into the middle of the region
+            let (load, up) = (rng.below(2), rng.below(2));
+            vec![c | 0x0D00_0A00 | (up << 23) | (load << 20) | (11 << 16) | sd(d) | rng.below(64)]
+        }
         9 => {
             // vldm / vstm of 1-4 of s0-s31: IA on r9, or IA, IA! or DB! on r11.
             let count = 1 + rng.below(4.min(32 - d));
@@ -2043,13 +2049,16 @@ fn random_vfp(rng: &mut Rng, c: u32) -> Vec<u32> {
         }
         0 => vec![c | 0x0E00_0A10 | sn(n) | (src[rng.below(src.len() as u32) as usize] << 12)], // vmov sN, rX
         1 => vec![c | 0x0E10_0A10 | sn(n) | (dst[rng.below(dst.len() as u32) as usize] << 12)], // vmov rX, sN
-        2 => vec![c | [0x0EB8_0AC0, 0x0EBD_0AC0][rng.below(2) as usize] | sd(d) | sm(m)], // vcvt.f32.s32 / vcvt.s32.f32
+        // vcvt.f32.s32, vcvt.s32.f32, vcvt.f32.u32, vcvt.u32.f32
+        2 => vec![c | [0x0EB8_0AC0, 0x0EBD_0AC0, 0x0EB8_0A40, 0x0EBC_0AC0][rng.below(4) as usize] | sd(d) | sm(m)],
         3 => vec![c | [0x0D90_0A00, 0x0D80_0A00][rng.below(2) as usize] | sd(d) | (9 << 16) | rng.below(256)], // vldr / vstr [r9]
         4 => vec![c | [0x0EB4_0A40, 0x0EB4_0AC0][rng.below(2) as usize] | sd(d) | sm(m), c | 0x0EF1_FA10], // vcmp(e); vmrs APSR_nzcv
         _ => {
-            // vmla, vmls, vmul, vnmul, vadd, vsub, vdiv
-            let op = [0x0E00_0A00u32, 0x0E00_0A40, 0x0E20_0A00, 0x0E20_0A40, 0x0E30_0A00, 0x0E30_0A40, 0x0E80_0A00]
-                [rng.below(7) as usize];
+            // vmla, vmls, vnmls, vnmla, vmul, vnmul, vadd, vsub, vdiv
+            let op = [
+                0x0E00_0A00u32, 0x0E00_0A40, 0x0E10_0A00, 0x0E10_0A40, 0x0E20_0A00, 0x0E20_0A40, 0x0E30_0A00, 0x0E30_0A40,
+                0x0E80_0A00,
+            ][rng.below(9) as usize];
             vec![c | op | sd(d) | sn(n) | sm(m)]
         }
     }
@@ -2182,6 +2191,7 @@ fn vfp_step(raw: u32, r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut Guest,
     let neg = raw & (1 << 6) != 0;
     let res = match raw & 0x00B0_0000 {
         0x0000_0000 => if neg { ref_add(acc, -ref_mul(a, b)) } else { ref_add(acc, ref_mul(a, b)) }, // vmls / vmla
+        0x0010_0000 => if neg { ref_add(-acc, -ref_mul(a, b)) } else { ref_add(-acc, ref_mul(a, b)) }, // vnmla / vnmls
         0x0020_0000 => if neg { -ref_mul(a, b) } else { ref_mul(a, b) },                           // vnmul / vmul
         0x0030_0000 => if neg { ref_sub(a, b) } else { ref_add(a, b) },                            // vsub / vadd
         0x0080_0000 if !neg => ref_div(a, b),                                                    // vdiv
@@ -2203,12 +2213,24 @@ fn vfp_step(raw: u32, r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut Guest,
                     (v.s[2 * dd], v.s[2 * dd + 1]) = (x as u32, (x >> 32) as u32);
                     return Some(Some(()));
                 }
-                0x8 if raw & 0x80 != 0 => {
-                    v.s[d] = ((v.s[m] as i32) as f32).to_bits();
+                0x0 | 0x1 if raw & 0x40 != 0 => {
+                    // vmov, vabs, vneg (bit operations, no flush); vsqrt (operand flushed)
+                    v.s[d] = match ((raw >> 16) & 1, raw & 0x80 != 0) {
+                        (0, false) => v.s[m],
+                        (0, true) => v.s[m] & 0x7FFF_FFFF,
+                        (_, false) => v.s[m] ^ 0x8000_0000,
+                        (_, true) => rf32(b).sqrt().to_bits(),
+                    };
                     return Some(Some(()));
                 }
-                0xD if raw & 0x80 != 0 => {
-                    v.s[d] = rf32(b) as i32 as u32; // round toward zero, saturating
+                0x8 => {
+                    // vcvt.f32.s32 / vcvt.f32.u32: round to nearest
+                    v.s[d] = if raw & 0x80 != 0 { (v.s[m] as i32) as f32 } else { v.s[m] as f32 }.to_bits();
+                    return Some(Some(()));
+                }
+                0xC | 0xD if raw & 0x80 != 0 => {
+                    // vcvt.u32.f32 / vcvt.s32.f32: round toward zero, saturating, NaN is 0
+                    v.s[d] = if raw & 0x0001_0000 != 0 { rf32(b) as i32 as u32 } else { rf32(b) as u32 };
                     return Some(Some(()));
                 }
                 _ => return Some(None),
