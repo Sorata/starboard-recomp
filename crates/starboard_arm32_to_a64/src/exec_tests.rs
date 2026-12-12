@@ -1594,10 +1594,13 @@ struct Guest<'a> {
     /// translator and the runtime do, any store in between makes the STREX fail.
     stores: u64,
     exclusive: Option<(u32, u32, u64)>,
+    /// A store hit the read-only program (a pc-derived base, ADR or MOV from pc): the native
+    /// code faults there, so the run is outside the model.
+    stored_to_code: bool,
 }
 impl<'a> Guest<'a> {
     fn new(base: u32, bytes: &'a mut [u8]) -> Self {
-        Guest { base, bytes, stack_from: u32::MAX, stack_ok: true, code: &[], stores: 0, exclusive: None }
+        Guest { base, bytes, stack_from: u32::MAX, stack_ok: true, code: &[], stores: 0, exclusive: None, stored_to_code: false }
     }
     fn in_code(&self, a: u32, n: u32) -> bool {
         a >= PROGRAM_BASE && (a as u64 + n as u64) <= PROGRAM_BASE as u64 + self.code.len() as u64
@@ -1617,6 +1620,10 @@ impl<'a> Guest<'a> {
     }
     fn write(&mut self, a: u32, n: u32, v: u32) {
         self.stores += 1;
+        if a < self.base || (a - self.base) as u64 + n as u64 > self.bytes.len() as u64 {
+            self.stored_to_code = true;
+            return;
+        }
         for i in 0..n {
             self.bytes[(a - self.base + i) as usize] = (v >> (8 * i)) as u8;
         }
@@ -3294,6 +3301,9 @@ fn exclusive_step(raw: u32, r: &mut [u32; 16], mem: &mut Guest) -> Option<()> {
 fn interpret(code: &[u32], r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut Guest, vfp: &mut Vfp) -> Option<()> {
     r[15] = PROGRAM_BASE;
     for _ in 0..20_000 {
+        if mem.stored_to_code {
+            return None;
+        }
         let pc = r[15];
         if pc == RETURN_PC {
             return Some(());
