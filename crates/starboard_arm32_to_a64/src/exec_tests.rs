@@ -2096,7 +2096,16 @@ fn random_instructions(rng: &mut Rng, cond: u32) -> Vec<u32> {
     let d = |rng: &mut Rng| dst[rng.below(dst.len() as u32) as usize];
     let s = |rng: &mut Rng| src[rng.below(src.len() as u32) as usize];
     let c = cond << 28;
-    match rng.below(16) {
+    match rng.below(17) {
+        16 => {
+            // pc as a value: add rD, pc, #imm (ADR), mov rD, pc, or str pc, [r9, #imm] (each
+            // reads its address + 8; a block can end at any of them)
+            vec![match rng.below(3) {
+                0 => c | 0x028F_0000 | (d(rng) << 12) | rng.below(256),
+                1 => c | 0x01A0_000F | (d(rng) << 12),
+                _ => c | 0x0589_F000 | (rng.below(0x100) * 4),
+            }]
+        }
         15 => random_exclusive(rng, c),
         14 => vec![random_media(rng, c)],
         12..=13 => random_vfp(rng, c),
