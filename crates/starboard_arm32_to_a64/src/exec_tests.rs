@@ -2699,6 +2699,84 @@ fn translated_jump_table_dirty_regression() {
     assert!(bad.is_empty(), "jump table dirty regression differs:\n{}", bad.join("\n"));
 }
 
+/// SM3DL's string equality at 0x292308 (`#1` in the profile, the one function the game
+/// build turns into an 8-byte SWAR scan, BO1), an ldrb copy of it and a strlen loop, on
+/// strings that end anywhere around 8-byte words and 4 KiB pages, equal or differing.
+#[test]
+fn translated_string_loops_match_the_interpreter() {
+    let _exclusive = exclusive();
+    const CALLER: &[u32] = &[0xE92D_4FF0, 0xEB00_0001, 0xE350_0000, 0xE8BD_8FF0];
+    let programs: [(&str, Vec<u32>); 3] = [
+        // ldrsb r3, [r1], #1; ldrsb r2, [r0], #1; cmp r2, r3; bne ne; loop: cmp r2, #0; beq eq;
+        // ldrsb r2, [r0], #1; ldrsb r3, [r1], #1; cmp r2, r3; beq loop; ne: mov r0, #0; bx lr;
+        // eq: mov r0, #1; bx lr
+        // Each is called from `push {r4-r11, lr}; bl f; cmp r0, #0; pop {r4-r11, pc}`, as the game
+        // calls it (the compare after the call leaves the loop's flags dead, which BO1 needs).
+        ("string equality (0x292308)", [CALLER, &[
+            0xE0D1_30D1, 0xE0D0_20D1, 0xE152_0003, 0x1A00_0005, 0xE352_0000, 0x0A00_0005, 0xE0D0_20D1, 0xE0D1_30D1,
+            0xE152_0003, 0x0AFF_FFF9, 0xE3A0_0000, 0xE12F_FF1E, 0xE3A0_0001, 0xE12F_FF1E,
+        ]].concat()),
+        // The same with ldrb (unsigned bytes).
+        ("string equality, ldrb", [CALLER, &[
+            0xE4D1_3001, 0xE4D0_2001, 0xE152_0003, 0x1A00_0005, 0xE352_0000, 0x0A00_0005, 0xE4D0_2001, 0xE4D1_3001,
+            0xE152_0003, 0x0AFF_FFF9, 0xE3A0_0000, 0xE12F_FF1E, 0xE3A0_0001, 0xE12F_FF1E,
+        ]].concat()),
+        // mov r2, r0; loop: ldrb r1, [r2], #1; cmp r1, #0; bne loop; sub r0, r2, r0; sub r0, r0, #1; bx lr
+        ("strlen", [CALLER, &[0xE1A0_2000, 0xE4D2_1001, 0xE351_0000, 0x1AFF_FFFC, 0xE042_0000, 0xE240_0001, 0xE12F_FF1E]].concat()),
+    ];
+    let mut rng = Rng(0x5EED_57A1_C0DE_0001);
+    let (mut checked, mut bad) = (0usize, Vec::new());
+    for (name, code) in &programs {
+        for _ in 0..600 {
+            // Two strings in the 32 KiB region: the second a copy of the first, maybe changed
+            // at one byte or ending earlier; both placed at any alignment, often just before a
+            // 4 KiB page boundary.
+            let mut host: Vec<u8> = (0..0x8000).map(|_| 1 + rng.below(255) as u8).collect();
+            let len = [0usize, 1, 7, 8, 9, 15, 16, 31, 64, 200][rng.below(10) as usize] + rng.below(8) as usize;
+            let place = |rng: &mut Rng| -> usize {
+                let page = 1 + rng.below(6) as usize;
+                if rng.below(2) == 0 { page * 4096 - rng.below(len as u32 + 24) as usize } else { 0x800 + rng.below(0x5000) as usize }
+            };
+            let (a, b) = (place(&mut rng), place(&mut rng));
+            if a.abs_diff(b) <= len + 1 {
+                continue;
+            }
+            for i in 0..len {
+                host[a + i] = 1 + rng.below(255) as u8;
+                host[b + i] = host[a + i];
+            }
+            host[a + len] = 0;
+            host[b + len] = 0;
+            match rng.below(3) {
+                0 if len > 0 => host[b + rng.below(len as u32) as usize] ^= 1 + rng.below(255) as u8, // differ
+                1 if len > 0 => host[b + rng.below(len as u32) as usize] = 0,                         // end earlier
+                _ => {}
+            }
+            let mut start = [0u32; 16];
+            start[0] = FUZZ_GUEST + a as u32;
+            start[1] = FUZZ_GUEST + b as u32;
+            start[2] = rng.next() as u32;
+            start[3] = rng.next() as u32;
+            start[9] = FUZZ_GUEST;
+            start[13] = FUZZ_GUEST + 0x7F00;
+            start[14] = RETURN_PC;
+            let flags = [rng.below(2) == 1, rng.below(2) == 1, rng.below(2) == 1, rng.below(2) == 1];
+            let Some((got, want, mem_ok)) = run_program(code, &start, flags, &mut host) else {
+                continue;
+            };
+            checked += 1;
+            if (got != want || !mem_ok) && bad.iter().filter(|x: &&String| x.starts_with(name)).count() < 3 {
+                let d: Vec<String> =
+                    (0..15).filter(|&i| got[i] != want[i]).map(|i| format!("r{i} native {:#x} reference {:#x}", got[i], want[i])).collect();
+                bad.push(format!("{name}: a={a:#x} b={b:#x} len={len}: {}", d.join(", ")));
+            }
+        }
+    }
+    eprintln!("exec_tests: {checked} string-loop runs checked");
+    assert!(checked > 1200, "too few string runs");
+    assert!(bad.is_empty(), "string loops differ:\n{}", bad.join("\n"));
+}
+
 /// A tool, not a check: `MIN_CODE=<comma-separated hex words> cargo test -- --ignored
 /// minimize_a_failing_program --nocapture` replaces instructions of a program that
 /// differs from the interpreter with NOPs while it still differs, and prints what is left.
