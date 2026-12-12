@@ -2055,16 +2055,16 @@ fn random_vfp(rng: &mut Rng, c: u32) -> Vec<u32> {
     }
 }
 
-/// One random double-precision VFP instruction group on d0-d7 (s0-s15 in pairs): the
+/// One random double-precision VFP instruction group on d0-d15 (s0-s31 in pairs): the
 /// operations of the C++ binary64 model (`a32_vfp_binary64.cpp`) and the transfers.
 fn random_vfp64(rng: &mut Rng, c: u32) -> Vec<u32> {
     let src = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12];
     let dst = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 12];
     let sd = |d: u32| ((d >> 1) << 12) | ((d & 1) << 22);
     let sm = |m: u32| (m >> 1) | ((m & 1) << 5);
-    let (d, n, m) = (rng.below(8), rng.below(8), rng.below(8));
+    let (d, n, m) = (rng.below(16), rng.below(16), rng.below(16));
     let (dd, dn, dm) = (d << 12, n << 16, m);
-    let s = rng.below(16);
+    let s = rng.below(32);
     match rng.below(12) {
         0 => vec![c | 0x0EB7_0AC0 | dd | sm(s)], // vcvt.f64.f32 dD, sM
         1 => vec![c | 0x0EB7_0BC0 | sd(s) | dm], // vcvt.f32.f64 sD, dM
@@ -2085,8 +2085,8 @@ fn random_vfp64(rng: &mut Rng, c: u32) -> Vec<u32> {
         }
         7 => vec![c | [0x0EB1_0B40, 0x0EB1_0BC0][rng.below(2) as usize] | dd | dm], // vneg / vsqrt
         8 => {
-            // vldm / vstm of 1-2 of d0-d7: IA on r9, or IA, IA! or DB! on r11.
-            let count = 1 + rng.below(2.min(8 - d));
+            // vldm / vstm of 1-2 of d0-d15: IA on r9, or IA, IA! or DB! on r11.
+            let count = 1 + rng.below(2.min(16 - d));
             let (base, p, u, w) = if rng.below(2) == 0 {
                 (9u32, 0u32, 1u32, 0u32)
             } else {
@@ -2142,15 +2142,6 @@ fn vfp_step(raw: u32, r: &mut [u32; 16], flags: &mut [bool; 4], mem: &mut Guest,
         let t = ((raw >> 12) & 0xF) as usize;
         if raw & (1 << 20) != 0 { r[t] = v.s[n] } else { v.s[n] = r[t] }
         return Some(Some(()));
-    }
-    if raw & 0x0E00_0F00 == 0x0C00_0B00 && raw & 0x0120_0000 != 0x0100_0000 && raw & 1 == 0 {
-        // vldm / vstm of d registers (vpush / vpop): the pairs of s registers they hold.
-        let first = ((raw >> 22) & 1) << 4 | ((raw >> 12) & 0xF);
-        if first >= 16 {
-            return Some(None);
-        }
-        let single = (raw & !(0x0040_F1FF)) | 0xA00 | (((2 * first) >> 1) << 12) | ((2 * first) & 1) << 22 | (raw & 0xFF);
-        return vfp_step(single, r, flags, mem, v);
     }
     if raw & 0x0E00_0F00 == 0x0C00_0A00 && raw & 0x0120_0000 != 0x0100_0000 {
         // vldm / vstm (single precision): IA, IA! or DB!.
@@ -2714,7 +2705,10 @@ fn translated_random_programs_match_an_arm_interpreter() {
                 continue; // the runtime ran (stubbed here)
             }
             checked += 1;
-            checked_f64 += usize::from(code.iter().any(|&w| w & 0x0C00_0F00 == 0x0C00_0B00));
+            // (not counting the helpers' vpush / vpop of d8-d9)
+            checked_f64 += usize::from(
+                code.iter().any(|&w| w & 0x0C00_0F00 == 0x0C00_0B00 && !matches!(w, 0xED2D_8B04 | 0xECBD_8B04)),
+            );
             let got: [u32; 15] = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 15) }.try_into().unwrap();
             let vfp_diff = m.vfp_differences(&vfp);
             if (got[..] != r[..15] || host != want_mem || !vfp_diff.is_empty()) && bad.len() < 6 {
