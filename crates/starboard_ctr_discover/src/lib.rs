@@ -324,4 +324,55 @@ mod tests {
         assert_eq!(reached, words.len());
         assert_eq!(prog.literal_words_count, 0);
     }
+
+    fn discover_words(words: &[u32]) -> crate::discover::AotProgram {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut exheader = vec![0u8; 0x400];
+        exheader[0x10..0x14].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        exheader[0x18..0x1C].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        crate::discover::discover_program(&code, &exheader, "ctr").unwrap().0
+    }
+
+    /// A Thumb function that Thumb code names only through its literal pool
+    /// (`LDR r0, [pc, #imm]; BLX r0`) is walked, and its ARM callee is found.
+    #[test]
+    fn thumb_literal_pool_pointers_start_thumb_walks() {
+        let prog = discover_words(&[
+            0xE92D_4010, // 0x00: push {r4, lr}
+            0xFA00_0001, // 0x04: blx 0x100010 (Thumb A)
+            0xE8BD_8010, // 0x08: pop {r4, pc}
+            0xE1A0_0000, // 0x0C
+            0x4801_B500, // 0x10: A: push {lr}; ldr r0, [pc, #4] (0x100018)
+            0xBD00_4780, // 0x14: blx r0; pop {pc}
+            0x0010_001D, // 0x18: B | 1
+            0xF000_B500, // 0x1C: B: push {lr}; bl/blx prefix
+            0xBD00_E802, // 0x20: blx suffix -> 0x100024 (ARM); pop {pc}
+            0xE3A0_0005, // 0x24: C: mov r0, #5
+            0xE12F_FF1E, // 0x28: bx lr
+        ]);
+        let c = prog.functions.iter().find(|f| f.entry == 0x0010_0024).expect("C, called from B");
+        assert_eq!(c.origin, "thumb_call");
+    }
+
+    /// A BLX target inside an ARM block another function runs through becomes a
+    /// function entry of its own.
+    #[test]
+    fn thumb_called_targets_inside_reached_blocks_become_entries() {
+        let prog = discover_words(&[
+            0xE92D_4010, // 0x00: push {r4, lr}
+            0xEB00_0001, // 0x04: bl 0x100010 (F)
+            0xFA00_0004, // 0x08: blx 0x100020 (Thumb T)
+            0xE8BD_8010, // 0x0C: pop {r4, pc}
+            0xE3A0_0001, // 0x10: F: mov r0, #1
+            0xE3A0_0005, // 0x14: C: mov r0, #5 (inside F's block)
+            0xE12F_FF1E, // 0x18: bx lr
+            0xE1A0_0000, // 0x1C
+            0xF7FF_B500, // 0x20: T: push {lr}; bl/blx prefix
+            0xBD00_EFF8, // 0x24: blx suffix -> 0x100014 (ARM); pop {pc}
+        ]);
+        let c = prog.functions.iter().find(|f| f.entry == 0x0010_0014).expect("C as an entry");
+        assert_eq!(c.origin, "thumb_call");
+        assert!(prog.functions.iter().any(|f| f.entry == 0x0010_0010), "F is still a function");
+    }
 }
