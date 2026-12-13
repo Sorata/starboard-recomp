@@ -478,10 +478,11 @@ fn python_title_case(s: &str) -> String {
     out
 }
 
-fn extract_smdh_title(smdh: &[u8]) -> String {
-    let slice = &smdh[8 + 0x200..8 + 0x200 + 0x80];
-    let mut units = Vec::with_capacity(64);
-    for pair in slice.chunks_exact(2) {
+/// One UTF-16 SMDH text field up to its first NUL, trimmed; an all-capitals
+/// field ("MARIO KART 7") in title case.
+fn smdh_text(field: &[u8]) -> String {
+    let mut units = Vec::with_capacity(field.len() / 2);
+    for pair in field.chunks_exact(2) {
         let u = u16::from_le_bytes([pair[0], pair[1]]);
         if u == 0 {
             break;
@@ -498,12 +499,44 @@ fn extract_smdh_title(smdh: &[u8]) -> String {
     }
 }
 
-/// The dump's title from its SMDH, or empty when the SMDH is too short to hold one.
+/// The English short title (SMDH title 1), as title.txt holds it.
+fn extract_smdh_title(smdh: &[u8]) -> String {
+    smdh_text(&smdh[8 + 0x200..8 + 0x200 + 0x80])
+}
+
+/// The English long title on one line, when it says more than the short one:
+/// some games keep the subtitle only there ("The Legend of Zelda" /
+/// "The Legend of Zelda\nA Link Between Worlds"). A line that starts in lower
+/// case continues the one before ("Super Smash Bros. for Nintendo 3DS"); any
+/// other line is a subtitle after a colon.
+fn smdh_long_title(smdh: &[u8]) -> String {
+    let long = smdh_text(&smdh[8 + 0x200 + 0x80..8 + 0x200 + 0x180]);
+    let mut out = String::with_capacity(long.len() + 4);
+    for line in long.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !out.is_empty() {
+            let continues = line.chars().next().is_some_and(char::is_lowercase);
+            out.push_str(if continues || out.ends_with(':') { " " } else { ": " });
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// The dump's title from its SMDH for messages (the long English title when it
+/// adds to the short one), or empty when the SMDH is too short to hold one.
 fn dump_title_from_smdh(smdh: &[u8]) -> String {
-    if smdh.len() >= 8 + 0x200 + 0x80 && &smdh[0..4] == b"SMDH" {
-        extract_smdh_title(smdh)
+    if smdh.len() < 8 + 0x200 + 0x80 || &smdh[0..4] != b"SMDH" {
+        return String::new();
+    }
+    let short = extract_smdh_title(smdh);
+    if smdh.len() < 8 + 0x200 + 0x180 {
+        return short;
+    }
+    let long = smdh_long_title(smdh);
+    if short.is_empty() || (long.len() > short.len() && long.contains(short.as_str())) {
+        long
     } else {
-        String::new()
+        short
     }
 }
 
@@ -1125,6 +1158,40 @@ mod encrypted_dump_tests {
 #[cfg(test)]
 mod dump_message_tests {
     use super::*;
+
+    /// An SMDH with the given English short and long titles (title 1).
+    fn smdh(short: &str, long: &str) -> Vec<u8> {
+        let mut icon = vec![0u8; 0x36C0];
+        icon[0..4].copy_from_slice(b"SMDH");
+        for (base, text) in [(8 + 0x200, short), (8 + 0x280, long)] {
+            for (i, u) in text.encode_utf16().enumerate() {
+                icon[base + i * 2..base + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+            }
+        }
+        icon
+    }
+
+    #[test]
+    fn messages_name_the_game_by_its_long_title_when_it_adds_a_subtitle() {
+        let cases = [
+            ("The Legend of Zelda", "The Legend of Zelda\nA Link Between Worlds", "The Legend of Zelda: A Link Between Worlds"),
+            ("Super Smash Bros.", "Super Smash Bros.\nfor Nintendo 3DS", "Super Smash Bros. for Nintendo 3DS"),
+            ("Majora's Mask 3D", "The Legend of Zelda\nMajora's Mask 3D", "The Legend of Zelda: Majora's Mask 3D"),
+            ("Kid Icarus: Uprising", "Kid Icarus:\nUprising", "Kid Icarus: Uprising"),
+            ("SUPER MARIO 3D LAND", "SUPER MARIO 3D LAND", "Super Mario 3D Land"),
+            ("MARIO KART 7", "", "Mario Kart 7"),
+            ("", "Tomodachi Life", "Tomodachi Life"),
+            ("Luigi's Mansion", "Another Game", "Luigi's Mansion"),
+        ];
+        for (short, long, want) in cases {
+            let icon = smdh(short, long);
+            assert_eq!(dump_title_from_smdh(&icon), want, "{short:?} / {long:?}");
+            // title.txt keeps the short title.
+            assert_eq!(extract_smdh_title(&icon), smdh_text(short.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>().as_slice()));
+        }
+        assert_eq!(dump_title_from_smdh(&smdh("Short", "Short")[..8 + 0x280]), "Short");
+        assert_eq!(dump_title_from_smdh(b"SMDH"), "");
+    }
 
     fn supported() -> Vec<SupportedVersion> {
         vec![SupportedVersion {
