@@ -4107,3 +4107,59 @@ fn minimize_a_failing_program() {
     }
     eprintln!("MIN result {:?} code {:08x?}", count(&code, true), code);
 }
+
+/// CR-1 + CR-2 differential execution test: exercises dead unpromoted `state.r` store elision
+/// and consecutive `is_post_inc` `wcache` reuse/seeding across mid-page, exact 4 KiB page-end,
+/// and page-crossing boundaries.
+#[test]
+fn translated_coalesced_init_dead_stores_and_postinc_wcache() {
+    let _exclusive = exclusive();
+    let code: [u32; 26] = [
+        0xE92D_4FF0, // push {r4-r11, lr} (forces r12 unpromoted while r4-r11 are busy)
+        0xE084_4005, // add r4, r4, r5
+        0xE086_6007, // add r6, r6, r7
+        0xE088_8009, // add r8, r8, r9
+        0xE08A_A00B, // add r10, r10, r11
+        0xE084_4006, // add r4, r4, r6
+        0xE088_800A, // add r8, r8, r10
+        0xE085_5007, // add r5, r5, r7
+        0xE089_900B, // add r9, r9, r11
+        0xE081_1002, // add r1, r1, r2
+        0xE083_3001, // add r3, r3, r1
+        // Post-inc init-store run 1 (16 bytes, multiple writes to unpromoted r12; ARMv6K ALU ops)
+        0xE480_C004, // str r12, [r0], #4
+        0xE3A0_C02E, // mov r12, #0x2E
+        0xE38C_CC0F, // orr r12, r12, #0x0F00
+        0xE480_C004, // str r12, [r0], #4
+        0xE3A0_C000, // mov r12, #0
+        0xE480_C004, // str r12, [r0], #4
+        0xE28C_C055, // add r12, r12, #0x55
+        0xE480_C004, // str r12, [r0], #4
+        // Break init run with flag-setting op
+        0xE292_2001, // adds r2, r2, #1
+        // Post-inc init-store run 2 (12 bytes, reuses wcache seeded by run 1)
+        0xE480_C004, // str r12, [r0], #4
+        0xE3A0_C0CD, // mov r12, #0xCD
+        0xE38C_CCAB, // orr r12, r12, #0xAB00
+        0xE480_C004, // str r12, [r0], #4
+        0xE480_1004, // str r1, [r0], #4
+        0xE8BD_8FF0, // pop {r4-r11, pc}
+    ];
+    for &offset in &[0x100u32, 0xFE8, 0xFF0, 0xFF8, 0xFFC] {
+        let mut host = vec![0xAAu8; 0x8000];
+        let mut start = [0u32; 16];
+        start[0] = FUZZ_GUEST + offset;
+        start[1] = 0x1122_3344;
+        start[2] = 0x5566_7788;
+        start[3] = 0x99AA_BBCC;
+        start[12] = 0xDEAD_BEEF;
+        start[13] = FUZZ_GUEST + 0x7F00;
+        start[14] = RETURN_PC;
+        let (got, want, mem_ok) = run_program(&code, &start, [false; 4], &mut host)
+            .unwrap_or_else(|| panic!("offset=0x{offset:x}: run left native code"));
+        assert!(
+            got == want && mem_ok,
+            "offset=0x{offset:x}: native {got:08x?} != reference {want:08x?}, mem_ok={mem_ok}"
+        );
+    }
+}

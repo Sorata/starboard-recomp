@@ -413,6 +413,126 @@ impl<'a> EmitA64 for HotStream<'a> {
 // rcache & nz_only_hw scanners (exact port of whole_aot_aarch64_asm.py)
 // ---------------------------------------------------------------------------
 
+/// CS-1: Find unconditional single-precision VFP producer PCs writing an unpromoted lane `dst`
+/// that is read by a following VFP op (possibly across pure integer ALU ops) before `recent_vfp`
+/// is cleared by a branch, call, memory op, or overwrite.
+fn compute_vfp_recent_useful_pcs(
+    insns: &[IrInsn],
+    vfp_map: &[Option<u8>; 32],
+) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    let n = insns.len();
+    for i in 0..n.saturating_sub(1) {
+        let raw = insns[i].raw;
+        if (raw >> 28) != 0xE || (raw & 0x0F00_0F10) != 0x0E00_0A00 {
+            continue;
+        }
+        let unary = raw & 0x0FBF_0FD0;
+        let ternary = raw & 0x0FB0_0F50;
+        let is_producer = matches!(
+            unary,
+            0x0EB0_0AC0 | 0x0EB1_0A40 | 0x0EB8_0AC0 | 0x0EB8_0A40 | 0x0EBC_0AC0 | 0x0EBD_0AC0 | 0x0EB1_0AC0
+        ) || matches!(
+            ternary,
+            0x0E00_0A00
+                | 0x0E00_0A40
+                | 0x0E10_0A40
+                | 0x0E10_0A00
+                | 0x0E20_0A00
+                | 0x0E20_0A40
+                | 0x0E30_0A00
+                | 0x0E30_0A40
+                | 0x0E80_0A00
+        );
+        if !is_producer {
+            continue;
+        }
+        let dst = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
+        if vfp_map[dst].is_some() {
+            continue;
+        }
+        for ins in &insns[i + 1..n] {
+            let r = ins.raw;
+            if (r >> 28) != 0xE {
+                break;
+            }
+            // Pure integer ALU (no branches, no memory, no flagless-clobbering calls) leaves s0..s4 live.
+            if matches!(r & 0x0FF0_0000, 0x0300_0000 | 0x0340_0000) {
+                if ((r >> 12) & 0xF) == 15 {
+                    break;
+                }
+                continue;
+            }
+            if ((r >> 26) & 3) == 0 && (r & 0x0190_0000) != 0x0100_0000 {
+                let is_imm = (r & (1 << 25)) != 0;
+                let is_plain_dp = is_imm || (r & 0x90) != 0x90;
+                let is_mul = !is_imm && (r & 0x0FC0_00F0) == 0x0000_0090;
+                if is_plain_dp || is_mul {
+                    let rd = if is_mul { (r >> 16) & 0xF } else { (r >> 12) & 0xF };
+                    if rd == 15 && (is_mul || !matches!((r >> 21) & 0xF, 0x8..=0xB)) {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+            // VSTR.32 sD, [rn, #off]
+            if (r & 0x0F30_0F00) == 0x0D00_0A00 {
+                let lane = ((((r >> 12) & 0xF) * 2) + ((r >> 22) & 1)) as usize;
+                if lane == dst {
+                    out.insert(insns[i].pc);
+                }
+                break;
+            }
+            // VMOV rT, sN (reads sN without clobbering s0..s4)
+            if (r & 0x0FF0_0F7F) == 0x0E10_0A10 {
+                let lane = ((((r >> 16) & 0xF) * 2) + ((r >> 7) & 1)) as usize;
+                if lane == dst {
+                    out.insert(insns[i].pc);
+                    break;
+                }
+                continue;
+            }
+            // VMOV.F32 sD, sM
+            if (r & 0x0FBF_0FD0) == 0x0EB0_0A40 {
+                let src = (((r & 0xF) * 2) + ((r >> 5) & 1)) as usize;
+                if src == dst {
+                    out.insert(insns[i].pc);
+                }
+                break;
+            }
+            // Scalar binary32 VFP consumer
+            if (r & 0x0F00_0F10) == 0x0E00_0A00 {
+                let ru = r & 0x0FBF_0FD0;
+                let rt = r & 0x0FB0_0F50;
+                let d = ((((r >> 12) & 0xF) * 2) + ((r >> 22) & 1)) as usize;
+                let l = ((((r >> 16) & 0xF) * 2) + ((r >> 7) & 1)) as usize;
+                let rm = (((r & 0xF) * 2) + ((r >> 5) & 1)) as usize;
+                let reads_dst = if matches!(
+                    ru,
+                    0x0EB0_0AC0 | 0x0EB1_0A40 | 0x0EB8_0AC0 | 0x0EB8_0A40 | 0x0EBC_0AC0 | 0x0EBD_0AC0 | 0x0EB1_0AC0
+                ) {
+                    rm == dst
+                } else if matches!(ru, 0x0EB4_0A40 | 0x0EB4_0AC0) {
+                    d == dst || rm == dst
+                } else if matches!(rt, 0x0E00_0A00 | 0x0E00_0A40 | 0x0E10_0A40 | 0x0E10_0A00) {
+                    l == dst || rm == dst || d == dst
+                } else if matches!(rt, 0x0E20_0A00 | 0x0E20_0A40 | 0x0E30_0A00 | 0x0E30_0A40 | 0x0E80_0A00) {
+                    l == dst || rm == dst
+                } else {
+                    false
+                };
+                if reads_dst {
+                    out.insert(insns[i].pc);
+                }
+                break;
+            }
+            break;
+        }
+    }
+    out
+}
+
 #[inline]
 pub fn rcache_delta_ok(size: u32, delta: i32) -> bool {
     if delta < -256 || delta + size as i32 > 512 {
@@ -3947,6 +4067,9 @@ pub struct FnEmitter<'a, 'b> {
     pub cache_alias_base: HashMap<u32, (u8, i32)>,
     /// CP-3: Per-block `pc -> const_ea` for statically known global/constant loads & stores.
     pub block_const_addrs: HashMap<u32, u32>,
+    /// CS-1: Per-block VFP producer PCs whose unpromoted result lane is read before `recent_vfp`
+    /// is invalidated (so `.cold` only emits a `ldr s*, [x23]` reload when `.hot` actually hits!).
+    pub vfp_recent_useful_pcs: HashSet<u32>,
     pub nz_only_hw_pcs: HashSet<u32>,
     pub nz_ephemeral_hw_pcs: HashSet<u32>,
     pub w8_has_fpscr_bad: bool,
@@ -5656,6 +5779,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             promoted_host_mask,
             cache_alias_base: HashMap::new(),
             block_const_addrs: HashMap::new(),
+            vfp_recent_useful_pcs: HashSet::new(),
             nz_only_hw_pcs: HashSet::new(),
             nz_ephemeral_hw_pcs: HashSet::new(),
             w8_has_fpscr_bad: false,
@@ -8835,6 +8959,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
     }
 
+    /// CS-2: Like `vfp_or_load`, returning any live `recent_vfp` register directly without `fmov`
+    /// for read-only consumers that do not clobber the returned register before reading it.
+    pub fn vfp_or_load_ro(&mut self, scratch_s: u32, lane: u8) -> u32 {
+        if let Some(p) = self.plan.vfp_map[lane as usize] {
+            return p as u32;
+        }
+        let prev = self.recent_vfp[lane as usize];
+        if prev != 0xFF {
+            return prev as u32;
+        }
+        self.hot().ldr_s(scratch_s, 23, OFF_GUEST_VFP + (lane as u32) * 4);
+        scratch_s
+    }
+
     pub fn vfp_or_load(&mut self, scratch_s: u32, lane: u8) -> u32 {
         if let Some(p) = self.plan.vfp_map[lane as usize] {
             return p as u32;
@@ -8870,37 +9008,44 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let r_prev = self.recent_vfp[right as usize];
         if l_prev != 0xFF || r_prev != 0xFF {
             if l_prev == 1 && r_prev == 0 {
-                self.hot().fmov_s(2, 0);
-                self.hot().fmov_s(0, 1);
-                self.hot().fmov_s(1, 2);
-                return (0, 1);
+                return (1, 0);
             }
             if r_prev == 0 {
-                self.hot().fmov_s(1, 0);
                 if l_prev != 0xFF {
-                    if l_prev != 0 {
-                        self.hot().fmov_s(0, l_prev as u32);
+                    if l_prev == 1 {
+                        return (1, 0);
                     }
-                } else {
-                    self.hot().ldr_s(0, 23, OFF_GUEST_VFP + (left as u32) * 4);
+                    self.hot().fmov_s(1, l_prev as u32);
+                    return (1, 0);
                 }
-                return (0, 1);
+                self.hot().ldr_s(1, 23, OFF_GUEST_VFP + (left as u32) * 4);
+                return (1, 0);
             }
-            if l_prev != 0xFF {
-                if l_prev != 0 {
+            let ls = if l_prev != 0xFF {
+                if l_prev == 0 || l_prev == 1 || l_prev >= 5 {
+                    l_prev as u32
+                } else {
                     self.hot().fmov_s(0, l_prev as u32);
+                    0
                 }
             } else {
                 self.hot().ldr_s(0, 23, OFF_GUEST_VFP + (left as u32) * 4);
-            }
-            if r_prev != 0xFF {
-                if r_prev != 1 {
-                    self.hot().fmov_s(1, r_prev as u32);
+                0
+            };
+            let rs = if r_prev != 0xFF {
+                if (r_prev == 0 || r_prev == 1 || r_prev >= 5) && r_prev as u32 != ls {
+                    r_prev as u32
+                } else {
+                    let dst = if ls == 1 { 0 } else { 1 };
+                    self.hot().fmov_s(dst, r_prev as u32);
+                    dst
                 }
             } else {
-                self.hot().ldr_s(1, 23, OFF_GUEST_VFP + (right as u32) * 4);
-            }
-            return (0, 1);
+                let dst = if ls == 1 { 0 } else { 1 };
+                self.hot().ldr_s(dst, 23, OFF_GUEST_VFP + (right as u32) * 4);
+                dst
+            };
+            return (ls, rs);
         }
         if right == left + 1 {
             self.hot().ldp_s(0, 1, 23, (OFF_GUEST_VFP + (left as u32) * 4) as i32);
@@ -10606,6 +10751,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.cache_alias_base = compute_block_cache_aliases(&block.insns);
             let cp3_lit_img = if self.ctx.cfg.fold_literals { self.ctx.literal_image } else { None };
             self.block_const_addrs = compute_block_const_addrs(&block.insns, cp3_lit_img);
+            self.vfp_recent_useful_pcs = if self.plan.needs_guest && self.ctx.cfg.vfp_mode != 0 {
+                compute_vfp_recent_useful_pcs(&block.insns, &self.plan.vfp_map)
+            } else {
+                HashSet::new()
+            };
             self.nz_only_hw_pcs = if self.uses_flags && !self.ctx.cfg.block_entry_hooks {
                 // BH1a: Exact CFG+interprocedural C/V deadness from `live_after_by_pc` (passes
                 // through LDR/STR/LDM/STM/VLDR/VSTR/POP/BL transparently).

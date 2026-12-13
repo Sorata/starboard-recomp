@@ -50,12 +50,214 @@ impl InitItem {
     }
 }
 
+/// CR-1: Identify pure-ALU / unpaired-`LDR` writes to unpromoted GPRs on the `.hot` path of
+/// `try_emit_coalesced_init_stores` whose `str w9/wzr, [x21, #OFF_STATE_R + rd*4]` store is dead
+/// because every subsequent read before an unconditional overwrite in `items` is served directly
+/// from `hot_state` (`w9` / `WZR`) without ever touching `state.r[rd]`.
+fn compute_init_hot_skip_stores(
+    items: &[InitItem],
+    reg_map: &[Option<u8>; 15],
+    init_rel_base: i32,
+) -> Vec<bool> {
+    let n = items.len();
+    let mut skip = vec![false; n];
+    let mut is_paired_ldr = vec![false; n];
+    let mut str_pair_partner: Vec<Option<usize>> = vec![None; n];
+    {
+        let mut i = 0usize;
+        while i < n {
+            match items[i] {
+                InitItem::Ldr { sz: 4, rt, off, .. } => {
+                    let rel = off - init_rel_base;
+                    if (rel & 3) == 0 && i + 1 < n {
+                        if let InitItem::Ldr { sz: 4, rt: rt1, off: off1, .. } = items[i + 1] {
+                            if rt1 != rt && (off1 - init_rel_base) == rel + 4 {
+                                is_paired_ldr[i] = true;
+                                is_paired_ldr[i + 1] = true;
+                                i += 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                InitItem::Str { sz: 4, off: off0, .. } => {
+                    let rel0 = off0 - init_rel_base;
+                    if (rel0 & 3) == 0 && i + 1 < n {
+                        if let InitItem::Str { sz: 4, off: off1, .. } = items[i + 1] {
+                            if (off1 - init_rel_base) == rel0 + 4 {
+                                str_pair_partner[i] = Some(i + 1);
+                                str_pair_partner[i + 1] = Some(i);
+                                i += 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                InitItem::Vldr { vt, off, .. } => {
+                    let rel = off - init_rel_base;
+                    if (rel & 3) == 0 && i + 1 < n {
+                        if let InitItem::Vldr { vt: vt1, off: off1, .. } = items[i + 1] {
+                            if vt1 != vt && (off1 - init_rel_base) == rel + 4 {
+                                i += 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                InitItem::Vstr { off, .. } => {
+                    let rel = off - init_rel_base;
+                    if (rel & 3) == 0 && i + 1 < n {
+                        if let InitItem::Vstr { off: off1, .. } = items[i + 1] {
+                            if (off1 - init_rel_base) == rel + 4 {
+                                i += 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    let item_reads_gpr = |it: InitItem, r: u8| -> bool {
+        match it {
+            InitItem::Movwt { is_movt: true, rd, .. } => rd == r,
+            InitItem::DpImm { opcode, rn, .. } => !matches!(opcode, 0xD | 0xF) && rn == r,
+            InitItem::DpReg { opcode, rn, rm, .. } => {
+                rm == r || (!matches!(opcode, 0xD | 0xF) && rn == r)
+            }
+            InitItem::Bfx { rm, .. } => rm == r,
+            InitItem::Bfi { rd, rm, .. } => rd == r || (rm != 15 && rm == r),
+            InitItem::Mul { rm, rs, ra, .. } => rm == r || rs == r || ra == Some(r),
+            InitItem::VmovS { to_arm: false, rt, .. } => rt == r,
+            InitItem::Str { rt, .. } => rt == r,
+            InitItem::Str64 { rt, .. } => rt == r || rt + 1 == r,
+            _ => false,
+        }
+    };
+    let item_writes_gpr = |it: InitItem| -> Option<(u8, bool)> {
+        match it {
+            InitItem::Lit { rd, .. }
+            | InitItem::Movwt { rd, .. }
+            | InitItem::DpImm { rd, .. }
+            | InitItem::Bfx { rd, .. }
+            | InitItem::Bfi { rd, .. }
+            | InitItem::Mul { rd, .. } => Some((rd, true)),
+            InitItem::DpReg { opcode, rd, stype, amount, .. } => {
+                // Plain `MOV rd, rm` (`amount == 0 && stype == 0`) may commit `h_rm` or `w11`
+                // without populating `hot_state`.
+                let in_hot = !(opcode == 0xD && amount == 0 && stype == 0);
+                Some((rd, in_hot))
+            }
+            InitItem::VmovS { to_arm: true, rt, .. } => Some((rt, true)),
+            InitItem::Ldr { rt, .. } => Some((rt, true)),
+            _ => None,
+        }
+    };
+    let item_may_evict_hot = |it: InitItem, rd: u8| -> bool {
+        match it {
+            InitItem::Vldr { .. }
+            | InitItem::Vstr { .. }
+            | InitItem::VmovF32 { .. }
+            | InitItem::Vlit { .. }
+            | InitItem::VmovS { to_arm: false, .. } => false,
+            InitItem::Str { rt, .. } => rt != rd && reg_map[rt as usize].is_none(),
+            InitItem::Str64 { rt, .. } => {
+                (rt != rd && reg_map[rt as usize].is_none()) || rt + 1 == rd
+            }
+            InitItem::Vldr64 { .. } | InitItem::Vstr64 { .. } => true,
+            InitItem::Ldr { rt, .. } => rt != rd && reg_map[rt as usize].is_none(),
+            InitItem::Ldr64 { .. } => true,
+            InitItem::Lit { rd: w, .. }
+            | InitItem::Movwt { rd: w, .. }
+            | InitItem::DpImm { rd: w, .. }
+            | InitItem::DpReg { rd: w, .. }
+            | InitItem::Bfx { rd: w, .. }
+            | InitItem::Bfi { rd: w, .. } => w != rd && reg_map[w as usize].is_none(),
+            InitItem::Mul { rd: w, ra, .. } => {
+                (w != rd && reg_map[w as usize].is_none())
+                    || ra.is_some_and(|r| r != rd && reg_map[r as usize].is_none())
+            }
+            InitItem::VmovS { to_arm: true, rt, .. } => rt != rd && reg_map[rt as usize].is_none(),
+        }
+    };
+
+    for k in 0..n {
+        if is_paired_ldr[k] {
+            continue;
+        }
+        let Some((rd, mut in_hot)) = item_writes_gpr(items[k]) else {
+            continue;
+        };
+        if rd >= 15 || reg_map[rd as usize].is_some() {
+            continue;
+        }
+        let mut j = k + 1;
+        let mut dead = false;
+        while j < n {
+            if let Some(p) = str_pair_partner[j] {
+                if p == j + 1 {
+                    if let (InitItem::Str { rt: rt0, .. }, InitItem::Str { rt: rt1, .. }) =
+                        (items[j], items[j + 1])
+                    {
+                        if rt0 == rd && !in_hot {
+                            break;
+                        }
+                        if rt0 != rd && reg_map[rt0 as usize].is_none() {
+                            in_hot = false;
+                        }
+                        if rt1 == rd && !in_hot {
+                            break;
+                        }
+                        j += 2;
+                        continue;
+                    }
+                }
+            }
+            let it = items[j];
+            if let InitItem::Str64 { rt, .. } = it {
+                if rt == rd && !in_hot {
+                    break;
+                }
+                if rt != rd && reg_map[rt as usize].is_none() {
+                    in_hot = false;
+                }
+                if rt + 1 == rd && !in_hot {
+                    break;
+                }
+                j += 1;
+                continue;
+            }
+            if item_reads_gpr(it, rd) && !in_hot {
+                break;
+            }
+            let overwrites_rd = match it {
+                InitItem::Ldr64 { rt, .. } => rt == rd || rt + 1 == rd,
+                _ => item_writes_gpr(it).is_some_and(|(w, _)| w == rd),
+            };
+            if overwrites_rd {
+                dead = true;
+                break;
+            }
+            if item_may_evict_hot(it, rd) {
+                in_hot = false;
+            }
+            j += 1;
+        }
+        skip[k] = dead;
+    }
+    skip
+}
+
 fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
     out: &mut E,
     it: InitItem,
     reg_map: &[Option<u8>; 15],
     vfp_map: &[Option<u8>; 32],
     state_w9: &mut [Option<u8>; 2],
+    skip_state_store: bool,
 ) {
     let get_src = |out: &mut E, scratch: u32, r: u8, state_w9: &[Option<u8>; 2]| -> u32 {
         if let Some(h) = reg_map[r as usize] {
@@ -76,7 +278,9 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
             if state_w9[1] == Some(rd) { state_w9[1] = None; }
             return;
         }
-        out.str_w(val_w, 21, OFF_STATE_R + (rd as u32) * 4);
+        if !skip_state_store {
+            out.str_w(val_w, 21, OFF_STATE_R + (rd as u32) * 4);
+        }
         if val_w == 9 {
             state_w9[0] = Some(rd);
             if state_w9[1] == Some(rd) { state_w9[1] = None; }
@@ -3662,7 +3866,25 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hw_nz_valid = false;
 
         let pc0 = run[0].0;
-        let addr_w = if !reuse_rcache && !reuse_wcache {
+        let off0_run = run[0].1;
+        // CR-3: Fold constant global addresses (`block_const_addrs`) into coalesced loads & stores.
+        let const_min_addr = if !is_post_inc && self.in_cond_depth == 0 {
+            self.block_const_addrs
+                .get(&pc0)
+                .map(|&c0| c0.wrapping_add((min_off - off0_run) as u32))
+                .filter(|&ca| {
+                    let ok_span = (ca & 0xFFF) <= 4096 - span;
+                    if is_load {
+                        (ca >> 12) < 4096 && ok_span
+                    } else {
+                        (ca >> 20) < 4096 && ok_span
+                    }
+                })
+        } else {
+            None
+        };
+        let skip_addr_w = !is_load && const_min_addr.is_some();
+        let addr_w = if !reuse_rcache && !reuse_wcache && !skip_addr_w {
             if min_off == 0 {
                 let aw = self.reg_or_load(13, rn, pc0);
                 if is_post_inc && self.plan.reg_map[rn as usize].is_none() && aw != 13 {
@@ -3913,7 +4135,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 let off_reg = if seed_rcache { 16 } else { 12 };
                 let bp = if seed_rcache { 15u32 } else { 12u32 };
-                self.emit_fast_read_check(addr_w, span, slow_lbl, off_reg);
+                let const_ok = const_min_addr.is_some_and(|ca| {
+                    self.emit_fast_read_check_const_addr(ca, span, slow_lbl, off_reg, seed_rcache)
+                });
+                if !const_ok {
+                    self.emit_fast_read_check(addr_w, span, slow_lbl, off_reg);
+                }
                 self.hot().add_x_uxtw(bp, 11, addr_w, 0);
                 (bp, min_off)
             };
@@ -4159,7 +4386,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             (fp_c, bp, srb)
         } else if seed_wcache {
             let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
-            let (fp_r, ptr_r) = self.emit_write_page_resolve_into(addr_w, span, slow_lbl, fp_c, 17);
+            let (fp_r, ptr_r) = if let Some(ca) = const_min_addr {
+                self.emit_write_page_resolve_const(ca, slow_lbl, fp_c, Some(17))
+            } else {
+                self.emit_write_page_resolve_into(addr_w, span, slow_lbl, fp_c, 17)
+            };
             let bp = if let Some(ptr_c) = self.plan.wcache_ptr_reg {
                 self.hot().add_x_uxtw(ptr_c as u32, ptr_r, 17, 0);
                 ptr_c as u32
@@ -4168,6 +4399,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 12u32
             };
             (fp_r, bp, min_off)
+        } else if let Some(ca) = const_min_addr {
+            let (fp_r, ptr_r) = self.emit_write_page_resolve_const(ca, slow_lbl, 0, None);
+            let off = ca & 0xFFF;
+            if off != 0 {
+                self.hot().add_x_imm(12, ptr_r, off);
+            }
+            (fp_r, 12u32, min_off)
         } else {
             let (fp_r, ptr_r) = self.emit_write_page_resolve(addr_w, span, slow_lbl, 0);
             self.hot().add_x_uxtw(12, ptr_r, 10, 0);
@@ -4582,6 +4820,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             };
             decoded
         };
+        let off0_init = min_off;
         let mut next_post_off = 4i32;
         let mut items = vec![it0];
         let mut mem_count = 1usize;
@@ -4810,7 +5049,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let span = (max_end - min_off) as u32;
         let mut reuse_wcache = false;
         let mut wcache_base_off = min_off;
-        if !is_post_inc && self.plan.wcache_fp_reg.is_some() {
+        if !is_post_inc && self.in_cond_depth == 0 && self.plan.wcache_fp_reg.is_some() {
             if let Some((wc_rn, c_off)) = self.wcache {
                 if wc_rn == rn {
                     let d_min = min_off - c_off;
@@ -4856,7 +5095,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hw_nz_valid = false;
 
         let pc0 = insns[start].pc;
-        let addr_w = if reuse_wcache {
+        // CR-3: Fold constant global addresses (`block_const_addrs`) in coalesced init-store runs.
+        let const_min_addr = if !is_post_inc && self.in_cond_depth == 0 {
+            self.block_const_addrs
+                .get(&pc0)
+                .map(|&c0| c0.wrapping_add((min_off - off0_init) as u32))
+                .filter(|&ca| (ca >> 20) < 4096 && (ca & 0xFFF) <= 4096 - span)
+        } else {
+            None
+        };
+        let addr_w = if reuse_wcache || const_min_addr.is_some() {
             13u32
         } else if min_off == 0 {
             let aw = self.reg_or_load(13, rn, pc0);
@@ -4883,9 +5131,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             | InitItem::Vstr64 { pc, .. } => self.wcache_seed_pcs.contains(&pc),
             _ => false,
         });
-        let seed_wcache = !reuse_wcache
-            && !is_post_inc
-            && (-4095..=4095).contains(&min_off)
+        let seed_wcache = !is_post_inc
+            && !reuse_wcache
+            && self.in_cond_depth == 0
             && self.plan.wcache_fp_reg.is_some()
             && items_want_wcache;
 
@@ -4957,7 +5205,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             (fp_c, bp, irb)
         } else if seed_wcache {
             let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
-            let (fp_r, ptr_r) = self.emit_write_page_resolve_into(addr_w, span, slow_lbl, fp_c, 17);
+            let (fp_r, ptr_r) = if let Some(ca) = const_min_addr {
+                self.emit_write_page_resolve_const(ca, slow_lbl, fp_c, Some(17))
+            } else {
+                self.emit_write_page_resolve_into(addr_w, span, slow_lbl, fp_c, 17)
+            };
             let bp = if let Some(ptr_c) = self.plan.wcache_ptr_reg {
                 self.hot().add_x_uxtw(ptr_c as u32, ptr_r, 17, 0);
                 ptr_c as u32
@@ -4966,6 +5218,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 12u32
             };
             (fp_r, bp, min_off)
+        } else if let Some(ca) = const_min_addr {
+            let (fp_r, ptr_r) = self.emit_write_page_resolve_const(ca, slow_lbl, 0, None);
+            let off = ca & 0xFFF;
+            if off != 0 {
+                self.hot().add_x_imm(12, ptr_r, off);
+            }
+            (fp_r, 12u32, min_off)
         } else {
             let (fp_r, ptr_r) = self.emit_write_page_resolve(addr_w, span, slow_lbl, 0);
             self.hot().add_x_uxtw(12, ptr_r, 10, 0);
@@ -4974,13 +5233,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         let reg_map = self.plan.reg_map;
         let vfp_map = self.plan.vfp_map;
+        let hot_skip_stores = compute_init_hot_skip_stores(&items, &reg_map, init_rel_base);
         let mut hot_state: [Option<u8>; 2] = [None, None];
         let mut k = 0usize;
         let n_items = items.len();
         while k < n_items {
             let it = items[k];
             if !it.is_mem() {
-                emit_pure_alu_item(&mut self.hot(), it, &reg_map, &vfp_map, &mut hot_state);
+                emit_pure_alu_item(&mut self.hot(), it, &reg_map, &vfp_map, &mut hot_state, hot_skip_stores[k]);
                 k += 1;
                 continue;
             }
@@ -5047,7 +5307,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         if hot_state[0] == Some(rt) { hot_state[0] = None; }
                         if hot_state[1] == Some(rt) { hot_state[1] = None; }
                     } else {
-                        self.hot().str_w(9, 21, OFF_STATE_R + (rt as u32) * 4);
+                        if !hot_skip_stores[k] {
+                            self.hot().str_w(9, 21, OFF_STATE_R + (rt as u32) * 4);
+                        }
                         hot_state[0] = Some(rt);
                         if hot_state[1] == Some(rt) { hot_state[1] = None; }
                     }
@@ -5329,7 +5591,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mut cold_state: [Option<u8>; 2] = [None, None];
         for &it in &items {
             if !it.is_mem() {
-                emit_pure_alu_item(&mut self.scratch.cold, it, &reg_map, &vfp_map, &mut cold_state);
+                emit_pure_alu_item(&mut self.scratch.cold, it, &reg_map, &vfp_map, &mut cold_state, false);
                 continue;
             }
             let off_k = match it {

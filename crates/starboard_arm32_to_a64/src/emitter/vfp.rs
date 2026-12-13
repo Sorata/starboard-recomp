@@ -198,6 +198,29 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.b_lbl(done_lbl);
     }
 
+    /// CS-1: Slow tail that reloads unpromoted `lane` into `sreg` on the cold fallback only when
+    /// `vfp_recent_useful_pcs` confirms a downstream consumer will hit `self.recent_vfp[lane]`
+    /// (zero wasted `.cold` instructions!).
+    pub fn emit_vfp_slow_tail_recent(
+        &mut self,
+        slow_lbl: LabelId,
+        done_lbl: LabelId,
+        raw: u32,
+        pc: u32,
+        recent_lane: Option<(usize, u32)>,
+    ) {
+        self.hot().bind(done_lbl);
+        self.scratch.cold.bind(slow_lbl);
+        self.emit_vfp_slow_call(raw, pc);
+        if let Some((lane, sreg)) = recent_lane {
+            if self.in_cond_depth == 0 && self.vfp_recent_useful_pcs.contains(&pc) {
+                self.scratch.cold.ldr_s(sreg, 23, OFF_GUEST_VFP + (lane as u32) * 4);
+                self.recent_vfp[lane] = sreg as u8;
+            }
+        }
+        self.scratch.cold.b_lbl(done_lbl);
+    }
+
     pub fn emit_vfp(&mut self, raw: u32, pc: u32) {
         // 1. Zero-flag VFP register moves
         if (raw & 0x0FF0_0F7F) == 0x0E00_0A10 {
@@ -249,7 +272,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let dst_s = self.plan.vfp_map[dst];
                 match (src_s, dst_s) {
                     (Some(ss), Some(ds)) => self.hot().mov_v16b(ds as u32, ss as u32),
-                    (Some(ss), None) => self.hot().str_s(ss as u32, 23, OFF_GUEST_VFP + (dst as u32) * 4),
+                    (Some(ss), None) => {
+                        self.hot().str_s(ss as u32, 23, OFF_GUEST_VFP + (dst as u32) * 4);
+                        if self.in_cond_depth == 0 {
+                            self.recent_vfp[dst] = ss;
+                        }
+                    }
                     (None, Some(ds)) => {
                         let prev = self.recent_vfp[src];
                         if prev != 0xFF {
@@ -267,6 +295,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             0
                         };
                         self.hot().str_s(sreg, 23, OFF_GUEST_VFP + (dst as u32) * 4);
+                        if self.in_cond_depth == 0 {
+                            self.recent_vfp[dst] = sreg as u8;
+                            self.recent_vfp[src] = sreg as u8;
+                        }
                     }
                 }
                 return;
@@ -437,6 +469,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 if self.try_emit_cached_read(4, pc, cache_rn, cache_off, 0, Some(dst_s), false) {
                                     if self.plan.vfp_map[lane].is_none() {
                                         self.hot().str_s(0, 23, lane_off);
+                                        if self.in_cond_depth == 0 {
+                                            self.recent_vfp[lane] = 0;
+                                        }
                                     }
                                     return;
                                 }
@@ -508,6 +543,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.emit_fast_read(4, pc, addr_w, 0, Some(dst_s), seed_rcache, false);
                     if self.plan.vfp_map[lane].is_none() {
                         self.hot().str_s(0, 23, lane_off);
+                        if self.in_cond_depth == 0 {
+                            self.recent_vfp[lane] = 0;
+                        }
                     }
                 } else if let Some(sr) = self.plan.vfp_map[lane] {
                     self.emit_fast_write(4, pc, addr_w, 2, Some(sr as u32), seed_wcache);
@@ -1285,7 +1323,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let unary = raw & 0x0FBF_0FD0;
 
             if matches!(unary, 0x0EB0_0AC0 | 0x0EB1_0A40) {
-                let src_s = self.vfp_or_load(0, right);
+                let src_s = self.vfp_or_load_ro(0, right);
                 let dst_s = self.plan.vfp_map[dst as usize].map_or(0u32, |s| s as u32);
                 if self.skip_vfp_fpscr_guard {
                     if unary == 0x0EB0_0AC0 {
@@ -1295,6 +1333,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     if self.plan.vfp_map[dst as usize].is_none() {
                         self.hot().str_s(0, 23, dst_off);
+                        if self.in_cond_depth == 0 {
+                            self.recent_vfp[dst as usize] = 0;
+                        }
                     }
                 } else {
                     let slow_lbl = self.new_label();
@@ -1305,10 +1346,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     } else {
                         self.hot().fneg_s(dst_s, src_s);
                     }
-                    if self.plan.vfp_map[dst as usize].is_none() {
+                    let recent_dst = if self.plan.vfp_map[dst as usize].is_none() {
                         self.hot().str_s(0, 23, dst_off);
-                    }
-                    self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
+                        Some((dst as usize, 0u32))
+                    } else {
+                        None
+                    };
+                    self.emit_vfp_slow_tail_recent(slow_lbl, done_lbl, raw, pc, recent_dst);
                 }
                 return;
             }
@@ -1323,7 +1367,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     } else {
                         None
                     };
-                    let src_s = self.vfp_or_load(0, right);
+                    let src_s = self.vfp_or_load_ro(0, right);
                     let dst_s = self.plan.vfp_map[dst as usize].map_or(0u32, |s| s as u32);
                     match unary {
                         0x0EB8_0AC0 => self.hot().scvtf_s_s(dst_s, src_s),
@@ -1331,11 +1375,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         0x0EBC_0AC0 => self.hot().fcvtzu_s_s(dst_s, src_s),
                         _ => self.hot().fcvtzs_s_s(dst_s, src_s),
                     }
-                    if self.plan.vfp_map[dst as usize].is_none() {
+                    let recent_dst = if self.plan.vfp_map[dst as usize].is_none() {
                         self.hot().str_s(0, 23, dst_off);
-                    }
+                        Some((dst as usize, 0u32))
+                    } else {
+                        None
+                    };
                     if let Some((slow_lbl, done_lbl)) = slow_done {
-                        self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
+                        self.emit_vfp_slow_tail_recent(slow_lbl, done_lbl, raw, pc, recent_dst);
+                    } else if let Some((lane, sreg)) = recent_dst {
+                        if self.in_cond_depth == 0 {
+                            self.recent_vfp[lane] = sreg as u8;
+                        }
                     }
                     return;
                 }
@@ -1384,7 +1435,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let (res_s, za_kind, za_s0, za_s1, za_s2) = if unary == 0x0EB1_0AC0 {
                         let r_s = self.vfp_or_load(0, right);
                         let rs = match dst_p {
-                            Some(dp) if dst != right => dp as u32,
+                            Some(dp) if dp as u32 != r_s => dp as u32,
                             _ => 2u32,
                         };
                         self.hot().fsqrt_s(rs, r_s);
@@ -1392,7 +1443,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     } else {
                         let (l_s, r_s) = self.vfp_load_pair(left, right);
                         let direct_s = match dst_p {
-                            Some(dp) if dst != left && dst != right => dp as u32,
+                            Some(dp) if dp as u32 != l_s && dp as u32 != r_s => dp as u32,
                             _ => 2u32,
                         };
                         match ternary {
@@ -1667,18 +1718,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             }
                             self.scratch.cold.b_lbl(ok_lbl);
                         }
-                        self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
+                        let recent_dst = if dst_p.is_none() { Some((dst as usize, res_s)) } else { None };
+                        self.emit_vfp_slow_tail_recent(slow_lbl, done_lbl, raw, pc, recent_dst);
                         return;
                     }
                     self.emit_cold_b(CC_EQ, slow_lbl);
-                    if let Some(dp) = dst_p {
+                    let recent_dst = if let Some(dp) = dst_p {
                         if res_s != dp as u32 {
                             self.hot().mov_v16b(dp as u32, res_s);
                         }
+                        None
                     } else {
                         self.hot().str_s(res_s, 23, dst_off);
-                    }
-                    self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
+                        Some((dst as usize, res_s))
+                    };
+                    self.emit_vfp_slow_tail_recent(slow_lbl, done_lbl, raw, pc, recent_dst);
                     return;
                 }
             }
@@ -1699,9 +1753,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let right_off = OFF_GUEST_VFP + (right as u32) * 4;
         let dst_p = self.plan.vfp_map[dst].map(u32::from);
         let rhs_p = self.plan.vfp_map[right].map(u32::from);
-        let (s_dst, s_rhs) = match (dst_p, rhs_p) {
+        let dst_rec = if dst_p.is_none() && self.recent_vfp[dst] != 0xFF {
+            Some(self.recent_vfp[dst] as u32)
+        } else {
+            None
+        };
+        let rhs_rec = if rhs_p.is_none() && self.recent_vfp[right] != 0xFF {
+            Some(self.recent_vfp[right] as u32)
+        } else {
+            None
+        };
+        let dst_ready = dst_p.or(dst_rec);
+        let rhs_ready = rhs_p.or(rhs_rec);
+        let (s_dst, s_rhs) = match (dst_ready, rhs_ready) {
             _ if right == dst => {
-                let s = dst_p.unwrap_or_else(|| {
+                let s = dst_ready.unwrap_or_else(|| {
                     self.hot().ldr_s(0, 23, dst_off);
                     0
                 });
@@ -1715,16 +1781,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().ldp_s(1, 0, 23, right_off as i32);
                 (0, 1)
             }
-            _ => {
-                let sd = dst_p.unwrap_or_else(|| {
-                    self.hot().ldr_s(0, 23, dst_off);
-                    0
-                });
-                let sr = rhs_p.unwrap_or_else(|| {
-                    self.hot().ldr_s(1, 23, right_off);
-                    1
-                });
+            (Some(sd), Some(sr)) => (sd, sr),
+            (Some(sd), None) => {
+                let sr = if sd == 1 { 0 } else { 1 };
+                self.hot().ldr_s(sr, 23, right_off);
                 (sd, sr)
+            }
+            (None, Some(sr)) => {
+                let sd = if sr == 0 { 1 } else { 0 };
+                self.hot().ldr_s(sd, 23, dst_off);
+                (sd, sr)
+            }
+            (None, None) => {
+                self.hot().ldr_s(0, 23, dst_off);
+                self.hot().ldr_s(1, 23, right_off);
+                (0, 1)
             }
         };
         // Directly into body so the hardware NZCV of the compare stays live after it.
@@ -2117,11 +2188,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().str_s(0, 23, OFF_GUEST_VFP + (dst1 as u32) * 4);
             }
             if let Some((slow_lbl, done_lbl)) = slow_done {
+                let keep_recent = self.in_cond_depth == 0
+                    && self.plan.vfp_map[dst1].is_none()
+                    && self.vfp_recent_useful_pcs.contains(&pc1);
                 self.hot().bind(done_lbl);
                 self.scratch.cold.bind(slow_lbl);
                 self.emit_vfp_vmov_cold(raw0);
                 self.emit_vfp_slow_call(raw1, pc1);
+                if keep_recent {
+                    self.scratch.cold.ldr_s(0, 23, OFF_GUEST_VFP + (dst1 as u32) * 4);
+                    self.recent_vfp[dst1] = 0;
+                }
                 self.scratch.cold.b_lbl(done_lbl);
+            } else if self.plan.vfp_map[dst1].is_none() && self.in_cond_depth == 0 {
+                self.recent_vfp[dst1] = 0;
             }
             return 2;
         }
@@ -2135,7 +2215,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 None
             };
-            let src_s = self.vfp_or_load(0, right0);
+            let src_s = self.vfp_or_load_ro(0, right0);
             let dst_w = self.dst_reg(9, core);
             if is_signed {
                 self.hot().fcvtzs_w_s(dst_w, src_s);

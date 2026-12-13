@@ -48,6 +48,38 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.emit_cold_b(CC_EQ, slow_lbl);
     }
 
+    /// CP-3 / CR-3: Fast constant-address read-page check (`ldr x11, [rtab, #(page*8)]; cbz x11, slow_lbl`)
+    /// when `caddr` is statically known to stay within one page in the first 16 MiB (`page < 4096`).
+    pub fn emit_fast_read_check_const_addr(
+        &mut self,
+        caddr: u32,
+        span: u32,
+        slow_lbl: LabelId,
+        off_reg: u32,
+        need_off: bool,
+    ) -> bool {
+        let page = caddr >> 12;
+        let off = caddr & 0xFFF;
+        if page < 4096 && off <= 4096 - span {
+            self.emit_materialize_nzcv();
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+            let base_x = if let Some(rt) = self.plan.rtab_reg {
+                rt as u32
+            } else {
+                self.hot().ldur_x(9, 22, OFF_MEM_REL_FLAT_READ);
+                9u32
+            };
+            self.hot().ldr_x(11, base_x, page * 8);
+            self.emit_cold_cbz(1, 11, slow_lbl);
+            if need_off {
+                self.hot().movz_w(off_reg, off, 0);
+            }
+            return true;
+        }
+        false
+    }
+
     /// CP-3: Fast constant-address read-page check (`ldr x11, [x19, #(page*8)]; cbz x11, slow_lbl`)
     /// when `pc` has a statically known address in the first 16 MiB (`page < 4096`, no page cross).
     pub fn emit_fast_read_check_for_pc(
@@ -61,23 +93,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     ) -> bool {
         if self.in_cond_depth == 0 {
             if let Some(&caddr) = self.block_const_addrs.get(&pc) {
-                let page = caddr >> 12;
-                let off = caddr & 0xFFF;
-                if page < 4096 && off <= 4096 - span {
-                    self.emit_materialize_nzcv();
-                    self.hw_nzcv_valid = false;
-                    self.hw_nz_valid = false;
-                    let base_x = if let Some(rt) = self.plan.rtab_reg {
-                        rt as u32
-                    } else {
-                        self.hot().ldur_x(9, 22, OFF_MEM_REL_FLAT_READ);
-                        9u32
-                    };
-                    self.hot().ldr_x(11, base_x, page * 8);
-                    self.emit_cold_cbz(1, 11, slow_lbl);
-                    if need_off {
-                        self.hot().movz_w(off_reg, off, 0);
-                    }
+                if self.emit_fast_read_check_const_addr(caddr, span, slow_lbl, off_reg, need_off) {
                     return true;
                 }
             }

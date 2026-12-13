@@ -14618,4 +14618,300 @@ mod tests {
             "CP-1 v2: block-copy function must not steal x15 as wcache_ptr_reg"
         );
     }
+
+    #[test]
+    fn test_batch_cr_dead_init_stores_postinc_wcache_and_const_coalesce() {
+        // CR-1 + CR-2: Two consecutive post-inc `init_stores` runs on `[r0], #4` using an
+        // unpromoted scratch register (`r12`, forced unpromoted by higher-weight `r4..r11`):
+        //   - Run 1 writes `r12` 4 times (`movw`, `movt`, `mov #0`, `mov #7`) -> CR-1 skips the 3
+        //     dead intermediate `str w9/wzr, [x21, #OFF_STATE_R + 48]` stores (at most 2 total
+        //     stores to `state.r[12]` across both runs, down from 5!).
+        //   - CR-2 seeds `wcache` from Run 1 and reuses it + `wcache_gen_stamped` in Run 2:
+        //     only 1 write-page resolve (`lsr w11, w*, #20`) and 1 `stur x3, [x22, #-0x20]`.
+        let pc_cr12 = 0x002E_0000u32;
+        let pc_cr_callee = 0x002E_0200u32;
+        // Build insns dynamically so weights force r0,r4..r11 promoted and r12 unpromoted,
+        // and a trailing `bl` makes `total_call_sites > 0` so `planner` reserves `wcache` regs.
+        let mut cr12_insns = Vec::new();
+        let mut push_insn = |raw: u32| -> u32 {
+            let pc = pc_cr12 + (cr12_insns.len() as u32) * 4;
+            cr12_insns.push(IrInsn { pc, raw });
+            pc
+        };
+        // Give r4..r11 high weight so they take all callee-saved slots while r12 stays unpromoted.
+        for _ in 0..4 {
+            push_insn(0xE084_4005); // add r4, r4, r5
+            push_insn(0xE086_6007); // add r6, r6, r7
+            push_insn(0xE088_8009); // add r8, r8, r9
+            push_insn(0xE08A_A00B); // add r10, r10, r11
+            push_insn(0xE085_5006); // add r5, r5, r6
+            push_insn(0xE087_7008); // add r7, r7, r8
+            push_insn(0xE089_900A); // add r9, r9, r10
+            push_insn(0xE08B_B004); // add r11, r11, r4
+        }
+        // Post-inc init-store run 1 (4 stores, 4 writes to unpromoted r12)
+        push_insn(0xE480_C004); // str r12, [r0], #4
+        push_insn(0xE3A0_C02E); // mov r12, #0x2E         (dead state store)
+        push_insn(0xE38C_CC0F); // orr r12, r12, #0x0F00  (dead state store)
+        push_insn(0xE480_C004); // str r12, [r0], #4
+        push_insn(0xE3A0_C000); // mov r12, #0            (dead state store)
+        push_insn(0xE480_C004); // str r12, [r0], #4
+        push_insn(0xE3A0_C007); // mov r12, #7            (final write in run 1)
+        push_insn(0xE480_C004); // str r12, [r0], #4
+        // Break init-store run with flag-setting op
+        push_insn(0xE292_2001); // adds r2, r2, #1
+        // Post-inc init-store run 2 (reuses seeded wcache!)
+        push_insn(0xE480_C004); // str r12, [r0], #4
+        push_insn(0xE3A0_C009); // mov r12, #9
+        push_insn(0xE480_C004); // str r12, [r0], #4
+        // Direct call so total_call_sites > 0 (enables wcache reservation); keep r4..r12 live across call
+        let bl_pc = push_insn(0);
+        let bl_off = ((pc_cr_callee as i32) - ((bl_pc as i32) + 8)) >> 2;
+        push_insn(0xE080_0004); // add r0, r0, r4
+        push_insn(0xE080_0005); // add r0, r0, r5
+        push_insn(0xE080_0006); // add r0, r0, r6
+        push_insn(0xE080_0007); // add r0, r0, r7
+        push_insn(0xE080_0008); // add r0, r0, r8
+        push_insn(0xE080_0009); // add r0, r0, r9
+        push_insn(0xE080_000A); // add r0, r0, r10
+        push_insn(0xE080_000B); // add r0, r0, r11
+        push_insn(0xE080_000C); // add r0, r0, r12
+        let ret_pc = push_insn(0xE12F_FF1E); // bx lr
+        drop(push_insn);
+        let bl_idx = ((bl_pc - pc_cr12) / 4) as usize;
+        cr12_insns[bl_idx].raw = 0xEB00_0000 | ((bl_off as u32) & 0x00FF_FFFF);
+        let end_pc = pc_cr12 + (cr12_insns.len() as u32) * 4;
+        let fn_cr12 = IrFunction {
+            name: "fn_cr12_postinc_dead_state".into(),
+            entry: pc_cr12,
+            symbol: "ExecuteFunction_002E0000".into(),
+            blocks: vec![IrBlock {
+                pc: pc_cr12,
+                end_pc,
+                insns: cr12_insns,
+                successors: vec![IrEdge {
+                    kind: EdgeKind::Return,
+                    target: None,
+                    site: ret_pc,
+                    has_cond: false,
+                }],
+            }],
+            dispatch_entries: vec![pc_cr12],
+            resume_entries: vec![],
+            direct_calls: vec![(bl_pc, pc_cr_callee)],
+            can_be_indirect_target: true,
+        };
+        let fn_cr_callee = IrFunction {
+            name: "fn_cr_callee".into(),
+            entry: pc_cr_callee,
+            symbol: "ExecuteFunction_002E0200".into(),
+            blocks: vec![IrBlock {
+                pc: pc_cr_callee,
+                end_pc: pc_cr_callee + 4,
+                insns: vec![IrInsn { pc: pc_cr_callee, raw: 0xE12F_FF1E }],
+                successors: vec![IrEdge {
+                    kind: EdgeKind::Return,
+                    target: None,
+                    site: pc_cr_callee,
+                    has_cond: false,
+                }],
+            }],
+            dispatch_entries: vec![pc_cr_callee],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // CR-3: Coalesced constant-global loads (`r0 = 0x0010_1200`) and coalesced constant-global
+        // stores (`r3 = 0x0010_2200`) both fold their page lookups (`ldr x11, [x19, #0x808]` and
+        // `ldr x0, [x22, #8]`) with 0 dynamic write-page `lsr w11, w*, #20`.
+        let pc_cr3 = 0x002E_0100u32;
+        let fn_cr3 = IrFunction {
+            name: "fn_cr3_const_coalesce".into(),
+            entry: pc_cr3,
+            symbol: "ExecuteFunction_002E0100".into(),
+            blocks: vec![IrBlock {
+                pc: pc_cr3,
+                end_pc: pc_cr3 + 44,
+                insns: vec![
+                    IrInsn { pc: pc_cr3 + 0, raw: 0xE301_0200 },  // movw r0, #0x1200
+                    IrInsn { pc: pc_cr3 + 4, raw: 0xE340_0010 },  // movt r0, #0x0010  -> 0x0010_1200
+                    IrInsn { pc: pc_cr3 + 8, raw: 0xE590_1000 },  // ldr r1, [r0, #0]
+                    IrInsn { pc: pc_cr3 + 12, raw: 0xE590_2004 }, // ldr r2, [r0, #4]
+                    IrInsn { pc: pc_cr3 + 16, raw: 0xE291_1001 }, // adds r1, r1, #1
+                    IrInsn { pc: pc_cr3 + 20, raw: 0x0281_1002 }, // addeq r1, r1, #2
+                    IrInsn { pc: pc_cr3 + 24, raw: 0xE302_3200 }, // movw r3, #0x2200
+                    IrInsn { pc: pc_cr3 + 28, raw: 0xE340_3010 }, // movt r3, #0x0010  -> 0x0010_2200
+                    IrInsn { pc: pc_cr3 + 32, raw: 0xE583_1000 }, // str r1, [r3, #0]
+                    IrInsn { pc: pc_cr3 + 36, raw: 0xE583_2004 }, // str r2, [r3, #4]
+                    IrInsn { pc: pc_cr3 + 40, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge {
+                    kind: EdgeKind::Return,
+                    target: None,
+                    site: pc_cr3 + 40,
+                    has_cond: false,
+                }],
+            }],
+            dispatch_entries: vec![pc_cr3],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        let funcs = vec![fn_cr12, fn_cr3, fn_cr_callee];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let to_hot_words = |elf: &[u8]| -> Vec<u32> {
+            let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+            let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+            let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+            let mut out = Vec::new();
+            for sec in 0..shnum {
+                let off = shoff + sec * shentsize;
+                let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+                let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+                if sh_type == 1 && (sh_flags & 4) != 0 {
+                    let s_off = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                    let s_sz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                    out.extend(
+                        elf[s_off..s_off + s_sz]
+                            .chunks_exact(4)
+                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                    );
+                }
+            }
+            let ret_pos = out.iter().position(|&w| w == 0xD65F_03C0).expect("expected ret");
+            out[..ret_pos].to_vec()
+        };
+
+        let (elf_cr12, _) = compile_shard_to_elf(92, &funcs, &[0], &ctx, true, None).unwrap();
+        let hot12 = to_hot_words(&elf_cr12);
+        // `str w*, [x21, #(OFF_STATE_R + 12*4)]` (`0xB900_02A0 | ((OFF_STATE_R/4 + 12) << 10)`)
+        let str_r12_pat = 0xB900_02A0u32 | (((crate::abi::OFF_STATE_R / 4) + 12) << 10);
+        let r12_state_stores = hot12.iter().filter(|&&w| (w & 0xFFFF_FFE0) == str_r12_pat).count();
+        assert!(
+            r12_state_stores <= 2,
+            "CR-1: dead unpromoted state.r[12] stores in init_stores must be elided (got {r12_state_stores} stores)"
+        );
+
+        let (elf_cr3, _) = compile_shard_to_elf(93, &funcs, &[1], &ctx, true, None).unwrap();
+        let hot3 = to_hot_words(&elf_cr3);
+        assert!(
+            hot3.contains(&0xF944_066B),
+            "CR-3: coalesced const-global LDR must emit direct `ldr x11, [x19, #0x808]`"
+        );
+        assert!(
+            hot3.contains(&0xF940_06C0),
+            "CR-3: coalesced const-global STR must emit direct `ldr x0, [x22, #8]`"
+        );
+        let dyn_wp = hot3.iter().filter(|&&w| (w & 0xFFFF_FC1F) == 0x5314_7C0B).count();
+        assert_eq!(
+            dyn_wp, 0,
+            "CR-3: coalesced const-global STR must emit 0 dynamic write-page resolves (got {dyn_wp})"
+        );
+    }
+
+    #[test]
+    fn test_batch_cs_recent_vfp_forwarding() {
+        // CS-1 + CS-2: `vmov d7, r2, r3` aliases s14/s15 so both stay unpromoted.
+        // Then `vldr s15, [r0]; vadd.f32 s15, s15, s14; vstr s15, [r1]` and
+        // `vadd.f32 s15, s15, s14; vcmp.f32 s15, s14; vmrs apsr_nzcv, fpscr` must forward
+        // `s15` via `recent_vfp` with 0 hot `ldr s*, [x23, #(OFF_GUEST_VFP + 15*4)]` reloads!
+        let pc_cs = 0x002E_0300u32;
+        let fn_cs = IrFunction {
+            name: "fn_cs_recent_vfp".into(),
+            entry: pc_cs,
+            symbol: "ExecuteFunction_002E0300".into(),
+            blocks: vec![IrBlock {
+                pc: pc_cs,
+                end_pc: pc_cs + 32,
+                insns: vec![
+                    IrInsn { pc: pc_cs + 0, raw: 0xEC43_2B17 },  // vmov d7, r2, r3 (aliases s14/s15)
+                    IrInsn { pc: pc_cs + 4, raw: 0xEDD0_7A00 },  // vldr s15, [r0, #0]
+                    IrInsn { pc: pc_cs + 8, raw: 0xEE77_7A87 },  // vadd.f32 s15, s15, s14 (hits recent s15)
+                    IrInsn { pc: pc_cs + 12, raw: 0xEDC1_7A00 }, // vstr s15, [r1, #0] (hits recent s15)
+                    IrInsn { pc: pc_cs + 16, raw: 0xEE77_7A87 }, // vadd.f32 s15, s15, s14
+                    IrInsn { pc: pc_cs + 20, raw: 0xEEF4_7A47 }, // vcmp.f32 s15, s14 (hits recent s15)
+                    IrInsn { pc: pc_cs + 24, raw: 0xEEF1_FA10 }, // vmrs apsr_nzcv, fpscr
+                    IrInsn { pc: pc_cs + 28, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge {
+                    kind: EdgeKind::Return,
+                    target: None,
+                    site: pc_cs + 28,
+                    has_cond: false,
+                }],
+            }],
+            dispatch_entries: vec![pc_cs],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+        let funcs = vec![fn_cs];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf_cs, _) = compile_shard_to_elf(94, &funcs, &[0], &ctx, true, None).unwrap();
+        let shoff = u64::from_le_bytes(elf_cs[40..48].try_into().unwrap()) as usize;
+        let shentsize = u16::from_le_bytes(elf_cs[58..60].try_into().unwrap()) as usize;
+        let shnum = u16::from_le_bytes(elf_cs[60..62].try_into().unwrap()) as usize;
+        let mut words = Vec::new();
+        for sec in 0..shnum {
+            let off = shoff + sec * shentsize;
+            let sh_type = u32::from_le_bytes(elf_cs[off + 4..off + 8].try_into().unwrap());
+            let sh_flags = u64::from_le_bytes(elf_cs[off + 8..off + 16].try_into().unwrap());
+            if sh_type == 1 && (sh_flags & 4) != 0 {
+                let s_off = u64::from_le_bytes(elf_cs[off + 24..off + 32].try_into().unwrap()) as usize;
+                let s_sz = u64::from_le_bytes(elf_cs[off + 32..off + 40].try_into().unwrap()) as usize;
+                words.extend(
+                    elf_cs[s_off..s_off + s_sz]
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                );
+            }
+        }
+        let ret_pos = words.iter().position(|&w| w == 0xD65F_03C0).expect("expected ret");
+        let hot = &words[..ret_pos];
+        // `ldr s*, [x23, #(OFF_GUEST_VFP + 15*4)]` (`0xBD40_02E0 | ((OFF_GUEST_VFP/4 + 15) << 10)`)
+        let ldr_s15_pat = 0xBD40_02E0u32 | (((crate::abi::OFF_GUEST_VFP / 4) + 15) << 10);
+        let s15_hot_loads = hot.iter().filter(|&&w| (w & 0xFFFF_FFE0) == ldr_s15_pat).count();
+        // Only the 2nd `vadd` after `vstr` (which binds `done_lbl` and clears `recent_vfp`) may reload s15;
+        // the 1st `vadd` (after `vldr`), `vstr` (after 1st `vadd`), and `vcmp` (after 2nd `vadd`) all hit `recent_vfp`!
+        assert!(
+            s15_hot_loads <= 1,
+            "CS-1/CS-2: expected <= 1 hot ldr s*, [x23, #s15] (got {s15_hot_loads})"
+        );
+    }
 }
