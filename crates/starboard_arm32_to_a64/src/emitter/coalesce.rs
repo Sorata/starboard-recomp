@@ -3500,7 +3500,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let (rd_sh, wr_sh) = if is_vfp64 {
             (ShardHelper::Rd64, ShardHelper::Wr64)
         } else {
-            (ShardHelper::TryRd32, ShardHelper::TryWr32)
+            (self.try_rd_helper(4), ShardHelper::TryWr32)
         };
         let _ = self.scratch.helpers.get_or_alloc(self.obj, rd_sh);
         let _ = self.scratch.helpers.get_or_alloc(self.obj, wr_sh);
@@ -4588,7 +4588,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.scratch.cold.b_lbl(rejoin_lbl);
             }
 
-            let rd_sh = if is_vfp64 { ShardHelper::Rd64 } else { ShardHelper::TryRd32 };
+            let rd_sh = if is_vfp64 { ShardHelper::Rd64 } else { self.try_rd_helper(4) };
             let _ = self.scratch.helpers.get_or_alloc(self.obj, rd_sh);
             let fault_epi = self.fault_epilogue_label();
             self.scratch.cold.bind(slow_lbl);
@@ -6081,11 +6081,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             match it {
                 InitItem::Ldr { pc: pc_k, sz: sz_k, rt: rt_k, signed: signed_k, .. } => {
-                    let sh = match sz_k {
-                        1 => ShardHelper::TryRd8,
-                        2 => ShardHelper::TryRd16,
-                        _ => ShardHelper::TryRd32,
-                    };
+                    let sh = self.try_rd_helper(sz_k);
                     self.append_shard_mem_call(sh, pc_k, true);
                     self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
                     if signed_k {
@@ -6114,7 +6110,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                 }
                 InitItem::Vldr { pc: pc_k, vt: rt_k, .. } => {
-                    self.append_shard_mem_call(ShardHelper::TryRd32, pc_k, true);
+                    let sh = self.try_rd_helper(4);
+                    self.append_shard_mem_call(sh, pc_k, true);
                     self.emit_cold_cbnz_to_cold(0, 12, fault_epi);
                     if let Some(s) = vfp_map[rt_k as usize] {
                         self.scratch.cold.fmov_s_w(s as u32, 0);

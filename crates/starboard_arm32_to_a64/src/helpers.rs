@@ -21,9 +21,16 @@ pub enum ShardHelper {
     RcRd16,
     RcRd32,
     RcRd64,
+    RcRd8Fast,
+    RcRd16Fast,
+    RcRd32Fast,
+    RcRd64Fast,
     TryRd8,
     TryRd16,
     TryRd32,
+    TryRd8Fast,
+    TryRd16Fast,
+    TryRd32Fast,
     TryWr8,
     TryWr16,
     TryWr32,
@@ -57,9 +64,9 @@ pub enum ShardHelper {
 impl ShardHelper {
     fn try_fallback(self) -> Option<ShardHelper> {
         match self {
-            Self::TryRd8 => Some(Self::Rd8),
-            Self::TryRd16 => Some(Self::Rd16),
-            Self::TryRd32 => Some(Self::Rd32),
+            Self::TryRd8 | Self::TryRd8Fast => Some(Self::Rd8),
+            Self::TryRd16 | Self::TryRd16Fast => Some(Self::Rd16),
+            Self::TryRd32 | Self::TryRd32Fast => Some(Self::Rd32),
             Self::TryWr8 => Some(Self::Wr8),
             Self::TryWr16 => Some(Self::Wr16),
             Self::TryWr32 => Some(Self::Wr32),
@@ -73,9 +80,16 @@ impl ShardHelper {
             Self::RcRd16 => "rc_rd16",
             Self::RcRd32 => "rc_rd32",
             Self::RcRd64 => "rc_rd64",
+            Self::RcRd8Fast => "rc_rd8f",
+            Self::RcRd16Fast => "rc_rd16f",
+            Self::RcRd32Fast => "rc_rd32f",
+            Self::RcRd64Fast => "rc_rd64f",
             Self::TryRd8 => "try_rd8",
             Self::TryRd16 => "try_rd16",
             Self::TryRd32 => "try_rd32",
+            Self::TryRd8Fast => "try_rd8f",
+            Self::TryRd16Fast => "try_rd16f",
+            Self::TryRd32Fast => "try_rd32f",
             Self::TryWr8 => "try_wr8",
             Self::TryWr16 => "try_wr16",
             Self::TryWr32 => "try_wr32",
@@ -184,13 +198,20 @@ impl ShardHelperTable {
                 h.short_name()
             ));
             match h {
-                ShardHelper::RcRd8 => emit_rc_rd(b, lbl, 1, sp),
-                ShardHelper::RcRd16 => emit_rc_rd(b, lbl, 2, sp),
-                ShardHelper::RcRd32 => emit_rc_rd(b, lbl, 4, sp),
-                ShardHelper::RcRd64 => emit_rc_rd(b, lbl, 8, sp),
-                ShardHelper::TryRd8 => emit_try_rd(b, lbl, 1, self.labels[&ShardHelper::Rd8]),
-                ShardHelper::TryRd16 => emit_try_rd(b, lbl, 2, self.labels[&ShardHelper::Rd16]),
-                ShardHelper::TryRd32 => emit_try_rd(b, lbl, 4, self.labels[&ShardHelper::Rd32]),
+                ShardHelper::RcRd8 => emit_rc_rd(b, lbl, 1, false, sp),
+                ShardHelper::RcRd16 => emit_rc_rd(b, lbl, 2, false, sp),
+                ShardHelper::RcRd32 => emit_rc_rd(b, lbl, 4, false, sp),
+                ShardHelper::RcRd64 => emit_rc_rd(b, lbl, 8, false, sp),
+                ShardHelper::RcRd8Fast => emit_rc_rd(b, lbl, 1, true, sp),
+                ShardHelper::RcRd16Fast => emit_rc_rd(b, lbl, 2, true, sp),
+                ShardHelper::RcRd32Fast => emit_rc_rd(b, lbl, 4, true, sp),
+                ShardHelper::RcRd64Fast => emit_rc_rd(b, lbl, 8, true, sp),
+                ShardHelper::TryRd8 => emit_try_rd(b, lbl, 1, false, self.labels[&ShardHelper::Rd8]),
+                ShardHelper::TryRd16 => emit_try_rd(b, lbl, 2, false, self.labels[&ShardHelper::Rd16]),
+                ShardHelper::TryRd32 => emit_try_rd(b, lbl, 4, false, self.labels[&ShardHelper::Rd32]),
+                ShardHelper::TryRd8Fast => emit_try_rd(b, lbl, 1, true, self.labels[&ShardHelper::Rd8]),
+                ShardHelper::TryRd16Fast => emit_try_rd(b, lbl, 2, true, self.labels[&ShardHelper::Rd16]),
+                ShardHelper::TryRd32Fast => emit_try_rd(b, lbl, 4, true, self.labels[&ShardHelper::Rd32]),
                 ShardHelper::TryWr8 => emit_try_wr(b, lbl, 1, self.labels[&ShardHelper::Wr8]),
                 ShardHelper::TryWr16 => emit_try_wr(b, lbl, 2, self.labels[&ShardHelper::Wr16]),
                 ShardHelper::TryWr32 => emit_try_wr(b, lbl, 4, self.labels[&ShardHelper::Wr32]),
@@ -404,21 +425,29 @@ fn emit_wtlb_resolve_stamp(b: &mut A64ObjectBuilder, lbl: LabelId) {
     b.cfi_endproc();
 }
 
-/// AH2b: Fast single-page flat-read probe used by coalesced cold fallbacks.
+/// AH2b + CV-2: Fast single-page flat-read probe used by coalesced cold fallbacks.
+/// When `fast_rtab` is true (`fast_abi && rtab_reg == Some(19) && needs_mem_writes`),
+/// reads `mFlatRead` directly from pinned `x19` and `mRangeGeneration` from `[x22, #OFF_MEM_REL_RANGE_GEN]`.
 /// Preserves w1/w3/w4/w14 untouched when tail-branching to the C++ Rd* helper.
-fn emit_try_rd(b: &mut A64ObjectBuilder, lbl: LabelId, size: u32, fallback_lbl: LabelId) {
+fn emit_try_rd(b: &mut A64ObjectBuilder, lbl: LabelId, size: u32, fast_rtab: bool, fallback_lbl: LabelId) {
     b.bind(lbl);
     b.cfi_startproc();
-    b.ldr_x(13, 20, OFF_CTX_MEMORY);
-    b.lsr_w_imm(10, 1, 12);
-    b.ldr_x(9, 13, OFF_MEM_FLAT_READ as u32);
+    let rtab = if fast_rtab {
+        b.lsr_w_imm(10, 1, 12);
+        19u32
+    } else {
+        b.ldr_x(13, 20, OFF_CTX_MEMORY);
+        b.lsr_w_imm(10, 1, 12);
+        b.ldr_x(9, 13, OFF_MEM_FLAT_READ as u32);
+        9u32
+    };
     if size == 1 {
-        b.ldr_x_reg_lsl3(11, 9, 10);
+        b.ldr_x_reg_lsl3(11, rtab, 10);
         b.cbz_lbl(1, 11, fallback_lbl);
         b.ldrb_uxtw(0, 11, 1);
     } else {
         b.and_w_imm(12, 1, 0xFFF);
-        b.ldr_x_reg_lsl3(11, 9, 10);
+        b.ldr_x_reg_lsl3(11, rtab, 10);
         b.cmp_w_imm(12, 4096 - size);
         b.ccmp_x_imm(11, 0, 4, CC_LS);
         b.b_cond_lbl(CC_EQ, fallback_lbl);
@@ -428,7 +457,11 @@ fn emit_try_rd(b: &mut A64ObjectBuilder, lbl: LabelId, size: u32, fallback_lbl: 
             _ => unreachable!(),
         }
     }
-    b.ldr_x(3, 13, OFF_MEM_RANGE_GEN as u32);
+    if fast_rtab {
+        b.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+    } else {
+        b.ldr_x(3, 13, OFF_MEM_RANGE_GEN as u32);
+    }
     b.mov_w(12, WZR);
     b.movz_w(16, 0x2000, 0);
     b.ret();
@@ -476,7 +509,7 @@ fn emit_try_wr(b: &mut A64ObjectBuilder, lbl: LabelId, size: u32, fallback_lbl: 
     b.cfi_endproc();
 }
 
-fn emit_rc_rd(b: &mut A64ObjectBuilder, lbl: LabelId, size: u32, sp: Option<SampleSyms>) {
+fn emit_rc_rd(b: &mut A64ObjectBuilder, lbl: LabelId, size: u32, fast_rtab: bool, sp: Option<SampleSyms>) {
     let miss = b.new_label();
     b.bind(lbl);
     b.cfi_startproc();
@@ -487,16 +520,22 @@ fn emit_rc_rd(b: &mut A64ObjectBuilder, lbl: LabelId, size: u32, sp: Option<Samp
         b.ldr_w(10, 9, 0);
         emit_sp_fn_inc(b, s.fn_slow, 5);
     }
-    b.ldr_x(9, 20, OFF_CTX_MEMORY);
-    b.lsr_w_imm(10, 1, 12);
-    b.ldr_x(9, 9, OFF_MEM_FLAT_READ as u32);
+    let rtab = if fast_rtab {
+        b.lsr_w_imm(10, 1, 12);
+        19u32
+    } else {
+        b.ldr_x(9, 20, OFF_CTX_MEMORY);
+        b.lsr_w_imm(10, 1, 12);
+        b.ldr_x(9, 9, OFF_MEM_FLAT_READ as u32);
+        9u32
+    };
     if size == 1 {
-        b.ldr_x_reg_lsl3(11, 9, 10);
+        b.ldr_x_reg_lsl3(11, rtab, 10);
         b.cbz_lbl(1, 11, miss);
         b.ldrb_uxtw(0, 11, 1);
     } else {
         b.and_w_imm(12, 1, 0xFFF);
-        b.ldr_x_reg_lsl3(11, 9, 10);
+        b.ldr_x_reg_lsl3(11, rtab, 10);
         b.cmp_w_imm(12, 4096 - size);
         b.ccmp_x_imm(11, 0, 4, CC_LS);
         b.b_cond_lbl(CC_EQ, miss);
@@ -1253,6 +1292,7 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
     // and builds a temporary `Sm3dlWholeAotFrame{Guest = x23}` on cold stack for `ext`.
     {
         let dispatch = b.new_label();
+        let miss_or_ext = b.new_label();
         let miss = b.new_label();
         let ext = b.new_label();
         b.align(4);
@@ -1261,9 +1301,9 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         if let Some(s) = sp {
             emit_sp_inc(b, s.counts, 7, 9, 10);
         }
-        // AX3 + BI4a: All callers write 32-bit `w3` (zero-extending `x3[63:32]==0`); PC==0 never has a
-        // compiled entry so empty cache slot `0ULL` hits `cbz w11, ext`. Branch-free way selection
-        // (`csel`) and resume-bit extraction (`and`) eliminate 50/50 branch mispredicts on 2-way sets.
+        // AX3 + BI4a + CV-3: All callers write 32-bit `w3` (zero-extending `x3[63:32]==0`).
+        // Collapse tag-match + non-zero offset into one `ccmp + b.eq` so hot compiled hits take
+        // a single branch; `miss_or_ext` disambiguates cached externals (`w11 == 0`) from misses.
         b.eor_w_sh(9, 3, 3, ShiftKind::Lsr, 11);
         b.ubfx_w(9, 9, 2, 11);
         b.adrp_sym(10, sym_fcache);
@@ -1272,8 +1312,8 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
         b.csel_x(11, 11, 12, CC_EQ);
         b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
-        b.b_cond_lbl(CC_NE, miss);
-        b.cbz_lbl(0, 11, ext);
+        b.ccmp_w_imm(11, 0, 4, CC_EQ);
+        b.b_cond_lbl(CC_EQ, miss_or_ext);
         b.and_w_imm(0, 11, 1);
         b.and_w_imm(11, 11, 0xFFFF_FFFE);
         b.add_x_sxtw(16, 10, 11, 0);
@@ -1284,6 +1324,9 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.cmp_w(12, 3);
         b.cset_w(0, CC_NE);
         b.br(16);
+        b.bind(miss_or_ext);
+        b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
+        b.b_cond_lbl(CC_EQ, ext);
         b.bind(miss);
         b.cfi_remember_state();
         b.stp_x_pre(FP, LR, SP, -32);
@@ -1332,6 +1375,7 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
     // tail-jumping to callee so mid-function / resume tail-indirect jumps never bounce to outer_loop.
     {
         let dispatch = b.new_label();
+        let miss_or_ret = b.new_label();
         let miss = b.new_label();
         let branch_ret = b.new_label();
         b.align(4);
@@ -1340,6 +1384,8 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         if let Some(s) = sp {
             emit_sp_inc(b, s.counts, 8, 9, 10);
         }
+        // CV-3: Collapse tag-match + non-resume (`(w11 & 1) == 0`) + non-zero offset (`w11 != 0`)
+        // into one `eor + adds + ccmp + b.eq` so hot tail-indirect hits take a single branch.
         b.eor_w_sh(9, 3, 3, ShiftKind::Lsr, 11);
         b.ubfx_w(9, 9, 2, 11);
         b.adrp_sym(10, sym_fcache);
@@ -1347,10 +1393,10 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.ldp_x(11, 12, 13, 0);
         b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
         b.csel_x(11, 11, 12, CC_EQ);
-        b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
-        b.b_cond_lbl(CC_NE, miss);
-        b.cbz_lbl(0, 11, branch_ret);
-        b.tbnz_lbl(11, 0, branch_ret);
+        b.eor_x_sh(9, 3, 11, ShiftKind::Lsr, 32);
+        b.adds_x_lsl(9, 9, 11, 63);
+        b.ccmp_w_imm(11, 0, 4, CC_EQ);
+        b.b_cond_lbl(CC_EQ, miss_or_ret);
         b.mov_w(0, WZR);
         b.add_x_sxtw(16, 10, 11, 0);
         b.br(16);
@@ -1361,6 +1407,9 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.b_cond_lbl(CC_NE, branch_ret);
         b.mov_w(0, WZR);
         b.br(16);
+        b.bind(miss_or_ret);
+        b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
+        b.b_cond_lbl(CC_EQ, branch_ret);
         b.bind(miss);
         b.cfi_remember_state();
         b.stp_x_pre(FP, LR, SP, -32);
@@ -1390,6 +1439,7 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
     {
         let run_call_entry = b.new_label();
         let do_blr = b.new_label();
+        let miss_or_done = b.new_label();
         let miss = b.new_label();
         let done_zero_x1 = b.new_label();
         let done = b.new_label();
@@ -1452,12 +1502,15 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
         b.csel_x(11, 11, 12, CC_EQ);
         b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
-        b.b_cond_lbl(CC_NE, miss);
-        b.cbz_lbl(0, 11, done_zero_x1);
+        b.ccmp_w_imm(11, 0, 4, CC_EQ);
+        b.b_cond_lbl(CC_EQ, miss_or_done);
         b.and_w_imm(0, 11, 1);
         b.and_w_imm(11, 11, 0xFFFF_FFFE);
         b.add_x_sxtw(16, 10, 11, 0);
         b.b_lbl(do_blr);
+        b.bind(miss_or_done);
+        b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
+        b.b_cond_lbl(CC_EQ, done_zero_x1);
         b.bind(miss);
         b.stp_x(0, 1, SP, 64);
         b.stp_w(3, 4, SP, 80);

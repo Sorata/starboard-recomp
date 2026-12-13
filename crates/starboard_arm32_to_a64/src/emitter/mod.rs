@@ -424,30 +424,37 @@ fn compute_vfp_recent_useful_pcs(
     let n = insns.len();
     for i in 0..n.saturating_sub(1) {
         let raw = insns[i].raw;
-        if (raw >> 28) != 0xE || (raw & 0x0F00_0F10) != 0x0E00_0A00 {
+        if (raw >> 28) != 0xE {
             continue;
         }
-        let unary = raw & 0x0FBF_0FD0;
-        let ternary = raw & 0x0FB0_0F50;
-        let is_producer = matches!(
-            unary,
-            0x0EB0_0AC0 | 0x0EB1_0A40 | 0x0EB8_0AC0 | 0x0EB8_0A40 | 0x0EBC_0AC0 | 0x0EBD_0AC0 | 0x0EB1_0AC0
-        ) || matches!(
-            ternary,
-            0x0E00_0A00
-                | 0x0E00_0A40
-                | 0x0E10_0A40
-                | 0x0E10_0A00
-                | 0x0E20_0A00
-                | 0x0E20_0A40
-                | 0x0E30_0A00
-                | 0x0E30_0A40
-                | 0x0E80_0A00
-        );
-        if !is_producer {
+        let dst = if (raw & 0x0FF0_0F7F) == 0x0E00_0A10 {
+            // CV-4: `VMOV sN, rT` writing an unpromoted lane read by a following VFP op.
+            ((((raw >> 16) & 0xF) * 2) + ((raw >> 7) & 1)) as usize
+        } else if (raw & 0x0F00_0F10) == 0x0E00_0A00 {
+            let unary = raw & 0x0FBF_0FD0;
+            let ternary = raw & 0x0FB0_0F50;
+            let is_producer = matches!(
+                unary,
+                0x0EB0_0AC0 | 0x0EB1_0A40 | 0x0EB8_0AC0 | 0x0EB8_0A40 | 0x0EBC_0AC0 | 0x0EBD_0AC0 | 0x0EB1_0AC0
+            ) || matches!(
+                ternary,
+                0x0E00_0A00
+                    | 0x0E00_0A40
+                    | 0x0E10_0A40
+                    | 0x0E10_0A00
+                    | 0x0E20_0A00
+                    | 0x0E20_0A40
+                    | 0x0E30_0A00
+                    | 0x0E30_0A40
+                    | 0x0E80_0A00
+            );
+            if !is_producer {
+                continue;
+            }
+            ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize
+        } else {
             continue;
-        }
-        let dst = ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize;
+        };
         if vfp_map[dst].is_some() {
             continue;
         }
@@ -483,6 +490,14 @@ fn compute_vfp_recent_useful_pcs(
                     out.insert(insns[i].pc);
                 }
                 break;
+            }
+            // VMOV sN, rT to a different lane (leaves s0/s1 available when paired).
+            if (r & 0x0FF0_0F7F) == 0x0E00_0A10 {
+                let lane = ((((r >> 16) & 0xF) * 2) + ((r >> 7) & 1)) as usize;
+                if lane == dst {
+                    break;
+                }
+                continue;
             }
             // VMOV rT, sN (reads sN without clobbering s0..s4)
             if (r & 0x0FF0_0F7F) == 0x0E10_0A10 {
@@ -8450,37 +8465,31 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
     }
 
+    /// CV-4: Cold branches only exit to out-of-line slow/fault paths and never merge into
+    /// fallthrough, so `recent_gpr` and `recent_vfp` remain valid on the hot fallthrough path
+    /// (allowing `emit_vfp_fpscr_mode_guard` and cold checks to preserve `recent_vfp` / `CS-1`).
     pub fn emit_cold_b(&mut self, cond: u32, target: LabelId) {
-        if self.small_function {
-            self.hot().b_cond_lbl(cond, target);
-        } else {
-            let skip = self.new_label();
-            self.hot().b_cond_lbl(invert_cond(cond), skip);
-            self.hot().b_lbl(target);
-            self.hot().bind(skip);
-        }
+        self.emit_materialize_nzcv();
+        self.hw_nzcv_valid = false;
+        self.hw_nz_valid = false;
+        self.hw_cond_test = None;
+        Self::append_cold_b_to(&mut self.scratch.body, self.obj, self.small_function, cond, target);
     }
 
     pub fn emit_cold_cbz(&mut self, sf: u32, rt: u32, target: LabelId) {
-        if self.small_function {
-            self.hot().cbz_lbl(sf, rt, target);
-        } else {
-            let skip = self.new_label();
-            self.hot().cbnz_lbl(sf, rt, skip);
-            self.hot().b_lbl(target);
-            self.hot().bind(skip);
-        }
+        self.emit_materialize_nzcv();
+        self.hw_nzcv_valid = false;
+        self.hw_nz_valid = false;
+        self.hw_cond_test = None;
+        Self::append_cold_cbz_to(&mut self.scratch.body, self.obj, self.small_function, sf, rt, target);
     }
 
     pub fn emit_cold_cbnz(&mut self, sf: u32, rt: u32, target: LabelId) {
-        if self.small_function {
-            self.hot().cbnz_lbl(sf, rt, target);
-        } else {
-            let skip = self.new_label();
-            self.hot().cbz_lbl(sf, rt, skip);
-            self.hot().b_lbl(target);
-            self.hot().bind(skip);
-        }
+        self.emit_materialize_nzcv();
+        self.hw_nzcv_valid = false;
+        self.hw_nz_valid = false;
+        self.hw_cond_test = None;
+        Self::append_cold_cbnz_to(&mut self.scratch.body, self.obj, self.small_function, sf, rt, target);
     }
 
     // -----------------------------------------------------------------------
@@ -8491,6 +8500,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     pub fn emit_materialize_nzcv(&mut self) {
         if self.nzcv_in_hw_only {
             self.scratch.body.mrs_nzcv(24);
+            inv_gpr(&mut self.recent_gpr, 24);
             self.touched_w24 = true;
             self.nzcv_in_hw_only = false;
             self.hw_cond_test = None;

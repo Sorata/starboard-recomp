@@ -15167,4 +15167,174 @@ mod tests {
             "CU-3: MOVEQ pc, lr with dead outgoing flags must not emit `mrs x24, NZCV`"
         );
     }
+
+    #[test]
+    fn test_batch_cv_fpscr_slot_fast_rtab_and_single_branch_dispatch() {
+        let mk = |base: u32, words: &[u32]| -> Vec<IrInsn> {
+            words
+                .iter()
+                .enumerate()
+                .map(|(i, &raw)| IrInsn { pc: base + (i as u32) * 4, raw })
+                .collect()
+        };
+        let pc_callee = 0x0010_0000u32;
+        let pc_cv1 = 0x0010_0100u32;
+        let pc_cv2 = 0x0010_0300u32;
+
+        // Callee preserves r4..r8 and does not touch FPSCR (simple integer helper).
+        let callee_words = [
+            0xE280_0001u32, // add r0, r0, #1
+            0xE12F_FF1Eu32, // bx lr
+        ];
+        let fn_callee = IrFunction {
+            name: "fn_cv_callee".into(),
+            symbol: "ExecuteFnCvCallee_00100000".into(),
+            entry: pc_callee,
+            blocks: vec![IrBlock {
+                pc: pc_callee,
+                end_pc: pc_callee + 8,
+                insns: mk(pc_callee, &callee_words),
+                successors: vec![IrEdge {
+                    kind: EdgeKind::Return,
+                    site: pc_callee + 4,
+                    target: None,
+                    has_cond: false,
+                }],
+            }],
+            dispatch_entries: vec![pc_callee],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: false,
+        };
+
+        // CV-4: Non-coalesced VFP chain (`VMOV s20, r0; VMOV s21, r1; VADD.F32 s22, s20, s21;
+        // VCMP.F32 s22, s23; VMRS APSR_nzcv, FPSCR`) with unpromoted high VFP lanes (>16 lanes
+        // used so s20..s22 stay unpromoted) — verifies `emit_cold_cbnz` preserves `recent_vfp`
+        // across `emit_vfp_fpscr_mode_guard` so `VADD` and `VCMP+VMRS` reuse `s0`/`s1`/`s2`.
+        let cv1_words = [
+            0xEE0A_0A10u32, // vmov s20, r0
+            0xEE0A_1A90u32, // vmov s21, r1
+            0xE080_0001u32, // add r0, r0, r1 (breaks VFP coalescing, keeps recent_vfp live)
+            0xEE3A_BA2Au32, // vadd.f32 s22, s20, s21
+            0xE080_0002u32, // add r0, r0, r2 (breaks VFP coalescing, keeps recent_vfp live)
+            0xEEB4_BA6Bu32, // vcmp.f32 s22, s23
+            0xEEF1_FA10u32, // vmrs APSR_nzcv, FPSCR
+            0xE12F_FF1Eu32, // bx lr
+        ];
+        let fn_cv1 = IrFunction {
+            name: "fn_cv4_vfp_recent".into(),
+            symbol: "ExecuteFnCv4VfpRecent_00100100".into(),
+            entry: pc_cv1,
+            blocks: vec![IrBlock {
+                pc: pc_cv1,
+                end_pc: pc_cv1 + (cv1_words.len() as u32) * 4,
+                insns: mk(pc_cv1, &cv1_words),
+                successors: vec![IrEdge {
+                    kind: EdgeKind::Return,
+                    site: pc_cv1 + ((cv1_words.len() - 1) as u32) * 4,
+                    target: None,
+                    has_cond: false,
+                }],
+            }],
+            dispatch_entries: vec![pc_cv1],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // CV-2: RW function with rcache hit (RcRd32Fast) and coalesced copy run (TryRd32Fast).
+        // `adds r2, r2, #1` sets flags (breaking init-store coalescing) without invalidating rcache,
+        // so `ldr r3, [r0, #4]` hits rcache (`RcRd32Fast`), followed by a 2-word copy run (`TryRd32Fast`).
+        let cv2_words = [
+            0xE590_2000u32, // ldr r2, [r0, #0] (seeds rcache)
+            0xE292_2001u32, // adds r2, r2, #1
+            0xE590_3004u32, // ldr r3, [r0, #4] (rcache hit -> RcRd32Fast)
+            0xE082_2003u32, // add r2, r2, r3
+            0xE581_2000u32, // str r2, [r1, #0]
+            0xE590_2008u32, // ldr r2, [r0, #8]
+            0xE581_2008u32, // str r2, [r1, #8]
+            0xE590_300Cu32, // ldr r3, [r0, #12]
+            0xE581_300Cu32, // str r3, [r1, #12]
+            0xE12F_FF1Eu32, // bx lr
+        ];
+        let fn_cv2 = IrFunction {
+            name: "fn_cv2_fast_rtab".into(),
+            symbol: "ExecuteFnCv2FastRtab_00100300".into(),
+            entry: pc_cv2,
+            blocks: vec![IrBlock {
+                pc: pc_cv2,
+                end_pc: pc_cv2 + (cv2_words.len() as u32) * 4,
+                insns: mk(pc_cv2, &cv2_words),
+                successors: vec![IrEdge {
+                    kind: EdgeKind::Return,
+                    site: pc_cv2 + ((cv2_words.len() - 1) as u32) * 4,
+                    target: None,
+                    has_cond: false,
+                }],
+            }],
+            dispatch_entries: vec![pc_cv2],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        let funcs = vec![fn_callee, fn_cv1, fn_cv2];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let dt = build_dispatch_table_data(&funcs);
+        let (elf, _) = compile_shard_to_elf(0, &funcs, &[0, 1, 2], &ctx, true, Some(&dt)).unwrap();
+        let words: Vec<u32> = elf
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let has_bytes = |pat: &[u8]| elf.windows(pat.len()).any(|w| w == pat);
+        assert!(
+            has_bytes(b"sm3dl_hlp_s00_rc_rd32f"),
+            "CV-2: expected fast rtab RcRd32Fast helper in shard 0"
+        );
+        assert!(
+            has_bytes(b"sm3dl_hlp_s00_try_rd32f"),
+            "CV-2: expected fast rtab TryRd32Fast helper in shard 0"
+        );
+        // `ldr x11, [x19, x10, lsl #3]` = 0xF86A_7A6B
+        assert!(
+            words.contains(&0xF86A_7A6B),
+            "CV-2: fast helpers must index mFlatRead directly via pinned x19"
+        );
+        // CV-3: single-branch dispatch probes (`ccmp w11, #0, #4, eq` = 0x7A40_0964;
+        // `adds x9, x9, x11, lsl #63` = 0xAB0B_FD29 in tail_indirect)
+        let ccmp_w11 = words.iter().filter(|&&w| w == 0x7A40_0964).count();
+        assert!(
+            ccmp_w11 >= 3,
+            "CV-3: expected ccmp w11, #0, #4, eq in indirect, tail_indirect, and run_loop (found {ccmp_w11})"
+        );
+        assert!(
+            words.contains(&0xAB0B_FD29),
+            "CV-3: expected adds x9, x9, x11, lsl #63 in sm3dl_afast_tail_indirect"
+        );
+        // CV-4: `fn_cv1` must not reload unpromoted `s20` ([x23, #156]) or `s21` ([x23, #160])
+        // across `emit_vfp_fpscr_mode_guard` before `VADD.F32 s22, s20, s21`:
+        // `ldr s*, [x23, #156]` = (w & 0xFFFF_FFE0) == 0xBD40_9EE0; `#160` = 0xBD40_A2E0.
+        assert!(
+            !words.iter().any(|&w| (w & 0xFFFF_FFE0) == 0xBD40_9EE0 || (w & 0xFFFF_FFE0) == 0xBD40_A2E0),
+            "CV-4: expected VMOV->VADD to reuse recent_vfp s0/s1 across emit_vfp_fpscr_mode_guard without ldr from [x23]"
+        );
+    }
 }

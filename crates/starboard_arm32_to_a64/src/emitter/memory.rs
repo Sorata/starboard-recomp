@@ -282,6 +282,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
     }
 
+    #[inline]
+    pub fn try_rd_helper(&self, size: u32) -> ShardHelper {
+        let fast = self.fast_abi && self.plan.rtab_reg == Some(19) && self.plan.needs_mem_writes;
+        match (size, fast) {
+            (1, true) => ShardHelper::TryRd8Fast,
+            (2, true) => ShardHelper::TryRd16Fast,
+            (4, true) => ShardHelper::TryRd32Fast,
+            (1, false) => ShardHelper::TryRd8,
+            (2, false) => ShardHelper::TryRd16,
+            _ => ShardHelper::TryRd32,
+        }
+    }
+
     pub fn append_shard_mem_call(&mut self, sh: ShardHelper, pc: u32, emit_cs_save: bool) {
         if self.cur_sw_deferred_hdr.is_some() && !self.skip_cold_sw_flush {
             let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
@@ -376,11 +389,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         };
         let delta = off - c_off;
         debug_assert!(self.plan.needs_mem_reads);
-        let (sh, rc_sh) = match size {
-            1 => (ShardHelper::Rd8, ShardHelper::RcRd8),
-            2 => (ShardHelper::Rd16, ShardHelper::RcRd16),
-            4 => (ShardHelper::Rd32, ShardHelper::RcRd32),
-            8 => (ShardHelper::Rd64, ShardHelper::RcRd64),
+        let fast_rtab = self.plan.rtab_reg == Some(19);
+        let (sh, rc_sh) = match (size, fast_rtab) {
+            (1, true) => (ShardHelper::Rd8, ShardHelper::RcRd8Fast),
+            (2, true) => (ShardHelper::Rd16, ShardHelper::RcRd16Fast),
+            (4, true) => (ShardHelper::Rd32, ShardHelper::RcRd32Fast),
+            (8, true) => (ShardHelper::Rd64, ShardHelper::RcRd64Fast),
+            (1, false) => (ShardHelper::Rd8, ShardHelper::RcRd8),
+            (2, false) => (ShardHelper::Rd16, ShardHelper::RcRd16),
+            (4, false) => (ShardHelper::Rd32, ShardHelper::RcRd32),
+            (8, false) => (ShardHelper::Rd64, ShardHelper::RcRd64),
             _ => unreachable!(),
         };
         let _ = self.scratch.helpers.get_or_alloc(self.obj, sh);

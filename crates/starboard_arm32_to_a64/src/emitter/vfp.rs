@@ -229,6 +229,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let src_w = self.reg_or_load_ro(9, core, pc);
             if let Some(s) = self.plan.vfp_map[lane as usize] {
                 self.hot().fmov_s_w(s as u32, src_w);
+            } else if self.in_cond_depth == 0 && self.vfp_recent_useful_pcs.contains(&pc) {
+                // CV-4: Keep `VMOV sN, rT` hot in `s0`/`s1` when a following VFP consumer reads it,
+                // avoiding an int->FP cross-domain store-to-load stall on Cortex-A57.
+                let scratch_s = if self.recent_vfp.iter().any(|&v| v == 0)
+                    && !self.recent_vfp.iter().any(|&v| v == 1)
+                {
+                    1u32
+                } else {
+                    0u32
+                };
+                self.hot().fmov_s_w(scratch_s, src_w);
+                self.hot().str_s(scratch_s, 23, OFF_GUEST_VFP + (lane as u32) * 4);
             } else {
                 self.hot().str_w(src_w, 23, OFF_GUEST_VFP + (lane as u32) * 4);
             }
