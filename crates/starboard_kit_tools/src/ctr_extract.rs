@@ -338,6 +338,13 @@ fn cia_first_content(file: &mut File, file_size: u64) -> Result<(u64, u64), Stri
     Ok((content_offset, size))
 }
 
+/// A compressed `.code` whose footer holds no valid sizes. Seen on a dump of a
+/// title with seed encryption that was decrypted without the title's seed: the
+/// ExeFS header and icon (primary key) decrypt, the code (seeded key) does not.
+const CODE_FOOTER_NOT_VALID: &str = "the dump's game code (ExeFS .code) is still encrypted or damaged: \
+     its compression footer does not hold valid sizes. A title with seed encryption needs its seed \
+     (seeddb.bin) when it is decrypted: decrypt the dump again with the title's seed";
+
 /// Decode CTR backwards-LZSS compressed ExeFS `.code` (exact port of `ctr_rom.decompress_exefs_code`).
 pub fn decompress_exefs_code(compressed: &[u8]) -> Result<Vec<u8>, String> {
     if compressed.len() < 8 {
@@ -348,9 +355,9 @@ pub fn decompress_exefs_code(compressed: &[u8]) -> Result<Vec<u8>, String> {
     let decompressed_size = compressed
         .len()
         .checked_add(additional_size)
-        .ok_or("compressed ExeFS .code declares an invalid output size")?;
+        .ok_or(CODE_FOOTER_NOT_VALID)?;
     if decompressed_size < compressed.len() || decompressed_size > MAX_DECOMPRESSED_CODE_SIZE {
-        return Err("compressed ExeFS .code declares an invalid output size".into());
+        return Err(CODE_FOOTER_NOT_VALID.into());
     }
     let footer_size = ((buffer_top_and_bottom >> 24) & 0xFF) as usize;
     let encoded_size = (buffer_top_and_bottom & 0x00FF_FFFF) as usize;
@@ -359,7 +366,7 @@ pub fn decompress_exefs_code(compressed: &[u8]) -> Result<Vec<u8>, String> {
         || encoded_size < footer_size
         || encoded_size > compressed.len()
     {
-        return Err("compressed ExeFS .code has an invalid footer".into());
+        return Err(CODE_FOOTER_NOT_VALID.into());
     }
 
     let mut index = compressed.len() - footer_size;
@@ -1191,6 +1198,20 @@ mod dump_message_tests {
         }
         assert_eq!(dump_title_from_smdh(&smdh("Short", "Short")[..8 + 0x280]), "Short");
         assert_eq!(dump_title_from_smdh(b"SMDH"), "");
+    }
+
+    #[test]
+    fn a_code_still_encrypted_is_named_with_the_seed_hint() {
+        // Footer words of a seed-encrypted dump decrypted without its seed.
+        let mut code = vec![0x29u8; 0x100];
+        let n = code.len();
+        code[n - 8..n - 4].copy_from_slice(&0x31A6_014Fu32.to_le_bytes());
+        code[n - 4..].copy_from_slice(&0x84E0_8987u32.to_le_bytes());
+        assert_eq!(decompress_exefs_code(&code).unwrap_err(), CODE_FOOTER_NOT_VALID);
+        // Sizes that fit but a footer longer than the code.
+        code[n - 4..].copy_from_slice(&0x10u32.to_le_bytes());
+        assert_eq!(decompress_exefs_code(&code).unwrap_err(), CODE_FOOTER_NOT_VALID);
+        assert!(CODE_FOOTER_NOT_VALID.contains("seeddb.bin"));
     }
 
     fn supported() -> Vec<SupportedVersion> {
