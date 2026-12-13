@@ -275,6 +275,34 @@ mod tests {
         }
     }
 
+    /// An ARM function that only Thumb code calls (with a BL/BLX pair) is discovered: the
+    /// walk goes from the ARM `BLX <imm>` into the Thumb routine and on to its ARM callee.
+    #[test]
+    fn arm_functions_called_only_from_thumb_are_discovered() {
+        use crate::discover::discover_program;
+        let words: [u32; 13] = [
+            0xE92D_4010, // 0x00: push {r4, lr}
+            0xFA00_0002, // 0x04: blx 0x100014 (Thumb)
+            0xE8BD_8010, // 0x08: pop {r4, pc}
+            0xE1A0_0000, // 0x0C
+            0xE1A0_0000, // 0x10
+            0xF000_B500, // 0x14: (Thumb) push {lr}; 0x16: bl/blx prefix
+            0xBD00_E80A, // 0x18: blx suffix -> (0x10001A + 0x14) & ~3 = 0x10002C (ARM); 0x1A: pop {pc}
+            0, 0, 0, 0,  // 0x1C..0x2B: data
+            0xE3A0_0005, // 0x2C: (ARM, referenced by nothing else) mov r0, #5
+            0xE12F_FF1E, // 0x30: bx lr
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut exheader = vec![0u8; 0x400];
+        exheader[0x10..0x14].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        exheader[0x18..0x1C].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        let (prog, _) = discover_program(&code, &exheader, "ctr").unwrap();
+        let f = prog.functions.iter().find(|f| f.entry == 0x0010_002C).expect("the Thumb-called ARM function");
+        assert_eq!(f.origin, "thumb_call");
+        assert!(!prog.functions.iter().any(|f| f.entry == 0x0010_0014), "Thumb code is not an ARM function");
+    }
+
     /// A load that reads its own function's first words: marking them as literal data hides
     /// the load, which drops the marks, and so on. Discovery stops at its iteration cap with
     /// the walk that keeps the code (it panicked before).
