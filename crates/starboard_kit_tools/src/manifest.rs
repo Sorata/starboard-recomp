@@ -134,8 +134,12 @@ fn parse_segment(exheader: &[u8], off: usize, name: &str) -> Result<Seg, String>
     Ok(seg)
 }
 
+/// The process's memory layout from the exheader's Old 3DS system mode (bits 4-7 of byte
+/// 0x20E, ARM11 flag0). Byte 0x20D holds the New 3DS system mode, which is not used: the
+/// runtime reports an Old 3DS (as Azahar does with its New 3DS setting off), and a title with a
+/// New 3DS mode also has an Old 3DS mode (Luigi's Mansion: New 3DS 1, Old 3DS 0).
 fn ctr_memory_layout(exheader: &[u8]) -> Result<(u64, u64, u64, u64), String> {
-    let memory_mode = (exheader[0x20D] & 0x0F) as usize;
+    let memory_mode = (exheader[0x20E] >> 4) as usize;
     if memory_mode >= CTR_MEMORY_REGION_SIZES.len() {
         return Err(format!("unsupported CTR memory mode {memory_mode}"));
     }
@@ -480,4 +484,34 @@ pub fn build_process_manifest(
         code_sha256: code_sha,
         segment_count: 3,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exheader_with_modes(flag2: u8, flag0: u8) -> Vec<u8> {
+        let mut exheader = vec![0u8; 0x400];
+        exheader[0x20D] = flag2;
+        exheader[0x20E] = flag0;
+        exheader
+    }
+
+    #[test]
+    fn memory_layout_uses_the_old_3ds_system_mode() {
+        let prod = Ok((0, 0x0400_0000, 0x02C0_0000, 0x0140_0000));
+        let dev1 = Ok((2, 0x0600_0000, 0x00C0_0000, 0x0140_0000));
+        let dev4 = Ok((5, 0x0200_0000, 0x04C0_0000, 0x0140_0000));
+        // SM3DL and A Link Between Worlds: both modes 0, affinity mask 1.
+        assert_eq!(ctr_memory_layout(&exheader_with_modes(0, 0x04)), prod);
+        // Luigi's Mansion: New 3DS mode 1 (124 MB) next to Old 3DS mode 0.
+        assert_eq!(ctr_memory_layout(&exheader_with_modes(1, 0x04)), prod);
+        // The low bits of flag0 (ideal processor, affinity mask) are not part of the mode.
+        assert_eq!(ctr_memory_layout(&exheader_with_modes(0, 0x2F)), dev1);
+        assert_eq!(ctr_memory_layout(&exheader_with_modes(2, 0x50)), dev4);
+        let unused = ctr_memory_layout(&exheader_with_modes(0, 0x10));
+        assert_eq!(unused, Err("unused CTR memory mode 1".to_string()));
+        let mode8 = ctr_memory_layout(&exheader_with_modes(0, 0x80));
+        assert_eq!(mode8, Err("unsupported CTR memory mode 8".to_string()));
+    }
 }
