@@ -99,7 +99,7 @@ fn static_register_before(
             }
         }
         let item = img.decoded[slot];
-        let Some(wmask) = item.linear_register_writes_mask() else { break };
+        let Some(wmask) = item.linear_register_writes_mask().or_else(|| multiply_writes_mask(item.raw)) else { break };
         if (wmask & 0x8000) != 0 {
             break;
         }
@@ -152,6 +152,22 @@ fn static_register_before(
         }
     }
     None
+}
+
+/// The registers an ARM multiply writes: `MUL`/`MLA`/`MLS` write Rd, the long multiplies
+/// and `UMAAL` write RdHi and RdLo. Kid Icarus: Uprising's sort sets its return address
+/// with `add lr, pc, #32` and has a `mul` before its `mov pc, r10` call.
+fn multiply_writes_mask(raw: u32) -> Option<u16> {
+    if raw >= 0xF000_0000 || (raw & 0x0E00_00F0) != 0x0000_0090 {
+        return None;
+    }
+    let hi = 1u16 << ((raw >> 16) & 15);
+    let lo = 1u16 << ((raw >> 12) & 15);
+    match (raw >> 21) & 0xF {
+        0b0000 | 0b0001 | 0b0011 => Some(hi),
+        0b0010 | 0b0100..=0b0111 => Some(hi | lo),
+        _ => None,
+    }
 }
 
 /// A function that starts with `LDR Rt, [LR], #4` reads the word after its call site

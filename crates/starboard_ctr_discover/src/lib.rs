@@ -190,6 +190,45 @@ mod tests {
         );
     }
 
+    /// `add lr, pc, #imm` then a call through `mov pc, Rm` returns to the address the `add`
+    /// names, also with a multiply between the two (Kid Icarus: Uprising's sort).
+    #[test]
+    fn a_return_address_set_before_a_multiply_is_a_block() {
+        let base = 0x0010_0000u32;
+        let words: [u32; 10] = [
+            0xEB00_0002, // 0x00: bl 0x100010
+            0xEF00_0003, // 0x04: svc #3
+            0xE12F_FF1E, // 0x08: bx lr
+            0xE1A0_0000, // 0x0C
+            0xE92D_4010, // 0x10: push {r4, lr}
+            0xE28F_E008, // 0x14: add lr, pc, #8 -> 0x100024
+            0xE000_0091, // 0x18: mul r0, r1, r0
+            0xE1A0_F003, // 0x1C: mov pc, r3
+            0xE3A0_0001, // 0x20: mov r0, #1 (no path reaches it)
+            0xE8BD_8010, // 0x24: pop {r4, pc}
+        ];
+        let mut code = vec![0u8; 0x1000];
+        for (i, w) in words.iter().enumerate() {
+            code[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let blocks_with = |code: &[u8]| {
+            let ex = make_exheader(base, words.len() as u32 * 4, base + 0x1000, 4);
+            let (prog, _) = discover_program(code, &ex, "ctr").unwrap();
+            let f = prog.functions.iter().find(|f| f.entry == 0x0010_0010).unwrap();
+            let starts: Vec<u32> = f.block_ids.iter().map(|&b| prog.blocks[b].pc).collect();
+            (starts, f.indirect_sites.clone())
+        };
+        let (starts, sites) = blocks_with(&code);
+        assert!(starts.contains(&0x0010_0024), "the return block is missing: {starts:x?}");
+        assert!(sites.iter().any(|&(_, k)| k == "indirect_call"), "{sites:?}");
+        // umull r0, r4, r1, r0 writes r4 and r0: lr is still found past it.
+        code[0x18..0x1C].copy_from_slice(&0xE084_0091u32.to_le_bytes());
+        assert!(blocks_with(&code).0.contains(&0x0010_0024));
+        // A multiply that writes lr is not looked through.
+        code[0x18..0x1C].copy_from_slice(&0xE00E_0091u32.to_le_bytes()); // mul lr, r1, r0
+        assert!(!blocks_with(&code).0.contains(&0x0010_0024));
+    }
+
     /// A vtable entry for a method that an RVCT `this`-adjusting thunk falls into becomes an
     /// entry of its own; a pointer into the middle of reached code after other instructions
     /// still does not.
