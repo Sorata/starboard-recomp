@@ -229,6 +229,47 @@ mod tests {
         assert!(!blocks_with(&code).0.contains(&0x0010_0024));
     }
 
+    /// `lr` that the code reads as data is not a return address: Kid Icarus: Uprising walks
+    /// a string whose address it put in `lr` and loops back with `bne`. Taken as a call,
+    /// the string became a block and the function was left out with an open CFG.
+    #[test]
+    fn lr_read_as_data_is_not_a_return_address() {
+        let base = 0x0010_0000u32;
+        let words: [u32; 14] = [
+            0xEB00_0002, // 0x00: bl 0x100010
+            0xEF00_0003, // 0x04: svc #3
+            0xE12F_FF1E, // 0x08: bx lr
+            0xE1A0_0000, // 0x0C
+            0xE92D_4010, // 0x10: push {r4, lr}
+            0xE28F_E014, // 0x14: add lr, pc, #20 -> 0x100030 (the string)
+            0xE1A0_000E, // 0x18: mov r0, lr
+            0xE5D0_3000, // 0x1C: ldrb r3, [r0]
+            0xE353_0000, // 0x20: cmp r3, #0
+            0x1280_0001, // 0x24: addne r0, r0, #1
+            0x1AFF_FFFB, // 0x28: bne 0x10001C
+            0xE8BD_8010, // 0x2C: pop {r4, pc}
+            0x0000_0059, // 0x30: "Y\0\0\0" (decodes as andeq r0, r0, r9, asr r0)
+            0x0000_0000, // 0x34
+        ];
+        let mut code = vec![0u8; 0x1000];
+        for (i, w) in words.iter().enumerate() {
+            code[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let function = |code: &[u8]| {
+            let ex = make_exheader(base, words.len() as u32 * 4, base + 0x1000, 4);
+            let (prog, _) = discover_program(code, &ex, "ctr").unwrap();
+            let f = prog.functions.iter().find(|f| f.entry == 0x0010_0010).unwrap();
+            let starts: Vec<u32> = f.block_ids.iter().map(|&b| prog.blocks[b].pc).collect();
+            (starts, f.closed_static_cfg)
+        };
+        let (starts, closed) = function(&code);
+        assert!(closed && !starts.contains(&0x0010_0030), "the string is a block: {starts:x?}");
+        // A stored lr is still a return address (Kid Icarus pushes the one it sets before
+        // `b`): the branch is a call that returns there.
+        code[0x18..0x1C].copy_from_slice(&0xE52D_E004u32.to_le_bytes()); // str lr, [sp, #-4]!
+        assert!(function(&code).0.contains(&0x0010_0030));
+    }
+
     /// A vtable entry for a method that an RVCT `this`-adjusting thunk falls into becomes an
     /// entry of its own; a pointer into the middle of reached code after other instructions
     /// still does not.

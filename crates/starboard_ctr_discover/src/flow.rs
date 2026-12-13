@@ -154,6 +154,63 @@ fn static_register_before(
     None
 }
 
+/// The return address a call at `pc` set up in `lr`. There is none when an instruction
+/// uses `lr` as an operand or an address between its last write and `pc`: then `lr` holds
+/// data. Kid Icarus: Uprising keeps a string pointer in `lr` (`add lr, pc, #468;
+/// mov r0, lr`) and loops back with `bne`; taken as a call, the string became a block and
+/// its function was left out. A store of `lr` does not count: the same game pushes the
+/// return address it set (`add lr, pc, #12; push {r4, r5, r6, r11, r12, lr}; b ...`).
+fn static_return_address_before(img: &CodeImage, domain: &[bool], literal_data: &[bool], pc: u32) -> Option<u32> {
+    for step in 1..=16u32 {
+        let cand_pc = pc.wrapping_sub(step * 4);
+        let Some(slot) = img.pc_to_slot(cand_pc) else { break };
+        if !domain[slot] || literal_data[slot] {
+            break;
+        }
+        let item = img.decoded[slot];
+        let Some(wmask) = item.linear_register_writes_mask().or_else(|| multiply_writes_mask(item.raw)) else { break };
+        if (wmask & (1 << 14)) != 0 {
+            break;
+        }
+        if uses_register_as_operand(item.raw, 14) {
+            return None;
+        }
+    }
+    static_register_before(img, domain, Some(literal_data), pc, 14, true)
+}
+
+/// Whether an ARM instruction uses core register `r` as an operand or as an address (true
+/// for encodings not decoded here). The value of a store is not counted, nor fields that
+/// hold immediates or registers that are only written.
+fn uses_register_as_operand(raw: u32, r: u32) -> bool {
+    let field = |shift: u32| (raw >> shift) & 15 == r;
+    if raw >= 0xF000_0000 {
+        return true;
+    }
+    match (raw >> 25) & 7 {
+        0b000 if raw & 0x90 == 0x90 => {
+            if raw & 0x60 == 0 {
+                // Multiplies and SWP: Rm, Rs, the accumulator or RdLo, and RdHi or Rn.
+                field(0) || field(8) || field(12) || field(16)
+            } else {
+                // Halfword, signed and doubleword transfers: the base and a register offset.
+                field(16) || (raw & (1 << 22) == 0 && field(0))
+            }
+        }
+        // Data processing and miscellaneous with register operands: Rn, Rm and a shift register.
+        0b000 => field(16) || field(0) || (raw & 0x10 != 0 && field(8)),
+        // MOVW and MOVT hold an immediate where Rn would be.
+        0b001 => (raw & 0x0FB0_0000) != 0x0300_0000 && field(16),
+        0b010 => field(16),
+        0b011 if raw & 0x10 != 0 => field(0) || field(8) || field(12) || field(16),
+        0b011 => field(16) || field(0),
+        // LDM/STM, LDC/STC and VLDR/VSTR/VLDM/VSTM: the base.
+        0b100 | 0b110 => field(16),
+        // B/BL, SVC, coprocessor data processing and register transfers.
+        _ => false,
+    }
+}
+
 /// The registers an ARM multiply writes: `MUL`/`MLA`/`MLS` write Rd, the long multiplies
 /// and `UMAAL` write RdHi and RdLo. Kid Icarus: Uprising's sort sets its return address
 /// with `add lr, pc, #32` and has a `mul` before its `mov pc, r10` call.
@@ -245,7 +302,7 @@ fn walk_cfg(img: &CodeImage, entries: &[u32], literal_data: &[bool]) -> WalkResu
             match item.kind {
                 InsnKind::DataProcessing => {
                     if item.rd == 15 || (item.raw >= 0xF000_0000 && item.stops_linear) {
-                        if let Some(ret) = static_register_before(img, &all_slots, Some(literal_data), pc, 14, true) {
+                        if let Some(ret) = static_return_address_before(img, &all_slots, literal_data, pc) {
                             if let Some(rs) = img.pc_to_slot(ret) {
                                 if !literal_data[rs] {
                                     explicit_lr_returns.insert(pc, ret);
@@ -268,7 +325,7 @@ fn walk_cfg(img: &CodeImage, entries: &[u32], literal_data: &[bool]) -> WalkResu
                 }
                 InsnKind::Memory => {
                     if (item.load && item.rd == 15) || (item.raw >= 0xF000_0000 && item.stops_linear) {
-                        if let Some(ret) = static_register_before(img, &all_slots, Some(literal_data), pc, 14, true) {
+                        if let Some(ret) = static_return_address_before(img, &all_slots, literal_data, pc) {
                             if let Some(rs) = img.pc_to_slot(ret) {
                                 if !literal_data[rs] {
                                     explicit_lr_returns.insert(pc, ret);
@@ -294,7 +351,7 @@ fn walk_cfg(img: &CodeImage, entries: &[u32], literal_data: &[bool]) -> WalkResu
                 }
                 InsnKind::Branch => {
                     let target = item.branch_target(pc);
-                    if let Some(ret) = static_register_before(img, &all_slots, Some(literal_data), pc, 14, true) {
+                    if let Some(ret) = static_return_address_before(img, &all_slots, literal_data, pc) {
                         if Some(ret) != target {
                             if let Some(rs) = img.pc_to_slot(ret) {
                                 if !literal_data[rs] {
@@ -346,7 +403,7 @@ fn walk_cfg(img: &CodeImage, entries: &[u32], literal_data: &[bool]) -> WalkResu
                 InsnKind::IndirectBranch => {
                     let is_reg_call = item.is_register_call();
                     if !is_reg_call {
-                        if let Some(ret) = static_register_before(img, &all_slots, Some(literal_data), pc, 14, true) {
+                        if let Some(ret) = static_return_address_before(img, &all_slots, literal_data, pc) {
                             if let Some(rs) = img.pc_to_slot(ret) {
                                 if !literal_data[rs] {
                                     explicit_lr_returns.insert(pc, ret);
@@ -378,7 +435,7 @@ fn walk_cfg(img: &CodeImage, entries: &[u32], literal_data: &[bool]) -> WalkResu
                 }
                 _ => {
                     if item.stops_linear {
-                        if let Some(ret) = static_register_before(img, &all_slots, Some(literal_data), pc, 14, true) {
+                        if let Some(ret) = static_return_address_before(img, &all_slots, literal_data, pc) {
                             if let Some(rs) = img.pc_to_slot(ret) {
                                 if !literal_data[rs] {
                                     explicit_lr_returns.insert(pc, ret);
