@@ -33,6 +33,99 @@ use crate::encode::{enc_adr, enc_b, enc_br_blr_ret, enc_ldst_uimm, INSN_NOP};
 const PAGE_SIZE: u64 = 0x1000;
 const PLT_ENTRY_SIZE: u64 = 16;
 
+/// Whether a B/BL at `site` reaches `target` (imm26: within -128 MiB..+128 MiB).
+fn branch26_reaches(site: u64, target: u64) -> bool {
+    let delta = (target as i64) - (site as i64);
+    (delta & 3) == 0 && (-(1i64 << 27)..(1i64 << 27)).contains(&delta)
+}
+
+/// Lays out the executable sections from `start`. With `island = Some((k, size))`
+/// a 16-byte aligned region of `size` bytes goes before executable section `k`.
+/// Returns the end of the text and the island's address (0 without one).
+fn place_exec_sections(
+    units: &[CompiledObjectUnit],
+    exec_secs: &[(usize, usize)],
+    sec_vaddr: &mut [Vec<u64>],
+    start: u64,
+    island: Option<(usize, u64)>,
+) -> (u64, u64) {
+    let mut cur = start;
+    let mut island_vaddr = 0u64;
+    for (i, &(u_idx, s_idx)) in exec_secs.iter().enumerate() {
+        if let Some((k, size)) = island {
+            if i == k {
+                cur = align_up_u64(cur, 16);
+                island_vaddr = cur;
+                cur += size;
+            }
+        }
+        let sec = &units[u_idx].sections[s_idx];
+        let align = sec.align.max(4);
+        cur = align_up_u64(cur, align);
+        sec_vaddr[u_idx][s_idx] = cur;
+        cur += sec.data.len() as u64;
+    }
+    (cur, island_vaddr)
+}
+
+/// Targets of the B/BL relocations in executable sections that their site does
+/// not reach in the current layout: code in an executable section, or a PLT stub.
+#[allow(clippy::too_many_arguments)]
+fn far_branch_targets(
+    units: &[CompiledObjectUnit],
+    exec_secs: &[(usize, usize)],
+    sec_vaddr: &[Vec<u64>],
+    local_defs: &[HashMap<String, (usize, u64)>],
+    global_defs: &HashMap<String, GlobalDef>,
+    plt_idx_map: &HashMap<String, usize>,
+    plt_vaddr: u64,
+) -> Result<BTreeSet<u64>, String> {
+    let mut far = BTreeSet::new();
+    for &(u_idx, s_idx) in exec_secs {
+        let base_vaddr = sec_vaddr[u_idx][s_idx];
+        for rel in &units[u_idx].sections[s_idx].relocs {
+            if rel.r_type != R_AARCH64_CALL26 && rel.r_type != R_AARCH64_JUMP26 {
+                continue;
+            }
+            let site = base_vaddr + rel.offset;
+            let section_target = if let Some(t_sec) = rel.target_sec {
+                Some((u_idx, t_sec, 0u64))
+            } else if let Some(&(l_sec, l_val)) = local_defs[u_idx].get(&rel.sym_name) {
+                Some((u_idx, l_sec, l_val))
+            } else {
+                global_defs.get(&rel.sym_name).map(|d| (d.unit_idx, d.sec_idx, d.value))
+            };
+            let target = match section_target {
+                Some((t_unit, t_sec, value)) => {
+                    // Only code in executable sections has its address yet.
+                    if (units[t_unit].sections[t_sec].sh_flags & SHF_EXECINSTR) == 0 {
+                        continue;
+                    }
+                    ((sec_vaddr[t_unit][t_sec] + value) as i64)
+                        .checked_add(rel.addend)
+                        .ok_or("relocation target overflow")? as u64
+                }
+                None => match plt_idx_map.get(&rel.sym_name) {
+                    Some(&p_idx) => plt_vaddr + (p_idx as u64) * PLT_ENTRY_SIZE,
+                    None => continue,
+                },
+            };
+            if !branch26_reaches(site, target) {
+                far.insert(target);
+            }
+        }
+    }
+    Ok(far)
+}
+
+/// The island entry (`B target`) for a far branch target, when the branch at
+/// `site` reaches it and it reaches the target.
+fn island_entry(island_vaddr: u64, entries: &[u64], site: u64, target: u64) -> Option<u64> {
+    let index = entries.binary_search(&target).ok()?;
+    let entry = island_vaddr + (index as u64) * 4;
+    (branch26_reaches(site, entry) && branch26_reaches(entry, target)).then_some(entry)
+}
+
 #[inline]
 fn align_up_u64(v: u64, align: u64) -> u64 {
     if align <= 1 {
@@ -358,14 +451,55 @@ pub fn link_aarch64_et_dyn(
 
     cur = align_up_u64(cur, 16);
     let text_start_vaddr = cur;
-    for &(u_idx, s_idx) in &exec_secs {
-        let sec = &units[u_idx].sections[s_idx];
-        let align = sec.align.max(4);
-        cur = align_up_u64(cur, align);
-        sec_vaddr[u_idx][s_idx] = cur;
-        cur += sec.data.len() as u64;
+    let (mut text_end_vaddr, _) =
+        place_exec_sections(units, &exec_secs, &mut sec_vaddr, text_start_vaddr, None);
+    // Branch island: a B or BL whose target is more than 128 MiB away (a plugin
+    // with more than 128 MiB of code: Kid Icarus: Uprising, 3.8 M ARM
+    // instructions) branches to an entry `B target` in an island between the
+    // executable sections nearest the middle of the text. B changes no register,
+    // so a BL still returns past its own site and every register the generated
+    // code keeps across calls (x16/x17 included) survives. Without a far branch
+    // the layout is the one above, byte for byte.
+    let mut island_vaddr = 0u64;
+    let mut island_entries: Vec<u64> = Vec::new();
+    if text_end_vaddr - plt_vaddr >= (1u64 << 27) - 4 {
+        let far = far_branch_targets(
+            units, &exec_secs, &sec_vaddr, &local_defs, &global_defs, &plt_idx_map, plt_vaddr,
+        )?;
+        if !far.is_empty() {
+            let middle = text_start_vaddr + (text_end_vaddr - text_start_vaddr) / 2;
+            // The section boundary nearest the middle.
+            let k = (0..exec_secs.len())
+                .min_by_key(|&i| {
+                    let (u_idx, s_idx) = exec_secs[i];
+                    sec_vaddr[u_idx][s_idx].abs_diff(middle)
+                })
+                .unwrap_or(0);
+            // Room for the branches the island's own size moves out of reach.
+            let mut capacity = far.len() + 64;
+            loop {
+                let (end, island) = place_exec_sections(
+                    units,
+                    &exec_secs,
+                    &mut sec_vaddr,
+                    text_start_vaddr,
+                    Some((k, capacity as u64 * 4)),
+                );
+                let far = far_branch_targets(
+                    units, &exec_secs, &sec_vaddr, &local_defs, &global_defs, &plt_idx_map,
+                    plt_vaddr,
+                )?;
+                if far.len() <= capacity {
+                    text_end_vaddr = end;
+                    island_vaddr = island;
+                    island_entries = far.into_iter().collect();
+                    break;
+                }
+                capacity = far.len() + 64;
+            }
+        }
     }
-    let text_end_vaddr = cur;
+    cur = text_end_vaddr;
 
     // Place read-only data sections in PT_LOAD[0].
     for &(u_idx, s_idx) in &ro_secs {
@@ -566,6 +700,18 @@ pub fn link_aarch64_et_dyn(
             .copy_from_slice(&eh_built.bytes);
     }
 
+    // Island entries: `B target`.
+    for (i, &target) in island_entries.iter().enumerate() {
+        let entry = island_vaddr + (i as u64) * 4;
+        if !branch26_reaches(entry, target) {
+            return Err(format!(
+                "branch island entry 0x{entry:x} does not reach 0x{target:x} (text over 256 MiB?)"
+            ));
+        }
+        let delta = (target as i64) - (entry as i64);
+        write_u32_at(&mut out, entry as usize, enc_b(false, (delta >> 2) as i32));
+    }
+
     // Apply all static relocations and emit .rela.dyn entries.
     let mut rela_dyn: Vec<RawRela> = Vec::with_capacity(rela_dyn_count);
     for &(u_idx, s_idx) in exec_secs
@@ -626,14 +772,22 @@ pub fn link_aarch64_et_dyn(
                         write_i32_at(&mut out, site_off, delta as i32);
                     }
                     R_AARCH64_CALL26 | R_AARCH64_JUMP26 => {
-                        let delta = (target_vaddr as i64) - (site_vaddr as i64);
-                        let imm26 = delta >> 2;
-                        if (delta & 3) != 0 || !(-(1 << 25)..(1 << 25)).contains(&imm26) {
-                            return Err(format!(
-                                "branch26 out of range ({delta}) to '{}'",
-                                rel.sym_name
-                            ));
+                        let mut delta = (target_vaddr as i64) - (site_vaddr as i64);
+                        if !branch26_reaches(site_vaddr, target_vaddr) {
+                            let Some(entry) = island_entry(
+                                island_vaddr,
+                                &island_entries,
+                                site_vaddr,
+                                target_vaddr,
+                            ) else {
+                                return Err(format!(
+                                    "branch26 out of range ({delta}) to '{}'",
+                                    rel.sym_name
+                                ));
+                            };
+                            delta = (entry as i64) - (site_vaddr as i64);
                         }
+                        let imm26 = delta >> 2;
                         let w = enc_b(rel.r_type == R_AARCH64_CALL26, imm26 as i32);
                         write_u32_at(&mut out, site_off, w);
                     }
@@ -732,14 +886,19 @@ pub fn link_aarch64_et_dyn(
                     R_AARCH64_CALL26 | R_AARCH64_JUMP26 => {
                         let p_idx = plt_idx_map[&rel.sym_name];
                         let stub_vaddr = plt_vaddr + (p_idx as u64) * PLT_ENTRY_SIZE;
-                        let delta = (stub_vaddr as i64) - (site_vaddr as i64);
-                        let imm26 = delta >> 2;
-                        if (delta & 3) != 0 || !(-(1 << 25)..(1 << 25)).contains(&imm26) {
-                            return Err(format!(
-                                "branch26 to PLT stub out of range ({delta}) for '{}'",
-                                rel.sym_name
-                            ));
+                        let mut delta = (stub_vaddr as i64) - (site_vaddr as i64);
+                        if !branch26_reaches(site_vaddr, stub_vaddr) {
+                            let Some(entry) =
+                                island_entry(island_vaddr, &island_entries, site_vaddr, stub_vaddr)
+                            else {
+                                return Err(format!(
+                                    "branch26 to PLT stub out of range ({delta}) for '{}'",
+                                    rel.sym_name
+                                ));
+                            };
+                            delta = (entry as i64) - (site_vaddr as i64);
                         }
+                        let imm26 = delta >> 2;
                         let w = enc_b(rel.r_type == R_AARCH64_CALL26, imm26 as i32);
                         write_u32_at(&mut out, site_off, w);
                     }

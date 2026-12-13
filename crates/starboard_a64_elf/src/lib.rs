@@ -214,4 +214,112 @@ sample_fn:
         // Verify internal_callee is NOT leaked into .dynstr (it's STV_HIDDEN).
         assert!(!so.windows(b"internal_callee\0".len()).any(|w| w == b"internal_callee\0"));
     }
+
+    /// The destination of the B/BL at `vaddr` (and whether it is a BL).
+    fn branch_at(so: &[u8], vaddr: u64) -> (u64, bool) {
+        let w = u32::from_le_bytes(so[vaddr as usize..vaddr as usize + 4].try_into().unwrap());
+        assert_eq!(w & 0x7C00_0000, 0x1400_0000, "not a B/BL at 0x{vaddr:x}: 0x{w:08x}");
+        let imm = (((w & 0x03FF_FFFF) << 6) as i32 >> 4) as i64;
+        ((vaddr as i64 + imm) as u64, (w & 0x8000_0000) != 0)
+    }
+
+    #[test]
+    fn link_et_dyn_far_branches_go_through_a_branch_island() {
+        // near_entry: `bl far_target; ret`. far_target, about 144 MiB later:
+        // `bl host_helper` (PLT, before the text) and `b near_entry`.
+        let mut u0 = A64ObjectBuilder::new();
+        u0.switch_text();
+        let far_sym = u0.intern_sym("far_target");
+        let near = u0.define_func_sym("near_entry", false);
+        u0.bl_sym(far_sym);
+        u0.emit_u32(encode::enc_br_blr_ret(2, 30));
+        u0.end_sym_size(near);
+        let unit0 = u0.into_compiled_unit().expect("unit0");
+        let filler = || CompiledObjectUnit {
+            sections: vec![elf64::ElfSection {
+                name: ".text".into(),
+                sh_type: elf64::SHT_PROGBITS,
+                sh_flags: elf64::SHF_ALLOC | elf64::SHF_EXECINSTR,
+                align: 4,
+                data: vec![0u8; 72 << 20],
+                relocs: Vec::new(),
+            }],
+            symbols: Vec::new(),
+            fdes: Vec::new(),
+        };
+        let mut u3 = A64ObjectBuilder::new();
+        u3.switch_text();
+        let helper = u3.intern_sym("host_helper");
+        let back = u3.intern_sym("near_entry");
+        let far = u3.define_func_sym("far_target", false);
+        u3.bl_sym(helper);
+        u3.b_sym(back);
+        u3.end_sym_size(far);
+        let unit3 = u3.into_compiled_unit().expect("unit3");
+
+        let (so, stats) =
+            link_aarch64_et_dyn(&[unit0, filler(), filler(), unit3]).expect("link with an island");
+        assert_eq!(stats.rela_plt_count, 1);
+        // .dynsym follows the ELF and program headers; exports are sorted by name.
+        let dynsym = (64 + 3 * 56 + 7) / 8 * 8;
+        let value = |i: usize| {
+            u64::from_le_bytes(so[dynsym + 24 * i + 8..dynsym + 24 * i + 16].try_into().unwrap())
+        };
+        let (far_vaddr, near_vaddr) = (value(1), value(2));
+        assert!(far_vaddr - near_vaddr > 128 << 20, "the test needs a far branch");
+
+        // BL near -> island entry -> B far_target (x30 is the BL's own return address).
+        let (entry, is_bl) = branch_at(&so, near_vaddr);
+        assert!(is_bl && entry > near_vaddr && entry < far_vaddr);
+        assert_eq!(branch_at(&so, entry), (far_vaddr, false));
+        // BL host_helper -> island entry -> B to the PLT stub before the text.
+        let (entry, is_bl) = branch_at(&so, far_vaddr);
+        assert!(is_bl && entry > near_vaddr && entry < far_vaddr);
+        let (stub, is_bl) = branch_at(&so, entry);
+        assert!(!is_bl && stub < near_vaddr);
+        // B near_entry -> island entry -> B near_entry.
+        let (entry, is_bl) = branch_at(&so, far_vaddr + 4);
+        assert!(!is_bl && entry > near_vaddr && entry < far_vaddr);
+        assert_eq!(branch_at(&so, entry), (near_vaddr, false));
+    }
+
+    #[test]
+    fn link_et_dyn_without_far_branches_has_no_island() {
+        // The same calls 8 MiB apart: direct branches, and the text is the sections only.
+        let mut u0 = A64ObjectBuilder::new();
+        u0.switch_text();
+        let far_sym = u0.intern_sym("far_target");
+        let near = u0.define_func_sym("near_entry", false);
+        u0.bl_sym(far_sym);
+        u0.emit_u32(encode::enc_br_blr_ret(2, 30));
+        u0.end_sym_size(near);
+        let unit0 = u0.into_compiled_unit().expect("unit0");
+        let filler = CompiledObjectUnit {
+            sections: vec![elf64::ElfSection {
+                name: ".text".into(),
+                sh_type: elf64::SHT_PROGBITS,
+                sh_flags: elf64::SHF_ALLOC | elf64::SHF_EXECINSTR,
+                align: 4,
+                data: vec![0u8; 8 << 20],
+                relocs: Vec::new(),
+            }],
+            symbols: Vec::new(),
+            fdes: Vec::new(),
+        };
+        let mut u2 = A64ObjectBuilder::new();
+        u2.switch_text();
+        let far = u2.define_func_sym("far_target", false);
+        u2.emit_u32(encode::enc_br_blr_ret(2, 30));
+        u2.end_sym_size(far);
+        let unit2 = u2.into_compiled_unit().expect("unit2");
+        let (so, _) = link_aarch64_et_dyn(&[unit0, filler, unit2]).expect("link");
+        let dynsym = (64 + 3 * 56 + 7) / 8 * 8;
+        let value = |i: usize| {
+            u64::from_le_bytes(so[dynsym + 24 * i + 8..dynsym + 24 * i + 16].try_into().unwrap())
+        };
+        let (far_vaddr, near_vaddr) = (value(1), value(2));
+        assert_eq!(branch_at(&so, near_vaddr), (far_vaddr, true));
+        // No island between them: only the sections and their alignment.
+        assert!(far_vaddr - near_vaddr < 8 + (8 << 20) + 16);
+    }
 }
