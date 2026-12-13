@@ -2882,7 +2882,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.end_cond(skip);
                 return;
             }
-            self.emit_single_memory(raw, pc, false);
+            self.emit_single_memory(raw, pc, crate::emitter::LdrPcMode::Disallowed);
             self.end_cond(skip);
             return;
         }

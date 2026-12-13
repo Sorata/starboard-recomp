@@ -6,7 +6,7 @@ use starboard_a64_elf::encode::ShiftKind;
 
 use crate::abi::*;
 use crate::emit_ops::*;
-use crate::emitter::{emit_a64_ldr_imm, emit_a64_str_imm, rcache_delta_ok, FnEmitter, WtlbSlot};
+use crate::emitter::{emit_a64_ldr_imm, emit_a64_str_imm, rcache_delta_ok, FnEmitter, LdrPcMode, WtlbSlot};
 use crate::helpers::ShardHelper;
 
 impl<'a, 'b> FnEmitter<'a, 'b> {
@@ -1997,7 +1997,73 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         true
     }
 
-    pub fn emit_single_memory(&mut self, raw: u32, pc: u32, allow_pc_load: bool) {
+    /// CZ-1: Dispatch a loaded target PC in `w0` for `LDR{cond} pc, ...` (stack-pop return,
+    /// fast indirect call, fast indirect tail via `gSm3dlAotFastEntryCache`, or PC switch).
+    fn emit_ldr_pc_dispatch(
+        &mut self,
+        raw: u32,
+        pc: u32,
+        writeback: bool,
+        rn: u8,
+        ldr_pc_mode: LdrPcMode,
+    ) {
+        if writeback {
+            self.emit_store_guest_reg(14, rn);
+        }
+        if crate::emitter::is_ldr_pc_stack_pop(raw) {
+            // BE1b: `LDR{cond} pc, [sp], #imm` is a stack-pop return (Kind = 0),
+            // not an intra-function PC switch.
+            self.hot().mov_w(9, 0);
+            self.emit_return_flow_reg(0, 9);
+            return;
+        }
+        match ldr_pc_mode {
+            LdrPcMode::IndirectCall(return_pc) => {
+                let cond = (raw >> 28) & 0xF;
+                if self.fast_indirect {
+                    self.x3_gen_valid = false;
+                    self.hot().mov_w(3, 0);
+                } else {
+                    self.hot().mov_w(14, 0);
+                }
+                self.emit_indirect_call_w14(pc, cond, return_pc);
+            }
+            LdrPcMode::IndirectTail { flags_tail_ok } => {
+                self.hot().mov_w(9, 0);
+                if self.force_branch_returns {
+                    self.emit_return_flow_reg(1, 9);
+                } else {
+                    let ind_tail_flags_dead = flags_tail_ok
+                        && self.fast_abi
+                        && self.return_flags_dead
+                        && self.ctx.callee_flags.map_or(false, |cf| cf.indirect_tail_flags == 0);
+                    let nf = self.uses_flags
+                        && !self.ctx.cfg.block_entry_hooks
+                        && (!self.flags_dirty_in_block || ind_tail_flags_dead);
+                    let tlbl = self.tail_ind_label(nf);
+                    if nf {
+                        if self.in_cond_depth == 0 {
+                            self.nzcv_in_hw_only = false;
+                            self.hw_nzcv_valid = false;
+                            self.hw_nz_valid = false;
+                        }
+                        self.hot().b_lbl(tlbl);
+                    } else {
+                        self.emit_materialize_nzcv();
+                        self.hot().b_lbl(tlbl);
+                    }
+                }
+            }
+            LdrPcMode::PcSwitch | LdrPcMode::Disallowed => {
+                self.hot().mov_w(10, 0);
+                let mut targets: Vec<u32> = self.block_pcs.iter().copied().collect();
+                targets.sort_unstable();
+                self.emit_pc_switch(10, &targets, true);
+            }
+        }
+    }
+
+    pub fn emit_single_memory(&mut self, raw: u32, pc: u32, ldr_pc_mode: LdrPcMode) {
         let reg_offset = (raw & (1 << 25)) != 0;
         let pre_index = (raw & (1 << 24)) != 0;
         let add_offset = (raw & (1 << 23)) != 0;
@@ -2015,7 +2081,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 && !reg_offset
                 && pre_index
                 && !writeback
-                && !(rd == 15 && (!allow_pc_load || byte_xfer))
+                && !(rd == 15 && (ldr_pc_mode == LdrPcMode::Disallowed || byte_xfer))
             {
                 let imm = raw & 0xFFF;
                 let addr = if add_offset {
@@ -2048,7 +2114,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && pre_index
             && !writeback
             && rn != 15
-            && rd != 15
+            && (rd != 15 || (load && !byte_xfer && ldr_pc_mode != LdrPcMode::Disallowed))
         {
             let imm = (raw & 0xFFF) as i32;
             let off = if add_offset { imm } else { -imm };
@@ -2061,9 +2127,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 .filter(|&(_, d)| (-4095..=4095).contains(&(off + d)))
                 .map_or((rn, off), |(ar, d)| (ar, off + d));
             if load {
-                let dst_w = self.pick_load_dst_scratch(rd);
+                let dst_w = if rd == 15 { 0 } else { self.pick_load_dst_scratch(rd) };
                 if self.try_emit_cached_read(size, pc, cache_rn, cache_off, dst_w, None, false) {
-                    self.commit_dst(dst_w, rd);
+                    if rd == 15 {
+                        self.emit_ldr_pc_dispatch(raw, pc, false, rn, ldr_pc_mode);
+                    } else {
+                        self.commit_dst(dst_w, rd);
+                    }
                     return;
                 }
             } else if self.can_hit_wcache(size, cache_rn, cache_off) {
@@ -2595,20 +2665,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                 }
             } else {
-                if writeback {
-                    self.emit_store_guest_reg(14, rn);
-                }
-                if crate::emitter::is_ldr_pc_stack_pop(raw) {
-                    // BE1b: `LDR{cond} pc, [sp], #imm` is a stack-pop return (Kind = 0),
-                    // not an intra-function PC switch.
-                    self.hot().mov_w(9, 0);
-                    self.emit_return_flow_reg(0, 9);
-                } else {
-                    self.hot().mov_w(10, 0);
-                    let mut targets: Vec<u32> = self.block_pcs.iter().copied().collect();
-                    targets.sort_unstable();
-                    self.emit_pc_switch(10, &targets, true);
-                }
+                self.emit_ldr_pc_dispatch(raw, pc, writeback, rn, ldr_pc_mode);
             }
         } else {
             // BD1: Reuse w0/w14 directly on seeding writes (fp_c != x0), or w14 on non-seeding writes

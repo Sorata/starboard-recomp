@@ -4482,3 +4482,241 @@ fn translated_cy1_indirect_preserved_and_rejected_callee() {
     }
     REGION_LEN.store(0, Ordering::Relaxed);
 }
+
+/// CZ-1: Verify fast indirect tail dispatch (`LDR{cond} pc, [rn, #imm]` and writeback `[rn, #imm]!`)
+/// and indirect call dispatch (`MOV lr, pc; LDR pc, [rn, #imm]` with `IndirectCall` + `Resume`),
+/// including `rcache` hit before `LDR pc`, predicated taken/fallthrough paths, and rejected targets.
+#[test]
+fn translated_cz1_ldr_pc_indirect_tail_and_call() {
+    let _g = exclusive();
+
+    let tail_pc = PROGRAM_BASE;           // 0x0010_0000: vtable tail call via LDR pc, [r12, #4] (hits rcache!)
+    let cond_tail_pc = PROGRAM_BASE + 0x20; // 0x0010_0020: CMP r1, #0; LDREQ pc, [r12, #4]; MOV r0, #77; BX lr
+    let wb_tail_pc = PROGRAM_BASE + 0x40;   // 0x0010_0040: LDR pc, [r12, #8]! (writeback updates r12)
+    let ind_call_pc = PROGRAM_BASE + 0x60;  // 0x0010_0060: PUSH {r4, lr}; MOV r4, #300; MOV lr, pc; LDR pc, [r12, #4]; ADD r0, r0, r4; POP {r4, pc}
+    let good_fn_pc = PROGRAM_BASE + 0xA0;   // 0x0010_00A0: ADD r0, r0, #55; BX lr
+    let wb_fn_pc = PROGRAM_BASE + 0xC0;     // 0x0010_00C0: ADD r0, r12, #1; BX lr (observes written-back r12!)
+    let bad_fn_pc = PROGRAM_BASE + 0xE0;    // 0x0010_00E0: ADD r4, r4, #9; ADD r0, r4, #1; BX lr (clobbers r4 -> indirect_reject_entries!)
+
+    // tail_pc: ldr r1, [r12, #0]; add r0, r0, r1; ldr pc, [r12, #4]
+    let f_tail = IrFunction {
+        entry: tail_pc,
+        name: "cz1_tail".into(),
+        symbol: "cz1_tail".into(),
+        direct_calls: vec![],
+        dispatch_entries: vec![tail_pc],
+        resume_entries: vec![],
+        can_be_indirect_target: true,
+        blocks: vec![IrBlock {
+            pc: tail_pc,
+            end_pc: tail_pc + 0x0C,
+            insns: vec![
+                IrInsn { pc: tail_pc + 0x00, raw: 0xE59C_1000 }, // ldr r1, [r12, #0]
+                IrInsn { pc: tail_pc + 0x04, raw: 0xE080_0001 }, // add r0, r0, r1
+                IrInsn { pc: tail_pc + 0x08, raw: 0xE59C_F004 }, // ldr pc, [r12, #4]
+            ],
+            successors: vec![IrEdge {
+                kind: EdgeKind::IndirectBranch,
+                site: tail_pc + 0x08,
+                target: None,
+                has_cond: false,
+            }],
+        }],
+    };
+
+    // cond_tail_pc: cmp r1, #0; ldreq pc, [r12, #4] | ft: mov r0, #77; bx lr
+    let cond_ft = cond_tail_pc + 0x08;
+    let f_cond_tail = IrFunction {
+        entry: cond_tail_pc,
+        name: "cz1_cond_tail".into(),
+        symbol: "cz1_cond_tail".into(),
+        direct_calls: vec![],
+        dispatch_entries: vec![cond_tail_pc],
+        resume_entries: vec![],
+        can_be_indirect_target: true,
+        blocks: vec![
+            IrBlock {
+                pc: cond_tail_pc,
+                end_pc: cond_ft,
+                insns: vec![
+                    IrInsn { pc: cond_tail_pc + 0x00, raw: 0xE351_0000 }, // cmp r1, #0
+                    IrInsn { pc: cond_tail_pc + 0x04, raw: 0x059C_F004 }, // ldreq pc, [r12, #4]
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::IndirectBranch, site: cond_tail_pc + 0x04, target: None, has_cond: true },
+                    IrEdge { kind: EdgeKind::Fallthrough, site: cond_tail_pc + 0x04, target: Some(cond_ft), has_cond: true },
+                ],
+            },
+            IrBlock {
+                pc: cond_ft,
+                end_pc: cond_ft + 0x08,
+                insns: vec![
+                    IrInsn { pc: cond_ft + 0x00, raw: 0xE3A0_004D }, // mov r0, #77
+                    IrInsn { pc: cond_ft + 0x04, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: cond_ft + 0x04, target: None, has_cond: false }],
+            },
+        ],
+    };
+
+    // wb_tail_pc: ldr pc, [r12, #8]!
+    let f_wb_tail = IrFunction {
+        entry: wb_tail_pc,
+        name: "cz1_wb_tail".into(),
+        symbol: "cz1_wb_tail".into(),
+        direct_calls: vec![],
+        dispatch_entries: vec![wb_tail_pc],
+        resume_entries: vec![],
+        can_be_indirect_target: true,
+        blocks: vec![IrBlock {
+            pc: wb_tail_pc,
+            end_pc: wb_tail_pc + 0x04,
+            insns: vec![
+                IrInsn { pc: wb_tail_pc + 0x00, raw: 0xE5BC_F008 }, // ldr pc, [r12, #8]!
+            ],
+            successors: vec![IrEdge {
+                kind: EdgeKind::IndirectBranch,
+                site: wb_tail_pc,
+                target: None,
+                has_cond: false,
+            }],
+        }],
+    };
+
+    // ind_call_pc: push {r4, lr}; mov r4, #300; mov lr, pc; ldr pc, [r12, #4] | resume: add r0, r0, r4; pop {r4, pc}
+    let ind_res = ind_call_pc + 0x10;
+    let f_ind_call = IrFunction {
+        entry: ind_call_pc,
+        name: "cz1_ind_call".into(),
+        symbol: "cz1_ind_call".into(),
+        direct_calls: vec![],
+        dispatch_entries: vec![ind_call_pc, ind_res],
+        resume_entries: vec![ind_res],
+        can_be_indirect_target: true,
+        blocks: vec![
+            IrBlock {
+                pc: ind_call_pc,
+                end_pc: ind_res,
+                insns: vec![
+                    IrInsn { pc: ind_call_pc + 0x00, raw: 0xE92D_4010 }, // push {r4, lr}
+                    IrInsn { pc: ind_call_pc + 0x04, raw: 0xE3A0_4F4B }, // mov r4, #300 (0x4B ror 30 = 0x12C)
+                    IrInsn { pc: ind_call_pc + 0x08, raw: 0xE1A0_E00F }, // mov lr, pc (-> ind_call_pc + 0x10)
+                    IrInsn { pc: ind_call_pc + 0x0C, raw: 0xE59C_F004 }, // ldr pc, [r12, #4]
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::IndirectCall, site: ind_call_pc + 0x0C, target: None, has_cond: false },
+                    IrEdge { kind: EdgeKind::Resume, site: ind_call_pc + 0x0C, target: Some(ind_res), has_cond: false },
+                ],
+            },
+            IrBlock {
+                pc: ind_res,
+                end_pc: ind_res + 0x08,
+                insns: vec![
+                    IrInsn { pc: ind_res + 0x00, raw: 0xE080_0004 }, // add r0, r0, r4
+                    IrInsn { pc: ind_res + 0x04, raw: 0xE8BD_8010 }, // pop {r4, pc}
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: ind_res + 0x04, target: None, has_cond: false }],
+            },
+        ],
+    };
+
+    let f_good = IrFunction {
+        entry: good_fn_pc,
+        name: "cz1_good".into(),
+        symbol: "cz1_good".into(),
+        direct_calls: vec![],
+        dispatch_entries: vec![good_fn_pc],
+        resume_entries: vec![],
+        can_be_indirect_target: true,
+        blocks: vec![IrBlock {
+            pc: good_fn_pc,
+            end_pc: good_fn_pc + 0x08,
+            insns: vec![
+                IrInsn { pc: good_fn_pc + 0x00, raw: 0xE280_0037 }, // add r0, r0, #55
+                IrInsn { pc: good_fn_pc + 0x04, raw: 0xE12F_FF1E }, // bx lr
+            ],
+            successors: vec![IrEdge { kind: EdgeKind::Return, site: good_fn_pc + 0x04, target: None, has_cond: false }],
+        }],
+    };
+
+    let f_wb_fn = IrFunction {
+        entry: wb_fn_pc,
+        name: "cz1_wb_fn".into(),
+        symbol: "cz1_wb_fn".into(),
+        direct_calls: vec![],
+        dispatch_entries: vec![wb_fn_pc],
+        resume_entries: vec![],
+        can_be_indirect_target: true,
+        blocks: vec![IrBlock {
+            pc: wb_fn_pc,
+            end_pc: wb_fn_pc + 0x08,
+            insns: vec![
+                IrInsn { pc: wb_fn_pc + 0x00, raw: 0xE28C_0001 }, // add r0, r12, #1
+                IrInsn { pc: wb_fn_pc + 0x04, raw: 0xE12F_FF1E }, // bx lr
+            ],
+            successors: vec![IrEdge { kind: EdgeKind::Return, site: wb_fn_pc + 0x04, target: None, has_cond: false }],
+        }],
+    };
+
+    let f_bad = IrFunction {
+        entry: bad_fn_pc,
+        name: "cz1_bad".into(),
+        symbol: "cz1_bad".into(),
+        direct_calls: vec![],
+        dispatch_entries: vec![bad_fn_pc],
+        resume_entries: vec![],
+        can_be_indirect_target: true,
+        blocks: vec![IrBlock {
+            pc: bad_fn_pc,
+            end_pc: bad_fn_pc + 0x0C,
+            insns: vec![
+                IrInsn { pc: bad_fn_pc + 0x00, raw: 0xE284_4009 }, // add r4, r4, #9
+                IrInsn { pc: bad_fn_pc + 0x04, raw: 0xE284_0001 }, // add r0, r4, #1
+                IrInsn { pc: bad_fn_pc + 0x08, raw: 0xE12F_FF1E }, // bx lr
+            ],
+            successors: vec![IrEdge { kind: EdgeKind::Return, site: bad_fn_pc + 0x08, target: None, has_cond: false }],
+        }],
+    };
+
+    let funcs = vec![f_tail, f_cond_tail, f_wb_tail, f_ind_call, f_good, f_wb_fn, f_bad];
+    let Some(mut m) = Machine::new_with_code(&funcs, true, Some((PROGRAM_BASE, &[]))) else { return };
+    let mut host = vec![0u8; 0x8000];
+    let mut pages = Vec::new();
+    m.map_region(FUZZ_GUEST, &mut host, &mut pages);
+
+    // Write vtable at FUZZ_GUEST + 0x100: [0]=10 (data), [4]=good_fn_pc, [8]=wb_fn_pc, [12]=bad_fn_pc
+    let vtab_good = FUZZ_GUEST + 0x100;
+    let vtab_bad = FUZZ_GUEST + 0x108; // [vtab_bad + 4] = bad_fn_pc
+    host[0x100..0x104].copy_from_slice(&10u32.to_le_bytes());
+    host[0x104..0x108].copy_from_slice(&good_fn_pc.to_le_bytes());
+    host[0x108..0x10C].copy_from_slice(&wb_fn_pc.to_le_bytes());
+    host[0x10C..0x110].copy_from_slice(&bad_fn_pc.to_le_bytes());
+
+    let cases: &[(&str, u32, u32, u32, u32, u32, u32)] = &[
+        ("tail_good_cold", tail_pc, 100, 0, vtab_good, 165, 0x1234),
+        ("tail_good_warm", tail_pc, 200, 0, vtab_good, 265, 0x1234),
+        ("cond_tail_taken", cond_tail_pc, 45, 0, vtab_good, 100, 0x1234),
+        ("cond_tail_skip", cond_tail_pc, 45, 1, vtab_good, 77, 0x1234),
+        ("wb_tail", wb_tail_pc, 0, 0, vtab_good, vtab_good + 9, 0x1234),
+        ("ind_call_good", ind_call_pc, 45, 0, vtab_good, 400, 0x1234),
+        ("ind_call_bad_rejected", ind_call_pc, 0, 0, vtab_bad, 619, 0x1234),
+    ];
+    for &(label, entry, r0, r1, r12, want_r0, want_r4) in cases {
+        let mut start = [0u32; 16];
+        start[0] = r0;
+        start[1] = r1;
+        start[4] = want_r4;
+        start[12] = r12;
+        start[13] = FUZZ_GUEST + 0x7F00;
+        start[14] = RETURN_PC;
+        m.set_start(&start, [false; 4], &[0u32; 32]);
+        let finished = m.run(entry, FZ);
+        assert!(finished, "{label}: run did not finish natively (last_flow={:#x})", m.last_flow);
+        let got = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+        assert_eq!((m.last_flow >> 32) as u32, RETURN_PC, "{label}: wrong return pc");
+        assert_eq!(got[0], want_r0, "{label}: r0 mismatch (got={}, want={})", got[0], want_r0);
+        assert_eq!(got[4], want_r4, "{label}: r4 mismatch (got={:#x}, want={:#x})", got[4], want_r4);
+        assert_eq!(got[13], FUZZ_GUEST + 0x7F00, "{label}: sp unbalanced");
+    }
+    REGION_LEN.store(0, Ordering::Relaxed);
+}

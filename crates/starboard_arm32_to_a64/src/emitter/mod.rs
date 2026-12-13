@@ -4033,6 +4033,47 @@ struct StreamByte0Plan {
     inline_b1: Option<(u32, u32, u32)>,
 }
 
+/// CZ-1: Dispatch mode for terminal `LDR pc, ...` loads (`rd == 15`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LdrPcMode {
+    /// Non-control path (`rd == 15` must not occur).
+    Disallowed,
+    /// Intra-function jump-table switch or conservative fallback (`emit_pc_switch`).
+    PcSwitch,
+    /// Virtual/function-pointer indirect call with explicit `lr` (`IndirectCall` + `Resume(return_pc)`).
+    IndirectCall(u32),
+    /// Virtual/function-pointer tail call routed through `tail_ind_label` (`gSm3dlAotFastEntryCache`).
+    IndirectTail { flags_tail_ok: bool },
+}
+
+/// CZ-1: Classify a terminal `LDR pc, ...` block instruction (`op26 == 1`, not media, load, `rd == 15`).
+pub fn block_ldr_pc_mode(block: &IrBlock, raw: u32) -> LdrPcMode {
+    let rn = ((raw >> 16) & 0xF) as u8;
+    let reg_offset = (raw & (1 << 25)) != 0;
+    let byte_xfer = (raw & (1 << 22)) != 0;
+    let is_switch = block.successors.iter().any(|e| e.kind == EdgeKind::SwitchCase);
+    if byte_xfer || is_ldr_pc_stack_pop(raw) || is_switch || rn == 15 || rn == 13 {
+        return LdrPcMode::PcSwitch;
+    }
+    let has_ind_call = block.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall);
+    let resume_target = block
+        .successors
+        .iter()
+        .find(|e| e.kind == EdgeKind::Resume)
+        .and_then(|e| e.target);
+    if has_ind_call {
+        if let Some(ret_pc) = resume_target {
+            return LdrPcMode::IndirectCall(ret_pc);
+        }
+    }
+    if block.successors.iter().any(|e| e.kind == EdgeKind::Resume) {
+        return LdrPcMode::PcSwitch;
+    }
+    LdrPcMode::IndirectTail {
+        flags_tail_ok: !reg_offset,
+    }
+}
+
 /// CN-2 + CP-2: Loop-carried 1-or-2-slot zero-stamp write-page TLB (`wtlb`) storage assignment.
 /// Write-generation stamping runs ONCE per 4 KiB page inside `ShardHelper::WtlbResolveStamp`,
 /// so `fp` is never held in a register and both promoted slots stay in GPRs (`x2`/`x1`).
@@ -4380,7 +4421,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                 && ((lr >> 12) & 0xF) == 15
                                 && (lr & (1 << 20)) == 0
                                 && blk.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall)
-                                && blk.successors.iter().any(|e| e.kind == EdgeKind::Resume && e.target.is_some())))
+                                && blk.successors.iter().any(|e| e.kind == EdgeKind::Resume && e.target.is_some()))
+                            || ((lr & 0x0C00_0000) == 0x0400_0000
+                                && (lr & 0x0200_0010) != 0x0200_0010
+                                && (lr & (1 << 20)) != 0
+                                && ((lr >> 12) & 0xF) == 15
+                                && matches!(block_ldr_pc_mode(blk, lr), LdrPcMode::IndirectCall(_))))
                     {
                         is_uncond_call = true;
                         uncond_call_blocks.insert(bpc);
@@ -4942,8 +4988,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             b.insns.last().map_or(false, |ins| {
                 (ins.raw >> 28) != 0xF
                     && (ins.raw & 0x0C10_0000) == 0x0410_0000
+                    && (ins.raw & 0x0200_0010) != 0x0200_0010
                     && ((ins.raw >> 12) & 0xF) == 15
                     && !is_ldr_pc_stack_pop(ins.raw)
+                    && block_ldr_pc_mode(b, ins.raw) == LdrPcMode::PcSwitch
             })
         });
         let small_function = range_mode != RangeMode::Large;
@@ -5435,6 +5483,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             let is_ind_call = blk.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall)
                                 && blk.successors.iter().any(|e| e.kind == EdgeKind::Resume && e.target.is_some());
                             if is_ind_call {
+                                let (_, gw, _, _, _) = crate::program_info::insn_gpr_vfp_rw(raw);
+                                dg |= gw & prom_gpr_mask;
                                 let entry = call_dirty_in.entry(ins.pc).or_insert((0, 0));
                                 entry.0 |= dg;
                                 entry.1 |= dv;
@@ -9885,7 +9935,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let need_sw_exit = self.cur_sw_deferred_hdr.map_or(false, |hpc| {
                 self.sw_deferred_blk_to_hdr.get(&target) != Some(&hpc)
             });
-            if self.next_block_pc == Some(target) {
+            if self.in_cond_depth == 0 && self.next_block_pc == Some(target) {
                 if need_sw_exit {
                     let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
                     self.emit_hot_sw_deferred_flush(fp_c);

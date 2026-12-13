@@ -101,7 +101,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hw_nzcv_valid = false;
                 self.hw_nz_valid = false;
             }
-            if self.next_block_pc == Some(target) {
+            if self.in_cond_depth == 0 && self.next_block_pc == Some(target) {
                 return;
             }
             let lbl = self.branch_target_label(target);
@@ -1427,7 +1427,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.begin_cond(raw, false)
             };
             if !self.try_emit_direct_ldr_pc_switch(raw, pc) {
-                self.emit_single_memory(raw, pc, true);
+                let mode = crate::emitter::block_ldr_pc_mode(block, raw);
+                self.emit_single_memory(raw, pc, mode);
             }
             self.end_cond(skip);
             if cond != 0xE {
@@ -1658,10 +1659,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
     }
 
-    /// BE1a: Shared indirect-call emission for `ADD pc, rn, op2` and `MOV pc, op2` with
-    /// `EdgeKind::IndirectCall` + `EdgeKind::Resume`. Caller places target PC in `w14` and
-    /// guest `r14` (`lr`) was already written by the guest's preceding instruction.
-    fn emit_indirect_call_w14(&mut self, pc: u32, cond: u32, return_pc: u32) {
+    /// BE1a + CZ-1: Shared indirect-call emission for `ADD pc, rn, op2`, `MOV pc, op2`, and
+    /// `LDR pc, [rn, ...]` with `EdgeKind::IndirectCall` + `EdgeKind::Resume`. Caller places
+    /// target PC in `w3` (when `fast_indirect`) or `w14`, and guest `r14` (`lr`) was already written.
+    pub(crate) fn emit_indirect_call_w14(&mut self, pc: u32, cond: u32, return_pc: u32) {
         let (dirty_g, dirty_v) = if self.fast_abi && !self.ctx.cfg.block_entry_hooks {
             self.call_dirty_in
                 .get(&pc)
@@ -2185,7 +2186,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hot().bind(fallback_lbl);
         self.clear_recent();
         self.clear_mem_caches();
-        self.emit_single_memory(raw, pc, true);
+        self.emit_single_memory(raw, pc, crate::emitter::LdrPcMode::PcSwitch);
 
         self.scratch.cold.align(4);
         self.scratch.cold.bind(jtab_lbl);
