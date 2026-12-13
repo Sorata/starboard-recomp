@@ -1271,9 +1271,33 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return;
         }
 
-        // MOV pc, op2 (BE1a: handle IndirectCall+Resume and non-LR indirect tail branches)
+        // MOV pc, op2 (BE1a + CU-3: handle IndirectCall+Resume, BK3b cond LR return, and BN4 indirect tail)
         if (raw & 0x0C00_0000) == 0 && ((raw >> 21) & 0xF) == 0xD && ((raw >> 12) & 0xF) == 15 {
             let is_link_return = (raw & 0x0200_0FFF) == 0x0000_000E;
+            if is_link_return
+                && (raw & (1 << 20)) == 0
+                && cond < 0xE
+                && !self.ctx.cfg.block_entry_hooks
+                && self.small_function
+                && self.nzcv_in_hw_only
+                && self.return_flags_dead
+            {
+                let ft_pc = pc.wrapping_add(4);
+                if self.block_live_in.get(&ft_pc).copied().unwrap_or(0xF) == 0 {
+                    let skip = self.new_label();
+                    self.scratch.body.b_cond_lbl(invert_cond(cond), skip);
+                    self.nzcv_in_hw_only = false;
+                    self.hw_nzcv_valid = false;
+                    self.hw_nz_valid = false;
+                    self.hw_cond_test = None;
+                    self.clear_recent();
+                    self.emit_return_lr_fast(pc);
+                    self.hot().bind(skip);
+                    self.clear_recent();
+                    self.emit_goto_or_branch(ft_pc);
+                    return;
+                }
+            }
             let indirect_call = !is_link_return
                 && (raw & (1 << 20)) == 0
                 && block.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall)
@@ -1307,9 +1331,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.emit_return_flow_reg(1, 9);
             } else {
                 self.emit_operand2(raw, pc, 9, None);
+                let ind_tail_flags_dead = self.fast_abi
+                    && self.return_flags_dead
+                    && self.ctx.callee_flags.map_or(false, |cf| cf.indirect_tail_flags == 0);
                 let nf = self.uses_flags
                     && !self.ctx.cfg.block_entry_hooks
-                    && !self.flags_dirty_in_block;
+                    && (!self.flags_dirty_in_block || ind_tail_flags_dead);
                 let tlbl = self.tail_ind_label(nf);
                 if nf {
                     if self.in_cond_depth == 0 {
@@ -1458,9 +1485,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return false;
         }
         block.successors.iter().all(|e| match e.kind {
-            EdgeKind::Fallthrough | EdgeKind::Branch | EdgeKind::Resume => e
+            EdgeKind::Fallthrough | EdgeKind::Resume => e
                 .target
                 .is_some_and(|t| self.block_live_in.get(&t).copied().unwrap_or(0xF) == 0),
+            EdgeKind::Branch => e.target.is_some_and(|t| {
+                if self.block_pcs.contains(&t) {
+                    self.block_live_in.get(&t).copied().unwrap_or(0xF) == 0
+                } else {
+                    !self.force_branch_returns
+                        && self.ctx.function_symbols.contains_key(&t)
+                        && self
+                            .ctx
+                            .callee_flags
+                            .is_some_and(|cf| cf.entry_live.get(&t).copied().unwrap_or(0xF) == 0)
+                }
+            }),
             EdgeKind::Return => self.return_flags_dead,
             EdgeKind::IndirectCall => {
                 self.fast_abi
@@ -1477,7 +1516,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         .callee_flags
                         .is_some_and(|cf| cf.indirect_tail_flags == 0)
             }
-            EdgeKind::Call => e.target.is_some_and(|t| {
+            EdgeKind::Call | EdgeKind::DirectCall => e.target.is_some_and(|t| {
                 self.ctx
                     .callee_flags
                     .is_some_and(|cf| cf.entry_live.get(&t).copied().unwrap_or(0xF) == 0)

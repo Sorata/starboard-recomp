@@ -1055,7 +1055,8 @@ pub fn compute_asm_program_info_with_ext(
     let mut stack_pres_g = vec![0u16; n];
     let mut stack_pres_v = vec![0u32; n];
     let mut stack_ret_lr = vec![false; n];
-    let mut stack_tail_deps: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut stack_pres_tail_deps: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut stack_lr_tail_deps: Vec<Vec<usize>> = vec![Vec::new(); n];
 
     for (fi, func) in functions.iter().enumerate() {
         if let Some(leaf) = classify_inline_leaf(func, external_entries) {
@@ -1067,13 +1068,10 @@ pub fn compute_asm_program_info_with_ext(
         let sp_info = analyze_stack_preserved_regs(func, external_entries, &entry_to_idx);
         stack_pres_g[fi] = sp_info.gprs;
         stack_pres_v[fi] = sp_info.vfp;
+        stack_pres_tail_deps[fi] = sp_info.tail_deps;
         let lr_info = verify_returns_entry_lr(func, external_entries, &entry_to_idx);
-        stack_ret_lr[fi] = sp_info.returns_entry_lr || lr_info.verified;
-        stack_tail_deps[fi] = if lr_info.verified && !sp_info.returns_entry_lr {
-            lr_info.tail_deps
-        } else {
-            sp_info.tail_deps
-        };
+        stack_ret_lr[fi] = lr_info.verified;
+        stack_lr_tail_deps[fi] = lr_info.tail_deps;
 
         let mut gr = 0u16;
         let mut gw = 0u16;
@@ -1349,7 +1347,7 @@ pub fn compute_asm_program_info_with_ext(
         }
         all_callees[fi] = cset;
         if stack_lr_cand && !lr_ok && !push_pop_lr_ok {
-            for &ti in &stack_tail_deps[fi] {
+            for &ti in &stack_lr_tail_deps[fi] {
                 ret_lr_tail_callers[ti].push(fi);
             }
         } else if lr_ok {
@@ -1480,7 +1478,7 @@ pub fn compute_asm_program_info_with_ext(
             }
             let mut from_stack_g = stack_pres_g[fi];
             let mut from_stack_v = stack_pres_v[fi];
-            for &ti in &stack_tail_deps[fi] {
+            for &ti in &stack_pres_tail_deps[fi] {
                 from_stack_g &= pres_g[ti];
                 from_stack_v &= pres_v[ti];
             }
@@ -1633,15 +1631,132 @@ pub fn compute_asm_program_info_with_ext(
 struct StackPreservedInfo {
     gprs: u16,
     vfp: u32,
-    returns_entry_lr: bool,
     tail_deps: Vec<usize>,
 }
 
-/// BJ3 + CB1 + CB2: Strict static stack-frame verifier returning `StackPreservedInfo`.
-/// Proves that `r4..r11` / `s16..s31` / `lr` slots are saved in the entry prologue to fixed
-/// `sp_entry`-relative stack slots, never modified via `[sp]` stores or escaping saved-area
-/// pointers, and restored from those exact stack slots on every return or direct tail-call exit
-/// (with `sp` balanced back to 0).
+/// Shared sound check for whether an `sp`-reading instruction `raw` at `sp_delta` cannot
+/// overwrite or escape a pointer overlapping the 4-byte saved stack slot `[slot_off, slot_off+4)`.
+fn check_sp_read_against_slot(raw: u32, sp_delta: i32, slot_off: i32) -> bool {
+    let cond = (raw >> 28) & 0xF;
+    if cond == 0xF {
+        return false;
+    }
+    let overlaps = |lo: i32, hi: i32| hi > slot_off && lo < slot_off + 4;
+    let top = (raw >> 26) & 3;
+    match top {
+        0 => {
+            if (raw & 0x0FFF_0FFF) == 0x01A0_000D {
+                !overlaps(sp_delta, sp_delta + 1)
+            } else if (raw & 0x0FEF_0000) == 0x028D_0000 {
+                let imm = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2) as i32;
+                let addr = sp_delta.wrapping_add(imm);
+                !overlaps(addr, addr + 1)
+            } else if (raw & 0x0FEF_0000) == 0x024D_0000 {
+                let imm = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2) as i32;
+                let addr = sp_delta.wrapping_sub(imm);
+                !overlaps(addr, addr + 1)
+            } else if ((raw & 0x0200_0000) != 0 || (raw & 0x90) != 0x90)
+                && (raw & 0x0190_0000) != 0x0100_0000
+                && matches!((raw >> 21) & 0xF, 0x8..=0xB)
+            {
+                true
+            } else if (raw & 0x0E00_0090) == 0x0000_0090
+                && (raw & 0x60) != 0
+                && (raw & 0x0180_00F0) != 0x0180_0090
+            {
+                let rn = (raw >> 16) & 0xF;
+                let op = (raw >> 5) & 3;
+                let enc_load = (raw & (1 << 20)) != 0;
+                let is_store = !enc_load && op != 2;
+                if is_store && rn == 13 {
+                    if (raw & (1 << 22)) != 0 && (raw & (1 << 24)) != 0 {
+                        let mag = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
+                        let off = if (raw & (1 << 23)) != 0 { mag } else { -mag };
+                        let sz = if op == 3 { 8 } else { 2 };
+                        !overlaps(sp_delta + off, sp_delta + off + sz)
+                    } else {
+                        false
+                    }
+                } else {
+                    rn == 13
+                }
+            } else {
+                false
+            }
+        }
+        1 => {
+            if (raw & 0x0200_0010) == 0x0200_0010 {
+                false
+            } else {
+                let rn = (raw >> 16) & 0xF;
+                let is_load = (raw & (1 << 20)) != 0;
+                if !is_load && rn == 13 {
+                    if (raw & (1 << 25)) == 0 && (raw & (1 << 24)) != 0 {
+                        let mag = (raw & 0xFFF) as i32;
+                        let off = if (raw & (1 << 23)) != 0 { mag } else { -mag };
+                        let sz = if (raw & (1 << 22)) != 0 { 1 } else { 4 };
+                        !overlaps(sp_delta + off, sp_delta + off + sz)
+                    } else {
+                        false
+                    }
+                } else {
+                    is_load && rn == 13
+                }
+            }
+        }
+        2 => {
+            if (raw & 0x0200_0000) == 0 && ((raw >> 16) & 0xF) == 13 {
+                if (raw & (1 << 20)) != 0 {
+                    true
+                } else if (raw & (1 << 21)) == 0 {
+                    // Non-writeback STM{IA/IB/DA/DB} sp, {regs}
+                    let cnt = (raw & 0xFFFF).count_ones() as i32;
+                    let p = (raw & (1 << 24)) != 0;
+                    let u = (raw & (1 << 23)) != 0;
+                    let lo = match (p, u) {
+                        (false, true) => sp_delta,
+                        (true, true) => sp_delta + 4,
+                        (false, false) => sp_delta - cnt * 4 + 4,
+                        (true, false) => sp_delta - cnt * 4,
+                    };
+                    !overlaps(lo, lo + cnt * 4)
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        _ => {
+            if (raw & 0x0F30_0E00) == 0x0D10_0A00 {
+                true
+            } else if (raw & 0x0F30_0E00) == 0x0D00_0A00 && ((raw >> 16) & 0xF) == 13 {
+                let mag = ((raw & 0xFF) * 4) as i32;
+                let off = if (raw & (1 << 23)) != 0 { mag } else { -mag };
+                let sz = if (raw & (1 << 8)) != 0 { 8 } else { 4 };
+                !overlaps(sp_delta + off, sp_delta + off + sz)
+            } else if (raw & 0x0E00_0E00) == 0x0C00_0A00 {
+                if (raw & (1 << 20)) != 0 {
+                    true
+                } else if ((raw >> 16) & 0xF) == 13 && (raw & 0x0FB0_0E00) == 0x0C80_0A00 {
+                    // Non-writeback VSTMIA sp, {...}
+                    let words = (raw & 0xFF) as i32;
+                    !overlaps(sp_delta, sp_delta + words * 4)
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// BJ3 + CB1 + CU1: Forward-dataflow callee-saved register preservation verifier returning
+/// `StackPreservedInfo`. Tracks `sp_delta` and each callee-saved register (`r4..r11`, `s16..s31`)
+/// across arbitrary CFGs including shrink-wrapped prologues, conditional epilogues, multi-step
+/// stack frames, `STR/LDR [sp, #imm]`, `VSTR/VLDR [sp, #imm]`, `LDR pc, [sp], #imm`, switches,
+/// `SVC`s, and direct/fallthrough tail calls.
 fn analyze_stack_preserved_regs(
     func: &IrFunction,
     external_entries: &HashSet<u32>,
@@ -1650,511 +1765,738 @@ fn analyze_stack_preserved_regs(
     let empty = || StackPreservedInfo {
         gprs: 0,
         vfp: 0,
-        returns_entry_lr: false,
         tail_deps: Vec::new(),
     };
     if external_entries.contains(&func.entry) || func.blocks.is_empty() {
         return empty();
     }
-    let entry_reentered = func
-        .blocks
-        .iter()
-        .any(|b| b.successors.iter().any(|e| e.target == Some(func.entry)));
-    if entry_reentered {
-        return empty();
+    let nb = func.blocks.len();
+    let mut pc_to_bi: HashMap<u32, usize> = HashMap::with_capacity(nb);
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        pc_to_bi.insert(blk.pc, bi);
     }
-    let Some(entry_blk) = func.blocks.iter().find(|b| b.pc == func.entry) else {
+    let Some(&entry_bi) = pc_to_bi.get(&func.entry) else {
         return empty();
     };
-    if entry_blk.insns.is_empty() {
-        return empty();
-    }
-    let block_pcs: HashSet<u32> = func.blocks.iter().map(|b| b.pc).collect();
 
-    // Scan entry prologue (up to 6 unconditional instructions) for PUSH/STR!, optional VPUSH,
-    // and optional SUB sp, sp, #imm, recording exact `sp_entry`-relative slot offsets.
-    let mut sp_delta: i32 = 0;
-    let mut g_slots: [Option<i32>; 12] = [None; 12];
-    let mut lr_slot: Option<i32> = None;
-    let mut v_slots: [Option<i32>; 32] = [None; 32];
-    let mut push_count = 0u8;
-    let mut saw_vpush = false;
-    let mut g_written_before_push = 0u16;
-    let mut v_written_before_vpush = 0u32;
-    let mut pro_end = 0usize;
-
-    for (ii, insn) in entry_blk.insns.iter().enumerate() {
-        let raw = insn.raw;
-        if (raw >> 28) != 0xE {
-            break;
-        }
-        // Unconditional PUSH {regs} (`STMDB sp!, {regs}` with sp=0, pc=0; allow up to 2 pushes)
-        if push_count < 2 && (raw & 0xFFFF_A000) == 0xE92D_0000 && (raw & 0xFFFF) != 0 {
-            let rmask = raw & 0xFFFF;
-            let cnt = rmask.count_ones() as i32;
-            sp_delta -= cnt * 4;
-            let mut off = sp_delta;
-            for r in 0..16usize {
-                if (rmask & (1u32 << r)) != 0 {
-                    if (4..=11).contains(&r)
-                        && g_slots[r].is_none()
-                        && (g_written_before_push & (1u16 << r)) == 0
-                    {
-                        g_slots[r] = Some(off);
-                    } else if r == 14
-                        && lr_slot.is_none()
-                        && (g_written_before_push & (1u16 << 14)) == 0
-                    {
-                        lr_slot = Some(off);
-                    }
-                    off += 4;
-                }
-            }
-            push_count += 1;
-            pro_end = ii + 1;
-            continue;
-        }
-        // Unconditional single-reg `STR r4..r11/lr, [sp, #-4]!`
-        if push_count == 0 && (raw & 0xFFFF_0FFF) == 0xE52D_0004 {
-            let rt = ((raw >> 12) & 0xF) as usize;
-            if (4..=11).contains(&rt) && (g_written_before_push & (1u16 << rt)) == 0 {
-                sp_delta -= 4;
-                g_slots[rt] = Some(sp_delta);
-                push_count = 1;
-                pro_end = ii + 1;
-                continue;
-            } else if rt == 14 && (g_written_before_push & (1u16 << 14)) == 0 {
-                sp_delta -= 4;
-                lr_slot = Some(sp_delta);
-                push_count = 1;
-                pro_end = ii + 1;
-                continue;
-            }
-        }
-        // Unconditional `VPUSH {s/d...}` (`ED2D_0A00` / `ED2D_0B00`)
-        if push_count > 0 && !saw_vpush && (raw & 0xFFBF_0E00) == 0xED2D_0A00 {
-            let is_dbl = (raw & (1 << 8)) != 0;
-            let hb = (raw & (1 << 22)) != 0;
-            let words = (raw & 0xFF) as usize;
-            let first = (((raw >> 12) & 0xF) * 2) as usize + if is_dbl { 0 } else if hb { 1 } else { 0 };
-            if !(is_dbl && hb) && words > 0 && first + words <= 32 {
-                sp_delta -= (words as i32) * 4;
-                for k in 0..words {
-                    let lane = first + k;
-                    if lane >= 16 && (v_written_before_vpush & (1u32 << lane)) == 0 {
-                        v_slots[lane] = Some(sp_delta + (k as i32) * 4);
-                    }
-                }
-                saw_vpush = true;
-                pro_end = ii + 1;
-                continue;
-            }
-        }
-        // Unconditional `SUB sp, sp, #imm`
-        if (raw & 0xFFFF_F000) == 0xE24D_D000 {
-            let imm = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2) as i32;
-            sp_delta -= imm;
-            pro_end = ii + 1;
-            continue;
-        }
-        if ii >= 5 {
-            break;
-        }
-        let (_, igw, _, ivw, imt) = insn_gpr_vfp_rw(raw);
-        let top = (raw >> 26) & 3;
-        if imt
-            || top == 2
-            || top == 3
-            || (igw & (1 << 13)) != 0
-            || insn_may_write_memory(raw)
-            || matches!(raw & 0x0FFF_FFF0, 0x012F_FF10 | 0x012F_FF30)
-            || (top == 0 && ((raw >> 12) & 0xF) == 15 && !matches!((raw >> 21) & 0xF, 0x8..=0xB))
-            || (top == 1 && ((raw >> 12) & 0xF) == 15)
-        {
-            break;
-        }
-        g_written_before_push |= igw;
-        v_written_before_vpush |= ivw;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RegState {
+        InReg,
+        OnStack { off: i32, in_reg: bool },
+        Top,
     }
 
-    if sp_delta == 0 {
-        return empty();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct PresState {
+        sp_delta: Option<i32>,
+        g: [RegState; 8],
+        v: [RegState; 16],
     }
 
-    let mut g_ok = 0u16;
-    let mut g_lo = i32::MAX;
-    let mut g_hi = i32::MIN;
-    for r in 4..=11usize {
-        if let Some(off) = g_slots[r] {
-            g_ok |= 1u16 << r;
-            g_lo = g_lo.min(off);
-            g_hi = g_hi.max(off + 4);
+    #[inline]
+    fn has_in_reg(r: RegState) -> bool {
+        matches!(r, RegState::InReg | RegState::OnStack { in_reg: true, .. })
+    }
+    #[inline]
+    fn demote_slot(r: RegState) -> RegState {
+        match r {
+            RegState::OnStack { in_reg: true, .. } => RegState::InReg,
+            RegState::OnStack { in_reg: false, .. } => RegState::Top,
+            other => other,
         }
     }
-    let mut lr_ok = lr_slot.is_some();
-    let (lr_lo, lr_hi) = match lr_slot {
-        Some(off) => (off, off + 4),
-        None => (i32::MAX, i32::MIN),
-    };
-    let mut v_ok = 0u32;
-    let mut v_lo = i32::MAX;
-    let mut v_hi = i32::MIN;
-    for l in 16..32usize {
-        if let Some(off) = v_slots[l] {
-            v_ok |= 1u32 << l;
-            v_lo = v_lo.min(off);
-            v_hi = v_hi.max(off + 4);
+    #[inline]
+    fn kill_reg(r: RegState) -> RegState {
+        match r {
+            RegState::InReg => RegState::Top,
+            RegState::OnStack { off, .. } => RegState::OnStack { off, in_reg: false },
+            RegState::Top => RegState::Top,
         }
     }
-
-    let check_epilogue = |insns: &[crate::ir::IrInsn], is_ret: bool, is_fallthrough_tail: bool| -> Option<(usize, u16, u32, bool)> {
-        let n_i = insns.len();
-        if n_i == 0 {
-            return None;
+    #[inline]
+    fn join_reg_same_sp(a: RegState, b: RegState) -> RegState {
+        if a == b {
+            return a;
         }
-        let tr = insns[n_i - 1].raw;
-        let cond = (tr >> 28) & 0xF;
-        if cond == 0xF {
-            return None;
+        match (a, b) {
+            (
+                RegState::OnStack { off: o1, in_reg: r1 },
+                RegState::OnStack { off: o2, in_reg: r2 },
+            ) if o1 == o2 => RegState::OnStack { off: o1, in_reg: r1 && r2 },
+            (RegState::InReg, RegState::OnStack { in_reg: true, .. })
+            | (RegState::OnStack { in_reg: true, .. }, RegState::InReg)
+            | (RegState::OnStack { in_reg: true, .. }, RegState::OnStack { in_reg: true, .. }) => {
+                RegState::InReg
+            }
+            _ => RegState::Top,
         }
-        let mut end_pos = n_i;
-        let mut ret_via_lr = false;
-        if is_ret {
-            if matches!(tr & 0x0FFF_FFFF, 0x012F_FF1E | 0x01A0_F00E) {
-                end_pos -= 1;
-                ret_via_lr = true;
-            } else if (tr & 0x0FFF_A000) == 0x08BD_8000 || (tr & 0x0FFF_FFFF) == 0x049D_F004 {
-                // POP {..., pc} or LDR pc, [sp], #4 is itself an SP op
-            } else {
-                return None;
+    }
+    fn join_state(a: PresState, b: PresState) -> PresState {
+        if a == b {
+            return a;
+        }
+        if a.sp_delta.is_some() && a.sp_delta == b.sp_delta {
+            let mut g = [RegState::Top; 8];
+            let mut v = [RegState::Top; 16];
+            for i in 0..8 {
+                g[i] = join_reg_same_sp(a.g[i], b.g[i]);
             }
-        } else if is_fallthrough_tail {
-            // CF1: Unconditional fallthrough into adjacent callee (`POP {..., lr}; [MOV/NOP]; <callee>`).
-            if cond != 0xE {
-                return None;
+            for i in 0..16 {
+                v[i] = join_reg_same_sp(a.v[i], b.v[i]);
             }
-            ret_via_lr = true;
+            PresState { sp_delta: a.sp_delta, g, v }
         } else {
-            // Tail branch `B{cond} target`
-            if (tr & 0x0F00_0000) != 0x0A00_0000 {
-                return None;
-            }
-            end_pos -= 1;
-            ret_via_lr = true;
-        }
-        let mut epi_ops: [u32; 6] = [0; 6];
-        let mut epi_len = 0usize;
-        let mut p = end_pos;
-        // CB1 + CF1: Allow up to 3 trailing scratch ALU / non-SP STR ops (same cond, not reading/
-        // writing sp, not writing r4..r11/lr/pc/VFP, no flag write if cond != 0xE) between
-        // POP/ADD sp and BX lr / B tail / fallthrough tail (e.g. `POP {r4..r6, lr}; MOV r0, r0; STR r1, [r0, #44]; BX lr`).
-        if ret_via_lr {
-            let mut scratch_skipped = 0usize;
-            while p > 0 && scratch_skipped < 3 {
-                let r = insns[p - 1].raw;
-                if ((r >> 28) & 0xF) != cond {
-                    break;
-                }
-                if (r & 0x0FFF_A000) == 0x08BD_0000
-                    || (r & 0x0FFF_0FFF) == 0x049D_0004
-                    || (r & 0x0FBF_0E00) == 0x0CBD_0A00
-                    || (r & 0x0FFF_F000) == 0x028D_D000
-                {
-                    break;
-                }
-                let top = (r >> 26) & 3;
-                let (igr, igw, _, ivw, imt) = insn_gpr_vfp_rw(r);
-                let is_pure_alu = (top == 0
-                    && !matches!(r & 0x0FFF_FFF0, 0x012F_FF10 | 0x012F_FF30)
-                    && !(((r >> 12) & 0xF) == 15 && !matches!((r >> 21) & 0xF, 0x8..=0xB)))
-                    || (top == 1 && (r & 0x0200_0010) == 0x0200_0010 && ((r >> 12) & 0xF) != 15);
-                let is_non_sp_str = top == 1
-                    && (r & 0x0200_0010) != 0x0200_0010
-                    && (r & (1 << 20)) == 0
-                    && ((r >> 16) & 0xF) != 13
-                    && ((r >> 12) & 0xF) != 15;
-                if (is_pure_alu || is_non_sp_str)
-                    && !imt
-                    && (is_non_sp_str || !insn_may_write_memory(r))
-                    && (igr & (1 << 13)) == 0
-                    && (igw & 0x6FF0) == 0
-                    && ivw == 0
-                    && (cond == 0xE || instruction_effects_raw(r).flag_writes == 0)
-                {
-                    p -= 1;
-                    scratch_skipped += 1;
+            let mut g = [RegState::Top; 8];
+            let mut v = [RegState::Top; 16];
+            for i in 0..8 {
+                let da = demote_slot(a.g[i]);
+                let db = demote_slot(b.g[i]);
+                g[i] = if da == RegState::InReg && db == RegState::InReg {
+                    RegState::InReg
                 } else {
-                    break;
+                    RegState::Top
+                };
+            }
+            for i in 0..16 {
+                let da = demote_slot(a.v[i]);
+                let db = demote_slot(b.v[i]);
+                v[i] = if da == RegState::InReg && db == RegState::InReg {
+                    RegState::InReg
+                } else {
+                    RegState::Top
+                };
+            }
+            PresState { sp_delta: None, g, v }
+        }
+    }
+    #[inline]
+    fn top_state() -> PresState {
+        PresState {
+            sp_delta: None,
+            g: [RegState::Top; 8],
+            v: [RegState::Top; 16],
+        }
+    }
+    #[inline]
+    fn demote_all_sp(st: &mut PresState) {
+        st.sp_delta = None;
+        for r in &mut st.g {
+            *r = demote_slot(*r);
+        }
+        for r in &mut st.v {
+            *r = demote_slot(*r);
+        }
+    }
+    #[inline]
+    fn demote_below_sp(st: &mut PresState, new_sp: i32) {
+        for r in &mut st.g {
+            if let RegState::OnStack { off, .. } = *r {
+                if off < new_sp {
+                    *r = demote_slot(*r);
                 }
             }
         }
-        while p > 0 && epi_len < 6 {
-            let r = insns[p - 1].raw;
-            if ((r >> 28) & 0xF) != cond {
-                break;
+        for r in &mut st.v {
+            if let RegState::OnStack { off, .. } = *r {
+                if off < new_sp {
+                    *r = demote_slot(*r);
+                }
             }
-            let is_pop_pc = (r & 0x0FFF_A000) == 0x08BD_8000 || (r & 0x0FFF_FFFF) == 0x049D_F004;
-            if is_pop_pc && (epi_len > 0 || ret_via_lr) {
-                break;
+        }
+    }
+    #[inline]
+    fn kill_overlapping_slots(st: &mut PresState, w_lo: i32, w_hi: i32) {
+        for r in &mut st.g {
+            if let RegState::OnStack { off, .. } = *r {
+                if w_hi > off && w_lo < off + 4 {
+                    *r = demote_slot(*r);
+                }
             }
-            if (r & 0x0FFF_A000) == 0x08BD_0000
-                || is_pop_pc
-                || (r & 0x0FFF_0FFF) == 0x049D_0004
-                || (r & 0x0FBF_0E00) == 0x0CBD_0A00
-                || (r & 0x0FFF_F000) == 0x028D_D000
+        }
+        for r in &mut st.v {
+            if let RegState::OnStack { off, .. } = *r {
+                if w_hi > off && w_lo < off + 4 {
+                    *r = demote_slot(*r);
+                }
+            }
+        }
+    }
+    #[inline]
+    fn kill_in_reg_keep_stack(mut st: PresState) -> PresState {
+        for r in &mut st.g {
+            *r = kill_reg(*r);
+        }
+        for r in &mut st.v {
+            *r = kill_reg(*r);
+        }
+        st
+    }
+
+    fn step_insn(mut st: PresState, raw: u32, is_call_or_ctrl_term: bool) -> PresState {
+        let cond = (raw >> 28) & 0xF;
+        if cond == 0xF {
+            if (raw & 0xFD70_F000) == 0xF550_F000
+                || raw == 0xF57F_F01F
+                || (raw & 0xFFFF_FFF0) == 0xF57F_F040
+                || (raw & 0xFFFF_FFF0) == 0xF57F_F050
+                || (raw & 0xFFFF_FFF0) == 0xF57F_F060
             {
-                epi_ops[epi_len] = r;
-                epi_len += 1;
-                p -= 1;
-            } else {
-                break;
+                return st;
             }
+            return top_state();
         }
-        let mut cur_sp = sp_delta;
-        let mut rest_g = 0u16;
-        let mut rest_v = 0u32;
-        let mut rest_lr = false;
-        let mut rest_pc = false;
-        for r in epi_ops[..epi_len].iter().rev().copied() {
-            if (r & 0x0FFF_F000) == 0x028D_D000 {
-                let imm = (r & 0xFF).rotate_right(((r >> 8) & 0xF) * 2) as i32;
-                cur_sp += imm;
-            } else if (r & 0x0FBF_0E00) == 0x0CBD_0A00 {
-                let is_dbl = (r & (1 << 8)) != 0;
-                let hb = (r & (1 << 22)) != 0;
-                let words = (r & 0xFF) as usize;
-                let first = (((r >> 12) & 0xF) * 2) as usize + if is_dbl { 0 } else if hb { 1 } else { 0 };
-                if (is_dbl && hb) || words == 0 || first + words > 32 {
-                    return None;
-                }
-                for k in 0..words {
-                    let lane = first + k;
-                    if lane >= 16 && v_slots[lane] == Some(cur_sp + (k as i32) * 4) {
-                        rest_v |= 1u32 << lane;
-                    }
-                }
-                cur_sp += (words as i32) * 4;
-            } else if (r & 0x0FFF_0FFF) == 0x049D_0004 {
-                let rt = ((r >> 12) & 0xF) as usize;
-                if (4..=11).contains(&rt) && g_slots[rt] == Some(cur_sp) {
-                    rest_g |= 1u16 << rt;
-                } else if rt == 14 {
-                    rest_lr = lr_slot == Some(cur_sp);
-                } else if rt == 15 {
-                    rest_pc = lr_slot == Some(cur_sp);
-                }
-                cur_sp += 4;
-            } else if (r & 0x0FFF_A000) == 0x08BD_0000 || (r & 0x0FFF_A000) == 0x08BD_8000 {
-                let rmask = r & 0xFFFF;
-                let mut off = cur_sp;
-                for reg in 0..16usize {
-                    if (rmask & (1u32 << reg)) != 0 {
-                        if (4..=11).contains(&reg) && g_slots[reg] == Some(off) {
-                            rest_g |= 1u16 << reg;
-                        } else if reg == 14 {
-                            rest_lr = lr_slot == Some(off);
-                        } else if reg == 15 {
-                            rest_pc = lr_slot == Some(off);
+        // SVC preserves sp and OnStack slots >= sp_delta, but may clobber unsaved regs (e.g. svcQueryMemory).
+        if (raw & 0x0F00_0000) == 0x0F00_0000 {
+            return kill_in_reg_keep_stack(st);
+        }
+        if cond == 0xE {
+            if let Some(d) = st.sp_delta {
+                // PUSH {regs} (`STMDB sp!, {regs}`, pc=0, sp=0)
+                if (raw & 0xFFFF_A000) == 0xE92D_0000 && (raw & 0xFFFF) != 0 {
+                    let rmask = raw & 0xFFFF;
+                    let cnt = rmask.count_ones() as i32;
+                    let Some(new_sp) = d.checked_sub(cnt * 4) else {
+                        demote_all_sp(&mut st);
+                        return st;
+                    };
+                    st.sp_delta = Some(new_sp);
+                    let mut off = new_sp;
+                    for r in 0..16usize {
+                        if (rmask & (1u32 << r)) != 0 {
+                            if (4..=11).contains(&r) && st.g[r - 4] == RegState::InReg {
+                                st.g[r - 4] = RegState::OnStack { off, in_reg: true };
+                            }
+                            off += 4;
                         }
-                        off += 4;
+                    }
+                    return st;
+                }
+                // STR Rt, [sp, #-imm]! (imm >= 4)
+                if (raw & 0xFFFF_0000) == 0xE52D_0000 && (raw & 0xFFF) >= 4 {
+                    let rt = ((raw >> 12) & 0xF) as usize;
+                    let imm = (raw & 0xFFF) as i32;
+                    let Some(new_sp) = d.checked_sub(imm) else {
+                        demote_all_sp(&mut st);
+                        return st;
+                    };
+                    st.sp_delta = Some(new_sp);
+                    if (4..=11).contains(&rt) && st.g[rt - 4] == RegState::InReg {
+                        st.g[rt - 4] = RegState::OnStack { off: new_sp, in_reg: true };
+                    }
+                    return st;
+                }
+                // VPUSH {s/d...}
+                if (raw & 0xFFBF_0E00) == 0xED2D_0A00 {
+                    let is_dbl = (raw & (1 << 8)) != 0;
+                    let hb = (raw & (1 << 22)) != 0;
+                    let words = (raw & 0xFF) as usize;
+                    let first = (((raw >> 12) & 0xF) * 2) as usize
+                        + if is_dbl { 0 } else if hb { 1 } else { 0 };
+                    if !(is_dbl && hb) && words > 0 && first + words <= 32 {
+                        if let Some(new_sp) = d.checked_sub((words as i32) * 4) {
+                            st.sp_delta = Some(new_sp);
+                            for k in 0..words {
+                                let lane = first + k;
+                                if lane >= 16 && st.v[lane - 16] == RegState::InReg {
+                                    st.v[lane - 16] = RegState::OnStack {
+                                        off: new_sp + (k as i32) * 4,
+                                        in_reg: true,
+                                    };
+                                }
+                            }
+                            return st;
+                        }
+                    }
+                    demote_all_sp(&mut st);
+                    return st;
+                }
+                // SUB sp, sp, #imm
+                if (raw & 0xFFFF_F000) == 0xE24D_D000 {
+                    let imm = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2) as i32;
+                    if let Some(new_sp) = d.checked_sub(imm) {
+                        st.sp_delta = Some(new_sp);
+                    } else {
+                        demote_all_sp(&mut st);
+                    }
+                    return st;
+                }
+                // ADD sp, sp, #imm
+                if (raw & 0xFFFF_F000) == 0xE28D_D000 {
+                    let imm = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2) as i32;
+                    if let Some(new_sp) = d.checked_add(imm) {
+                        st.sp_delta = Some(new_sp);
+                        demote_below_sp(&mut st, new_sp);
+                    } else {
+                        demote_all_sp(&mut st);
+                    }
+                    return st;
+                }
+                // POP {regs} without pc (`LDMIA sp!, {regs}`, pc=0, sp=0)
+                if (raw & 0xFFFF_A000) == 0xE8BD_0000 && (raw & 0xFFFF) != 0 {
+                    let rmask = raw & 0xFFFF;
+                    let cnt = rmask.count_ones() as i32;
+                    let Some(new_sp) = d.checked_add(cnt * 4) else {
+                        demote_all_sp(&mut st);
+                        for r in 4..=11usize {
+                            if (rmask & (1u32 << r)) != 0 {
+                                st.g[r - 4] = RegState::Top;
+                            }
+                        }
+                        return st;
+                    };
+                    let mut off = d;
+                    for r in 0..16usize {
+                        if (rmask & (1u32 << r)) != 0 {
+                            if (4..=11).contains(&r) {
+                                st.g[r - 4] = match st.g[r - 4] {
+                                    RegState::OnStack { off: s_off, .. } if s_off == off => {
+                                        RegState::OnStack { off: s_off, in_reg: true }
+                                    }
+                                    other => kill_reg(other),
+                                };
+                            }
+                            off += 4;
+                        }
+                    }
+                    st.sp_delta = Some(new_sp);
+                    demote_below_sp(&mut st, new_sp);
+                    return st;
+                }
+                // LDR Rt, [sp], #imm (rt != sp, rt != pc, imm >= 4)
+                if (raw & 0xFFFF_0000) == 0xE49D_0000 && (raw & 0xFFF) >= 4 {
+                    let rt = ((raw >> 12) & 0xF) as usize;
+                    if rt != 13 && rt != 15 {
+                        let imm = (raw & 0xFFF) as i32;
+                        let Some(new_sp) = d.checked_add(imm) else {
+                            demote_all_sp(&mut st);
+                            if (4..=11).contains(&rt) {
+                                st.g[rt - 4] = RegState::Top;
+                            }
+                            return st;
+                        };
+                        if (4..=11).contains(&rt) {
+                            st.g[rt - 4] = match st.g[rt - 4] {
+                                RegState::OnStack { off: s_off, .. } if s_off == d => {
+                                    RegState::OnStack { off: s_off, in_reg: true }
+                                }
+                                other => kill_reg(other),
+                            };
+                        }
+                        st.sp_delta = Some(new_sp);
+                        demote_below_sp(&mut st, new_sp);
+                        return st;
                     }
                 }
-                cur_sp = off;
+                // VPOP {s/d...}
+                if (raw & 0xFFBF_0E00) == 0xECBD_0A00 {
+                    let is_dbl = (raw & (1 << 8)) != 0;
+                    let hb = (raw & (1 << 22)) != 0;
+                    let words = (raw & 0xFF) as usize;
+                    let first = (((raw >> 12) & 0xF) * 2) as usize
+                        + if is_dbl { 0 } else if hb { 1 } else { 0 };
+                    if !(is_dbl && hb) && words > 0 && first + words <= 32 {
+                        if let Some(new_sp) = d.checked_add((words as i32) * 4) {
+                            for k in 0..words {
+                                let lane = first + k;
+                                if lane >= 16 {
+                                    let slot_addr = d + (k as i32) * 4;
+                                    st.v[lane - 16] = match st.v[lane - 16] {
+                                        RegState::OnStack { off: s_off, .. } if s_off == slot_addr => {
+                                            RegState::OnStack { off: s_off, in_reg: true }
+                                        }
+                                        other => kill_reg(other),
+                                    };
+                                }
+                            }
+                            st.sp_delta = Some(new_sp);
+                            demote_below_sp(&mut st, new_sp);
+                            return st;
+                        }
+                    }
+                    demote_all_sp(&mut st);
+                    st.v = [RegState::Top; 16];
+                    return st;
+                }
+                // STR Rt, [sp, #imm] (unsigned positive offset)
+                if (raw & 0xFFFF_0000) == 0xE58D_0000 {
+                    let rt = ((raw >> 12) & 0xF) as usize;
+                    let imm = (raw & 0xFFF) as i32;
+                    if let Some(w_off) = d.checked_add(imm) {
+                        kill_overlapping_slots(&mut st, w_off, w_off + 4);
+                        if (4..=11).contains(&rt) && st.g[rt - 4] == RegState::InReg {
+                            st.g[rt - 4] = RegState::OnStack { off: w_off, in_reg: true };
+                        }
+                        return st;
+                    }
+                }
+                // LDR Rt, [sp, #imm] (unsigned positive offset, rt != sp, rt != pc)
+                if (raw & 0xFFFF_0000) == 0xE59D_0000 {
+                    let rt = ((raw >> 12) & 0xF) as usize;
+                    if rt != 13 && rt != 15 {
+                        let imm = (raw & 0xFFF) as i32;
+                        if (4..=11).contains(&rt) {
+                            let r_off = d.checked_add(imm);
+                            st.g[rt - 4] = match st.g[rt - 4] {
+                                RegState::OnStack { off: s_off, .. } if Some(s_off) == r_off => {
+                                    RegState::OnStack { off: s_off, in_reg: true }
+                                }
+                                other => kill_reg(other),
+                            };
+                        }
+                        return st;
+                    }
+                }
+                // VSTR Sd/Dd, [sp, #imm] (unsigned positive offset)
+                if (raw & 0xFFBF_0E00) == 0xED8D_0A00 {
+                    let is_dbl = (raw & (1 << 8)) != 0;
+                    let hb = (raw & (1 << 22)) != 0;
+                    if !(is_dbl && hb) {
+                        let imm = ((raw & 0xFF) * 4) as i32;
+                        let sz = if is_dbl { 8 } else { 4 };
+                        if let Some(w_off) = d.checked_add(imm) {
+                            kill_overlapping_slots(&mut st, w_off, w_off + sz);
+                            let lane0 = (((raw >> 12) & 0xF) * 2) as usize
+                                + if is_dbl { 0 } else if hb { 1 } else { 0 };
+                            let n_lanes = if is_dbl { 2 } else { 1 };
+                            for k in 0..n_lanes {
+                                let lane = lane0 + k;
+                                if lane >= 16 && st.v[lane - 16] == RegState::InReg {
+                                    st.v[lane - 16] = RegState::OnStack {
+                                        off: w_off + (k as i32) * 4,
+                                        in_reg: true,
+                                    };
+                                }
+                            }
+                            return st;
+                        }
+                    }
+                }
+                // VLDR Sd/Dd, [sp, #imm] (unsigned positive offset)
+                if (raw & 0xFFBF_0E00) == 0xED9D_0A00 {
+                    let is_dbl = (raw & (1 << 8)) != 0;
+                    let hb = (raw & (1 << 22)) != 0;
+                    if !(is_dbl && hb) {
+                        let imm = ((raw & 0xFF) * 4) as i32;
+                        let r_off = d.checked_add(imm);
+                        let lane0 = (((raw >> 12) & 0xF) * 2) as usize
+                            + if is_dbl { 0 } else if hb { 1 } else { 0 };
+                        let n_lanes = if is_dbl { 2 } else { 1 };
+                        for k in 0..n_lanes {
+                            let lane = lane0 + k;
+                            if lane >= 16 {
+                                let want = r_off.map(|o| o + (k as i32) * 4);
+                                st.v[lane - 16] = match st.v[lane - 16] {
+                                    RegState::OnStack { off: s_off, .. } if Some(s_off) == want => {
+                                        RegState::OnStack { off: s_off, in_reg: true }
+                                    }
+                                    other => kill_reg(other),
+                                };
+                            }
+                        }
+                        return st;
+                    }
+                }
             }
         }
-        if cur_sp != 0 {
-            return None;
+
+        let (igr, igw, _, ivw, _) = insn_gpr_vfp_rw(raw);
+        if (igw & (1 << 13)) != 0 {
+            demote_all_sp(&mut st);
         }
-        let epi_lr_ok = if ret_via_lr { rest_lr } else { rest_pc };
-        Some((p, rest_g, rest_v, epi_lr_ok))
+        if (igr & (1 << 13)) != 0 {
+            if let Some(d) = st.sp_delta {
+                for r in &mut st.g {
+                    if let RegState::OnStack { off, .. } = *r {
+                        if !check_sp_read_against_slot(raw, d, off) {
+                            *r = demote_slot(*r);
+                        }
+                    }
+                }
+                for r in &mut st.v {
+                    if let RegState::OnStack { off, .. } = *r {
+                        if !check_sp_read_against_slot(raw, d, off) {
+                            *r = demote_slot(*r);
+                        }
+                    }
+                }
+            }
+        }
+        for r in 4..=11usize {
+            if (igw & (1u16 << r)) != 0 {
+                st.g[r - 4] = kill_reg(st.g[r - 4]);
+            }
+        }
+        for l in 16..32usize {
+            if (ivw & (1u32 << l)) != 0 {
+                st.v[l - 16] = kill_reg(st.v[l - 16]);
+            }
+        }
+        if !is_call_or_ctrl_term {
+            let top = (raw >> 26) & 3;
+            let writes_pc = (raw & 0x0E10_8000) == 0x0810_8000
+                || (raw & 0x0C10_F000) == 0x0410_F000
+                || (top == 0 && ((raw >> 12) & 0xF) == 15 && !matches!((raw >> 21) & 0xF, 0x8..=0xB));
+            if writes_pc {
+                return top_state();
+            }
+        }
+        st
+    }
+
+    let step_block_states = |blk: &IrBlock, mut st: PresState| -> (PresState, PresState, u32) {
+        let n_insns = blk.insns.len();
+        let has_ret = blk.successors.iter().any(|e| e.kind == EdgeKind::Return);
+        let has_ind_br = blk.successors.iter().any(|e| e.kind == EdgeKind::IndirectBranch);
+        let has_call = blk
+            .successors
+            .iter()
+            .any(|e| matches!(e.kind, EdgeKind::DirectCall | EdgeKind::IndirectCall));
+        let has_svc = blk.successors.iter().any(|e| e.kind == EdgeKind::Svc);
+        let has_switch = blk.successors.iter().any(|e| e.kind == EdgeKind::SwitchCase);
+        let has_br = blk.successors.iter().any(|e| e.kind == EdgeKind::Branch);
+        let term_is_ctrl = has_ret || has_ind_br || has_call || has_svc || has_switch || has_br;
+
+        let body_len = if term_is_ctrl { n_insns - 1 } else { n_insns };
+        let term_raw = blk.insns[n_insns - 1].raw;
+        let term_cond = (term_raw >> 28) & 0xF;
+        let cond_region_start = if term_is_ctrl && !has_call && !has_svc && term_cond < 0xE {
+            let mut s = body_len;
+            while s > 0 && instruction_effects_raw(blk.insns[s - 1].raw).flag_writes == 0 {
+                s -= 1;
+            }
+            s
+        } else {
+            body_len
+        };
+        for insn in &blk.insns[..cond_region_start] {
+            st = step_insn(st, insn.raw, false);
+        }
+        let mut fallthrough_base_st = st;
+        let mut taken_st = st;
+        for insn in &blk.insns[cond_region_start..body_len] {
+            let icond = (insn.raw >> 28) & 0xF;
+            if icond == term_cond {
+                taken_st = step_insn(taken_st, (insn.raw & 0x0FFF_FFFF) | 0xE000_0000, false);
+            } else if icond == (term_cond ^ 1) {
+                fallthrough_base_st =
+                    step_insn(fallthrough_base_st, (insn.raw & 0x0FFF_FFFF) | 0xE000_0000, false);
+            } else {
+                taken_st = step_insn(taken_st, insn.raw, false);
+                fallthrough_base_st = step_insn(fallthrough_base_st, insn.raw, false);
+            }
+        }
+        let post_term_st = if !term_is_ctrl {
+            fallthrough_base_st
+        } else if has_call || has_svc {
+            let s0 = kill_in_reg_keep_stack(fallthrough_base_st);
+            if term_cond < 0xE {
+                join_state(s0, fallthrough_base_st)
+            } else {
+                s0
+            }
+        } else {
+            fallthrough_base_st
+        };
+        (taken_st, post_term_st, term_raw)
     };
 
+    // Forward dataflow fixed-point over all blocks reachable from `entry_bi`.
+    let mut in_state: Vec<Option<PresState>> = vec![None; nb];
+    in_state[entry_bi] = Some(PresState {
+        sp_delta: Some(0),
+        g: [RegState::InReg; 8],
+        v: [RegState::InReg; 16],
+    });
+    let mut work: Vec<usize> = vec![entry_bi];
+    let mut in_work = vec![false; nb];
+    in_work[entry_bi] = true;
+
+    while let Some(bi) = work.pop() {
+        in_work[bi] = false;
+        let blk = &func.blocks[bi];
+        if blk.insns.is_empty() {
+            continue;
+        }
+        let st = in_state[bi].unwrap();
+        let (taken_st, post_term_st, _) = step_block_states(blk, st);
+        for e in &blk.successors {
+            if matches!(
+                e.kind,
+                EdgeKind::Branch | EdgeKind::Fallthrough | EdgeKind::Resume | EdgeKind::SwitchCase
+            ) {
+                if let Some(t) = e.target {
+                    if let Some(&tbi) = pc_to_bi.get(&t) {
+                        let edge_st = if matches!(e.kind, EdgeKind::Resume | EdgeKind::Fallthrough) {
+                            post_term_st
+                        } else {
+                            taken_st
+                        };
+                        let next_st = match in_state[tbi] {
+                            None => edge_st,
+                            Some(old) => join_state(old, edge_st),
+                        };
+                        if in_state[tbi] != Some(next_st) {
+                            in_state[tbi] = Some(next_st);
+                            if !in_work[tbi] {
+                                in_work[tbi] = true;
+                                work.push(tbi);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Intersect preserved registers across every reachable normal-return / compiled-tail exit.
+    let mut g_ok: u16 = 0x0FF0; // r4..=r11
+    let mut v_ok: u32 = 0xFFFF_0000; // s16..=s31
+    let mut sp_ok = true;
     let mut has_exit = false;
     let mut tail_deps: Vec<usize> = Vec::new();
-    for blk in &func.blocks {
-        if blk.successors.is_empty() {
+
+    let intersect_state = |st: PresState, g_ok: &mut u16, v_ok: &mut u32, sp_ok: &mut bool| {
+        if st.sp_delta != Some(0) {
+            *sp_ok = false;
+        }
+        for r in 4..=11usize {
+            if !has_in_reg(st.g[r - 4]) {
+                *g_ok &= !(1u16 << r);
+            }
+        }
+        for l in 16..32usize {
+            if !has_in_reg(st.v[l - 16]) {
+                *v_ok &= !(1u32 << l);
+            }
+        }
+    };
+
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        let Some(st) = in_state[bi] else {
+            continue;
+        };
+        if blk.insns.is_empty() || blk.successors.is_empty() {
             return empty();
         }
-        let mut blk_ret = false;
-        let mut blk_ext_tail: Option<(usize, bool)> = None;
+        let (taken_st, post_term_st, term_raw) = step_block_states(blk, st);
+        let term_cond = (term_raw >> 28) & 0xF;
+        let has_call_or_svc = blk
+            .successors
+            .iter()
+            .any(|e| matches!(e.kind, EdgeKind::DirectCall | EdgeKind::IndirectCall | EdgeKind::Svc));
+        if has_call_or_svc && !blk.successors.iter().any(|e| e.kind == EdgeKind::Resume) {
+            let ret_pc = blk.insns.last().unwrap().pc.wrapping_add(4);
+            if pc_to_bi.contains_key(&ret_pc) || entry_to_idx.contains_key(&ret_pc) {
+                return empty();
+            }
+        }
         for e in &blk.successors {
             match e.kind {
-                EdgeKind::Return => blk_ret = true,
+                EdgeKind::Return => {
+                    has_exit = true;
+                    if term_cond == 0xF {
+                        return empty();
+                    }
+                    if matches!(term_raw & 0x0FFF_FFFF, 0x012F_FF1E | 0x01A0_F00E) {
+                        intersect_state(taken_st, &mut g_ok, &mut v_ok, &mut sp_ok);
+                    } else if (term_raw & 0x0FFF_A000) == 0x08BD_8000 {
+                        // POP{cond} {..., pc}
+                        let rmask = term_raw & 0xFFFF;
+                        let cnt = rmask.count_ones() as i32;
+                        if let Some(d) = taken_st.sp_delta {
+                            if d.checked_add(cnt * 4) != Some(0) {
+                                sp_ok = false;
+                            }
+                            let mut off = d;
+                            let mut popped_off: [Option<i32>; 8] = [None; 8];
+                            for r in 0..16usize {
+                                if (rmask & (1u32 << r)) != 0 {
+                                    if (4..=11).contains(&r) {
+                                        popped_off[r - 4] = Some(off);
+                                    }
+                                    off += 4;
+                                }
+                            }
+                            for r in 4..=11usize {
+                                let ok = if let Some(poff) = popped_off[r - 4] {
+                                    matches!(taken_st.g[r - 4], RegState::OnStack { off: s_off, .. } if s_off == poff)
+                                } else {
+                                    has_in_reg(taken_st.g[r - 4])
+                                };
+                                if !ok {
+                                    g_ok &= !(1u16 << r);
+                                }
+                            }
+                        } else {
+                            sp_ok = false;
+                            for r in 4..=11usize {
+                                if (rmask & (1u32 << r)) != 0 || !has_in_reg(taken_st.g[r - 4]) {
+                                    g_ok &= !(1u16 << r);
+                                }
+                            }
+                        }
+                        for l in 16..32usize {
+                            if !has_in_reg(taken_st.v[l - 16]) {
+                                v_ok &= !(1u32 << l);
+                            }
+                        }
+                    } else if (term_raw & 0x0FFF_F000) == 0x049D_F000 && (term_raw & 0xFFF) >= 4 {
+                        // LDR{cond} pc, [sp], #imm
+                        let imm = (term_raw & 0xFFF) as i32;
+                        let mut adj_st = taken_st;
+                        adj_st.sp_delta = taken_st.sp_delta.and_then(|d| d.checked_add(imm));
+                        intersect_state(adj_st, &mut g_ok, &mut v_ok, &mut sp_ok);
+                    } else if (term_raw & 0x0FFF_F000) == 0x059D_F000 {
+                        // LDR{cond} pc, [sp, #imm]
+                        intersect_state(taken_st, &mut g_ok, &mut v_ok, &mut sp_ok);
+                    } else {
+                        return empty();
+                    }
+                }
+                EdgeKind::IndirectBranch => {
+                    // Only stack-pop returns (`LDR{cond} pc, [sp], #imm` / `LDR{cond} pc, [sp, #imm]`)
+                    // can be verified here; arbitrary indirect tail jumps (`BX Rm` / `MOV pc, Rm`)
+                    // can jump to any compiled function and clobber arbitrary regs before returning `w0==0`.
+                    if term_cond != 0xF && (term_raw & 0x0FFF_F000) == 0x049D_F000 && (term_raw & 0xFFF) >= 4 {
+                        has_exit = true;
+                        let imm = (term_raw & 0xFFF) as i32;
+                        let mut adj_st = taken_st;
+                        adj_st.sp_delta = taken_st.sp_delta.and_then(|d| d.checked_add(imm));
+                        intersect_state(adj_st, &mut g_ok, &mut v_ok, &mut sp_ok);
+                    } else if term_cond != 0xF && (term_raw & 0x0FFF_F000) == 0x059D_F000 {
+                        has_exit = true;
+                        intersect_state(taken_st, &mut g_ok, &mut v_ok, &mut sp_ok);
+                    } else {
+                        return empty();
+                    }
+                }
                 EdgeKind::Branch | EdgeKind::Fallthrough | EdgeKind::Resume | EdgeKind::SwitchCase => {
                     let Some(t) = e.target else {
                         return empty();
                     };
-                    if !block_pcs.contains(&t) {
+                    if !pc_to_bi.contains_key(&t) {
                         if matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough)
                             && !external_entries.contains(&t)
                         {
                             if let Some(&ti) = entry_to_idx.get(&t) {
-                                let is_ft = e.kind == EdgeKind::Fallthrough;
-                                if blk_ext_tail.is_some() && blk_ext_tail != Some((ti, is_ft)) {
-                                    return empty();
+                                has_exit = true;
+                                let tail_st = if e.kind == EdgeKind::Fallthrough {
+                                    post_term_st
+                                } else {
+                                    taken_st
+                                };
+                                intersect_state(tail_st, &mut g_ok, &mut v_ok, &mut sp_ok);
+                                if !tail_deps.contains(&ti) {
+                                    tail_deps.push(ti);
                                 }
-                                blk_ext_tail = Some((ti, is_ft));
                                 continue;
                             }
                         }
                         return empty();
                     }
                 }
-                EdgeKind::DirectCall | EdgeKind::IndirectCall => {}
+                EdgeKind::DirectCall | EdgeKind::IndirectCall | EdgeKind::Svc | EdgeKind::Unknown => {}
                 _ => return empty(),
-            }
-        }
-        if blk_ret && blk_ext_tail.is_some() {
-            return empty();
-        }
-        let mut end_i = blk.insns.len();
-        if blk_ret || blk_ext_tail.is_some() {
-            has_exit = true;
-            let is_ft_tail = blk_ext_tail.map_or(false, |(_, ft)| ft);
-            let Some((epi_start, rg, rv, rlr)) = check_epilogue(&blk.insns, blk_ret, is_ft_tail) else {
-                return empty();
-            };
-            end_i = epi_start;
-            g_ok &= rg;
-            v_ok &= rv;
-            lr_ok &= rlr;
-            if let Some((ti, _)) = blk_ext_tail {
-                if !tail_deps.contains(&ti) {
-                    tail_deps.push(ti);
-                }
-            }
-        }
-        let start_i = if blk.pc == func.entry { pro_end } else { 0 };
-        if start_i > end_i {
-            return empty();
-        }
-        for insn in &blk.insns[start_i..end_i] {
-            let raw = insn.raw;
-            let (igr, igw, _, _, _) = insn_gpr_vfp_rw(raw);
-            if (igw & (1 << 13)) != 0 {
-                return empty();
-            }
-            if (igr & (1 << 13)) == 0 {
-                continue;
-            }
-            let cond = (raw >> 28) & 0xF;
-            if cond == 0xF {
-                g_ok = 0;
-                v_ok = 0;
-                lr_ok = false;
-                continue;
-            }
-            let top = (raw >> 26) & 3;
-            let mut kill_range = |lo: i32, hi: i32| {
-                if g_ok != 0 && hi > g_lo && lo < g_hi {
-                    g_ok = 0;
-                }
-                if v_ok != 0 && hi > v_lo && lo < v_hi {
-                    v_ok = 0;
-                }
-                if lr_ok && hi > lr_lo && lo < lr_hi {
-                    lr_ok = false;
-                }
-            };
-            match top {
-                0 => {
-                    if (raw & 0x0FFF_0FFF) == 0x01A0_000D {
-                        kill_range(sp_delta, sp_delta + 1);
-                    } else if (raw & 0x0FEF_0000) == 0x028D_0000 {
-                        let imm = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2) as i32;
-                        let addr = sp_delta.wrapping_add(imm);
-                        kill_range(addr, addr + 1);
-                    } else if (raw & 0x0FEF_0000) == 0x024D_0000 {
-                        let imm = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2) as i32;
-                        let addr = sp_delta.wrapping_sub(imm);
-                        kill_range(addr, addr + 1);
-                    } else if ((raw & 0x0200_0000) != 0 || (raw & 0x90) != 0x90)
-                        && (raw & 0x0190_0000) != 0x0100_0000
-                        && matches!((raw >> 21) & 0xF, 0x8..=0xB)
-                    {
-                        // CMP/CMN/TST/TEQ reading sp (no pointer escape, no write)
-                    } else if (raw & 0x0E00_0090) == 0x0000_0090
-                        && (raw & 0x60) != 0
-                        && (raw & 0x0180_00F0) != 0x0180_0090
-                    {
-                        let rn = (raw >> 16) & 0xF;
-                        let op = (raw >> 5) & 3;
-                        let enc_load = (raw & (1 << 20)) != 0;
-                        let is_store = !enc_load && op != 2;
-                        if is_store && rn == 13 {
-                            if (raw & (1 << 22)) != 0 && (raw & (1 << 23)) != 0 && (raw & (1 << 24)) != 0 {
-                                let off = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
-                                let sz = if op == 3 { 8 } else { 2 };
-                                kill_range(sp_delta + off, sp_delta + off + sz);
-                            } else {
-                                g_ok = 0;
-                                v_ok = 0;
-                                lr_ok = false;
-                            }
-                        } else if rn != 13 {
-                            g_ok = 0;
-                            v_ok = 0;
-                            lr_ok = false;
-                        }
-                    } else {
-                        g_ok = 0;
-                        v_ok = 0;
-                        lr_ok = false;
-                    }
-                }
-                1 => {
-                    if (raw & 0x0200_0010) == 0x0200_0010 {
-                        g_ok = 0;
-                        v_ok = 0;
-                        lr_ok = false;
-                    } else {
-                        let rn = (raw >> 16) & 0xF;
-                        let is_load = (raw & (1 << 20)) != 0;
-                        if !is_load && rn == 13 {
-                            if (raw & (1 << 25)) == 0 && (raw & (1 << 23)) != 0 && (raw & (1 << 24)) != 0 {
-                                let off = (raw & 0xFFF) as i32;
-                                let sz = if (raw & (1 << 22)) != 0 { 1 } else { 4 };
-                                kill_range(sp_delta + off, sp_delta + off + sz);
-                            } else {
-                                g_ok = 0;
-                                v_ok = 0;
-                                lr_ok = false;
-                            }
-                        } else if !is_load || rn != 13 {
-                            g_ok = 0;
-                            v_ok = 0;
-                            lr_ok = false;
-                        }
-                    }
-                }
-                2 => {
-                    if !((raw & 0x0200_0000) == 0 && (raw & (1 << 20)) != 0 && ((raw >> 16) & 0xF) == 13) {
-                        g_ok = 0;
-                        v_ok = 0;
-                        lr_ok = false;
-                    }
-                }
-                _ => {
-                    if (raw & 0x0F30_0E00) == 0x0D10_0A00 {
-                        // VLDR from [sp, ...]
-                    } else if (raw & 0x0F30_0E00) == 0x0D00_0A00 && ((raw >> 16) & 0xF) == 13 {
-                        if (raw & (1 << 23)) != 0 {
-                            let off = ((raw & 0xFF) * 4) as i32;
-                            let sz = if (raw & (1 << 8)) != 0 { 8 } else { 4 };
-                            kill_range(sp_delta + off, sp_delta + off + sz);
-                        } else {
-                            g_ok = 0;
-                            v_ok = 0;
-                            lr_ok = false;
-                        }
-                    } else if (raw & 0x0E00_0E00) == 0x0C00_0A00 && (raw & (1 << 20)) != 0 {
-                        // VLDM from [sp] without writeback
-                    } else {
-                        g_ok = 0;
-                        v_ok = 0;
-                        lr_ok = false;
-                    }
-                }
             }
         }
     }
@@ -2162,9 +2504,8 @@ fn analyze_stack_preserved_regs(
         return empty();
     }
     StackPreservedInfo {
-        gprs: g_ok | (1u16 << 13),
+        gprs: g_ok | if sp_ok { 1u16 << 13 } else { 0 },
         vfp: v_ok,
-        returns_entry_lr: lr_ok,
         tail_deps,
     }
 }
@@ -2240,121 +2581,6 @@ fn verify_returns_entry_lr(
                 LrState::OnStack { sp_delta, lr_off, lr_in_reg: false }
             }
             LrState::Top => LrState::Top,
-        }
-    }
-    fn check_sp_read_against_lr(raw: u32, sp_delta: i32, lr_off: i32) -> bool {
-        let cond = (raw >> 28) & 0xF;
-        if cond == 0xF {
-            return false;
-        }
-        let overlaps = |lo: i32, hi: i32| hi > lr_off && lo < lr_off + 4;
-        let top = (raw >> 26) & 3;
-        match top {
-            0 => {
-                if (raw & 0x0FFF_0FFF) == 0x01A0_000D {
-                    !overlaps(sp_delta, sp_delta + 1)
-                } else if (raw & 0x0FEF_0000) == 0x028D_0000 {
-                    let imm = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2) as i32;
-                    let addr = sp_delta.wrapping_add(imm);
-                    !overlaps(addr, addr + 1)
-                } else if (raw & 0x0FEF_0000) == 0x024D_0000 {
-                    let imm = (raw & 0xFF).rotate_right(((raw >> 8) & 0xF) * 2) as i32;
-                    let addr = sp_delta.wrapping_sub(imm);
-                    !overlaps(addr, addr + 1)
-                } else if ((raw & 0x0200_0000) != 0 || (raw & 0x90) != 0x90)
-                    && (raw & 0x0190_0000) != 0x0100_0000
-                    && matches!((raw >> 21) & 0xF, 0x8..=0xB)
-                {
-                    true
-                } else if (raw & 0x0E00_0090) == 0x0000_0090
-                    && (raw & 0x60) != 0
-                    && (raw & 0x0180_00F0) != 0x0180_0090
-                {
-                    let rn = (raw >> 16) & 0xF;
-                    let op = (raw >> 5) & 3;
-                    let enc_load = (raw & (1 << 20)) != 0;
-                    let is_store = !enc_load && op != 2;
-                    if is_store && rn == 13 {
-                        if (raw & (1 << 22)) != 0 && (raw & (1 << 24)) != 0 {
-                            let mag = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
-                            let off = if (raw & (1 << 23)) != 0 { mag } else { -mag };
-                            let sz = if op == 3 { 8 } else { 2 };
-                            !overlaps(sp_delta + off, sp_delta + off + sz)
-                        } else {
-                            false
-                        }
-                    } else {
-                        rn == 13
-                    }
-                } else {
-                    false
-                }
-            }
-            1 => {
-                if (raw & 0x0200_0010) == 0x0200_0010 {
-                    false
-                } else {
-                    let rn = (raw >> 16) & 0xF;
-                    let is_load = (raw & (1 << 20)) != 0;
-                    if !is_load && rn == 13 {
-                        if (raw & (1 << 25)) == 0 && (raw & (1 << 24)) != 0 {
-                            let mag = (raw & 0xFFF) as i32;
-                            let off = if (raw & (1 << 23)) != 0 { mag } else { -mag };
-                            let sz = if (raw & (1 << 22)) != 0 { 1 } else { 4 };
-                            !overlaps(sp_delta + off, sp_delta + off + sz)
-                        } else {
-                            false
-                        }
-                    } else {
-                        is_load && rn == 13
-                    }
-                }
-            }
-            2 => {
-                if (raw & 0x0200_0000) == 0 && ((raw >> 16) & 0xF) == 13 {
-                    if (raw & (1 << 20)) != 0 {
-                        true
-                    } else if (raw & (1 << 21)) == 0 {
-                        // Non-writeback STM{IA/IB/DA/DB} sp, {regs}
-                        let cnt = (raw & 0xFFFF).count_ones() as i32;
-                        let p = (raw & (1 << 24)) != 0;
-                        let u = (raw & (1 << 23)) != 0;
-                        let lo = match (p, u) {
-                            (false, true) => sp_delta,
-                            (true, true) => sp_delta + 4,
-                            (false, false) => sp_delta - cnt * 4 + 4,
-                            (true, false) => sp_delta - cnt * 4,
-                        };
-                        !overlaps(lo, lo + cnt * 4)
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            }
-            _ => {
-                if (raw & 0x0F30_0E00) == 0x0D10_0A00 {
-                    true
-                } else if (raw & 0x0F30_0E00) == 0x0D00_0A00 && ((raw >> 16) & 0xF) == 13 {
-                    let mag = ((raw & 0xFF) * 4) as i32;
-                    let off = if (raw & (1 << 23)) != 0 { mag } else { -mag };
-                    let sz = if (raw & (1 << 8)) != 0 { 8 } else { 4 };
-                    !overlaps(sp_delta + off, sp_delta + off + sz)
-                } else if (raw & 0x0E00_0E00) == 0x0C00_0A00 {
-                    if (raw & (1 << 20)) != 0 {
-                        true
-                    } else if ((raw >> 16) & 0xF) == 13 && (raw & 0x0FB0_0E00) == 0x0C80_0A00 {
-                        // Non-writeback VSTMIA sp, {...}
-                        let words = (raw & 0xFF) as i32;
-                        !overlaps(sp_delta, sp_delta + words * 4)
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            }
         }
     }
     fn step_insn(st: LrState, raw: u32, is_call_or_ctrl_term: bool) -> LrState {
@@ -2602,7 +2828,7 @@ fn verify_returns_entry_lr(
         }
         let mut cur = st;
         if let LrState::OnStack { sp_delta, lr_off, .. } = cur {
-            if (igr & (1 << 13)) != 0 && !check_sp_read_against_lr(raw, sp_delta, lr_off) {
+            if (igr & (1 << 13)) != 0 && !check_sp_read_against_slot(raw, sp_delta, lr_off) {
                 cur = kill_stack_slot(cur);
             }
         }
@@ -2965,6 +3191,244 @@ fn insn_may_write_memory(raw: u32) -> bool {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{IrEdge, IrInsn};
+
+    fn make_fn(entry: u32, blocks: Vec<IrBlock>) -> IrFunction {
+        IrFunction {
+            name: format!("fn_{entry:08x}"),
+            entry,
+            symbol: format!("ExecuteFunction_{entry:08X}"),
+            blocks,
+            dispatch_entries: vec![entry],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        }
+    }
+
+    #[test]
+    fn test_cu1_forward_dataflow_stack_preserved_regs() {
+        // 1. Shrink-wrapped prologue (`CMP r0, #0; BXEQ lr; PUSH {r4, r5, lr}; BLX r3; POP {r4, r5, pc}`):
+        //    preserves r4, r5, sp even with BLX; does NOT preserve unsaved r6!
+        let f_shrink = make_fn(
+            0x0010_0000,
+            vec![
+                IrBlock {
+                    pc: 0x0010_0000,
+                    end_pc: 0x0010_0008,
+                    insns: vec![
+                        IrInsn { pc: 0x0010_0000, raw: 0xE350_0000 }, // cmp r0, #0
+                        IrInsn { pc: 0x0010_0004, raw: 0x012F_FF1E }, // bxeq lr
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Return, site: 0x0010_0004, target: None, has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: 0x0010_0004, target: Some(0x0010_0008), has_cond: true },
+                    ],
+                },
+                IrBlock {
+                    pc: 0x0010_0008,
+                    end_pc: 0x0010_0010,
+                    insns: vec![
+                        IrInsn { pc: 0x0010_0008, raw: 0xE92D_4030 }, // push {r4, r5, lr}
+                        IrInsn { pc: 0x0010_000C, raw: 0xE12F_FF33 }, // blx r3
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::IndirectCall, site: 0x0010_000C, target: None, has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: 0x0010_000C, target: Some(0x0010_0010), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: 0x0010_0010,
+                    end_pc: 0x0010_0014,
+                    insns: vec![
+                        IrInsn { pc: 0x0010_0010, raw: 0xE8BD_8030 }, // pop {r4, r5, pc}
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: 0x0010_0010, target: None, has_cond: false }],
+                },
+            ],
+        );
+
+        // 2. Conditional epilogue (`PUSH {r4, lr}; SUB sp, #8; CMP r0, #0; ADDEQ sp, #8; POPEQ {r4, pc}; BLX r3; ADD sp, #8; POP {r4, pc}`)
+        let f_condepi = make_fn(
+            0x0010_0100,
+            vec![
+                IrBlock {
+                    pc: 0x0010_0100,
+                    end_pc: 0x0010_0114,
+                    insns: vec![
+                        IrInsn { pc: 0x0010_0100, raw: 0xE92D_4010 }, // push {r4, lr}
+                        IrInsn { pc: 0x0010_0104, raw: 0xE24D_D008 }, // sub sp, sp, #8
+                        IrInsn { pc: 0x0010_0108, raw: 0xE350_0000 }, // cmp r0, #0
+                        IrInsn { pc: 0x0010_010C, raw: 0x028D_D008 }, // addeq sp, sp, #8
+                        IrInsn { pc: 0x0010_0110, raw: 0x08BD_8010 }, // popeq {r4, pc}
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Return, site: 0x0010_0110, target: None, has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, site: 0x0010_0110, target: Some(0x0010_0114), has_cond: true },
+                    ],
+                },
+                IrBlock {
+                    pc: 0x0010_0114,
+                    end_pc: 0x0010_0118,
+                    insns: vec![IrInsn { pc: 0x0010_0114, raw: 0xE12F_FF33 }], // blx r3
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::IndirectCall, site: 0x0010_0114, target: None, has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: 0x0010_0114, target: Some(0x0010_0118), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: 0x0010_0118,
+                    end_pc: 0x0010_0120,
+                    insns: vec![
+                        IrInsn { pc: 0x0010_0118, raw: 0xE28D_D008 }, // add sp, sp, #8
+                        IrInsn { pc: 0x0010_011C, raw: 0xE8BD_8010 }, // pop {r4, pc}
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: 0x0010_011C, target: None, has_cond: false }],
+                },
+            ],
+        );
+
+        // 3. `LDR pc, [sp], #4` (IndirectBranch) + `STR/LDR [sp, #imm]` + `VSTR/VLDR s16, [sp, #imm]` across `SVC`
+        let f_ldr_svc = make_fn(
+            0x0010_0200,
+            vec![
+                IrBlock {
+                    pc: 0x0010_0200,
+                    end_pc: 0x0010_0214,
+                    insns: vec![
+                        IrInsn { pc: 0x0010_0200, raw: 0xE52D_E004 }, // str lr, [sp, #-4]!
+                        IrInsn { pc: 0x0010_0204, raw: 0xE24D_D008 }, // sub sp, sp, #8
+                        IrInsn { pc: 0x0010_0208, raw: 0xE58D_4000 }, // str r4, [sp, #0]
+                        IrInsn { pc: 0x0010_020C, raw: 0xED8D_8A01 }, // vstr s16, [sp, #4]
+                        IrInsn { pc: 0x0010_0210, raw: 0xEF00_002A }, // svc #0x2A
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Svc, site: 0x0010_0210, target: None, has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: 0x0010_0210, target: Some(0x0010_0214), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: 0x0010_0214,
+                    end_pc: 0x0010_0224,
+                    insns: vec![
+                        IrInsn { pc: 0x0010_0214, raw: 0xE59D_4000 }, // ldr r4, [sp, #0]
+                        IrInsn { pc: 0x0010_0218, raw: 0xED9D_8A01 }, // vldr s16, [sp, #4]
+                        IrInsn { pc: 0x0010_021C, raw: 0xE28D_D008 }, // add sp, sp, #8
+                        IrInsn { pc: 0x0010_0220, raw: 0xE49D_F004 }, // ldr pc, [sp], #4
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::IndirectBranch, site: 0x0010_0220, target: None, has_cond: false }],
+                },
+            ],
+        );
+
+        // 4. Arbitrary `BX r3` tail jump MUST fail preservation (0 preserved GPRs)
+        let f_bx_tail = make_fn(
+            0x0010_0300,
+            vec![IrBlock {
+                pc: 0x0010_0300,
+                end_pc: 0x0010_030C,
+                insns: vec![
+                    IrInsn { pc: 0x0010_0300, raw: 0xE92D_4010 }, // push {r4, lr}
+                    IrInsn { pc: 0x0010_0304, raw: 0xE8BD_4010 }, // pop {r4, lr}
+                    IrInsn { pc: 0x0010_0308, raw: 0xE12F_FF13 }, // bx r3
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::IndirectBranch, site: 0x0010_0308, target: None, has_cond: false }],
+            }],
+        );
+
+        // 5. Overwriting r4's saved stack slot (`STR r0, [sp, #0]`) kills r4 ONLY, keeping r5 and sp!
+        let f_slot_clobber = make_fn(
+            0x0010_0400,
+            vec![
+                IrBlock {
+                    pc: 0x0010_0400,
+                    end_pc: 0x0010_040C,
+                    insns: vec![
+                        IrInsn { pc: 0x0010_0400, raw: 0xE92D_4030 }, // push {r4, r5, lr}
+                        IrInsn { pc: 0x0010_0404, raw: 0xE58D_0000 }, // str r0, [sp, #0] (clobbers r4 slot!)
+                        IrInsn { pc: 0x0010_0408, raw: 0xE12F_FF33 }, // blx r3
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::IndirectCall, site: 0x0010_0408, target: None, has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: 0x0010_0408, target: Some(0x0010_040C), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: 0x0010_040C,
+                    end_pc: 0x0010_0410,
+                    insns: vec![IrInsn { pc: 0x0010_040C, raw: 0xE8BD_8030 }], // pop {r4, r5, pc}
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: 0x0010_040C, target: None, has_cond: false }],
+                },
+            ],
+        );
+
+        // 6. Tail-call dependency split: caller saves r4 then tail-calls clobbering callee -> r4 NOT preserved!
+        let f_clobber_callee = make_fn(
+            0x0010_0500,
+            vec![IrBlock {
+                pc: 0x0010_0500,
+                end_pc: 0x0010_0508,
+                insns: vec![
+                    IrInsn { pc: 0x0010_0500, raw: 0xE3A0_4001 }, // mov r4, #1
+                    IrInsn { pc: 0x0010_0504, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: 0x0010_0504, target: None, has_cond: false }],
+            }],
+        );
+        let f_tail_caller = make_fn(
+            0x0010_0600,
+            vec![IrBlock {
+                pc: 0x0010_0600,
+                end_pc: 0x0010_060C,
+                insns: vec![
+                    IrInsn { pc: 0x0010_0600, raw: 0xE92D_4030 }, // push {r4, r5, lr}
+                    IrInsn { pc: 0x0010_0604, raw: 0xE8BD_4030 }, // pop {r4, r5, lr}
+                    IrInsn { pc: 0x0010_0608, raw: 0xEAFF_FFBC }, // b 0x0010_0500
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Branch, site: 0x0010_0608, target: Some(0x0010_0500), has_cond: false }],
+            }],
+        );
+
+        let funcs = vec![
+            f_shrink,
+            f_condepi,
+            f_ldr_svc,
+            f_bx_tail,
+            f_slot_clobber,
+            f_clobber_callee,
+            f_tail_caller,
+        ];
+        let entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext = HashSet::new();
+        let pinfo = compute_asm_program_info(&funcs, &ext, entries);
+
+        let s_shrink = pinfo.callee_summaries[&0x0010_0000];
+        assert_eq!(s_shrink.preserved_gprs, (1 << 4) | (1 << 5) | (1 << 13));
+        assert_eq!(s_shrink.preserved_vfp, 0);
+
+        let s_condepi = pinfo.callee_summaries[&0x0010_0100];
+        assert_eq!(s_condepi.preserved_gprs, (1 << 4) | (1 << 13));
+
+        let s_ldr_svc = pinfo.callee_summaries[&0x0010_0200];
+        assert_eq!(s_ldr_svc.preserved_gprs, (1 << 4) | (1 << 13));
+        assert_eq!(s_ldr_svc.preserved_vfp, 1u32 << 16);
+
+        let s_bx_tail = pinfo.callee_summaries[&0x0010_0300];
+        assert_eq!(s_bx_tail.preserved_gprs, 0);
+
+        let s_clob = pinfo.callee_summaries[&0x0010_0400];
+        assert_eq!(s_clob.preserved_gprs, (1 << 5) | (1 << 13));
+
+        let s_tail = pinfo.callee_summaries[&0x0010_0600];
+        assert_eq!(s_tail.preserved_gprs & (1 << 4), 0, "tail callee clobbers r4");
+        assert_ne!(s_tail.preserved_gprs & (1 << 5), 0, "tail callee preserves r5");
+        assert_ne!(s_tail.preserved_gprs & (1 << 13), 0, "tail callee preserves sp");
     }
 }
 

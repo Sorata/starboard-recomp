@@ -50,14 +50,15 @@ impl InitItem {
     }
 }
 
-/// CR-1: Identify pure-ALU / unpaired-`LDR` writes to unpromoted GPRs on the `.hot` path of
-/// `try_emit_coalesced_init_stores` whose `str w9/wzr, [x21, #OFF_STATE_R + rd*4]` store is dead
-/// because every subsequent read before an unconditional overwrite in `items` is served directly
-/// from `hot_state` (`w9` / `WZR`) without ever touching `state.r[rd]`.
+/// CR-1 + CU-2: Identify pure-ALU / unpaired-`LDR` writes to unpromoted GPRs on the `.hot` path
+/// of `try_emit_coalesced_init_stores` whose `str w9/wzr, [x21, #OFF_STATE_R + rd*4]` store is
+/// dead because every subsequent read before an unconditional overwrite in `items` (or dead exit
+/// via `dead_gpr_after`) is served directly from `hot_state` (`w9` / `WZR`).
 fn compute_init_hot_skip_stores(
     items: &[InitItem],
     reg_map: &[Option<u8>; 15],
     init_rel_base: i32,
+    dead_gpr_after: u16,
 ) -> Vec<bool> {
     let n = items.len();
     let mut skip = vec![false; n];
@@ -196,6 +197,7 @@ fn compute_init_hot_skip_stores(
         }
         let mut j = k + 1;
         let mut dead = false;
+        let mut mem_read = false;
         while j < n {
             if let Some(p) = str_pair_partner[j] {
                 if p == j + 1 {
@@ -203,12 +205,14 @@ fn compute_init_hot_skip_stores(
                         (items[j], items[j + 1])
                     {
                         if rt0 == rd && !in_hot {
+                            mem_read = true;
                             break;
                         }
                         if rt0 != rd && reg_map[rt0 as usize].is_none() {
                             in_hot = false;
                         }
                         if rt1 == rd && !in_hot {
+                            mem_read = true;
                             break;
                         }
                         j += 2;
@@ -219,18 +223,21 @@ fn compute_init_hot_skip_stores(
             let it = items[j];
             if let InitItem::Str64 { rt, .. } = it {
                 if rt == rd && !in_hot {
+                    mem_read = true;
                     break;
                 }
                 if rt != rd && reg_map[rt as usize].is_none() {
                     in_hot = false;
                 }
                 if rt + 1 == rd && !in_hot {
+                    mem_read = true;
                     break;
                 }
                 j += 1;
                 continue;
             }
             if item_reads_gpr(it, rd) && !in_hot {
+                mem_read = true;
                 break;
             }
             let overwrites_rd = match it {
@@ -246,18 +253,265 @@ fn compute_init_hot_skip_stores(
             }
             j += 1;
         }
+        if !dead && !mem_read && (dead_gpr_after & (1u16 << rd)) != 0 {
+            dead = true;
+        }
         skip[k] = dead;
     }
     skip
 }
 
+/// CU-2: Plan per-item `hot_vfp` (`s0` / `hot_vfp_zero`) caching and dead `[x23]` store elision
+/// for unpromoted single-precision VFP lanes inside `try_emit_coalesced_init_stores`.
+/// Returns `(vfp_skip_stores, vfp_use_s0)`.
+fn compute_init_hot_vfp_plan(
+    items: &[InitItem],
+    vfp_map: &[Option<u8>; 32],
+    init_rel_base: i32,
+    dead_vfp_after: u32,
+) -> (Vec<bool>, Vec<bool>) {
+    let n = items.len();
+    let mut skip = vec![false; n];
+    let mut use_s0 = vec![false; n];
+    let mut is_paired_vldr = vec![false; n];
+    let mut vstr_pair_partner: Vec<Option<usize>> = vec![None; n];
+    {
+        let mut i = 0usize;
+        while i < n {
+            match items[i] {
+                InitItem::Ldr { sz: 4, rt, off, .. } => {
+                    let rel = off - init_rel_base;
+                    if (rel & 3) == 0 && i + 1 < n {
+                        if let InitItem::Ldr { sz: 4, rt: rt1, off: off1, .. } = items[i + 1] {
+                            if rt1 != rt && (off1 - init_rel_base) == rel + 4 {
+                                i += 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                InitItem::Str { sz: 4, off: off0, .. } => {
+                    let rel0 = off0 - init_rel_base;
+                    if (rel0 & 3) == 0 && i + 1 < n {
+                        if let InitItem::Str { sz: 4, off: off1, .. } = items[i + 1] {
+                            if (off1 - init_rel_base) == rel0 + 4 {
+                                i += 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                InitItem::Vldr { vt, off, .. } => {
+                    let rel = off - init_rel_base;
+                    if (rel & 3) == 0 && i + 1 < n {
+                        if let InitItem::Vldr { vt: vt1, off: off1, .. } = items[i + 1] {
+                            if vt1 != vt && (off1 - init_rel_base) == rel + 4 {
+                                is_paired_vldr[i] = true;
+                                is_paired_vldr[i + 1] = true;
+                                i += 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                InitItem::Vstr { off, .. } => {
+                    let rel = off - init_rel_base;
+                    if (rel & 3) == 0 && i + 1 < n {
+                        if let InitItem::Vstr { off: off1, .. } = items[i + 1] {
+                            if (off1 - init_rel_base) == rel + 4 {
+                                vstr_pair_partner[i] = Some(i + 1);
+                                vstr_pair_partner[i + 1] = Some(i);
+                                i += 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    let item_overwrites_vfp = |it: InitItem, vt: u8| -> bool {
+        match it {
+            InitItem::Vldr { vt: w, .. }
+            | InitItem::Vlit { vt: w, .. }
+            | InitItem::VmovS { to_arm: false, sn: w, .. } => w == vt,
+            InitItem::VmovF32 { vd, vm } => vd != vm && vd == vt,
+            InitItem::Vldr64 { dbl, .. } => dbl * 2 == vt || dbl * 2 + 1 == vt,
+            _ => false,
+        }
+    };
+    let item_reads_vfp_single = |it: InitItem, vt: u8| -> bool {
+        match it {
+            InitItem::Vstr { vt: r, .. } | InitItem::VmovS { to_arm: true, sn: r, .. } => r == vt,
+            InitItem::VmovF32 { vd, vm } => vd != vm && vm == vt,
+            _ => false,
+        }
+    };
+
+    // Pass 1: Decide whether `Vlit { val != 0 }` or `VmovS { to_arm: false }` should populate `s0`
+    // (only worthwhile when a subsequent VFP consumer reads the lane before `s0` is clobbered).
+    for k in 0..n {
+        let vt = match items[k] {
+            InitItem::Vlit { vt, val, .. } if val != 0 => vt,
+            InitItem::VmovS { to_arm: false, sn, .. } => sn,
+            _ => continue,
+        };
+        if vt >= 32 || vfp_map[vt as usize].is_some() {
+            continue;
+        }
+        let mut j = k + 1;
+        while j < n {
+            if let Some(p) = vstr_pair_partner[j] {
+                if p == j + 1 {
+                    if let (InitItem::Vstr { vt: vt0, .. }, InitItem::Vstr { vt: vt1, .. }) =
+                        (items[j], items[j + 1])
+                    {
+                        if vt0 == vt || vt1 == vt {
+                            use_s0[k] = true;
+                            break;
+                        }
+                        if vfp_map[vt0 as usize].is_none() || vfp_map[vt1 as usize].is_none() {
+                            break;
+                        }
+                        j += 2;
+                        continue;
+                    }
+                }
+            }
+            let it = items[j];
+            if item_reads_vfp_single(it, vt) {
+                use_s0[k] = true;
+                break;
+            }
+            if item_overwrites_vfp(it, vt) {
+                break;
+            }
+            let clobbers_s0 = match it {
+                InitItem::Vldr { vt: w, .. } | InitItem::Vstr { vt: w, .. } => {
+                    vfp_map[w as usize].is_none()
+                }
+                InitItem::VmovF32 { vd, vm } => {
+                    vd != vm && vfp_map[vd as usize].is_none() && vfp_map[vm as usize].is_none()
+                }
+                InitItem::Vlit { vt: w, val, .. } => val != 0 && vfp_map[w as usize].is_none(),
+                InitItem::VmovS { to_arm: false, sn: w, .. } => vfp_map[w as usize].is_none(),
+                _ => false,
+            };
+            if clobbers_s0 {
+                break;
+            }
+            j += 1;
+        }
+    }
+
+    // Pass 2: Mark unpromoted VFP writes whose `[x23, #OFF_GUEST_VFP + vt*4]` store is dead
+    // because all subsequent reads in `items` hit `hot_vfp` / `hot_vfp_zero` and `vt` is either
+    // overwritten later in `items` or dead in `dead_vfp_after`.
+    for k in 0..n {
+        if is_paired_vldr[k] {
+            continue;
+        }
+        let Some((vt, is_zero_tag, mut in_hot)) = (match items[k] {
+            InitItem::Vlit { vt, val: 0, .. } => Some((vt, true, true)),
+            InitItem::Vlit { vt, .. } => Some((vt, false, use_s0[k])),
+            InitItem::VmovS { to_arm: false, sn, .. } => Some((sn, false, use_s0[k])),
+            InitItem::VmovF32 { vd, vm } if vd != vm => {
+                Some((vd, false, vfp_map[vm as usize].is_none()))
+            }
+            InitItem::Vldr { vt, .. } => Some((vt, false, true)),
+            _ => None,
+        }) else {
+            continue;
+        };
+        if vt >= 32 || vfp_map[vt as usize].is_some() {
+            continue;
+        }
+        let mut j = k + 1;
+        let mut dead = false;
+        let mut mem_read = false;
+        while j < n {
+            if let Some(p) = vstr_pair_partner[j] {
+                if p == j + 1 {
+                    if let (InitItem::Vstr { vt: vt0, .. }, InitItem::Vstr { vt: vt1, .. }) =
+                        (items[j], items[j + 1])
+                    {
+                        if (vt0 == vt || vt1 == vt) && !in_hot {
+                            mem_read = true;
+                            break;
+                        }
+                        if !is_zero_tag
+                            && ((vt0 != vt && vfp_map[vt0 as usize].is_none())
+                                || (vt1 != vt && vfp_map[vt1 as usize].is_none()))
+                        {
+                            in_hot = false;
+                        }
+                        j += 2;
+                        continue;
+                    }
+                }
+            }
+            let it = items[j];
+            if let InitItem::Vstr64 { dbl, .. } = it {
+                if dbl * 2 == vt || dbl * 2 + 1 == vt {
+                    mem_read = true;
+                    break;
+                }
+                j += 1;
+                continue;
+            }
+            if item_reads_vfp_single(it, vt) && !in_hot {
+                mem_read = true;
+                break;
+            }
+            if item_overwrites_vfp(it, vt) {
+                dead = true;
+                break;
+            }
+            let evicts = if is_zero_tag {
+                matches!(it, InitItem::Vlit { vt: w, val: 0, .. } if w != vt && vfp_map[w as usize].is_none())
+            } else {
+                match it {
+                    InitItem::Vldr { vt: w, .. } => vfp_map[w as usize].is_none(),
+                    InitItem::Vstr { vt: w, .. } => w != vt && vfp_map[w as usize].is_none(),
+                    InitItem::VmovF32 { vd, vm } => {
+                        vd != vm
+                            && vd != vt
+                            && vfp_map[vd as usize].is_none()
+                            && vfp_map[vm as usize].is_none()
+                    }
+                    InitItem::Vlit { vt: w, val, .. } => val != 0 && w != vt && use_s0[j],
+                    InitItem::VmovS { to_arm: false, sn: w, .. } => w != vt && use_s0[j],
+                    _ => false,
+                }
+            };
+            if evicts {
+                in_hot = false;
+            }
+            j += 1;
+        }
+        if !dead && !mem_read && (dead_vfp_after & (1u32 << vt)) != 0 {
+            dead = true;
+        }
+        skip[k] = dead;
+    }
+    (skip, use_s0)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
     out: &mut E,
     it: InitItem,
     reg_map: &[Option<u8>; 15],
     vfp_map: &[Option<u8>; 32],
     state_w9: &mut [Option<u8>; 2],
+    hot_vfp: &mut [Option<u8>; 2],
+    hot_vfp_zero: &mut Option<u8>,
     skip_state_store: bool,
+    vfp_skip_store: bool,
+    vfp_use_s0: bool,
 ) {
     let get_src = |out: &mut E, scratch: u32, r: u8, state_w9: &[Option<u8>; 2]| -> u32 {
         if let Some(h) = reg_map[r as usize] {
@@ -558,31 +812,102 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
                 let d = reg_map[rt as usize].map_or(9u32, |h| h as u32);
                 if let Some(hs) = vfp_map[sn as usize] {
                     out.fmov_w_s(d, hs as u32);
+                    commit(out, d, rt, state_w9);
+                } else if *hot_vfp_zero == Some(sn) {
+                    if reg_map[rt as usize].is_some() {
+                        out.mov_w(d, WZR);
+                        commit(out, d, rt, state_w9);
+                    } else {
+                        commit(out, WZR, rt, state_w9);
+                    }
+                } else if hot_vfp[0] == Some(sn) {
+                    out.fmov_w_s(d, 0);
+                    commit(out, d, rt, state_w9);
+                } else if hot_vfp[1] == Some(sn) {
+                    out.fmov_w_s(d, 1);
+                    commit(out, d, rt, state_w9);
                 } else {
                     out.ldr_w(d, 23, OFF_GUEST_VFP + (sn as u32) * 4);
+                    commit(out, d, rt, state_w9);
                 }
-                commit(out, d, rt, state_w9);
             } else {
                 let s = get_src(out, 10, rt, state_w9);
                 if let Some(hs) = vfp_map[sn as usize] {
                     out.fmov_s_w(hs as u32, s);
                 } else {
-                    out.str_w(s, 23, OFF_GUEST_VFP + (sn as u32) * 4);
+                    if *hot_vfp_zero == Some(sn) {
+                        *hot_vfp_zero = None;
+                    }
+                    if hot_vfp[1] == Some(sn) {
+                        hot_vfp[1] = None;
+                    }
+                    if !vfp_skip_store {
+                        out.str_w(s, 23, OFF_GUEST_VFP + (sn as u32) * 4);
+                    }
+                    if vfp_use_s0 {
+                        out.fmov_s_w(0, s);
+                        hot_vfp[0] = Some(sn);
+                    } else if hot_vfp[0] == Some(sn) {
+                        hot_vfp[0] = None;
+                    }
                 }
             }
         }
         InitItem::VmovF32 { vd, vm } => {
+            if vd == vm {
+                return;
+            }
             match (vfp_map[vd as usize], vfp_map[vm as usize]) {
                 (Some(hd), Some(hm)) => {
                     if hd != hm {
                         out.fmov_s(hd as u32, hm as u32);
                     }
                 }
-                (Some(hd), None) => out.ldr_s(hd as u32, 23, OFF_GUEST_VFP + (vm as u32) * 4),
-                (None, Some(hm)) => out.str_s(hm as u32, 23, OFF_GUEST_VFP + (vd as u32) * 4),
+                (Some(hd), None) => {
+                    if *hot_vfp_zero == Some(vm) {
+                        out.fmov_s_w(hd as u32, WZR);
+                    } else if hot_vfp[0] == Some(vm) {
+                        out.fmov_s(hd as u32, 0);
+                    } else if hot_vfp[1] == Some(vm) {
+                        out.fmov_s(hd as u32, 1);
+                    } else {
+                        out.ldr_s(hd as u32, 23, OFF_GUEST_VFP + (vm as u32) * 4);
+                    }
+                }
+                (None, Some(hm)) => {
+                    if *hot_vfp_zero == Some(vd) {
+                        *hot_vfp_zero = None;
+                    }
+                    if hot_vfp[0] == Some(vd) {
+                        hot_vfp[0] = None;
+                    }
+                    if hot_vfp[1] == Some(vd) {
+                        hot_vfp[1] = None;
+                    }
+                    if !vfp_skip_store {
+                        out.str_s(hm as u32, 23, OFF_GUEST_VFP + (vd as u32) * 4);
+                    }
+                }
                 (None, None) => {
-                    out.ldr_w(10, 23, OFF_GUEST_VFP + (vm as u32) * 4);
-                    out.str_w(10, 23, OFF_GUEST_VFP + (vd as u32) * 4);
+                    if *hot_vfp_zero == Some(vm) {
+                        out.fmov_s_w(0, WZR);
+                    } else if hot_vfp[0] == Some(vm) {
+                        // Value is already in s0.
+                    } else if hot_vfp[1] == Some(vm) {
+                        out.fmov_s(0, 1);
+                    } else {
+                        out.ldr_s(0, 23, OFF_GUEST_VFP + (vm as u32) * 4);
+                    }
+                    if *hot_vfp_zero == Some(vd) {
+                        *hot_vfp_zero = None;
+                    }
+                    if hot_vfp[1] == Some(vd) {
+                        hot_vfp[1] = None;
+                    }
+                    if !vfp_skip_store {
+                        out.str_s(0, 23, OFF_GUEST_VFP + (vd as u32) * 4);
+                    }
+                    hot_vfp[0] = Some(vd);
                 }
             }
         }
@@ -595,10 +920,33 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
                     out.fmov_s_w(hv as u32, 10);
                 }
             } else if val == 0 {
-                out.str_w(WZR, 23, OFF_GUEST_VFP + (vt as u32) * 4);
+                if hot_vfp[0] == Some(vt) {
+                    hot_vfp[0] = None;
+                }
+                if hot_vfp[1] == Some(vt) {
+                    hot_vfp[1] = None;
+                }
+                if !vfp_skip_store {
+                    out.str_w(WZR, 23, OFF_GUEST_VFP + (vt as u32) * 4);
+                }
+                *hot_vfp_zero = Some(vt);
             } else {
+                if *hot_vfp_zero == Some(vt) {
+                    *hot_vfp_zero = None;
+                }
+                if hot_vfp[1] == Some(vt) {
+                    hot_vfp[1] = None;
+                }
                 out.load_u32(10, val);
-                out.str_w(10, 23, OFF_GUEST_VFP + (vt as u32) * 4);
+                if !vfp_skip_store {
+                    out.str_w(10, 23, OFF_GUEST_VFP + (vt as u32) * 4);
+                }
+                if vfp_use_s0 {
+                    out.fmov_s_w(0, 10);
+                    hot_vfp[0] = Some(vt);
+                } else if hot_vfp[0] == Some(vt) {
+                    hot_vfp[0] = None;
+                }
             }
         }
         _ => unreachable!(),
@@ -5233,14 +5581,32 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         let reg_map = self.plan.reg_map;
         let vfp_map = self.plan.vfp_map;
-        let hot_skip_stores = compute_init_hot_skip_stores(&items, &reg_map, init_rel_base);
+        let live_after = self.block_copy_live_after(insns, start + items.len());
+        let dead_gpr_after = (!(live_after as u16)) & 0x7FFF;
+        let dead_vfp_after = (!((live_after >> 16) as u32)) & 0xFFFF_FFFF;
+        let hot_skip_stores = compute_init_hot_skip_stores(&items, &reg_map, init_rel_base, dead_gpr_after);
+        let (vfp_skip_stores, vfp_use_s0) =
+            compute_init_hot_vfp_plan(&items, &vfp_map, init_rel_base, dead_vfp_after);
         let mut hot_state: [Option<u8>; 2] = [None, None];
+        let mut hot_vfp: [Option<u8>; 2] = [None, None];
+        let mut hot_vfp_zero: Option<u8> = None;
         let mut k = 0usize;
         let n_items = items.len();
         while k < n_items {
             let it = items[k];
             if !it.is_mem() {
-                emit_pure_alu_item(&mut self.hot(), it, &reg_map, &vfp_map, &mut hot_state, hot_skip_stores[k]);
+                emit_pure_alu_item(
+                    &mut self.hot(),
+                    it,
+                    &reg_map,
+                    &vfp_map,
+                    &mut hot_state,
+                    &mut hot_vfp,
+                    &mut hot_vfp_zero,
+                    hot_skip_stores[k],
+                    vfp_skip_stores[k],
+                    vfp_use_s0[k],
+                );
                 k += 1;
                 continue;
             }
@@ -5336,6 +5702,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                         self.hot().str_s(1, 23, OFF_GUEST_VFP + (vt1 as u32) * 4);
                                     }
                                 }
+                                if hot_vfp_zero == Some(vt) || hot_vfp_zero == Some(vt1) {
+                                    hot_vfp_zero = None;
+                                }
+                                if hot_vfp[0] == Some(vt) || hot_vfp[0] == Some(vt1) {
+                                    hot_vfp[0] = None;
+                                }
+                                if hot_vfp[1] == Some(vt) || hot_vfp[1] == Some(vt1) {
+                                    hot_vfp[1] = None;
+                                }
+                                if d0 == 0 {
+                                    hot_vfp[0] = Some(vt);
+                                }
+                                if d1 == 1 {
+                                    hot_vfp[1] = Some(vt1);
+                                }
                                 k += 2;
                                 continue;
                             }
@@ -5344,8 +5725,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let d_s = vfp_map[vt as usize].map_or(0u32, |s| s as u32);
                     if (rel & 3) == 0 { self.hot().ldr_s(d_s, base_ptr, rel as u32); }
                     else { self.hot().ldur_s(d_s, base_ptr, rel); }
+                    if hot_vfp_zero == Some(vt) {
+                        hot_vfp_zero = None;
+                    }
                     if vfp_map[vt as usize].is_none() {
-                        self.hot().str_s(0, 23, OFF_GUEST_VFP + (vt as u32) * 4);
+                        if !vfp_skip_stores[k] {
+                            self.hot().str_s(0, 23, OFF_GUEST_VFP + (vt as u32) * 4);
+                        }
+                        hot_vfp[0] = Some(vt);
+                        if hot_vfp[1] == Some(vt) {
+                            hot_vfp[1] = None;
+                        }
+                    } else {
+                        if hot_vfp[0] == Some(vt) { hot_vfp[0] = None; }
+                        if hot_vfp[1] == Some(vt) { hot_vfp[1] = None; }
                     }
                     k += 1;
                 }
@@ -5354,26 +5747,61 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if (rel0 & 3) == 0 && k + 1 < n_items {
                         if let InitItem::Vstr { vt: vt1, off: off1, .. } = items[k + 1] {
                             if (off1 - init_rel_base) == rel0 + 4 {
+                                let z0 = vfp_map[vt0 as usize].is_none() && hot_vfp_zero == Some(vt0);
+                                let z1 = vfp_map[vt1 as usize].is_none() && hot_vfp_zero == Some(vt1);
+                                if z0 && z1 {
+                                    self.hot().stp_w(WZR, WZR, base_ptr, rel0);
+                                    k += 2;
+                                    continue;
+                                }
                                 if vfp_map[vt0 as usize].is_none()
                                     && vfp_map[vt1 as usize].is_none()
                                     && vt1 == vt0 + 1
+                                    && !z0
+                                    && !z1
+                                    && hot_vfp[0] != Some(vt0)
+                                    && hot_vfp[1] != Some(vt0)
+                                    && hot_vfp[0] != Some(vt1)
+                                    && hot_vfp[1] != Some(vt1)
                                 {
                                     self.hot().ldp_s(0, 1, 23, (OFF_GUEST_VFP + (vt0 as u32) * 4) as i32);
                                     self.hot().stp_s(0, 1, base_ptr, rel0);
+                                    hot_vfp[0] = Some(vt0);
+                                    hot_vfp[1] = Some(vt1);
                                 } else {
                                     let s0 = if let Some(s) = vfp_map[vt0 as usize] {
                                         s as u32
-                                    } else {
-                                        self.hot().ldr_s(0, 23, OFF_GUEST_VFP + (vt0 as u32) * 4);
+                                    } else if hot_vfp[0] == Some(vt0) {
                                         0
+                                    } else if hot_vfp[1] == Some(vt0) {
+                                        1
+                                    } else {
+                                        let sc0 = if hot_vfp[0] == Some(vt1) { 1u32 } else { 0u32 };
+                                        if z0 {
+                                            self.hot().fmov_s_w(sc0, WZR);
+                                        } else {
+                                            self.hot().ldr_s(sc0, 23, OFF_GUEST_VFP + (vt0 as u32) * 4);
+                                        }
+                                        hot_vfp[sc0 as usize] = Some(vt0);
+                                        sc0
                                     };
                                     let s1 = if vt1 == vt0 {
                                         s0
                                     } else if let Some(s) = vfp_map[vt1 as usize] {
                                         s as u32
-                                    } else {
-                                        self.hot().ldr_s(1, 23, OFF_GUEST_VFP + (vt1 as u32) * 4);
+                                    } else if hot_vfp[0] == Some(vt1) {
+                                        0
+                                    } else if hot_vfp[1] == Some(vt1) {
                                         1
+                                    } else {
+                                        let sc1 = if s0 == 1 { 0u32 } else { 1u32 };
+                                        if z1 {
+                                            self.hot().fmov_s_w(sc1, WZR);
+                                        } else {
+                                            self.hot().ldr_s(sc1, 23, OFF_GUEST_VFP + (vt1 as u32) * 4);
+                                        }
+                                        hot_vfp[sc1 as usize] = Some(vt1);
+                                        sc1
                                     };
                                     self.hot().stp_s(s0, s1, base_ptr, rel0);
                                 }
@@ -5382,14 +5810,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             }
                         }
                     }
-                    let s0 = if let Some(s) = vfp_map[vt0 as usize] {
-                        s as u32
+                    if vfp_map[vt0 as usize].is_none() && hot_vfp_zero == Some(vt0) {
+                        if (rel0 & 3) == 0 { self.hot().str_w(WZR, base_ptr, rel0 as u32); }
+                        else { self.hot().stur_w(WZR, base_ptr, rel0); }
                     } else {
-                        self.hot().ldr_s(0, 23, OFF_GUEST_VFP + (vt0 as u32) * 4);
-                        0
-                    };
-                    if (rel0 & 3) == 0 { self.hot().str_s(s0, base_ptr, rel0 as u32); }
-                    else { self.hot().stur_s(s0, base_ptr, rel0); }
+                        let s0 = if let Some(s) = vfp_map[vt0 as usize] {
+                            s as u32
+                        } else if hot_vfp[0] == Some(vt0) {
+                            0
+                        } else if hot_vfp[1] == Some(vt0) {
+                            1
+                        } else {
+                            self.hot().ldr_s(0, 23, OFF_GUEST_VFP + (vt0 as u32) * 4);
+                            hot_vfp[0] = Some(vt0);
+                            0
+                        };
+                        if (rel0 & 3) == 0 { self.hot().str_s(s0, base_ptr, rel0 as u32); }
+                        else { self.hot().stur_s(s0, base_ptr, rel0); }
+                    }
                     k += 1;
                 }
                 InitItem::Str { sz: sz0, rt: rt0, off: off0, .. } => {
@@ -5534,6 +5972,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     self.hot().stur_x(9, 23, (OFF_GUEST_VFP + (dbl as u32) * 8) as i32);
                     hot_state[0] = None;
+                    let lo = dbl * 2;
+                    let hi = lo + 1;
+                    if hot_vfp[0] == Some(lo) || hot_vfp[0] == Some(hi) {
+                        hot_vfp[0] = None;
+                    }
+                    if hot_vfp[1] == Some(lo) || hot_vfp[1] == Some(hi) {
+                        hot_vfp[1] = None;
+                    }
+                    if hot_vfp_zero == Some(lo) || hot_vfp_zero == Some(hi) {
+                        hot_vfp_zero = None;
+                    }
                     k += 1;
                 }
                 InitItem::Vstr64 { dbl, off, .. } => {
@@ -5589,9 +6038,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let fault_epi = self.fault_epilogue_label();
         self.scratch.cold.bind(slow_lbl);
         let mut cold_state: [Option<u8>; 2] = [None, None];
+        let mut cold_vfp: [Option<u8>; 2] = [None, None];
+        let mut cold_vfp_zero: Option<u8> = None;
         for &it in &items {
             if !it.is_mem() {
-                emit_pure_alu_item(&mut self.scratch.cold, it, &reg_map, &vfp_map, &mut cold_state, false);
+                emit_pure_alu_item(
+                    &mut self.scratch.cold,
+                    it,
+                    &reg_map,
+                    &vfp_map,
+                    &mut cold_state,
+                    &mut cold_vfp,
+                    &mut cold_vfp_zero,
+                    false,
+                    false,
+                    false,
+                );
                 continue;
             }
             let off_k = match it {

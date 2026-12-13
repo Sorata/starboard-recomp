@@ -6669,7 +6669,11 @@ mod tests {
         let sm_bad = pinfo.callee_summaries[&pc_cal_bad];
         assert!(sm_ok.may_throw, "BJ3: callee with BLX must have may_throw=true");
         assert_eq!(sm_ok.preserved_gprs, (1 << 4) | (1 << 5) | (1 << 13), "BJ3+CB1: verified push/pop callee must preserve r4..r5 and sp");
-        assert_eq!(sm_bad.preserved_gprs, 1 << 13, "BJ3+CB1 negative: store to saved r4 slot must clear r4..r5 while keeping sp");
+        assert_eq!(
+            sm_bad.preserved_gprs,
+            (1 << 5) | (1 << 13),
+            "BJ3+CB1+CU1 negative: store to saved r4 slot must clear r4 while keeping r5 and sp"
+        );
 
         // BJ1a planner assertion: all 3 VSUBs coalesce into 1 FPSCR guard -> skip fpscr_cache entirely!
         let plan_vec3 = crate::planner::plan_function_resources(
@@ -6733,9 +6737,10 @@ mod tests {
         let (elf_cbad, _) = compile_shard_to_elf(3, &funcs, &[5], &ctx, true, None).unwrap();
         let w_cok: Vec<u32> = elf_cok.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         let w_cbad: Vec<u32> = elf_cbad.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        // Count `ldp w*, w*, [x21, #0x10]` (r4+r5 pair load: imm7=4 at bits 21..15 -> 0x2942_02A0, mask 0xFFFF_83E0):
-        let ldp_r45_ok = w_cok.iter().filter(|&&w| (w & 0xFFFF_83E0) == 0x2942_02A0).count();
-        let ldp_r45_bad = w_cbad.iter().filter(|&&w| (w & 0xFFFF_83E0) == 0x2942_02A0).count();
+        // Count loads of r4 (`ldp w*, w*, [x21, #0x10]` or `ldr w*, [x21, #0x10]`):
+        let is_r4_load = |w: u32| (w & 0xFFFF_83E0) == 0x2942_02A0 || (w & 0xFFFF_FFE0) == 0xB940_12A0;
+        let ldp_r45_ok = w_cok.iter().filter(|&&w| is_r4_load(w)).count();
+        let ldp_r45_bad = w_cbad.iter().filter(|&&w| is_r4_load(w)).count();
         assert!(
             ldp_r45_ok < ldp_r45_bad,
             "BJ3: caller of preserved_gprs callee must skip reloading r4/r5 after BL (ok={ldp_r45_ok}, bad={ldp_r45_bad})"
@@ -14912,6 +14917,254 @@ mod tests {
         assert!(
             s15_hot_loads <= 1,
             "CS-1/CS-2: expected <= 1 hot ldr s*, [x23, #s15] (got {s15_hot_loads})"
+        );
+    }
+
+    #[test]
+    fn test_batch_cu_init_stores_vfp_hot_dead_tail_and_mov_pc() {
+        // CU-2a: Dead-after-run GPR store elision (`r12` overwritten right after init-store run ->
+        // 0 hot `str w*, [x21, #(OFF_STATE_R + 12*4)]` inside the run!).
+        // CU-2b: `hot_vfp` + `hot_vfp_zero` inside `try_emit_coalesced_init_stores`:
+        //   `vmov d7, r2, r3` aliases s14/s15 so both stay unpromoted; then inside the init-store
+        //   run `vldr s14, [pc, #lit0 (=0.0f)]; vstr s14, [r0, #0]; vstr s14, [r0, #4];
+        //   vldr s15, [r0, #8]; vstr s15, [r0, #12]` must emit `stp wzr, wzr` with 0 hot
+        //   `ldr s*, [x23, #s14/s15]` reloads and 0 dead `str s0, [x23, #s15]` when s15 is dead!
+        // CU-3: Conditional `MOVEQ pc, lr` with live HW-only NZCV & dead outgoing flags must emit
+        //   0 `mrs x24, NZCV` (`0xD53B_4218`).
+        let pc_cu = 0x002E_0400u32;
+        let lit_pc = pc_cu + 0x100;
+        let mut code = vec![0u8; 0x200];
+        // Literal at `lit_pc` = 0.0f (0x0000_0000), at `lit_pc + 4` = 1.0f (0x3F80_0000)
+        code[0x100..0x104].copy_from_slice(&0x0000_0000u32.to_le_bytes());
+        code[0x104..0x108].copy_from_slice(&0x3F80_0000u32.to_le_bytes());
+        let lit_img = crate::ir::LiteralImage::new(pc_cu, &code);
+
+        let mut insns = Vec::new();
+        let mut push_i = |raw: u32| -> u32 {
+            let pc = pc_cu + (insns.len() as u32) * 4;
+            insns.push(IrInsn { pc, raw });
+            pc
+        };
+        // Force r0, r4..r11 promoted so r12 stays unpromoted; alias d7 so s14/s15 stay unpromoted.
+        push_i(0xEC43_2B17); // vmov d7, r2, r3 (aliases s14, s15)
+        for _ in 0..4 {
+            push_i(0xE084_4005); // add r4, r4, r5
+            push_i(0xE086_6007); // add r6, r6, r7
+            push_i(0xE088_8009); // add r8, r8, r9
+            push_i(0xE08A_A00B); // add r10, r10, r11
+            push_i(0xE085_5006); // add r5, r5, r6
+            push_i(0xE087_7008); // add r7, r7, r8
+            push_i(0xE089_900A); // add r9, r9, r10
+            push_i(0xE08B_B004); // add r11, r11, r4
+        }
+        // Init-store run on [r0, #0..24]:
+        //   str r12, [r0, #0]
+        //   mov r12, #0x55             (dead after run -> 0 stores to state.r[12]!)
+        //   str r12, [r0, #4]
+        //   vldr s14, [pc, #lit0]      (0.0f -> hot_vfp_zero, dead after run!)
+        //   vstr s14, [r0, #8]
+        //   vstr s14, [r0, #12]        (paired -> stp wzr, wzr!)
+        //   vldr s15, [r0, #16]        (-> hot_vfp[0], dead after run!)
+        //   vstr s15, [r0, #20]        (hits hot_vfp[0], 0 [x23] load!)
+        push_i(0xE580_C000); // str r12, [r0, #0]
+        push_i(0xE3A0_C055); // mov r12, #0x55
+        let prev_pc = push_i(0xE580_C004); // str r12, [r0, #4]
+        let vlit_pc = prev_pc + 4;
+        let vlit_imm = ((lit_pc - (vlit_pc + 8)) >> 2) & 0xFF;
+        push_i(0xED9F_7A00 | vlit_imm); // vldr s14, [pc, #imm]
+        push_i(0xED80_7A02); // vstr s14, [r0, #8]
+        push_i(0xED80_7A03); // vstr s14, [r0, #12]
+        push_i(0xEDD0_7A04); // vldr s15, [r0, #16]
+        push_i(0xEDC0_7A05); // vstr s15, [r0, #20]
+        // Break init-store run and immediately overwrite r12 and s15 (making both dead after run!)
+        push_i(0xE3A0_C001); // mov r12, #1
+        push_i(0xEEF0_7A40); // vmov.f32 s15, s0 (overwrites s15 after run; s15 dead at end of init_stores)
+        push_i(0xE080_0004); // add r0, r0, r4
+        push_i(0xE080_0005); // add r0, r0, r5
+        push_i(0xE080_0006); // add r0, r0, r6
+        push_i(0xE080_0007); // add r0, r0, r7
+        push_i(0xE080_0008); // add r0, r0, r8
+        push_i(0xE080_0009); // add r0, r0, r9
+        push_i(0xE080_000A); // add r0, r0, r10
+        push_i(0xE080_000B); // add r0, r0, r11
+        let ret_pc = push_i(0xE12F_FF1E); // bx lr
+        drop(push_i);
+        let end_pc = pc_cu + (insns.len() as u32) * 4;
+
+        let fn_cu2 = IrFunction {
+            name: "fn_cu2_init_vfp_dead".into(),
+            entry: pc_cu,
+            symbol: "ExecuteFunction_002E0400".into(),
+            blocks: vec![IrBlock {
+                pc: pc_cu,
+                end_pc,
+                insns,
+                successors: vec![IrEdge { kind: EdgeKind::Return, target: None, site: ret_pc, has_cond: false }],
+            }],
+            dispatch_entries: vec![pc_cu],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // CU-3: `CMP r0, r1; MOVEQ pc, lr; ADD r0, r0, #1; BX lr` -> 0 `mrs x24, NZCV`!
+        let pc_cu3 = 0x002E_0600u32;
+        let fn_cu3 = IrFunction {
+            name: "fn_cu3_moveq_pc_lr".into(),
+            entry: pc_cu3,
+            symbol: "ExecuteFunction_002E0600".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_cu3,
+                    end_pc: pc_cu3 + 8,
+                    insns: vec![
+                        IrInsn { pc: pc_cu3 + 0, raw: 0xE150_0001 }, // cmp r0, r1
+                        IrInsn { pc: pc_cu3 + 4, raw: 0x01A0_F00E }, // moveq pc, lr
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::Return, target: None, site: pc_cu3 + 4, has_cond: true },
+                        IrEdge { kind: EdgeKind::Fallthrough, target: Some(pc_cu3 + 8), site: pc_cu3 + 4, has_cond: true },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_cu3 + 8,
+                    end_pc: pc_cu3 + 16,
+                    insns: vec![
+                        IrInsn { pc: pc_cu3 + 8, raw: 0xE280_0001 },  // add r0, r0, #1
+                        IrInsn { pc: pc_cu3 + 12, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, target: None, site: pc_cu3 + 12, has_cond: false }],
+                },
+            ],
+            dispatch_entries: vec![pc_cu3],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // Caller that reads only r0 on return so s14/s15 and flags are provably dead at return!
+        let pc_caller = 0x002E_0700u32;
+        let bl2_off = ((pc_cu as i32) - ((pc_caller as i32) + 8)) >> 2;
+        let bl3_off = ((pc_cu3 as i32) - ((pc_caller as i32 + 4) + 8)) >> 2;
+        let fn_caller = IrFunction {
+            name: "fn_cu_caller".into(),
+            entry: pc_caller,
+            symbol: "ExecuteFunction_002E0700".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_caller,
+                    end_pc: pc_caller + 4,
+                    insns: vec![IrInsn { pc: pc_caller, raw: 0xEB00_0000 | ((bl2_off as u32) & 0x00FF_FFFF) }],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, target: Some(pc_cu), site: pc_caller, has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, target: Some(pc_caller + 4), site: pc_caller, has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_caller + 4,
+                    end_pc: pc_caller + 8,
+                    insns: vec![IrInsn { pc: pc_caller + 4, raw: 0xEB00_0000 | ((bl3_off as u32) & 0x00FF_FFFF) }],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::DirectCall, target: Some(pc_cu3), site: pc_caller + 4, has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, target: Some(pc_caller + 8), site: pc_caller + 4, has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: pc_caller + 8,
+                    end_pc: pc_caller + 16,
+                    insns: vec![
+                        IrInsn { pc: pc_caller + 8, raw: 0xE3A0_0000 },  // mov r0, #0
+                        IrInsn { pc: pc_caller + 12, raw: 0xE12F_FF1E }, // bx lr
+                    ],
+                    successors: vec![IrEdge { kind: EdgeKind::Return, target: None, site: pc_caller + 12, has_cond: false }],
+                },
+            ],
+            dispatch_entries: vec![pc_caller],
+            resume_entries: vec![pc_caller + 4, pc_caller + 8],
+            direct_calls: vec![(pc_caller, pc_cu), (pc_caller + 4, pc_cu3)],
+            can_be_indirect_target: false,
+        };
+        let mut fn_cu2 = fn_cu2;
+        fn_cu2.can_be_indirect_target = false;
+        let mut fn_cu3 = fn_cu3;
+        fn_cu3.can_be_indirect_target = false;
+
+        let funcs = vec![fn_cu2, fn_cu3, fn_caller];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: Some(&lit_img),
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let to_hot_words = |elf: &[u8]| -> Vec<u32> {
+            let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+            let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+            let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+            let mut out = Vec::new();
+            for sec in 0..shnum {
+                let off = shoff + sec * shentsize;
+                let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+                let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+                if sh_type == 1 && (sh_flags & 4) != 0 {
+                    let s_off = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                    let s_sz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                    out.extend(
+                        elf[s_off..s_off + s_sz]
+                            .chunks_exact(4)
+                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                    );
+                }
+            }
+            let ret_pos = out.iter().position(|&w| w == 0xD65F_03C0).expect("expected ret");
+            out[..ret_pos].to_vec()
+        };
+
+        let (elf_cu2, _) = compile_shard_to_elf(95, &funcs, &[0], &ctx, true, None).unwrap();
+        let hot2 = to_hot_words(&elf_cu2);
+        // `ldr s*, [x23, #(OFF_GUEST_VFP + 14*4 or 15*4)]`: must be 0!
+        let ldr_s14 = 0xBD40_02E0u32 | (((crate::abi::OFF_GUEST_VFP / 4) + 14) << 10);
+        let ldr_s15 = 0xBD40_02E0u32 | (((crate::abi::OFF_GUEST_VFP / 4) + 15) << 10);
+        let str_s15 = 0xBD00_02E0u32 | (((crate::abi::OFF_GUEST_VFP / 4) + 15) << 10);
+        assert_eq!(
+            hot2.iter().filter(|&&w| (w & 0xFFFF_FFE0) == ldr_s14 || (w & 0xFFFF_FFE0) == ldr_s15).count(),
+            0,
+            "CU-2: hot_vfp / hot_vfp_zero must elide all [x23] loads of s14/s15 in init_stores"
+        );
+        assert_eq!(
+            hot2.iter().filter(|&&w| (w & 0xFFFF_FFE0) == str_s15).count(),
+            1,
+            "CU-2: dead-after-run s15 Vldr must elide [x23] store (expected 1 total store from post-run vmov)"
+        );
+        // `stp wzr, wzr, [x*, #8]` -> `(w & 0xFFE0_7C1F) == 0x2900_7C1F` (imm7=2 -> `0x2901_7C1F`)
+        assert!(
+            hot2.iter().any(|&w| (w & 0xFFFF_FC1F) == 0x2901_7C1F),
+            "CU-2: paired Vstr of hot_vfp_zero lane must emit `stp wzr, wzr, [base, #8]`"
+        );
+        // `str w*, [x21, #(OFF_STATE_R + 12*4)]`: ONLY 1 store (from `mov r12, #1` after the run), 0 inside the run!
+        let str_r12_pat = 0xB900_02A0u32 | (((crate::abi::OFF_STATE_R / 4) + 12) << 10);
+        let r12_stores = hot2.iter().filter(|&&w| (w & 0xFFFF_FFE0) == str_r12_pat).count();
+        assert_eq!(
+            r12_stores, 1,
+            "CU-2: dead-after-run r12 in init_stores must elide store (expected 1 total store after run, got {r12_stores})"
+        );
+
+        let (elf_cu3, _) = compile_shard_to_elf(96, &funcs, &[1], &ctx, true, None).unwrap();
+        let hot3 = to_hot_words(&elf_cu3);
+        assert!(
+            !hot3.contains(&0xD53B_4218),
+            "CU-3: MOVEQ pc, lr with dead outgoing flags must not emit `mrs x24, NZCV`"
         );
     }
 }
