@@ -19,7 +19,7 @@ const NCSD_HEADER_SIZE: usize = 0x200;
 const NCCH_HEADER_SIZE: usize = 0x200;
 const EXHEADER_SIZE: usize = 0x800;
 /// What a player is told when the dump is still encrypted.
-const ENCRYPTED_DUMP: &str = "this dump is still encrypted; decrypt it first (the port's README, \"Making a decrypted dump\", says how)";
+const ENCRYPTED_DUMP: &str = "this dump is still encrypted; decrypt it first (see https://3ds.hacks.guide/dumping-titles-and-game-cartridges.html)";
 const EXEFS_HEADER_SIZE: usize = 0x200;
 const EXEFS_SECTION_COUNT: usize = 8;
 const COPY_CHUNK_SIZE: usize = 4 * 1024 * 1024;
@@ -330,7 +330,7 @@ fn cia_first_content(file: &mut File, file_size: u64) -> Result<(u64, u64), Stri
     let content_type = u16_be(&chunk_buf, 6);
     let size = u64_be(&chunk_buf, 8);
     if (content_type & 1) != 0 {
-        return Err("this .cia is encrypted; a decrypted dump is needed (the port's README, \"Making a decrypted dump\", says how to make one)".into());
+        return Err("this .cia is encrypted; a decrypted dump is needed (see https://3ds.hacks.guide/dumping-titles-and-game-cartridges.html)".into());
     }
     if size == 0 || content_offset.checked_add(size).map_or(true, |end| end > file_size) || size > content_size {
         return Err("the .cia is shorter than its first content".into());
@@ -831,7 +831,7 @@ pub fn check_only_dump(dump: &Path, supported_path: &Path) -> Result<String, Str
         };
         let layout = find_title_layout(&mut r).map_err(|e| {
             format!(
-                "cannot read {}: {e}\n(a decrypted .3ds, .cci, .cia or .cxi is needed; the port's README, \"Making a decrypted dump\", says how to make one)",
+                "cannot read {}: {e}\n(a decrypted .3ds, .cci, .cia or .cxi is needed; see https://3ds.hacks.guide/dumping-titles-and-game-cartridges.html)",
                 dump.display()
             )
         })?;
@@ -1062,7 +1062,7 @@ pub fn extract_dump_with_versions(
             };
             extract_from_window(&mut r, out).map_err(|e| {
                 format!(
-                    "cannot read {}: {e}\n(a decrypted .3ds, .cci, .cia or .cxi is needed; the port's README, \"Making a decrypted dump\", says how to make one)",
+                    "cannot read {}: {e}\n(a decrypted .3ds, .cci, .cia or .cxi is needed; see https://3ds.hacks.guide/dumping-titles-and-game-cartridges.html)",
                     dump.display()
                 )
             })

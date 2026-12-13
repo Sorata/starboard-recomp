@@ -27,7 +27,7 @@ fn print_usage() {
         "{}",
         theme.format_banner(
             &title,
-            "Zero-dependency Nintendo Switch SD card setup",
+            "Nintendo Switch SD card setup",
         )
     );
     eprintln!(

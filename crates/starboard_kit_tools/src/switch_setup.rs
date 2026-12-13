@@ -293,7 +293,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
 
     theme.print_banner(
         &game_cfg.display_name,
-        "Zero-dependency Nintendo Switch SD card setup",
+        "Nintendo Switch SD card setup",
     );
 
     let mut sm3dl_dir = opts.out_sd_root.clone();
@@ -448,9 +448,9 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     let build_info = format!(
         "version: {version_str}\n\
          game: {} ({})\n\
-         game code: zero-dependency Rust Switch plugin ({})\n\
+         game code: AOT Switch plugin ({})\n\
          functions: {}\n\
-         plugin mode: 1 (pure-Rust ET_DYN, {} bytes, {} imports)\n",
+         plugin mode: 1 (ET_DYN, {} bytes, {} imports)\n",
         game_cfg.display_name,
         game_cfg.slug,
         game_cfg.plugin_name,
