@@ -1,8 +1,8 @@
 //! Starboard (`starboard-nx/.github`) terminal theme.
 //!
 //! Zero-dependency ANSI formatting aligned with the Starboard brand palette:
-//! - Port / Joy-Con Red:      `#FF3B4E` (left horizon segment, `X` in `[NX]`, errors)
-//! - Starboard / Joy-Con Cyan:`#00C3E3` (right horizon segment, `N` in `[NX]`, step badges)
+//! - Port / Joy-Con Red:      `#FF3B4E` (left horizon segment, errors)
+//! - Starboard / Joy-Con Cyan:`#00C3E3` (right horizon segment, step badges)
 //! - Sail White:              `#F8FAFC` (center horizon segment, headings)
 //! - Lantern / Star Gold:     `#FACC15` (`✦` star mark, warnings, timings)
 //! - Ocean Blue:              `#38BDF8` (title/product accent)
@@ -226,17 +226,15 @@ impl Theme {
         }
     }
 
-    /// Header banner: `✦  STARBOARD [NX]  ·  <product>` + 3-segment horizon bar.
+    /// Header banner: `✦  STARBOARD  ·  <product>` + 3-segment horizon bar.
     pub fn format_banner(&self, product: &str, subtitle: &str) -> String {
         let star = if self.unicode { "✦" } else { "*" };
         let sep = if self.unicode { "·" } else { "-" };
         let mut out = format!(
-            "\n  {g}{star}{z}  {b}STARBOARD{z} {s}[{z}{b}{c}N{r}X{z}{s}]{z}  {s}{sep}{z}  {o}{product}{z}\n{}\n",
+            "\n  {g}{star}{z}  {b}STARBOARD{z}  {s}{sep}{z}  {o}{product}{z}\n{}\n",
             self.format_rule(),
             g = self.gold(),
             b = self.bold(),
-            c = self.cyan(),
-            r = self.red(),
             s = self.slate(),
             o = self.ocean(),
             z = self.reset(),
@@ -377,7 +375,8 @@ mod tests {
         let banner = t.format_banner("Super Mario 3D Land", "Zero-dependency setup");
         assert!(!banner.contains('\x1b'));
         assert!(banner.is_ascii());
-        assert!(banner.contains("STARBOARD [NX]"));
+        assert!(banner.contains("STARBOARD  -  Super Mario 3D Land"));
+        assert!(!banner.contains("NX"));
         assert!(banner.contains("Super Mario 3D Land"));
 
         let step = t.format_step(1, 4, "Verifying dump");
@@ -393,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn truecolor_theme_uses_starboard_nx_palette() {
+    fn truecolor_theme_uses_starboard_palette() {
         let t = Theme::truecolor();
         let banner = t.format_banner("Super Mario 3D Land", "Setup");
         // Port Red (#FF3B4E), Starboard Cyan (#00C3E3), Lantern Gold (#FACC15), Ocean Blue (#38BDF8)
