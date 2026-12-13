@@ -258,10 +258,18 @@ pub fn thumb_interworking_report(
 /// to a Thumb `PUSH {..., lr}` starts a walk there too (Luigi's Mansion reaches Thumb
 /// functions only through such literals). Only word-aligned targets inside `.text` are
 /// returned.
+///
+/// With `arm_code` (true for an address inside ARM code already reached), the walk also
+/// starts at the Thumb function that follows a walked one: a Thumb `PUSH {..., lr}` within
+/// 32 bytes after a walked `POP {pc}` or `BX`, with nothing walked between (a literal pool
+/// or padding may be). RVCT puts the Thumb library functions next to each other, and some
+/// are reached only through pointers computed at run time: Tomodachi Life calls an ARM
+/// stub (0x30294C) only from such a function (0x101636).
 pub fn thumb_called_arm_functions(
     code: &[u8],
     segs: &CodeSegments,
     report: &ThumbInterworkingReport,
+    arm_code: Option<&dyn Fn(u32) -> bool>,
 ) -> BTreeSet<u32> {
     let text_start = segs.text.address;
     let text_end = text_start.wrapping_add(segs.text.size as u32);
@@ -274,65 +282,88 @@ pub fn thumb_called_arm_functions(
         .map(|&(_, target)| target & !1)
         .chain(report.thumb_function_pointers.iter().copied())
         .collect();
-    while let Some(start) = work.pop() {
-        let mut pc = start;
-        while seen.insert(pc) {
-            let Some(hw) = text_halfword(code, segs, pc) else { break };
-            let hw = u32::from(hw);
-            if (hw & 0xF800) == 0xF000 {
-                // BL/BLX pair: LR = PC + (imm11 << 12), then + (imm11 << 1).
-                let Some(next) = text_halfword(code, segs, pc.wrapping_add(2)) else { break };
-                let next = u32::from(next);
-                let offset = sext(((hw & 0x7FF) << 12) | ((next & 0x7FF) << 1), 23);
-                let target = pc.wrapping_add(4).wrapping_add(offset);
-                if (next & 0xF800) == 0xF800 {
-                    work.push(target);
-                } else if (next & 0xF801) == 0xE800 {
-                    let arm = target & !3;
-                    if arm >= text_start && arm < text_end {
-                        out.insert(arm);
+    let mut function_ends: Vec<u32> = Vec::new();
+    loop {
+        while let Some(start) = work.pop() {
+            let mut pc = start;
+            while seen.insert(pc) {
+                let Some(hw) = text_halfword(code, segs, pc) else { break };
+                let hw = u32::from(hw);
+                if (hw & 0xF800) == 0xF000 {
+                    // BL/BLX pair: LR = PC + (imm11 << 12), then + (imm11 << 1).
+                    let Some(next) = text_halfword(code, segs, pc.wrapping_add(2)) else { break };
+                    let next = u32::from(next);
+                    let offset = sext(((hw & 0x7FF) << 12) | ((next & 0x7FF) << 1), 23);
+                    let target = pc.wrapping_add(4).wrapping_add(offset);
+                    if (next & 0xF800) == 0xF800 {
+                        work.push(target);
+                    } else if (next & 0xF801) == 0xE800 {
+                        let arm = target & !3;
+                        if arm >= text_start && arm < text_end {
+                            out.insert(arm);
+                        }
+                    } else {
+                        break;
                     }
-                } else {
+                    seen.insert(pc.wrapping_add(2));
+                    pc = pc.wrapping_add(4);
+                    continue;
+                }
+                if (hw & 0xF000) == 0xD000 {
+                    match (hw >> 8) & 0xF {
+                        0xE => break, // UDF
+                        0xF => {}     // SVC
+                        _ => work.push(pc.wrapping_add(4).wrapping_add(sext(hw & 0xFF, 8) << 1)),
+                    }
+                    pc = pc.wrapping_add(2);
+                    continue;
+                }
+                if (hw & 0xF800) == 0xE000 {
+                    pc = pc.wrapping_add(4).wrapping_add(sext(hw & 0x7FF, 11) << 1);
+                    continue;
+                }
+                if (hw & 0xF800) == 0x4800 {
+                    // LDR Rd, [PC, #imm8 * 4]: a Thumb function pointer in the literal pool.
+                    let literal = (pc.wrapping_add(4) & !3).wrapping_add((hw & 0xFF) << 2);
+                    if let (Some(lo), Some(hi)) =
+                        (text_halfword(code, segs, literal), text_halfword(code, segs, literal.wrapping_add(2)))
+                    {
+                        let value = u32::from(lo) | (u32::from(hi) << 16);
+                        if (value & 1) != 0 && thumb_push_lr_at(code, segs, value & !1) {
+                            work.push(value & !1);
+                        }
+                    }
+                }
+                let ends = (hw & 0xFF80) == 0x4700 // BX Rm
+                    || (hw & 0xFF00) == 0xBD00 // POP {..., pc}
+                    || (hw & 0xFC87) == 0x4487 // ADD/MOV pc, Rm
+                    || (hw & 0xFF00) == 0xBE00 // BKPT
+                    || (hw & 0xF800) == 0xE800; // a BLX suffix on its own
+                if ends {
+                    if (hw & 0xFF80) == 0x4700 || (hw & 0xFF00) == 0xBD00 {
+                        function_ends.push(pc);
+                    }
                     break;
                 }
-                seen.insert(pc.wrapping_add(2));
-                pc = pc.wrapping_add(4);
-                continue;
-            }
-            if (hw & 0xF000) == 0xD000 {
-                match (hw >> 8) & 0xF {
-                    0xE => break, // UDF
-                    0xF => {}     // SVC
-                    _ => work.push(pc.wrapping_add(4).wrapping_add(sext(hw & 0xFF, 8) << 1)),
-                }
                 pc = pc.wrapping_add(2);
-                continue;
             }
-            if (hw & 0xF800) == 0xE000 {
-                pc = pc.wrapping_add(4).wrapping_add(sext(hw & 0x7FF, 11) << 1);
-                continue;
-            }
-            if (hw & 0xF800) == 0x4800 {
-                // LDR Rd, [PC, #imm8 * 4]: a Thumb function pointer in the literal pool.
-                let literal = (pc.wrapping_add(4) & !3).wrapping_add((hw & 0xFF) << 2);
-                if let (Some(lo), Some(hi)) =
-                    (text_halfword(code, segs, literal), text_halfword(code, segs, literal.wrapping_add(2)))
-                {
-                    let value = u32::from(lo) | (u32::from(hi) << 16);
-                    if (value & 1) != 0 && thumb_push_lr_at(code, segs, value & !1) {
-                        work.push(value & !1);
+        }
+        let Some(arm_code) = arm_code else { break };
+        for end in std::mem::take(&mut function_ends) {
+            for next in (1..=16u32).map(|k| end.wrapping_add(2 * k)) {
+                if seen.contains(&next) {
+                    break;
+                }
+                if thumb_push_lr_at(code, segs, next) {
+                    if !arm_code(next & !3) {
+                        work.push(next);
                     }
+                    break;
                 }
             }
-            let ends = (hw & 0xFF80) == 0x4700 // BX Rm
-                || (hw & 0xFF00) == 0xBD00 // POP {..., pc}
-                || (hw & 0xFC87) == 0x4487 // ADD/MOV pc, Rm
-                || (hw & 0xFF00) == 0xBE00 // BKPT
-                || (hw & 0xF800) == 0xE800; // a BLX suffix on its own
-            if ends {
-                break;
-            }
-            pc = pc.wrapping_add(2);
+        }
+        if work.is_empty() {
+            break;
         }
     }
     out
@@ -1003,7 +1034,8 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
         }
         // A target inside code already reached (a block another function falls into)
         // still becomes a function entry: the BLX enters there.
-        let new: Vec<u32> = thumb_called_arm_functions(code, &segs, &report)
+        let arm_code = |address: u32| img.pc_to_slot(address).map_or(false, |slot| flow.reachable[slot]);
+        let new: Vec<u32> = thumb_called_arm_functions(code, &segs, &report, Some(&arm_code))
             .into_iter()
             .filter(|&t| !thumb_called.contains(&t))
             .filter(|&t| img.pc_to_slot(t).map_or(false, |s| !flow.literal_data[s]))

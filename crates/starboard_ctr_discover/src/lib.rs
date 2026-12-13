@@ -352,6 +352,45 @@ mod tests {
         assert!(data_relative_thumb_pointers(&short, &segs, &img).is_empty());
     }
 
+    /// A Thumb function that only follows a walked one (after its `POP {pc}` and a literal
+    /// word) is walked too, so the ARM function only it calls is discovered.
+    #[test]
+    fn thumb_functions_next_to_walked_ones_are_walked() {
+        use crate::discover::{discover_program, thumb_called_arm_functions, thumb_interworking_report};
+        let words: [u32; 13] = [
+            0xE92D_4010, // 0x00: push {r4, lr}
+            0xFA00_0002, // 0x04: blx 0x100014 (Thumb function A)
+            0xE8BD_8010, // 0x08: pop {r4, pc}
+            0xE1A0_0000, // 0x0C
+            0xE1A0_0000, // 0x10
+            0xBD00_B500, // 0x14: (A) push {lr}; 0x16: pop {pc}
+            0x1234_5678, // 0x18: a literal word
+            0xF000_B500, // 0x1C: (B, no reference) push {lr}; 0x1E: bl/blx prefix
+            0xBD00_E806, // 0x20: blx suffix -> (0x100022 + 0xC) & ~3 = 0x10002C (ARM); 0x22: pop {pc}
+            0,           // 0x24
+            0,           // 0x28
+            0xE3A0_0005, // 0x2C: (ARM, called only from B) mov r0, #5
+            0xE12F_FF1E, // 0x30: bx lr
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut exheader = vec![0u8; 0x400];
+        exheader[0x10..0x14].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        exheader[0x18..0x1C].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        let (prog, _) = discover_program(&code, &exheader, "ctr").unwrap();
+        let f = prog.functions.iter().find(|f| f.entry == 0x0010_002C).expect("the ARM function B calls");
+        assert_eq!(f.origin, "thumb_call");
+        // Without the neighbor walk only A is walked.
+        let segs = parse_exheader_segments(&exheader).unwrap();
+        let report = thumb_interworking_report(&code, &segs, [(0x0010_0000u32, 3usize)]);
+        assert!(thumb_called_arm_functions(&code, &segs, &report, None).is_empty());
+        let none = |_: u32| false;
+        assert_eq!(thumb_called_arm_functions(&code, &segs, &report, Some(&none)).into_iter().collect::<Vec<u32>>(), vec![0x0010_002C]);
+        // A PUSH inside ARM code already reached is not a Thumb function.
+        let all = |_: u32| true;
+        assert!(thumb_called_arm_functions(&code, &segs, &report, Some(&all)).is_empty());
+    }
+
     /// A load that reads its own function's first words: marking them as literal data hides
     /// the load, which drops the marks, and so on. Discovery stops at its iteration cap with
     /// the walk that keeps the code (it panicked before).
