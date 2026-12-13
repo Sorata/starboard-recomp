@@ -142,6 +142,15 @@ fn text_halfword(code: &[u8], segs: &CodeSegments, address: u32) -> Option<u16> 
     Some(u16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
+/// Whether the Thumb code at `target` starts with a `PUSH` that saves LR (16-bit, or
+/// the 32-bit `PUSH.W` encoding): how a Thumb function a pointer names begins.
+fn thumb_push_lr_at(code: &[u8], segs: &CodeSegments, target: u32) -> bool {
+    let Some(first) = text_halfword(code, segs, target) else { return false };
+    (first & 0xFF00) == 0xB500
+        || (first == 0xE92D
+            && text_halfword(code, segs, target.wrapping_add(2)).map_or(false, |h| (h & 0x4000) != 0))
+}
+
 /// The report for `code`, looking for `BLX <imm>` only inside `blocks`
 /// (start PC and instruction count of each discovered block).
 pub fn thumb_interworking_report(
@@ -182,11 +191,7 @@ pub fn thumb_interworking_report(
                 continue;
             }
             let target = val & !1;
-            let Some(first) = text_halfword(code, segs, target) else { continue };
-            let push_lr = (first & 0xFF00) == 0xB500
-                || (first == 0xE92D
-                    && text_halfword(code, segs, target.wrapping_add(2)).map_or(false, |h| (h & 0x4000) != 0));
-            if push_lr {
+            if thumb_push_lr_at(code, segs, target) {
                 report.thumb_function_pointers.insert(target);
             }
         }
@@ -910,7 +915,16 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
     let mut thumb_called: BTreeSet<u32> = BTreeSet::new();
     for _ in 0..8 {
         let sites = (0..img.num_slots).filter(|&s| flow.reachable[s]).map(|s| (img.slot_to_pc(s), 1usize));
-        let report = thumb_interworking_report(code, &segs, sites);
+        let mut report = thumb_interworking_report(code, &segs, sites);
+        // Thumb function pointers in literal pools of .text too (the report looks in
+        // .rodata/.data): A Link Between Worlds names a Thumb function that calls seven
+        // ARM-only functions this way.
+        for slot in 0..img.num_slots {
+            let value = img.words[slot];
+            if flow.literal_data[slot] && (value & 1) != 0 && thumb_push_lr_at(code, &segs, value & !1) {
+                report.thumb_function_pointers.insert(value & !1);
+            }
+        }
         if report.is_empty() {
             break;
         }
