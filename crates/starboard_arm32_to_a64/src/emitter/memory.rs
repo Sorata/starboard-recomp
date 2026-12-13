@@ -28,7 +28,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         off_reg: u32,
         preserve_nzcv: bool,
     ) {
-        let keep_nzcv = preserve_nzcv && span == 1;
+        let keep_nzcv = preserve_nzcv && (span == 1 || (self.nzcv_in_hw_only && span <= 4096));
         if !keep_nzcv {
             self.emit_materialize_nzcv();
             self.hw_nzcv_valid = false;
@@ -61,9 +61,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().and_w_imm(off_reg, addr_w, 0xFFF);
             self.hot().ldr_x_reg_lsl3(11, 9, 10);
         }
-        self.hot().cmp_w_imm(off_reg, 4096 - span);
-        self.hot().ccmp_x_imm(11, 0, 4, CC_LS);
-        self.emit_cold_b(CC_EQ, slow_lbl);
+        if keep_nzcv {
+            // DA-5b: Flag-free page-bounds check (`off_reg in 0..=4095`):
+            // `(off_reg + span - 1) >> 12 == 0` iff `off_reg <= 4096 - span`.
+            debug_assert_ne!(off_reg, 10);
+            self.emit_cold_cbz_preserve_nzcv(1, 11, slow_lbl);
+            self.hot().add_w_imm(10, off_reg, span - 1);
+            self.hot().lsr_w_imm(10, 10, 12);
+            self.emit_cold_cbnz_preserve_nzcv(0, 10, slow_lbl);
+        } else {
+            self.hot().cmp_w_imm(off_reg, 4096 - span);
+            self.hot().ccmp_x_imm(11, 0, 4, CC_LS);
+            self.emit_cold_b(CC_EQ, slow_lbl);
+        }
     }
 
     /// CP-3 / CR-3: Fast constant-address read-page check (`ldr x11, [rtab, #(page*8)]; cbz x11, slow_lbl`)
@@ -154,7 +164,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
         }
-        let keep_nzcv = preserve_nzcv && span == 1;
+        let keep_nzcv = preserve_nzcv && (span == 1 || (self.nzcv_in_hw_only && span <= 4096));
         self.emit_fast_read_check_ex(addr_w, span, slow_lbl, off_reg, keep_nzcv);
         (false, keep_nzcv)
     }
@@ -239,7 +249,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         off_reg: u32,
         preserve_nzcv: bool,
     ) -> (u32, u32) {
-        let keep_nzcv = preserve_nzcv && span == 1;
+        let keep_nzcv = preserve_nzcv && (span == 1 || (self.nzcv_in_hw_only && span <= 4096));
         if !keep_nzcv {
             self.emit_materialize_nzcv();
             self.hw_nzcv_valid = false;
@@ -251,9 +261,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hot().ldr_x_reg_lsl3(fp_reg, 22, 11);
         self.hot().and_w_imm(off_reg, addr_w, 0xFFF);
         if span > 1 {
-            self.hot().cmp_w_imm(off_reg, 4096 - span);
-            self.hot().ccmp_x_imm(fp_reg, 0, 4, CC_LS);
-            self.emit_cold_b(CC_EQ, slow_lbl);
+            if keep_nzcv {
+                debug_assert_ne!(off_reg, 11);
+                self.emit_cold_cbz_preserve_nzcv(1, fp_reg, slow_lbl);
+                self.hot().add_w_imm(11, off_reg, span - 1);
+                self.hot().lsr_w_imm(11, 11, 12);
+                self.emit_cold_cbnz_preserve_nzcv(0, 11, slow_lbl);
+            } else {
+                self.hot().cmp_w_imm(off_reg, 4096 - span);
+                self.hot().ccmp_x_imm(fp_reg, 0, 4, CC_LS);
+                self.emit_cold_b(CC_EQ, slow_lbl);
+            }
         } else if keep_nzcv {
             self.emit_cold_cbz_preserve_nzcv(1, fp_reg, slow_lbl);
         } else {
@@ -507,18 +525,23 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let miss_lbl = self.new_label();
         let finish_lbl = self.new_label();
 
-        self.emit_materialize_nzcv();
-        self.hw_nzcv_valid = false;
-        self.hw_nz_valid = false;
-        if delta >= 0 {
-            let limit = 4096 - (delta as u32 + size);
-            self.hot().cmp_w_imm(off_reg, limit);
+        let nzcv_cand = self.snapshot_nzcv_for_cold();
+        let saved_nzcv = if let Some(cand) = nzcv_cand {
+            let can_keep = if delta >= 0 {
+                let k = delta as u32 + size - 1;
+                k == 0 || (k <= 4095 && self.nzcv_in_hw_only)
+            } else {
+                let lo = (-delta) as u32;
+                lo >= size - 1 && lo <= 4095
+            };
+            if can_keep { Some(cand) } else { None }
         } else {
-            let lo = (-delta) as u32;
-            let hi = (4096 - size + lo).min(4095);
-            let span_hi = hi - lo;
-            self.hot().sub_w_imm(9, off_reg, lo);
-            self.hot().cmp_w_imm(9, span_hi);
+            None
+        };
+        if saved_nzcv.is_none() {
+            self.emit_materialize_nzcv();
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
         }
         let saved_w14 = if dst_w != 14 && self.in_cond_depth == 0 {
             self.recent_gpr.iter().position(|&h| h == 14)
@@ -533,8 +556,37 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else {
             None
         };
-        // AJ1 + AW1a: Out-of-line cold miss path -> 2-3 straight-line hot insns, 0 taken branches on hit.
-        self.emit_cold_b(CC_HI, miss_lbl);
+        // AJ1 + AW1a + DA-5b: Out-of-line cold miss path -> 2-3 straight-line hot insns, 0 taken
+        // branches on hit, preserving HW NZCV via flag-free shift+cbnz when live.
+        if saved_nzcv.is_some() {
+            if delta >= 0 {
+                let k = delta as u32 + size - 1;
+                if k == 0 {
+                    self.hot().lsr_w_imm(9, off_reg, 12);
+                } else {
+                    self.hot().add_w_imm(9, off_reg, k);
+                    self.hot().lsr_w_imm(9, 9, 12);
+                }
+                self.emit_cold_cbnz_preserve_nzcv(0, 9, miss_lbl);
+            } else {
+                let lo = (-delta) as u32;
+                self.hot().sub_w_imm(9, off_reg, lo);
+                self.hot().lsr_w_imm(10, 9, 12);
+                self.emit_cold_cbnz_preserve_nzcv(0, 10, miss_lbl);
+            }
+        } else {
+            if delta >= 0 {
+                let limit = 4096 - (delta as u32 + size);
+                self.hot().cmp_w_imm(off_reg, limit);
+            } else {
+                let lo = (-delta) as u32;
+                let hi = (4096 - size + lo).min(4095);
+                let span_hi = hi - lo;
+                self.hot().sub_w_imm(9, off_reg, lo);
+                self.hot().cmp_w_imm(9, span_hi);
+            }
+            self.emit_cold_b(CC_HI, miss_lbl);
+        }
         let (rt, is_fp) = if let Some(s) = dst_s {
             (s, true)
         } else if size == 8 {
@@ -545,7 +597,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let ok = emit_a64_ldr_imm(&mut self.hot(), rt, ptr_reg, size, delta, signed, is_fp);
         debug_assert!(ok);
         let saved_cs = self.snapshot_callee_saved_recent();
-        self.hot().bind(done_lbl);
+        if let Some(sn) = saved_nzcv {
+            debug_assert!(self.hw_nzcv_valid);
+            self.bind_cold_done_preserve_nzcv(done_lbl, sn);
+        } else {
+            self.hot().bind(done_lbl);
+        }
         self.restore_callee_saved_recent(saved_cs);
         if let Some(r_w14) = saved_w14 {
             self.recent_gpr[r_w14] = 14;
@@ -558,6 +615,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // then sharing one sign-ext / move tail before returning to done_lbl.
         let fault_epi = self.fault_epilogue_label();
         self.scratch.cold.bind(miss_lbl);
+        self.emit_cold_nzcv_entry(saved_nzcv);
         if let Some(base_w) = self.plan.reg_map[rn as usize] {
             let bw = base_w as u32;
             if off == 0 {
@@ -677,6 +735,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if let Some(r_w0) = saved_w0 {
             self.scratch.cold.ldr_w(0, 21, OFF_STATE_R + (r_w0 as u32) * 4);
         }
+        self.emit_cold_nzcv_exit(saved_nzcv);
         self.scratch.cold.b_lbl(done_lbl);
         true
     }
@@ -732,9 +791,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let miss_lbl = self.new_label();
         let finish_lbl = self.new_label();
 
-        self.emit_materialize_nzcv();
-        self.hw_nzcv_valid = false;
-        self.hw_nz_valid = false;
+        let nzcv_cand = self.snapshot_nzcv_for_cold();
+        let saved_nzcv = if let Some(cand) = nzcv_cand {
+            if size == 1 || self.nzcv_in_hw_only { Some(cand) } else { None }
+        } else {
+            None
+        };
+        if saved_nzcv.is_none() {
+            self.emit_materialize_nzcv();
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+        }
         let mut rm_w = self.reg_or_load(10, rm, pc);
         if rm_w == 9 {
             self.hot().mov_w(10, 9);
@@ -751,8 +818,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             // `x9 = u64(w[off_reg]) + (u64(rm_w) << op2_amt)` cannot wrap 64-bit, so `x9 <= 4096 - size`
             // guarantees valid cache, zero 32-bit shift overflow, and same-page bounds!
             self.hot().add_x_uxtw(9, off_reg, rm_w, op2_amt);
-            self.hot().cmp_x_imm(9, 4096 - size);
-            self.emit_cold_b(CC_HI, miss_lbl);
+            if saved_nzcv.is_some() {
+                if size > 1 {
+                    self.hot().add_x_imm(9, 9, size - 1);
+                }
+                self.hot().lsr_x_imm(9, 9, 12);
+                self.emit_cold_cbnz_preserve_nzcv(1, 9, miss_lbl);
+            } else {
+                self.hot().cmp_x_imm(9, 4096 - size);
+                self.emit_cold_b(CC_HI, miss_lbl);
+            }
             if size == 4 && op2_amt == 2 {
                 self.hot().ldr_w_uxtw_lsl2(dst_w, ptr_reg, rm_w);
             } else if size == 4 {
@@ -768,8 +843,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 ShiftKind::Ror => unreachable!(),
             }
             self.hot().add_x_uxtw(9, off_reg, 10, 0);
-            self.hot().cmp_x_imm(9, 4096 - size);
-            self.emit_cold_b(CC_HI, miss_lbl);
+            if saved_nzcv.is_some() {
+                if size > 1 {
+                    self.hot().add_x_imm(9, 9, size - 1);
+                }
+                self.hot().lsr_x_imm(9, 9, 12);
+                self.emit_cold_cbnz_preserve_nzcv(1, 9, miss_lbl);
+            } else {
+                self.hot().cmp_x_imm(9, 4096 - size);
+                self.emit_cold_b(CC_HI, miss_lbl);
+            }
             if size == 4 {
                 self.hot().ldr_w_uxtw(dst_w, ptr_reg, 10);
             } else {
@@ -777,7 +860,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
         let saved_cs = self.snapshot_callee_saved_recent();
-        self.hot().bind(done_lbl);
+        if let Some(sn) = saved_nzcv {
+            debug_assert!(self.hw_nzcv_valid);
+            self.bind_cold_done_preserve_nzcv(done_lbl, sn);
+        } else {
+            self.hot().bind(done_lbl);
+        }
         self.restore_callee_saved_recent(saved_cs);
         if let Some(r_w14) = saved_w14 {
             self.recent_gpr[r_w14] = 14;
@@ -785,6 +873,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         let fault_epi = self.fault_epilogue_label();
         self.scratch.cold.bind(miss_lbl);
+        self.emit_cold_nzcv_entry(saved_nzcv);
         if let Some(bw) = self.plan.reg_map[rn as usize] {
             self.scratch.cold.mov_w(1, bw as u32);
         } else {
@@ -811,6 +900,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.scratch.cold.ldr_w_uxtw(dst_w, 11, 1);
             }
             self.emit_cold_wtlb_poison();
+            self.emit_cold_nzcv_exit(saved_nzcv);
             self.scratch.cold.b_lbl(done_lbl);
             self.scratch.cold.bind(slow_lbl);
             self.append_shard_mem_call(sh, pc, true);
@@ -821,6 +911,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if had_w8 {
                 self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
             }
+            self.emit_cold_nzcv_exit(saved_nzcv);
             self.scratch.cold.b_lbl(done_lbl);
         } else {
             self.scratch.cold.bl_lbl(rc_lbl.unwrap());
@@ -835,6 +926,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if had_w8 {
                 self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
             }
+            self.emit_cold_nzcv_exit(saved_nzcv);
             self.scratch.cold.b_lbl(done_lbl);
         }
         true
@@ -872,14 +964,30 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if !self.can_hit_wcache(size, rn, off) {
             return false;
         }
+        debug_assert!(src_s.is_some() || !matches!(src_w, 9 | 10));
         let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
         let ptr_c_opt = self.plan.wcache_ptr_reg;
         let (_, wc_off) = self.wcache.unwrap();
         let delta = off - wc_off;
 
-        self.emit_materialize_nzcv();
-        self.hw_nzcv_valid = false;
-        self.hw_nz_valid = false;
+        let nzcv_cand = self.snapshot_nzcv_for_cold();
+        let saved_nzcv = if let Some(cand) = nzcv_cand {
+            let can_keep = if delta >= 0 {
+                let k = delta as u32 + size - 1;
+                k == 0 || (k <= 4095 && self.nzcv_in_hw_only)
+            } else {
+                let lo = (-delta) as u32;
+                lo >= size - 1 && lo <= 4095
+            };
+            if can_keep { Some(cand) } else { None }
+        } else {
+            None
+        };
+        if saved_nzcv.is_none() {
+            self.emit_materialize_nzcv();
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+        }
         let had_w8 = self.w8_has_fpscr_bad;
         let miss_lbl = self.new_label();
         let done_lbl = self.new_label();
@@ -898,7 +1006,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else {
             None
         };
-        if delta >= 0 {
+        if saved_nzcv.is_some() {
+            if delta >= 0 {
+                let k = delta as u32 + size - 1;
+                if k == 0 {
+                    self.hot().lsr_w_imm(9, 17, 12);
+                } else {
+                    self.hot().add_w_imm(9, 17, k);
+                    self.hot().lsr_w_imm(9, 9, 12);
+                }
+                self.emit_cold_cbnz_preserve_nzcv(0, 9, miss_lbl);
+            } else {
+                // Keep `w9 = w17 - lo` intact for `ptr_c_opt.is_none()` below; shift into `w10`.
+                let lo = (-delta) as u32;
+                self.hot().sub_w_imm(9, 17, lo);
+                self.hot().lsr_w_imm(10, 9, 12);
+                self.emit_cold_cbnz_preserve_nzcv(0, 10, miss_lbl);
+            }
+        } else if delta >= 0 {
             let limit = (4096i32 - (size as i32) - delta) as u32;
             self.hot().cmp_w_imm(17, limit);
             self.emit_cold_b(CC_HI, miss_lbl);
@@ -942,7 +1067,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
         let saved_cs = self.snapshot_callee_saved_recent();
-        self.emit_wcache_hit_write_gen_update(fp_c, 1, done_lbl, true);
+        if let Some(sn) = saved_nzcv {
+            self.emit_wcache_hit_write_gen_update(fp_c, 1, done_lbl, false);
+            debug_assert!(self.hw_nzcv_valid);
+            self.bind_cold_done_preserve_nzcv(done_lbl, sn);
+        } else {
+            self.emit_wcache_hit_write_gen_update(fp_c, 1, done_lbl, true);
+        }
         self.restore_callee_saved_recent(saved_cs);
         if let Some(r_w14) = saved_w14 {
             self.recent_gpr[r_w14] = 14;
@@ -960,6 +1091,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         };
         let _ = self.scratch.helpers.get_or_alloc(self.obj, cold_sh);
         self.scratch.cold.bind(miss_lbl);
+        self.emit_cold_nzcv_entry(saved_nzcv);
         if let Some(sr) = src_s {
             self.scratch.cold.fmov_w_s(2, sr);
         } else if size < 8 && src_w != 2 {
@@ -1012,6 +1144,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if let Some(r_w0) = saved_w0 {
             self.scratch.cold.ldr_w(0, 21, OFF_STATE_R + (r_w0 as u32) * 4);
         }
+        self.emit_cold_nzcv_exit(saved_nzcv);
         self.scratch.cold.b_lbl(done_lbl);
         true
     }
@@ -1039,9 +1172,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
         let ptr_c_opt = self.plan.wcache_ptr_reg;
 
-        self.emit_materialize_nzcv();
-        self.hw_nzcv_valid = false;
-        self.hw_nz_valid = false;
+        let nzcv_cand = self.snapshot_nzcv_for_cold();
+        let saved_nzcv = if let Some(cand) = nzcv_cand {
+            if size == 1 || self.nzcv_in_hw_only { Some(cand) } else { None }
+        } else {
+            None
+        };
+        if saved_nzcv.is_none() {
+            self.emit_materialize_nzcv();
+            self.hw_nzcv_valid = false;
+            self.hw_nz_valid = false;
+        }
         let had_w8 = self.w8_has_fpscr_bad;
         let miss_lbl = self.new_label();
         let done_lbl = self.new_label();
@@ -1049,13 +1190,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         // BD1 + CW-1: Reuse live WZR/w0/w14 (and w12 when ptr_c_opt.is_some()) directly without `mov w2`!
         let mut src_w = self.reg_or_load_store_src(2, rd, pc, true, ptr_c_opt.is_some(), true);
-        if matches!(src_w, 9 | 10) || (ptr_c_opt.is_none() && src_w == 12) {
+        if matches!(src_w, 9 | 10 | 11) || (ptr_c_opt.is_none() && src_w == 12) {
             self.hot().mov_w(2, src_w);
             src_w = 2;
         }
         let mut rm_w = self.reg_or_load_ro(10, rm, pc);
-        if rm_w == 9 {
-            self.hot().mov_w(10, 9);
+        if rm_w == 9 || rm_w == 11 {
+            self.hot().mov_w(10, rm_w);
             rm_w = 10;
         }
         let saved_w14 = if self.in_cond_depth == 0 {
@@ -1075,8 +1216,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let direct_scale = op2_sh == ShiftKind::Lsl && (op2_amt == 0 || (size == 4 && op2_amt == 2));
         if direct_scale {
             self.hot().add_x_uxtw(9, 17, rm_w, op2_amt);
-            self.hot().cmp_x_imm(9, 4096 - size);
-            self.emit_cold_b(CC_HI, miss_lbl);
+            if saved_nzcv.is_some() {
+                if size > 1 {
+                    self.hot().add_x_imm(11, 9, size - 1);
+                    self.hot().lsr_x_imm(11, 11, 12);
+                } else {
+                    self.hot().lsr_x_imm(11, 9, 12);
+                }
+                self.emit_cold_cbnz_preserve_nzcv(1, 11, miss_lbl);
+            } else {
+                self.hot().cmp_x_imm(9, 4096 - size);
+                self.emit_cold_b(CC_HI, miss_lbl);
+            }
             if let Some(ptr_c) = ptr_c_opt {
                 let ptr_c = ptr_c as u32;
                 if size == 4 && op2_amt == 2 {
@@ -1102,8 +1253,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 ShiftKind::Ror => unreachable!(),
             }
             self.hot().add_x_uxtw(9, 17, 10, 0);
-            self.hot().cmp_x_imm(9, 4096 - size);
-            self.emit_cold_b(CC_HI, miss_lbl);
+            if saved_nzcv.is_some() {
+                if size > 1 {
+                    self.hot().add_x_imm(11, 9, size - 1);
+                    self.hot().lsr_x_imm(11, 11, 12);
+                } else {
+                    self.hot().lsr_x_imm(11, 9, 12);
+                }
+                self.emit_cold_cbnz_preserve_nzcv(1, 11, miss_lbl);
+            } else {
+                self.hot().cmp_x_imm(9, 4096 - size);
+                self.emit_cold_b(CC_HI, miss_lbl);
+            }
             if let Some(ptr_c) = ptr_c_opt {
                 let ptr_c = ptr_c as u32;
                 if size == 4 {
@@ -1121,7 +1282,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
         let saved_cs = self.snapshot_callee_saved_recent();
-        self.emit_wcache_hit_write_gen_update(fp_c, 1, done_lbl, true);
+        if let Some(sn) = saved_nzcv {
+            self.emit_wcache_hit_write_gen_update(fp_c, 1, done_lbl, false);
+            debug_assert!(self.hw_nzcv_valid);
+            self.bind_cold_done_preserve_nzcv(done_lbl, sn);
+        } else {
+            self.emit_wcache_hit_write_gen_update(fp_c, 1, done_lbl, true);
+        }
         self.restore_callee_saved_recent(saved_cs);
         if let Some(r_w14) = saved_w14 {
             self.recent_gpr[r_w14] = 14;
@@ -1133,6 +1300,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let cold_sh = if size == 1 { ShardHelper::TryWr8 } else { ShardHelper::TryWr32 };
         let _ = self.scratch.helpers.get_or_alloc(self.obj, cold_sh);
         self.scratch.cold.bind(miss_lbl);
+        self.emit_cold_nzcv_entry(saved_nzcv);
         if src_w != 2 {
             self.scratch.cold.mov_w(2, src_w);
         }
@@ -1155,6 +1323,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if let Some(r_w0) = saved_w0 {
             self.scratch.cold.ldr_w(0, 21, OFF_STATE_R + (r_w0 as u32) * 4);
         }
+        self.emit_cold_nzcv_exit(saved_nzcv);
         self.scratch.cold.b_lbl(done_lbl);
         true
     }
@@ -1335,7 +1504,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else {
             None
         };
-        let keep_nzcv = nzcv_cand.is_some() && (size == 1 || const_addr.is_some());
+        let keep_nzcv = nzcv_cand.is_some() && (size == 1 || const_addr.is_some() || self.nzcv_in_hw_only);
         let saved_nzcv = if keep_nzcv { nzcv_cand } else { None };
         let (_, ptr_reg) = if let Some(caddr) = const_addr {
             self.emit_write_page_resolve_const_ex(caddr, slow_lbl, fp_c, Some(17), keep_nzcv)
@@ -1693,7 +1862,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             None
         };
         let nzcv_cand = self.snapshot_nzcv_for_cold();
-        let keep_nzcv = nzcv_cand.is_some() && (size == 1 || const_addr.is_some());
+        let keep_nzcv = nzcv_cand.is_some() && (size == 1 || const_addr.is_some() || self.nzcv_in_hw_only);
         let saved_nzcv = if keep_nzcv { nzcv_cand } else { None };
         let (fp_reg, ptr_reg) = if seed.is_some() {
             let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
@@ -2002,11 +2171,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         } else {
             None
         };
+        let nzcv_cand = self.snapshot_nzcv_for_cold();
+        let keep_nzcv = nzcv_cand.is_some() && self.nzcv_in_hw_only;
+        let saved_nzcv = if keep_nzcv { nzcv_cand } else { None };
         let (fp_reg, ptr_reg) = if seed.is_some() {
             let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
-            self.emit_write_page_resolve_into(addr_w, 8, slow_lbl, fp_c, 17)
+            self.emit_write_page_resolve_into_ex(addr_w, 8, slow_lbl, fp_c, 17, keep_nzcv)
         } else {
-            self.emit_write_page_resolve(addr_w, 8, slow_lbl, 0)
+            self.emit_write_page_resolve_into_ex(addr_w, 8, slow_lbl, 0, 10, keep_nzcv)
         };
         if let Some(s) = seed {
             if let Some(ptr_c) = self.plan.wcache_ptr_reg {
@@ -2017,18 +2189,31 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().str_x_uxtw(2, ptr_reg, 17);
             }
             let saved_cs = self.snapshot_callee_saved_recent();
-            self.emit_write_gen_update(fp_reg, 1, done_lbl, true);
+            if let Some(sn) = saved_nzcv {
+                self.emit_write_gen_update(fp_reg, 1, done_lbl, false);
+                debug_assert!(self.hw_nzcv_valid);
+                self.bind_cold_done_preserve_nzcv(done_lbl, sn);
+            } else {
+                self.emit_write_gen_update(fp_reg, 1, done_lbl, true);
+            }
             self.restore_callee_saved_recent(saved_cs);
             self.wcache = Some(s);
             self.wcache_gen_stamped = self.in_cond_depth == 0;
         } else {
             self.hot().str_x_uxtw(2, ptr_reg, 10);
             let saved_cs = self.snapshot_callee_saved_recent();
-            self.emit_write_gen_update(fp_reg, 1, done_lbl, true);
+            if let Some(sn) = saved_nzcv {
+                self.emit_write_gen_update(fp_reg, 1, done_lbl, false);
+                debug_assert!(self.hw_nzcv_valid);
+                self.bind_cold_done_preserve_nzcv(done_lbl, sn);
+            } else {
+                self.emit_write_gen_update(fp_reg, 1, done_lbl, true);
+            }
             self.restore_callee_saved_recent(saved_cs);
         }
         let fault_epi = self.fault_epilogue_label();
         self.scratch.cold.bind(slow_lbl);
+        self.emit_cold_nzcv_entry(saved_nzcv);
         if addr_w != 1 {
             self.scratch.cold.mov_w(1, addr_w);
         }
@@ -2037,6 +2222,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if had_w8 {
             self.scratch.cold.ldr_w(8, SP, self.fpscr_spill_off as u32);
         }
+        self.emit_cold_nzcv_exit(saved_nzcv);
         self.scratch.cold.b_lbl(done_lbl);
     }
 

@@ -7399,7 +7399,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if crate::emitter::alu::is_prefetch(r) || (r & 0x0FFF_FFFF) == 0x0320_F000 {
                 continue;
             }
-            if !cond_run_op_ok(r, pcond) || cond_run_reads_other_flags(r) {
+            // DA-5a: Allow predicated `VMRS<pcond> APSR_nzcv, FPSCR` (`0x0EF1_FA10`) into the
+            // scan so `VCMP(E)<pcond> + VMRS<pcond>` fuses below (standalone VMRS is rejected).
+            let is_vmrs_apsr = (r >> 28) == pcond && (r & 0x0FFF_FFFF) == 0x0EF1_FA10;
+            if (!is_vmrs_apsr && !cond_run_op_ok(r, pcond)) || cond_run_reads_other_flags(r) {
                 return false;
             }
             uncond_insns.push((

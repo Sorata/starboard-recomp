@@ -6169,6 +6169,7 @@ mod tests {
         };
 
         // BH1b: Consecutive predicated GE/LT ops testing packed w24 emit `eor w9, w24, w24, lsl #3` only ONCE!
+        // (Use `ldmia r2, {r0, r12}` to force `w24` materialization, since DA-5b preserves HW NZCV across single `LDR`.)
         let pc2 = 0x001D_1000u32;
         let f_cond_dedup = IrFunction {
             name: "fn_bh1b_cond_dedup".into(),
@@ -6179,7 +6180,7 @@ mod tests {
                 end_pc: pc2 + 0x14,
                 insns: vec![
                     IrInsn { pc: pc2 + 0x00, raw: 0xE150_0001 }, // cmp r0, r1
-                    IrInsn { pc: pc2 + 0x04, raw: 0xE592_0000 }, // ldr r0, [r2] (clobbers r0 & HW NZCV, materializes w24)
+                    IrInsn { pc: pc2 + 0x04, raw: 0xE892_1001 }, // ldmia r2, {r0, r12} (clobbers HW NZCV, materializes w24)
                     IrInsn { pc: pc2 + 0x08, raw: 0xA1A0_3000 }, // movge r3, r0
                     IrInsn { pc: pc2 + 0x0C, raw: 0xB1A0_1002 }, // movlt r1, r2 (reuses HW Z from GE test!)
                     IrInsn { pc: pc2 + 0x10, raw: 0xE12F_FF1E }, // bx lr

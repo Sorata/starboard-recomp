@@ -5050,3 +5050,199 @@ fn translated_da4_short_circuit_cold_nzcv_and_x3() {
 
     REGION_LEN.store(0, Ordering::Relaxed);
 }
+
+/// DA-5a + DA-5b differential execution test:
+/// - DA-5a: `VCMP + VMRS; VLDREQ + VCMPEQ + VMRSEQ; BNE` hits `try_emit_short_circuit_cmp_branch`
+///   with zero `mrs x24, NZCV` across hot (`FZ=1`), cold (`FZ=0`), and NaN inputs.
+/// - DA-5b: Flag-free page-bounds checks preserve all 4 HW NZCV flags (`N,Z,C,V`) across
+///   `LDR`/`LDRH`/`LDRD`/`STR`/`STRH`/`STRD`, RMW `wcache` seed, positive/negative-delta
+///   `rcache`/`wcache` hits, and register-indexed cached reads/writes on BOTH hot hits and
+///   page-boundary / cross-page cold misses!
+#[test]
+fn translated_da5_flag_free_bounds_and_vcmp_sc() {
+    let _exclusive = exclusive();
+    const FZ: u32 = 1 << 24;
+
+    let vc_pc = 0x001B_0000u32;
+    let vc_eq = vc_pc + 0x18;
+    let vc_ne = vc_pc + 0x20;
+    let f_vc = IrFunction {
+        entry: vc_pc,
+        name: "da5_vcmp_sc".into(),
+        symbol: "da5_vcmp_sc".into(),
+        direct_calls: vec![],
+        dispatch_entries: vec![vc_pc],
+        resume_entries: vec![],
+        can_be_indirect_target: true,
+        blocks: vec![
+            IrBlock {
+                pc: vc_pc,
+                end_pc: vc_eq,
+                insns: vec![
+                    IrInsn { pc: vc_pc + 0x00, raw: 0xEEB4_0A60 }, // vcmp.f32 s0, s1
+                    IrInsn { pc: vc_pc + 0x04, raw: 0xEEF1_FA10 }, // vmrs APSR_nzcv, FPSCR
+                    IrInsn { pc: vc_pc + 0x08, raw: 0x0DD4_0A00 }, // vldreq s1, [r4, #0]
+                    IrInsn { pc: vc_pc + 0x0C, raw: 0x0EB4_0A60 }, // vcmpeq.f32 s0, s1
+                    IrInsn { pc: vc_pc + 0x10, raw: 0x0EF1_FA10 }, // vmrseq APSR_nzcv, FPSCR
+                    IrInsn { pc: vc_pc + 0x14, raw: 0x1A00_0001 }, // bne vc_ne
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::Branch, site: vc_pc + 0x14, target: Some(vc_ne), has_cond: true },
+                    IrEdge { kind: EdgeKind::Fallthrough, site: vc_pc + 0x14, target: Some(vc_eq), has_cond: false },
+                ],
+            },
+            IrBlock {
+                pc: vc_eq,
+                end_pc: vc_ne,
+                insns: vec![
+                    IrInsn { pc: vc_eq + 0x00, raw: 0xE3A0_0063 }, // mov r0, #99
+                    IrInsn { pc: vc_eq + 0x04, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: vc_eq + 0x04, target: None, has_cond: false }],
+            },
+            IrBlock {
+                pc: vc_ne,
+                end_pc: vc_ne + 0x08,
+                insns: vec![
+                    IrInsn { pc: vc_ne + 0x00, raw: 0xE3A0_002A }, // mov r0, #42
+                    IrInsn { pc: vc_ne + 0x04, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: vc_ne + 0x04, target: None, has_cond: false }],
+            },
+        ],
+    };
+
+    // Compile f_vc alone and assert ZERO `mrs x24, NZCV` (`0xD53B_4218`) in its object!
+    {
+        let funcs = vec![f_vc.clone()];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let ctx = ShardContext {
+            cfg: EmitConfig::default(),
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf, _) = compile_shard_to_elf(0, &funcs, &[0], &ctx, true, None).unwrap();
+        let words: Vec<u32> = elf
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let mrs24 = words.iter().filter(|&&w| w == 0xD53B_4218).count();
+        assert_eq!(mrs24, 0, "DA-5a: expected 0 `mrs x24, NZCV` in fused VLDREQ+VCMPEQ+VMRSEQ+BNE, got {mrs24}");
+    }
+
+    // 2. DA-5b: Straight-line function exercising uncached 16/32/64-bit loads/stores,
+    //    positive & negative delta rcache/wcache hits, and register-indexed cached read/write,
+    //    ALL sitting between `CMP r0, r1` and `ADDGT`/`ADDHI`/`ADDVS`.
+    let mem_code: [u32; 22] = [
+        0xE594_6004, // ldr r6, [r4, #4]      (seeds rcache (r4, +4))
+        0xE585_6008, // str r6, [r5, #8]      (seeds wcache (r5, +8))
+        0xE150_0001, // cmp r0, r1
+        0xE594_7004, // ldr r7, [r4, #4]      (rcache delta=0, size=4)
+        0xE594_8008, // ldr r8, [r4, #8]      (rcache delta=+4, size=4)
+        0xE594_9000, // ldr r9, [r4, #0]      (rcache delta=-4, size=4)
+        0xE585_7008, // str r7, [r5, #8]      (wcache delta=0, size=4)
+        0xE585_800C, // str r8, [r5, #12]     (wcache delta=+4, size=4)
+        0xE585_9004, // str r9, [r5, #4]      (wcache delta=-4, size=4)
+        0xE1D4_A0B0, // ldrh r10, [r4, #0]    (rcache delta=-4, size=2)
+        0xE1C5_A0B0, // strh r10, [r5, #0]    (wcache delta=-8, size=2)
+        0xE592_B000, // ldr r11, [r2, #0]     (emit_fast_read size=4)
+        0xE583_B000, // str r11, [r3, #0]     (emit_fast_write size=4)
+        0xE1C2_00D0, // ldrd r0, r1, [r2, #0] (emit_fast_read64 / pair)
+        0xE1C3_00F0, // strd r0, r1, [r3, #0] (emit_fast_write64)
+        0xE792_B00C, // ldr r11, [r2, r12]    (try_emit_cached_reg_read size=4)
+        0xE783_B00C, // str r11, [r3, r12]    (try_emit_cached_reg_write size=4)
+        0xE3A0_0000, // mov r0, #0
+        0xC280_0001, // addgt r0, r0, #1      (Z==0 && N==V)
+        0x8280_0002, // addhi r0, r0, #2      (C==1 && Z==0)
+        0x6280_0004, // addvs r0, r0, #4      (V==1)
+        0xE12F_FF1E, // bx lr
+    ];
+
+    let Some(mut m) = Machine::new_with_code(&[f_vc], true, Some((PROGRAM_BASE, &[]))) else { return };
+    let mut host = vec![0u8; 0x8000];
+    let mut pages = Vec::new();
+    m.map_region(FUZZ_GUEST, &mut host, &mut pages);
+    // Execute f_vc on FZ=1 native paths (incl. NaN and -0.0 == +0.0) and verify cold guard on subnorm/FZ=0:
+    for (label, s0, s1, mem_f, want_r0) in [
+        ("ne1", 1.0f32, 2.0f32, 1.0f32, 42u32),
+        ("ne2", 1.0f32, 1.0f32, 3.0f32, 42u32),
+        ("eq", 1.5f32, 1.5f32, 1.5f32, 99u32),
+        ("neg_zero", -0.0f32, 0.0f32, -0.0f32, 99u32),
+        ("nan1", f32::NAN, 1.0f32, 1.0f32, 42u32),
+        ("nan2", 1.0f32, 1.0f32, f32::NAN, 42u32),
+    ] {
+        host[0x200..0x204].copy_from_slice(&mem_f.to_bits().to_le_bytes());
+        let mut start = [0u32; 16];
+        start[4] = FUZZ_GUEST + 0x200;
+        start[13] = FUZZ_GUEST + 0x7F00;
+        start[14] = RETURN_PC;
+        let mut vfp = [0u32; 32];
+        vfp[0] = s0.to_bits();
+        vfp[1] = s1.to_bits();
+        m.set_start(&start, [false; 4], &vfp);
+        assert!(m.run(vc_pc, FZ), "da5_vcmp_sc {label}: left native path");
+        let got = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+        assert_eq!(got[0], want_r0, "da5_vcmp_sc {label}: mismatch");
+    }
+    // Cold VFP guard (different subnormals flushed to 0 under FZ=1, or non-FZ mode) routes to slow stub cleanly:
+    for (label, fpscr_mode, s0, s1) in [
+        ("subnorm_cold", FZ, f32::from_bits(1), f32::from_bits(2)),
+        ("non_fz_cold", 0u32, 1.5f32, 1.5f32),
+    ] {
+        host[0x200..0x204].copy_from_slice(&1.5f32.to_bits().to_le_bytes());
+        let mut start = [0u32; 16];
+        start[4] = FUZZ_GUEST + 0x200;
+        start[13] = FUZZ_GUEST + 0x7F00;
+        start[14] = RETURN_PC;
+        let mut vfp = [0u32; 32];
+        vfp[0] = s0.to_bits();
+        vfp[1] = s1.to_bits();
+        m.set_start(&start, [false; 4], &vfp);
+        assert!(!m.run(vc_pc, fpscr_mode), "da5_vcmp_sc {label}: expected vfp_slow guard");
+    }
+    REGION_LEN.store(0, Ordering::Relaxed);
+
+    for &(r4_off, r5_off, r2_off, r3_off, r12_idx) in &[
+        (0x0200u32, 0x0400u32, 0x0600u32, 0x0800u32, 0x0008u32), // all hot hits
+        (0x0FF8, 0x1FF8, 0x2FFC, 0x3FFC, 0x0008),                // rcache +4 miss, wcache +4 miss, ldrd/strd cross-page
+        (0x0FFC, 0x1FFC, 0x2FF8, 0x3FFC, 0x000C),                // rcache delta=-4 underflow miss, wcache delta=-8 underflow miss, reg miss
+        (0x0FF4, 0x1FF4, 0x2FFC, 0x3FF8, 0x0010),                // mixed boundary hits + reg-indexed cross-page misses
+    ] {
+        for &(a, b) in &[
+            (10u32, 5u32),
+            (5u32, 5u32),
+            (3u32, 10u32),
+            (0x7FFF_FFFF, 0x8000_0000),
+            (0x8000_0000, 0x7FFF_FFFF),
+            (0xFFFF_FFFE, 0x0000_0001),
+        ] {
+            let mut host = (0..0x8000u32).map(|i| (i.wrapping_mul(37) ^ 0xA5) as u8).collect::<Vec<u8>>();
+            let mut start = [0u32; 16];
+            start[0] = a;
+            start[1] = b;
+            start[2] = FUZZ_GUEST + r2_off;
+            start[3] = FUZZ_GUEST + r3_off;
+            start[4] = FUZZ_GUEST + r4_off;
+            start[5] = FUZZ_GUEST + r5_off;
+            start[12] = r12_idx;
+            start[13] = FUZZ_GUEST + 0x7F00;
+            start[14] = RETURN_PC;
+            let (got, want, mem_ok) = run_program(&mem_code, &start, [false; 4], &mut host)
+                .unwrap_or_else(|| panic!("da5 mem ({r4_off:#x},{r5_off:#x},{r2_off:#x},{r3_off:#x}) a={a:#x} b={b:#x}: left native"));
+            assert!(
+                got == want && mem_ok,
+                "da5 mem ({r4_off:#x},{r5_off:#x},{r2_off:#x},{r3_off:#x}) a={a:#x} b={b:#x}: got={got:08x?} want={want:08x?} mem_ok={mem_ok}"
+            );
+        }
+    }
+}
