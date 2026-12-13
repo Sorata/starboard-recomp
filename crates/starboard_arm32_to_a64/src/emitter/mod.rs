@@ -430,6 +430,9 @@ fn compute_vfp_recent_useful_pcs(
         let dst = if (raw & 0x0FF0_0F7F) == 0x0E00_0A10 {
             // CV-4: `VMOV sN, rT` writing an unpromoted lane read by a following VFP op.
             ((((raw >> 16) & 0xF) * 2) + ((raw >> 7) & 1)) as usize
+        } else if (raw & 0xFF3F_0F00) == 0xED1F_0A00 {
+            // CW-2: Folded `VLDR.32 sN, [pc, #±imm]` writing an unpromoted lane read by a following VFP op.
+            ((((raw >> 12) & 0xF) * 2) + ((raw >> 22) & 1)) as usize
         } else if (raw & 0x0F00_0F10) == 0x0E00_0A00 {
             let unary = raw & 0x0FBF_0FD0;
             let ternary = raw & 0x0FB0_0F50;
@@ -8741,6 +8744,79 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     #[inline]
     pub fn is_promoted_host_gpr(&self, h: u8) -> bool {
         h < 29 && (self.promoted_host_mask & (1u32 << h)) != 0
+    }
+
+    /// CW-1: Snapshot `recent_gpr`/`recent_vfp` entries guaranteed to survive BOTH hot and cold
+    /// memory-op paths with zero `.cold` code: `WZR` (31), callee-saved promoted GPRs
+    /// (`19 | 25..=28`), and callee-saved VFP registers (`s8..=s15`).
+    #[inline]
+    pub fn snapshot_callee_saved_recent(&self) -> ([u8; 15], [u8; 32]) {
+        let mut g = [0xFFu8; 15];
+        for (i, &h) in self.recent_gpr.iter().enumerate() {
+            if h == 31 || (matches!(h, 19 | 25..=28) && self.is_promoted_host_gpr(h)) {
+                g[i] = h;
+            }
+        }
+        let mut v = [0xFFu8; 32];
+        for (i, &s) in self.recent_vfp.iter().enumerate() {
+            if (8..=15).contains(&s) {
+                v[i] = s;
+            }
+        }
+        (g, v)
+    }
+
+    #[inline]
+    pub fn restore_callee_saved_recent(&mut self, saved: ([u8; 15], [u8; 32])) {
+        if self.in_cond_depth != 0 {
+            return;
+        }
+        for (i, &h) in saved.0.iter().enumerate() {
+            if h != 0xFF && self.recent_gpr[i] == 0xFF {
+                self.recent_gpr[i] = h;
+            }
+        }
+        for (i, &s) in saved.1.iter().enumerate() {
+            if s != 0xFF && self.recent_vfp[i] == 0xFF {
+                self.recent_vfp[i] = s;
+            }
+        }
+    }
+
+    /// CW-1: Load/reuse a memory-store value register (`STR`/`STRB`/`STRH` Rt operand).
+    /// Unlike `reg_or_load_ro`, returning `WZR` (31) directly is always valid for `STR*`/`mov_w`,
+    /// eliminating `mov w2, wzr` before storing zeroed unpromoted guest registers.
+    pub fn reg_or_load_store_src(
+        &mut self,
+        scratch_w: u32,
+        index: u8,
+        pc: u32,
+        allow_w0: bool,
+        allow_w12: bool,
+        allow_w14: bool,
+    ) -> u32 {
+        if index < 15 {
+            if let Some(h) = self.plan.reg_map[index as usize] {
+                return h as u32;
+            }
+            let prev = self.recent_gpr[index as usize];
+            if prev == 31
+                || (allow_w0 && prev == 0)
+                || (allow_w14 && prev == 14)
+                || (allow_w12 && prev == 12)
+                || self.is_promoted_host_gpr(prev)
+            {
+                return prev as u32;
+            }
+            if prev != 0xFF {
+                if prev as u32 != scratch_w {
+                    self.hot().mov_w(scratch_w, prev as u32);
+                }
+                return scratch_w;
+            }
+        }
+        self.emit_load_guest_reg(scratch_w, index, pc);
+        scratch_w
     }
 
     pub fn emit_load_guest_reg(&mut self, wreg: u32, index: u8, pc: u32) {

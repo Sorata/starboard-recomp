@@ -72,7 +72,8 @@ fn compute_init_hot_skip_stores(
                     let rel = off - init_rel_base;
                     if (rel & 3) == 0 && i + 1 < n {
                         if let InitItem::Ldr { sz: 4, rt: rt1, off: off1, .. } = items[i + 1] {
-                            if rt1 != rt && (off1 - init_rel_base) == rel + 4 {
+                            let rel1 = off1 - init_rel_base;
+                            if rt1 != rt && (rel1 == rel + 4 || (rel >= 4 && rel1 == rel - 4)) {
                                 is_paired_ldr[i] = true;
                                 is_paired_ldr[i + 1] = true;
                                 i += 2;
@@ -85,7 +86,8 @@ fn compute_init_hot_skip_stores(
                     let rel0 = off0 - init_rel_base;
                     if (rel0 & 3) == 0 && i + 1 < n {
                         if let InitItem::Str { sz: 4, off: off1, .. } = items[i + 1] {
-                            if (off1 - init_rel_base) == rel0 + 4 {
+                            let rel1 = off1 - init_rel_base;
+                            if rel1 == rel0 + 4 || (rel0 >= 4 && rel1 == rel0 - 4) {
                                 str_pair_partner[i] = Some(i + 1);
                                 str_pair_partner[i + 1] = Some(i);
                                 i += 2;
@@ -98,7 +100,8 @@ fn compute_init_hot_skip_stores(
                     let rel = off - init_rel_base;
                     if (rel & 3) == 0 && i + 1 < n {
                         if let InitItem::Vldr { vt: vt1, off: off1, .. } = items[i + 1] {
-                            if vt1 != vt && (off1 - init_rel_base) == rel + 4 {
+                            let rel1 = off1 - init_rel_base;
+                            if vt1 != vt && (rel1 == rel + 4 || (rel >= 4 && rel1 == rel - 4)) {
                                 i += 2;
                                 continue;
                             }
@@ -109,7 +112,8 @@ fn compute_init_hot_skip_stores(
                     let rel = off - init_rel_base;
                     if (rel & 3) == 0 && i + 1 < n {
                         if let InitItem::Vstr { off: off1, .. } = items[i + 1] {
-                            if (off1 - init_rel_base) == rel + 4 {
+                            let rel1 = off1 - init_rel_base;
+                            if rel1 == rel + 4 || (rel >= 4 && rel1 == rel - 4) {
                                 i += 2;
                                 continue;
                             }
@@ -138,22 +142,25 @@ fn compute_init_hot_skip_stores(
             _ => false,
         }
     };
-    let item_writes_gpr = |it: InitItem| -> Option<(u8, bool)> {
+    let item_writes_gpr = |it: InitItem| -> Option<(u8, bool, bool)> {
         match it {
-            InitItem::Lit { rd, .. }
-            | InitItem::Movwt { rd, .. }
-            | InitItem::DpImm { rd, .. }
-            | InitItem::Bfx { rd, .. }
-            | InitItem::Bfi { rd, .. }
-            | InitItem::Mul { rd, .. } => Some((rd, true)),
+            InitItem::Lit { rd, val, .. } => Some((rd, true, val == 0)),
+            InitItem::Movwt { is_movt, rd, imm16 } => Some((rd, true, !is_movt && imm16 == 0)),
+            InitItem::DpImm { opcode, rd, imm, .. } => {
+                let is_zero = (opcode == 0xD && imm == 0) || (opcode == 0xF && imm == 0xFFFF_FFFF);
+                Some((rd, true, is_zero))
+            }
+            InitItem::Bfx { rd, .. } | InitItem::Bfi { rd, .. } | InitItem::Mul { rd, .. } => {
+                Some((rd, true, false))
+            }
             InitItem::DpReg { opcode, rd, stype, amount, .. } => {
                 // Plain `MOV rd, rm` (`amount == 0 && stype == 0`) may commit `h_rm` or `w11`
-                // without populating `hot_state`.
+                // without populating `hot_w9`/`hot_zero_mask`.
                 let in_hot = !(opcode == 0xD && amount == 0 && stype == 0);
-                Some((rd, in_hot))
+                Some((rd, in_hot, false))
             }
-            InitItem::VmovS { to_arm: true, rt, .. } => Some((rt, true)),
-            InitItem::Ldr { rt, .. } => Some((rt, true)),
+            InitItem::VmovS { to_arm: true, rt, .. } => Some((rt, true, false)),
+            InitItem::Ldr { rt, .. } => Some((rt, true, false)),
             _ => None,
         }
     };
@@ -189,7 +196,7 @@ fn compute_init_hot_skip_stores(
         if is_paired_ldr[k] {
             continue;
         }
-        let Some((rd, mut in_hot)) = item_writes_gpr(items[k]) else {
+        let Some((rd, mut in_hot, is_zero_tag)) = item_writes_gpr(items[k]) else {
             continue;
         };
         if rd >= 15 || reg_map[rd as usize].is_some() {
@@ -201,17 +208,20 @@ fn compute_init_hot_skip_stores(
         while j < n {
             if let Some(p) = str_pair_partner[j] {
                 if p == j + 1 {
-                    if let (InitItem::Str { rt: rt0, .. }, InitItem::Str { rt: rt1, .. }) =
-                        (items[j], items[j + 1])
+                    if let (
+                        InitItem::Str { rt: rt0, off: off0, .. },
+                        InitItem::Str { rt: rt1, off: off1, .. },
+                    ) = (items[j], items[j + 1])
                     {
-                        if rt0 == rd && !in_hot {
+                        let (r_lo, r_hi) = if off1 > off0 { (rt0, rt1) } else { (rt1, rt0) };
+                        if r_lo == rd && !in_hot {
                             mem_read = true;
                             break;
                         }
-                        if rt0 != rd && reg_map[rt0 as usize].is_none() {
+                        if !is_zero_tag && r_lo != rd && reg_map[r_lo as usize].is_none() {
                             in_hot = false;
                         }
-                        if rt1 == rd && !in_hot {
+                        if r_hi == rd && !in_hot {
                             mem_read = true;
                             break;
                         }
@@ -226,7 +236,7 @@ fn compute_init_hot_skip_stores(
                     mem_read = true;
                     break;
                 }
-                if rt != rd && reg_map[rt as usize].is_none() {
+                if !is_zero_tag && rt != rd && reg_map[rt as usize].is_none() {
                     in_hot = false;
                 }
                 if rt + 1 == rd && !in_hot {
@@ -242,13 +252,13 @@ fn compute_init_hot_skip_stores(
             }
             let overwrites_rd = match it {
                 InitItem::Ldr64 { rt, .. } => rt == rd || rt + 1 == rd,
-                _ => item_writes_gpr(it).is_some_and(|(w, _)| w == rd),
+                _ => item_writes_gpr(it).is_some_and(|(w, _, _)| w == rd),
             };
             if overwrites_rd {
                 dead = true;
                 break;
             }
-            if item_may_evict_hot(it, rd) {
+            if !is_zero_tag && item_may_evict_hot(it, rd) {
                 in_hot = false;
             }
             j += 1;
@@ -283,7 +293,8 @@ fn compute_init_hot_vfp_plan(
                     let rel = off - init_rel_base;
                     if (rel & 3) == 0 && i + 1 < n {
                         if let InitItem::Ldr { sz: 4, rt: rt1, off: off1, .. } = items[i + 1] {
-                            if rt1 != rt && (off1 - init_rel_base) == rel + 4 {
+                            let rel1 = off1 - init_rel_base;
+                            if rt1 != rt && (rel1 == rel + 4 || (rel >= 4 && rel1 == rel - 4)) {
                                 i += 2;
                                 continue;
                             }
@@ -294,7 +305,8 @@ fn compute_init_hot_vfp_plan(
                     let rel0 = off0 - init_rel_base;
                     if (rel0 & 3) == 0 && i + 1 < n {
                         if let InitItem::Str { sz: 4, off: off1, .. } = items[i + 1] {
-                            if (off1 - init_rel_base) == rel0 + 4 {
+                            let rel1 = off1 - init_rel_base;
+                            if rel1 == rel0 + 4 || (rel0 >= 4 && rel1 == rel0 - 4) {
                                 i += 2;
                                 continue;
                             }
@@ -305,7 +317,8 @@ fn compute_init_hot_vfp_plan(
                     let rel = off - init_rel_base;
                     if (rel & 3) == 0 && i + 1 < n {
                         if let InitItem::Vldr { vt: vt1, off: off1, .. } = items[i + 1] {
-                            if vt1 != vt && (off1 - init_rel_base) == rel + 4 {
+                            let rel1 = off1 - init_rel_base;
+                            if vt1 != vt && (rel1 == rel + 4 || (rel >= 4 && rel1 == rel - 4)) {
                                 is_paired_vldr[i] = true;
                                 is_paired_vldr[i + 1] = true;
                                 i += 2;
@@ -318,7 +331,8 @@ fn compute_init_hot_vfp_plan(
                     let rel = off - init_rel_base;
                     if (rel & 3) == 0 && i + 1 < n {
                         if let InitItem::Vstr { off: off1, .. } = items[i + 1] {
-                            if (off1 - init_rel_base) == rel + 4 {
+                            let rel1 = off1 - init_rel_base;
+                            if rel1 == rel + 4 || (rel >= 4 && rel1 == rel - 4) {
                                 vstr_pair_partner[i] = Some(i + 1);
                                 vstr_pair_partner[i + 1] = Some(i);
                                 i += 2;
@@ -471,7 +485,7 @@ fn compute_init_hot_vfp_plan(
                 break;
             }
             let evicts = if is_zero_tag {
-                matches!(it, InitItem::Vlit { vt: w, val: 0, .. } if w != vt && vfp_map[w as usize].is_none())
+                false
             } else {
                 match it {
                     InitItem::Vldr { vt: w, .. } => vfp_map[w as usize].is_none(),
@@ -506,44 +520,45 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
     it: InitItem,
     reg_map: &[Option<u8>; 15],
     vfp_map: &[Option<u8>; 32],
-    state_w9: &mut [Option<u8>; 2],
+    hot_w9: &mut Option<u8>,
+    hot_zero_mask: &mut u16,
     hot_vfp: &mut [Option<u8>; 2],
-    hot_vfp_zero: &mut Option<u8>,
+    hot_vfp_zero_mask: &mut u32,
     skip_state_store: bool,
     vfp_skip_store: bool,
     vfp_use_s0: bool,
 ) {
-    let get_src = |out: &mut E, scratch: u32, r: u8, state_w9: &[Option<u8>; 2]| -> u32 {
+    let get_src = |out: &mut E, scratch: u32, r: u8, hot_w9: Option<u8>, hot_zero_mask: u16| -> u32 {
         if let Some(h) = reg_map[r as usize] {
             return h as u32;
         }
-        if state_w9[0] == Some(r) {
+        if hot_w9 == Some(r) {
             return 9;
         }
-        if state_w9[1] == Some(r) {
+        if (hot_zero_mask & (1u16 << r)) != 0 {
             return WZR;
         }
         out.ldr_w(scratch, 21, OFF_STATE_R + (r as u32) * 4);
         scratch
     };
-    let commit = |out: &mut E, val_w: u32, rd: u8, state_w9: &mut [Option<u8>; 2]| {
+    let commit = |out: &mut E, val_w: u32, rd: u8, hot_w9: &mut Option<u8>, hot_zero_mask: &mut u16| {
         if reg_map[rd as usize].is_some() {
-            if state_w9[0] == Some(rd) { state_w9[0] = None; }
-            if state_w9[1] == Some(rd) { state_w9[1] = None; }
+            if *hot_w9 == Some(rd) { *hot_w9 = None; }
+            *hot_zero_mask &= !(1u16 << rd);
             return;
         }
         if !skip_state_store {
             out.str_w(val_w, 21, OFF_STATE_R + (rd as u32) * 4);
         }
         if val_w == 9 {
-            state_w9[0] = Some(rd);
-            if state_w9[1] == Some(rd) { state_w9[1] = None; }
+            *hot_w9 = Some(rd);
+            *hot_zero_mask &= !(1u16 << rd);
         } else if val_w == WZR {
-            state_w9[1] = Some(rd);
-            if state_w9[0] == Some(rd) { state_w9[0] = None; }
+            *hot_zero_mask |= 1u16 << rd;
+            if *hot_w9 == Some(rd) { *hot_w9 = None; }
         } else {
-            if state_w9[0] == Some(rd) { state_w9[0] = None; }
-            if state_w9[1] == Some(rd) { state_w9[1] = None; }
+            if *hot_w9 == Some(rd) { *hot_w9 = None; }
+            *hot_zero_mask &= !(1u16 << rd);
         }
     };
 
@@ -553,37 +568,37 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
             if val == 0 {
                 if reg_map[rd as usize].is_some() {
                     out.mov_w(d, WZR);
-                    commit(out, d, rd, state_w9);
+                    commit(out, d, rd, hot_w9, hot_zero_mask);
                 } else {
-                    commit(out, WZR, rd, state_w9);
+                    commit(out, WZR, rd, hot_w9, hot_zero_mask);
                 }
             } else {
                 out.load_u32(d, val);
-                commit(out, d, rd, state_w9);
+                commit(out, d, rd, hot_w9, hot_zero_mask);
             }
         }
         InitItem::Movwt { is_movt, rd, imm16 } => {
             let d = reg_map[rd as usize].map_or(9u32, |h| h as u32);
             if is_movt {
-                if reg_map[rd as usize].is_none() && state_w9[0] != Some(rd) {
-                    if state_w9[1] == Some(rd) {
+                if reg_map[rd as usize].is_none() && *hot_w9 != Some(rd) {
+                    if (*hot_zero_mask & (1u16 << rd)) != 0 {
                         out.mov_w(9, WZR);
                     } else {
                         out.ldr_w(9, 21, OFF_STATE_R + (rd as u32) * 4);
                     }
                 }
                 out.movk_w(d, imm16, 16);
-                commit(out, d, rd, state_w9);
+                commit(out, d, rd, hot_w9, hot_zero_mask);
             } else if imm16 == 0 {
                 if reg_map[rd as usize].is_some() {
                     out.mov_w(d, WZR);
-                    commit(out, d, rd, state_w9);
+                    commit(out, d, rd, hot_w9, hot_zero_mask);
                 } else {
-                    commit(out, WZR, rd, state_w9);
+                    commit(out, WZR, rd, hot_w9, hot_zero_mask);
                 }
             } else {
                 out.movz_w(d, imm16, 0);
-                commit(out, d, rd, state_w9);
+                commit(out, d, rd, hot_w9, hot_zero_mask);
             }
         }
         InitItem::DpImm { opcode, rd, rn, imm } => {
@@ -592,9 +607,9 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
                 if imm == 0 {
                     if reg_map[rd as usize].is_some() {
                         out.mov_w(d, WZR);
-                        commit(out, d, rd, state_w9);
+                        commit(out, d, rd, hot_w9, hot_zero_mask);
                     } else {
-                        commit(out, WZR, rd, state_w9);
+                        commit(out, WZR, rd, hot_w9, hot_zero_mask);
                     }
                     return;
                 }
@@ -602,14 +617,14 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
             } else if opcode == 0xF {
                 let inv = !imm;
                 if inv == 0 && reg_map[rd as usize].is_none() {
-                    commit(out, WZR, rd, state_w9);
+                    commit(out, WZR, rd, hot_w9, hot_zero_mask);
                     return;
                 }
                 out.load_u32(d, inv);
             } else if opcode == 0x3 && imm == 0 {
-                let sr = get_src(out, 10, rn, state_w9);
+                let sr = get_src(out, 10, rn, *hot_w9, *hot_zero_mask);
                 if sr == WZR && reg_map[rd as usize].is_none() {
-                    commit(out, WZR, rd, state_w9);
+                    commit(out, WZR, rd, hot_w9, hot_zero_mask);
                     return;
                 }
                 out.neg_w(d, sr);
@@ -621,11 +636,11 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
                 } else {
                     (opcode != 0x4, 0u32.wrapping_sub(imm))
                 };
-                let sr = get_src(out, 10, rn, state_w9);
+                let sr = get_src(out, 10, rn, *hot_w9, *hot_zero_mask);
                 if sr == WZR {
                     let res = if eff_add { eff_imm } else { 0u32.wrapping_sub(eff_imm) };
                     if res == 0 && reg_map[rd as usize].is_none() {
-                        commit(out, WZR, rd, state_w9);
+                        commit(out, WZR, rd, hot_w9, hot_zero_mask);
                         return;
                     }
                     if res == 0 {
@@ -643,17 +658,17 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
                     out.mov_w(d, sr);
                 }
             } else if matches!(opcode, 0x0 | 0x1 | 0xC) && is_a64_bitmask_imm32(imm) {
-                let sr = get_src(out, 10, rn, state_w9);
+                let sr = get_src(out, 10, rn, *hot_w9, *hot_zero_mask);
                 match opcode {
                     0x0 => out.and_w_imm(d, sr, imm),
                     0x1 => out.eor_w_imm(d, sr, imm),
                     _ => out.orr_w_imm(d, sr, imm),
                 }
             } else if opcode == 0xE && is_a64_bitmask_imm32(!imm) {
-                let sr = get_src(out, 10, rn, state_w9);
+                let sr = get_src(out, 10, rn, *hot_w9, *hot_zero_mask);
                 out.and_w_imm(d, sr, !imm);
             } else {
-                let sr = get_src(out, 10, rn, state_w9);
+                let sr = get_src(out, 10, rn, *hot_w9, *hot_zero_mask);
                 out.load_u32(11, imm);
                 match opcode {
                     0x0 => out.and_w(d, sr, 11),
@@ -665,11 +680,11 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
                     _ => out.bic_w(d, sr, 11),
                 }
             }
-            commit(out, d, rd, state_w9);
+            commit(out, d, rd, hot_w9, hot_zero_mask);
         }
         InitItem::DpReg { opcode, rd, rn, rm, stype, amount } => {
             let d = reg_map[rd as usize].map_or(9u32, |h| h as u32);
-            let rm_s = get_src(out, 11, rm, state_w9);
+            let rm_s = get_src(out, 11, rm, *hot_w9, *hot_zero_mask);
             let (op2, has_shift, eff_amt) = if amount == 0 && stype == 1 {
                 (WZR, false, 0u32)
             } else if amount == 0 && stype == 2 {
@@ -686,9 +701,9 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
                         if d != op2 {
                             out.mov_w(d, op2);
                         }
-                        commit(out, d, rd, state_w9);
+                        commit(out, d, rd, hot_w9, hot_zero_mask);
                     } else {
-                        commit(out, op2, rd, state_w9);
+                        commit(out, op2, rd, hot_w9, hot_zero_mask);
                     }
                 } else {
                     match stype {
@@ -697,7 +712,7 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
                         2 => out.asr_w_imm(d, op2, eff_amt),
                         _ => out.ror_w_imm(d, op2, eff_amt),
                     }
-                    commit(out, d, rd, state_w9);
+                    commit(out, d, rd, hot_w9, hot_zero_mask);
                 }
                 return;
             }
@@ -707,10 +722,10 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
                 } else {
                     out.mvn_w(d, op2);
                 }
-                commit(out, d, rd, state_w9);
+                commit(out, d, rd, hot_w9, hot_zero_mask);
                 return;
             }
-            let rn_s = get_src(out, 10, rn, state_w9);
+            let rn_s = get_src(out, 10, rn, *hot_w9, *hot_zero_mask);
             if opcode == 0x3 {
                 let op2_v = if has_shift {
                     match stype {
@@ -750,94 +765,103 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
                     _ => out.bic_w(d, rn_s, op2),
                 }
             }
-            commit(out, d, rd, state_w9);
+            commit(out, d, rd, hot_w9, hot_zero_mask);
         }
         InitItem::Bfx { signed, rd, rm, lsb, width } => {
             let d = reg_map[rd as usize].map_or(9u32, |h| h as u32);
-            let rm_s = get_src(out, 10, rm, state_w9);
+            let rm_s = get_src(out, 10, rm, *hot_w9, *hot_zero_mask);
             if signed {
                 out.sbfx_w(d, rm_s, lsb, width);
             } else {
                 out.ubfx_w(d, rm_s, lsb, width);
             }
-            commit(out, d, rd, state_w9);
+            commit(out, d, rd, hot_w9, hot_zero_mask);
         }
         InitItem::Bfi { rd, rm, lsb, width } => {
             let d = reg_map[rd as usize].map_or(9u32, |h| h as u32);
-            let mut rm_s = if rm == 15 { WZR } else { get_src(out, 11, rm, state_w9) };
-            if reg_map[rd as usize].is_none() && state_w9[0] != Some(rd) {
+            let mut rm_s = if rm == 15 { WZR } else { get_src(out, 11, rm, *hot_w9, *hot_zero_mask) };
+            if reg_map[rd as usize].is_none() && *hot_w9 != Some(rd) {
                 if rm_s == 9 {
                     out.mov_w(11, 9);
                     rm_s = 11;
                 }
-                if state_w9[1] == Some(rd) {
+                if (*hot_zero_mask & (1u16 << rd)) != 0 {
                     out.mov_w(9, WZR);
                 } else {
                     out.ldr_w(9, 21, OFF_STATE_R + (rd as u32) * 4);
                 }
             }
             out.bfi_w(d, rm_s, lsb, width);
-            commit(out, d, rd, state_w9);
+            commit(out, d, rd, hot_w9, hot_zero_mask);
         }
         InitItem::Mul { rd, rm, rs, ra } => {
             let d = reg_map[rd as usize].map_or(9u32, |h| h as u32);
             if let Some(ra_r) = ra {
-                let (rm_s, rs_s, ra_s, clob_w9) = if state_w9[0] == Some(rm) {
-                    (9u32, get_src(out, 10, rs, state_w9), get_src(out, 11, ra_r, state_w9), false)
-                } else if state_w9[0] == Some(rs) {
-                    (get_src(out, 10, rm, state_w9), 9u32, get_src(out, 11, ra_r, state_w9), false)
+                let (rm_s, rs_s, ra_s, clob_w9) = if *hot_w9 == Some(rm) {
+                    (9u32, get_src(out, 10, rs, *hot_w9, *hot_zero_mask), get_src(out, 11, ra_r, *hot_w9, *hot_zero_mask), false)
+                } else if *hot_w9 == Some(rs) {
+                    (get_src(out, 10, rm, *hot_w9, *hot_zero_mask), 9u32, get_src(out, 11, ra_r, *hot_w9, *hot_zero_mask), false)
                 } else {
-                    let was_ra_w9 = state_w9[0] == Some(ra_r);
-                    let ra_v = get_src(out, 9, ra_r, state_w9);
+                    let was_ra_w9 = *hot_w9 == Some(ra_r);
+                    let ra_v = get_src(out, 9, ra_r, *hot_w9, *hot_zero_mask);
                     (
-                        get_src(out, 10, rm, state_w9),
-                        get_src(out, 11, rs, state_w9),
+                        get_src(out, 10, rm, *hot_w9, *hot_zero_mask),
+                        get_src(out, 11, rs, *hot_w9, *hot_zero_mask),
                         ra_v,
                         ra_v == 9 && !was_ra_w9,
                     )
                 };
                 if clob_w9 && d != 9 {
-                    state_w9[0] = None;
+                    *hot_w9 = None;
                 }
                 out.madd_w(d, rm_s, rs_s, ra_s);
             } else {
-                let rm_s = get_src(out, 10, rm, state_w9);
-                let rs_s = get_src(out, 11, rs, state_w9);
+                let rm_s = get_src(out, 10, rm, *hot_w9, *hot_zero_mask);
+                let rs_s = get_src(out, 11, rs, *hot_w9, *hot_zero_mask);
                 out.mul_w(d, rm_s, rs_s);
             }
-            commit(out, d, rd, state_w9);
+            commit(out, d, rd, hot_w9, hot_zero_mask);
         }
         InitItem::VmovS { to_arm, rt, sn } => {
             if to_arm {
                 let d = reg_map[rt as usize].map_or(9u32, |h| h as u32);
                 if let Some(hs) = vfp_map[sn as usize] {
                     out.fmov_w_s(d, hs as u32);
-                    commit(out, d, rt, state_w9);
-                } else if *hot_vfp_zero == Some(sn) {
+                    commit(out, d, rt, hot_w9, hot_zero_mask);
+                } else if (*hot_vfp_zero_mask & (1u32 << sn)) != 0 {
                     if reg_map[rt as usize].is_some() {
                         out.mov_w(d, WZR);
-                        commit(out, d, rt, state_w9);
+                        commit(out, d, rt, hot_w9, hot_zero_mask);
                     } else {
-                        commit(out, WZR, rt, state_w9);
+                        commit(out, WZR, rt, hot_w9, hot_zero_mask);
                     }
                 } else if hot_vfp[0] == Some(sn) {
                     out.fmov_w_s(d, 0);
-                    commit(out, d, rt, state_w9);
+                    commit(out, d, rt, hot_w9, hot_zero_mask);
                 } else if hot_vfp[1] == Some(sn) {
                     out.fmov_w_s(d, 1);
-                    commit(out, d, rt, state_w9);
+                    commit(out, d, rt, hot_w9, hot_zero_mask);
                 } else {
                     out.ldr_w(d, 23, OFF_GUEST_VFP + (sn as u32) * 4);
-                    commit(out, d, rt, state_w9);
+                    commit(out, d, rt, hot_w9, hot_zero_mask);
                 }
             } else {
-                let s = get_src(out, 10, rt, state_w9);
+                let s = get_src(out, 10, rt, *hot_w9, *hot_zero_mask);
                 if let Some(hs) = vfp_map[sn as usize] {
                     out.fmov_s_w(hs as u32, s);
-                } else {
-                    if *hot_vfp_zero == Some(sn) {
-                        *hot_vfp_zero = None;
+                } else if s == WZR {
+                    if hot_vfp[0] == Some(sn) {
+                        hot_vfp[0] = None;
                     }
+                    if hot_vfp[1] == Some(sn) {
+                        hot_vfp[1] = None;
+                    }
+                    if !vfp_skip_store {
+                        out.str_w(WZR, 23, OFF_GUEST_VFP + (sn as u32) * 4);
+                    }
+                    *hot_vfp_zero_mask |= 1u32 << sn;
+                } else {
+                    *hot_vfp_zero_mask &= !(1u32 << sn);
                     if hot_vfp[1] == Some(sn) {
                         hot_vfp[1] = None;
                     }
@@ -864,7 +888,7 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
                     }
                 }
                 (Some(hd), None) => {
-                    if *hot_vfp_zero == Some(vm) {
+                    if (*hot_vfp_zero_mask & (1u32 << vm)) != 0 {
                         out.fmov_s_w(hd as u32, WZR);
                     } else if hot_vfp[0] == Some(vm) {
                         out.fmov_s(hd as u32, 0);
@@ -875,9 +899,7 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
                     }
                 }
                 (None, Some(hm)) => {
-                    if *hot_vfp_zero == Some(vd) {
-                        *hot_vfp_zero = None;
-                    }
+                    *hot_vfp_zero_mask &= !(1u32 << vd);
                     if hot_vfp[0] == Some(vd) {
                         hot_vfp[0] = None;
                     }
@@ -889,25 +911,34 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
                     }
                 }
                 (None, None) => {
-                    if *hot_vfp_zero == Some(vm) {
-                        out.fmov_s_w(0, WZR);
-                    } else if hot_vfp[0] == Some(vm) {
-                        // Value is already in s0.
-                    } else if hot_vfp[1] == Some(vm) {
-                        out.fmov_s(0, 1);
+                    if (*hot_vfp_zero_mask & (1u32 << vm)) != 0 {
+                        if hot_vfp[0] == Some(vd) {
+                            hot_vfp[0] = None;
+                        }
+                        if hot_vfp[1] == Some(vd) {
+                            hot_vfp[1] = None;
+                        }
+                        if !vfp_skip_store {
+                            out.str_w(WZR, 23, OFF_GUEST_VFP + (vd as u32) * 4);
+                        }
+                        *hot_vfp_zero_mask |= 1u32 << vd;
                     } else {
-                        out.ldr_s(0, 23, OFF_GUEST_VFP + (vm as u32) * 4);
+                        if hot_vfp[0] == Some(vm) {
+                            // Value is already in s0.
+                        } else if hot_vfp[1] == Some(vm) {
+                            out.fmov_s(0, 1);
+                        } else {
+                            out.ldr_s(0, 23, OFF_GUEST_VFP + (vm as u32) * 4);
+                        }
+                        *hot_vfp_zero_mask &= !(1u32 << vd);
+                        if hot_vfp[1] == Some(vd) {
+                            hot_vfp[1] = None;
+                        }
+                        if !vfp_skip_store {
+                            out.str_s(0, 23, OFF_GUEST_VFP + (vd as u32) * 4);
+                        }
+                        hot_vfp[0] = Some(vd);
                     }
-                    if *hot_vfp_zero == Some(vd) {
-                        *hot_vfp_zero = None;
-                    }
-                    if hot_vfp[1] == Some(vd) {
-                        hot_vfp[1] = None;
-                    }
-                    if !vfp_skip_store {
-                        out.str_s(0, 23, OFF_GUEST_VFP + (vd as u32) * 4);
-                    }
-                    hot_vfp[0] = Some(vd);
                 }
             }
         }
@@ -915,6 +946,8 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
             if let Some(hv) = vfp_map[vt as usize] {
                 if val == 0 {
                     out.fmov_s_w(hv as u32, WZR);
+                } else if let Some(imm8) = encode_a64_fmov_s_imm(val) {
+                    out.fmov_s_imm(hv as u32, imm8);
                 } else {
                     out.load_u32(10, val);
                     out.fmov_s_w(hv as u32, 10);
@@ -929,23 +962,35 @@ fn emit_pure_alu_item<E: EmitA64 + ?Sized>(
                 if !vfp_skip_store {
                     out.str_w(WZR, 23, OFF_GUEST_VFP + (vt as u32) * 4);
                 }
-                *hot_vfp_zero = Some(vt);
+                *hot_vfp_zero_mask |= 1u32 << vt;
             } else {
-                if *hot_vfp_zero == Some(vt) {
-                    *hot_vfp_zero = None;
-                }
+                *hot_vfp_zero_mask &= !(1u32 << vt);
                 if hot_vfp[1] == Some(vt) {
                     hot_vfp[1] = None;
                 }
-                out.load_u32(10, val);
-                if !vfp_skip_store {
-                    out.str_w(10, 23, OFF_GUEST_VFP + (vt as u32) * 4);
-                }
                 if vfp_use_s0 {
-                    out.fmov_s_w(0, 10);
-                    hot_vfp[0] = Some(vt);
-                } else if hot_vfp[0] == Some(vt) {
-                    hot_vfp[0] = None;
+                    if let Some(imm8) = encode_a64_fmov_s_imm(val) {
+                        out.fmov_s_imm(0, imm8);
+                        if !vfp_skip_store {
+                            out.str_s(0, 23, OFF_GUEST_VFP + (vt as u32) * 4);
+                        }
+                        hot_vfp[0] = Some(vt);
+                    } else {
+                        out.load_u32(10, val);
+                        if !vfp_skip_store {
+                            out.str_w(10, 23, OFF_GUEST_VFP + (vt as u32) * 4);
+                        }
+                        out.fmov_s_w(0, 10);
+                        hot_vfp[0] = Some(vt);
+                    }
+                } else {
+                    out.load_u32(10, val);
+                    if !vfp_skip_store {
+                        out.str_w(10, 23, OFF_GUEST_VFP + (vt as u32) * 4);
+                    }
+                    if hot_vfp[0] == Some(vt) {
+                        hot_vfp[0] = None;
+                    }
                 }
             }
         }
@@ -4432,6 +4477,52 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 && self.in_cond_depth == 0
                 && self.plan.wcache_ptr_reg != Some(15)
                 && run.iter().any(|&(pc_k, _, _)| self.rcache_seed_pcs.contains(&pc_k));
+            let mut saved_cs = self.snapshot_callee_saved_recent();
+            for &(_, _, reg_k) in &run {
+                if is_vfp64 {
+                    let lo = (reg_k as usize) * 2;
+                    for lane in [lo, lo + 1] {
+                        if lane < 32 {
+                            saved_cs.1[lane] = 0xFF;
+                            if let Some(s) = vfp_map[lane] {
+                                for slot in saved_cs.1.iter_mut() {
+                                    if *slot == s {
+                                        *slot = 0xFF;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if is_vfp {
+                    saved_cs.1[reg_k as usize] = 0xFF;
+                    if let Some(s) = vfp_map[reg_k as usize] {
+                        for slot in saved_cs.1.iter_mut() {
+                            if *slot == s {
+                                *slot = 0xFF;
+                            }
+                        }
+                    }
+                } else if reg_k < 15 {
+                    saved_cs.0[reg_k as usize] = 0xFF;
+                    if let Some(h) = reg_map[reg_k as usize] {
+                        for slot in saved_cs.0.iter_mut() {
+                            if *slot == h {
+                                *slot = 0xFF;
+                            }
+                        }
+                    }
+                }
+            }
+            if is_post_inc && rn < 15 {
+                saved_cs.0[rn as usize] = 0xFF;
+                if let Some(h) = reg_map[rn as usize] {
+                    for slot in saved_cs.0.iter_mut() {
+                        if *slot == h {
+                            *slot = 0xFF;
+                        }
+                    }
+                }
+            }
             let mut rc_miss_info: Option<(LabelId, LabelId, bool, bool)> = None;
             let (base_ptr, load_rel_base) = if reuse_rcache {
                 let off_reg = if reuse_rcache_from_wc { 17u32 } else { 16u32 };
@@ -4518,6 +4609,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
             self.hot().bind(done_lbl);
+            self.restore_callee_saved_recent(saved_cs);
             if let Some((_, r1)) = keep_w14 {
                 self.recent_gpr[r1 as usize] = 14;
             } else if post_inc_clobbers_w14 && self.in_cond_depth == 0 {
@@ -4658,6 +4750,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // Coalesced store run
         debug_assert!(self.plan.needs_mem_writes);
         let pre_recent = self.recent_gpr;
+        let mut live_vfp = self.recent_vfp;
+        let mut saved_cs = self.snapshot_callee_saved_recent();
+        if is_post_inc && rn < 15 {
+            saved_cs.0[rn as usize] = 0xFF;
+            if let Some(h) = reg_map[rn as usize] {
+                for slot in saved_cs.0.iter_mut() {
+                    if *slot == h {
+                        *slot = 0xFF;
+                    }
+                }
+            }
+        }
         let wr_sh = if is_vfp64 { ShardHelper::Wr64 } else { ShardHelper::TryWr32 };
         let _ = self.scratch.helpers.get_or_alloc(self.obj, wr_sh);
         let post_wcache_off = if is_post_inc { -span_i } else { min_off };
@@ -4759,18 +4863,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().add_x_uxtw(12, ptr_r, 10, 0);
             (fp_r, 12u32, min_off)
         };
-        // BD2b: Reuse surviving live recent_gpr registers (w14/w0/w12) directly in coalesced stores!
+        // BD2b + CW-1: Reuse surviving live recent_gpr registers (WZR/w14/w0/w12/promoted) directly!
         let can_use_14 = addr_w != 14;
         let can_use_0 = reuse_wcache || seed_wcache;
         let can_use_12 = reuse_wcache && base_ptr != 12 && wc_miss_info.is_none();
+        let promoted_host_mask: u32 = reg_map.iter().flatten().fold(0u32, |m, &h| m | (1u32 << h));
         let live_recent = |r: u8| -> Option<u32> {
             if r >= 15 || reg_map[r as usize].is_some() {
                 return None;
             }
             match pre_recent[r as usize] {
+                31 => Some(WZR),
                 14 if can_use_14 => Some(14),
                 0 if can_use_0 => Some(0),
                 12 if can_use_12 => Some(12),
+                h @ (19 | 25..=28) if (promoted_host_mask & (1u32 << h)) != 0 => Some(h as u32),
                 _ => None,
             }
         };
@@ -4817,26 +4924,78 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     (rel1, run[k + 1].2, reg0)
                 };
                 if is_vfp {
+                    let v_lo = if vfp_map[r_lo as usize].is_none() && live_vfp[r_lo as usize] != 0xFF {
+                        Some(live_vfp[r_lo as usize] as u32)
+                    } else {
+                        None
+                    };
+                    let v_hi = if vfp_map[r_hi as usize].is_none() && live_vfp[r_hi as usize] != 0xFF {
+                        Some(live_vfp[r_hi as usize] as u32)
+                    } else {
+                        None
+                    };
                     if vfp_map[r_lo as usize].is_none()
                         && vfp_map[r_hi as usize].is_none()
                         && r_hi == r_lo + 1
+                        && v_lo.is_none()
+                        && v_hi.is_none()
                     {
                         self.hot().ldp_s(0, 1, 23, (OFF_GUEST_VFP + (r_lo as u32) * 4) as i32);
                         self.hot().stp_s(0, 1, base_ptr, lo_rel);
+                        for slot in live_vfp.iter_mut() {
+                            if *slot == 0 || *slot == 1 {
+                                *slot = 0xFF;
+                            }
+                        }
+                        live_vfp[r_lo as usize] = 0;
+                        live_vfp[r_hi as usize] = 1;
+                    } else if vfp_map[r_lo as usize].is_none()
+                        && vfp_map[r_hi as usize].is_none()
+                        && r_lo == r_hi + 1
+                        && v_lo.is_none()
+                        && v_hi.is_none()
+                    {
+                        self.hot().ldp_s(1, 0, 23, (OFF_GUEST_VFP + (r_hi as u32) * 4) as i32);
+                        self.hot().stp_s(0, 1, base_ptr, lo_rel);
+                        for slot in live_vfp.iter_mut() {
+                            if *slot == 0 || *slot == 1 {
+                                *slot = 0xFF;
+                            }
+                        }
+                        live_vfp[r_hi as usize] = 1;
+                        live_vfp[r_lo as usize] = 0;
                     } else {
                         let s0 = if let Some(s) = vfp_map[r_lo as usize] {
                             s as u32
+                        } else if let Some(lv) = v_lo {
+                            lv
                         } else {
-                            self.hot().ldr_s(0, 23, OFF_GUEST_VFP + (r_lo as u32) * 4);
-                            0
+                            let sc0 = if v_hi == Some(0) { 1u32 } else { 0u32 };
+                            self.hot().ldr_s(sc0, 23, OFF_GUEST_VFP + (r_lo as u32) * 4);
+                            for slot in live_vfp.iter_mut() {
+                                if *slot == sc0 as u8 {
+                                    *slot = 0xFF;
+                                }
+                            }
+                            live_vfp[r_lo as usize] = sc0 as u8;
+                            sc0
                         };
                         let s1 = if r_hi == r_lo {
                             s0
                         } else if let Some(s) = vfp_map[r_hi as usize] {
                             s as u32
+                        } else if let Some(lv) = v_hi {
+                            lv
                         } else {
-                            self.hot().ldr_s(1, 23, OFF_GUEST_VFP + (r_hi as u32) * 4);
-                            1
+                            let sc1 = if s0 == 1 { 0u32 } else { 1u32 };
+                            self.hot().ldr_s(sc1, 23, OFF_GUEST_VFP + (r_hi as u32) * 4);
+                            for slot in live_vfp.iter_mut() {
+                                if *slot == sc1 as u8 {
+                                    *slot = 0xFF;
+                                }
+                            }
+                            live_vfp[r_hi as usize] = sc1 as u8;
+                            sc1
                         };
                         self.hot().stp_s(s0, s1, base_ptr, lo_rel);
                     }
@@ -4882,8 +5041,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if is_vfp {
                     let s0 = if let Some(s) = vfp_map[reg0 as usize] {
                         s as u32
+                    } else if live_vfp[reg0 as usize] != 0xFF {
+                        live_vfp[reg0 as usize] as u32
                     } else {
                         self.hot().ldr_s(0, 23, OFF_GUEST_VFP + (reg0 as u32) * 4);
+                        for slot in live_vfp.iter_mut() {
+                            if *slot == 0 {
+                                *slot = 0xFF;
+                            }
+                        }
+                        live_vfp[reg0 as usize] = 0;
                         0
                     };
                     self.hot().str_s(s0, base_ptr, rel0 as u32);
@@ -4921,8 +5088,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().str_w(14, 21, OFF_STATE_R + (rn as u32) * 4);
             }
             self.hot().bind(done_lbl);
-        } else if let Some(r_w14) = saved_w14 {
-            self.recent_gpr[r_w14] = 14;
+            self.restore_callee_saved_recent(saved_cs);
+        } else {
+            self.restore_callee_saved_recent(saved_cs);
+            if let Some(r_w14) = saved_w14 {
+                self.recent_gpr[r_w14] = 14;
+            }
         }
         if seed_wcache {
             self.wcache = Some((cache_rn, post_wcache_off));
@@ -5441,6 +5612,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.emit_materialize_nzcv();
         self.hw_nzcv_valid = false;
         self.hw_nz_valid = false;
+        let pre_recent = self.recent_gpr;
+        let mut saved_cs = self.snapshot_callee_saved_recent();
 
         let pc0 = insns[start].pc;
         // CR-3: Fold constant global addresses (`block_const_addrs`) in coalesced init-store runs.
@@ -5587,9 +5760,93 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let hot_skip_stores = compute_init_hot_skip_stores(&items, &reg_map, init_rel_base, dead_gpr_after);
         let (vfp_skip_stores, vfp_use_s0) =
             compute_init_hot_vfp_plan(&items, &vfp_map, init_rel_base, dead_vfp_after);
-        let mut hot_state: [Option<u8>; 2] = [None, None];
+        // CW-1: Clear any guest/promoted regs written by `items` (or post-inc `rn`) from `saved_cs`
+        // so surviving untouched callee-saved `recent_gpr`/`recent_vfp` entries carry cleanly past `done_lbl`.
+        let clear_saved_gpr = |saved: &mut ([u8; 15], [u8; 32]), r: u8| {
+            if r < 15 {
+                saved.0[r as usize] = 0xFF;
+                if let Some(h) = reg_map[r as usize] {
+                    for slot in saved.0.iter_mut() {
+                        if *slot == h {
+                            *slot = 0xFF;
+                        }
+                    }
+                }
+            }
+        };
+        let clear_saved_vfp = |saved: &mut ([u8; 15], [u8; 32]), v: u8| {
+            if (v as usize) < 32 {
+                saved.1[v as usize] = 0xFF;
+                if let Some(s) = vfp_map[v as usize] {
+                    for slot in saved.1.iter_mut() {
+                        if *slot == s {
+                            *slot = 0xFF;
+                        }
+                    }
+                }
+            }
+        };
+        if is_post_inc {
+            clear_saved_gpr(&mut saved_cs, rn);
+        }
+        let mut unstored_gpr_mask = 0u16;
+        for (idx_i, &it) in items.iter().enumerate() {
+            match it {
+                InitItem::Lit { rd, .. }
+                | InitItem::Movwt { rd, .. }
+                | InitItem::DpImm { rd, .. }
+                | InitItem::DpReg { rd, .. }
+                | InitItem::Bfx { rd, .. }
+                | InitItem::Bfi { rd, .. }
+                | InitItem::Mul { rd, .. } => {
+                    clear_saved_gpr(&mut saved_cs, rd);
+                    if rd < 15 && reg_map[rd as usize].is_none() {
+                        if hot_skip_stores[idx_i] {
+                            unstored_gpr_mask |= 1u16 << rd;
+                        } else {
+                            unstored_gpr_mask &= !(1u16 << rd);
+                        }
+                    }
+                }
+                InitItem::VmovS { to_arm: true, rt, .. } | InitItem::Ldr { rt, .. } => {
+                    clear_saved_gpr(&mut saved_cs, rt);
+                    if rt < 15 && reg_map[rt as usize].is_none() {
+                        if hot_skip_stores[idx_i] {
+                            unstored_gpr_mask |= 1u16 << rt;
+                        } else {
+                            unstored_gpr_mask &= !(1u16 << rt);
+                        }
+                    }
+                }
+                InitItem::Ldr64 { rt, .. } => {
+                    clear_saved_gpr(&mut saved_cs, rt);
+                    clear_saved_gpr(&mut saved_cs, rt + 1);
+                    if rt < 14 {
+                        unstored_gpr_mask &= !((1u16 << rt) | (1u16 << (rt + 1)));
+                    }
+                }
+                InitItem::Vldr { vt, .. }
+                | InitItem::Vlit { vt, .. }
+                | InitItem::VmovS { to_arm: false, sn: vt, .. }
+                | InitItem::VmovF32 { vd: vt, .. } => {
+                    clear_saved_vfp(&mut saved_cs, vt);
+                }
+                InitItem::Vldr64 { dbl, .. } => {
+                    clear_saved_vfp(&mut saved_cs, dbl * 2);
+                    clear_saved_vfp(&mut saved_cs, dbl * 2 + 1);
+                }
+                _ => {}
+            }
+        }
+        let mut hot_w9: Option<u8> = None;
+        let mut hot_zero_mask: u16 = 0;
+        for r in 0..15u8 {
+            if reg_map[r as usize].is_none() && pre_recent[r as usize] == 31 {
+                hot_zero_mask |= 1u16 << r;
+            }
+        }
         let mut hot_vfp: [Option<u8>; 2] = [None, None];
-        let mut hot_vfp_zero: Option<u8> = None;
+        let mut hot_vfp_zero_mask: u32 = 0;
         let mut k = 0usize;
         let n_items = items.len();
         while k < n_items {
@@ -5600,9 +5857,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     it,
                     &reg_map,
                     &vfp_map,
-                    &mut hot_state,
+                    &mut hot_w9,
+                    &mut hot_zero_mask,
                     &mut hot_vfp,
-                    &mut hot_vfp_zero,
+                    &mut hot_vfp_zero_mask,
                     hot_skip_stores[k],
                     vfp_skip_stores[k],
                     vfp_use_s0[k],
@@ -5615,34 +5873,37 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let rel = (off - init_rel_base) as i32;
                     if sz == 4 && (rel & 3) == 0 && k + 1 < n_items {
                         if let InitItem::Ldr { sz: 4, rt: rt1, off: off1, .. } = items[k + 1] {
-                            if rt1 != rt && (off1 - init_rel_base) == rel + 4 {
-                                let d0 = reg_map[rt as usize].map_or(9u32, |h| h as u32);
-                                let d1 = reg_map[rt1 as usize].map_or(10u32, |h| h as u32);
-                                self.hot().ldp_w(d0, d1, base_ptr, rel);
-                                if d0 == 9 && d1 == 10 && rt1 == rt + 1 {
-                                    self.hot().stp_w(9, 10, 21, (OFF_STATE_R + (rt as u32) * 4) as i32);
+                            let rel1 = (off1 - init_rel_base) as i32;
+                            if rt1 != rt && (rel1 == rel + 4 || (rel >= 4 && rel1 == rel - 4)) {
+                                let (lo_rel, r_lo, r_hi) = if rel1 == rel + 4 {
+                                    (rel, rt, rt1)
+                                } else {
+                                    (rel1, rt1, rt)
+                                };
+                                let d0 = reg_map[r_lo as usize].map_or(9u32, |h| h as u32);
+                                let d1 = reg_map[r_hi as usize].map_or(10u32, |h| h as u32);
+                                self.hot().ldp_w(d0, d1, base_ptr, lo_rel);
+                                if d0 == 9 && d1 == 10 && r_hi == r_lo + 1 {
+                                    self.hot().stp_w(9, 10, 21, (OFF_STATE_R + (r_lo as u32) * 4) as i32);
+                                } else if d0 == 9 && d1 == 10 && r_lo == r_hi + 1 {
+                                    self.hot().stp_w(10, 9, 21, (OFF_STATE_R + (r_hi as u32) * 4) as i32);
                                 } else {
                                     if d0 == 9 {
-                                        self.hot().str_w(9, 21, OFF_STATE_R + (rt as u32) * 4);
+                                        self.hot().str_w(9, 21, OFF_STATE_R + (r_lo as u32) * 4);
                                     }
                                     if d1 == 10 {
-                                        self.hot().str_w(10, 21, OFF_STATE_R + (rt1 as u32) * 4);
+                                        self.hot().str_w(10, 21, OFF_STATE_R + (r_hi as u32) * 4);
                                     }
                                 }
                                 if d0 == 9 {
-                                    hot_state[0] = Some(rt);
-                                } else if hot_state[0] == Some(rt) {
-                                    hot_state[0] = None;
+                                    hot_w9 = Some(r_lo);
+                                } else if hot_w9 == Some(r_lo) {
+                                    hot_w9 = None;
                                 }
-                                if hot_state[1] == Some(rt) {
-                                    hot_state[1] = None;
+                                if hot_w9 == Some(r_hi) {
+                                    hot_w9 = None;
                                 }
-                                if hot_state[0] == Some(rt1) {
-                                    hot_state[0] = None;
-                                }
-                                if hot_state[1] == Some(rt1) {
-                                    hot_state[1] = None;
-                                }
+                                hot_zero_mask &= !((1u16 << r_lo) | (1u16 << r_hi));
                                 k += 2;
                                 continue;
                             }
@@ -5670,14 +5931,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                     }
                     if reg_map[rt as usize].is_some() {
-                        if hot_state[0] == Some(rt) { hot_state[0] = None; }
-                        if hot_state[1] == Some(rt) { hot_state[1] = None; }
+                        if hot_w9 == Some(rt) { hot_w9 = None; }
+                        hot_zero_mask &= !(1u16 << rt);
                     } else {
                         if !hot_skip_stores[k] {
                             self.hot().str_w(9, 21, OFF_STATE_R + (rt as u32) * 4);
                         }
-                        hot_state[0] = Some(rt);
-                        if hot_state[1] == Some(rt) { hot_state[1] = None; }
+                        hot_w9 = Some(rt);
+                        hot_zero_mask &= !(1u16 << rt);
                     }
                     k += 1;
                 }
@@ -5685,37 +5946,46 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let rel = (off - init_rel_base) as i32;
                     if (rel & 3) == 0 && k + 1 < n_items {
                         if let InitItem::Vldr { vt: vt1, off: off1, .. } = items[k + 1] {
-                            if vt1 != vt && (off1 - init_rel_base) == rel + 4 {
-                                let d0 = vfp_map[vt as usize].map_or(0u32, |s| s as u32);
-                                let d1 = vfp_map[vt1 as usize].map_or(1u32, |s| s as u32);
-                                self.hot().ldp_s(d0, d1, base_ptr, rel);
-                                if vfp_map[vt as usize].is_none()
-                                    && vfp_map[vt1 as usize].is_none()
-                                    && vt1 == vt + 1
-                                {
-                                    self.hot().stp_s(0, 1, 23, (OFF_GUEST_VFP + (vt as u32) * 4) as i32);
+                            let rel1 = (off1 - init_rel_base) as i32;
+                            if vt1 != vt && (rel1 == rel + 4 || (rel >= 4 && rel1 == rel - 4)) {
+                                let (lo_rel, v_lo, v_hi) = if rel1 == rel + 4 {
+                                    (rel, vt, vt1)
                                 } else {
-                                    if vfp_map[vt as usize].is_none() {
-                                        self.hot().str_s(0, 23, OFF_GUEST_VFP + (vt as u32) * 4);
+                                    (rel1, vt1, vt)
+                                };
+                                let d0 = vfp_map[v_lo as usize].map_or(0u32, |s| s as u32);
+                                let d1 = vfp_map[v_hi as usize].map_or(1u32, |s| s as u32);
+                                self.hot().ldp_s(d0, d1, base_ptr, lo_rel);
+                                if vfp_map[v_lo as usize].is_none()
+                                    && vfp_map[v_hi as usize].is_none()
+                                    && v_hi == v_lo + 1
+                                {
+                                    self.hot().stp_s(0, 1, 23, (OFF_GUEST_VFP + (v_lo as u32) * 4) as i32);
+                                } else if vfp_map[v_lo as usize].is_none()
+                                    && vfp_map[v_hi as usize].is_none()
+                                    && v_lo == v_hi + 1
+                                {
+                                    self.hot().stp_s(1, 0, 23, (OFF_GUEST_VFP + (v_hi as u32) * 4) as i32);
+                                } else {
+                                    if vfp_map[v_lo as usize].is_none() {
+                                        self.hot().str_s(0, 23, OFF_GUEST_VFP + (v_lo as u32) * 4);
                                     }
-                                    if vfp_map[vt1 as usize].is_none() {
-                                        self.hot().str_s(1, 23, OFF_GUEST_VFP + (vt1 as u32) * 4);
+                                    if vfp_map[v_hi as usize].is_none() {
+                                        self.hot().str_s(1, 23, OFF_GUEST_VFP + (v_hi as u32) * 4);
                                     }
                                 }
-                                if hot_vfp_zero == Some(vt) || hot_vfp_zero == Some(vt1) {
-                                    hot_vfp_zero = None;
-                                }
-                                if hot_vfp[0] == Some(vt) || hot_vfp[0] == Some(vt1) {
+                                hot_vfp_zero_mask &= !((1u32 << v_lo) | (1u32 << v_hi));
+                                if hot_vfp[0] == Some(v_lo) || hot_vfp[0] == Some(v_hi) {
                                     hot_vfp[0] = None;
                                 }
-                                if hot_vfp[1] == Some(vt) || hot_vfp[1] == Some(vt1) {
+                                if hot_vfp[1] == Some(v_lo) || hot_vfp[1] == Some(v_hi) {
                                     hot_vfp[1] = None;
                                 }
                                 if d0 == 0 {
-                                    hot_vfp[0] = Some(vt);
+                                    hot_vfp[0] = Some(v_lo);
                                 }
                                 if d1 == 1 {
-                                    hot_vfp[1] = Some(vt1);
+                                    hot_vfp[1] = Some(v_hi);
                                 }
                                 k += 2;
                                 continue;
@@ -5725,9 +5995,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let d_s = vfp_map[vt as usize].map_or(0u32, |s| s as u32);
                     if (rel & 3) == 0 { self.hot().ldr_s(d_s, base_ptr, rel as u32); }
                     else { self.hot().ldur_s(d_s, base_ptr, rel); }
-                    if hot_vfp_zero == Some(vt) {
-                        hot_vfp_zero = None;
-                    }
+                    hot_vfp_zero_mask &= !(1u32 << vt);
                     if vfp_map[vt as usize].is_none() {
                         if !vfp_skip_stores[k] {
                             self.hot().str_s(0, 23, OFF_GUEST_VFP + (vt as u32) * 4);
@@ -5746,71 +6014,93 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let rel0 = (off0 - init_rel_base) as i32;
                     if (rel0 & 3) == 0 && k + 1 < n_items {
                         if let InitItem::Vstr { vt: vt1, off: off1, .. } = items[k + 1] {
-                            if (off1 - init_rel_base) == rel0 + 4 {
-                                let z0 = vfp_map[vt0 as usize].is_none() && hot_vfp_zero == Some(vt0);
-                                let z1 = vfp_map[vt1 as usize].is_none() && hot_vfp_zero == Some(vt1);
+                            let rel1 = (off1 - init_rel_base) as i32;
+                            if rel1 == rel0 + 4 || (rel0 >= 4 && rel1 == rel0 - 4) {
+                                let (lo_rel, v_lo, v_hi) = if rel1 == rel0 + 4 {
+                                    (rel0, vt0, vt1)
+                                } else {
+                                    (rel1, vt1, vt0)
+                                };
+                                let z0 = vfp_map[v_lo as usize].is_none()
+                                    && (hot_vfp_zero_mask & (1u32 << v_lo)) != 0;
+                                let z1 = vfp_map[v_hi as usize].is_none()
+                                    && (hot_vfp_zero_mask & (1u32 << v_hi)) != 0;
                                 if z0 && z1 {
-                                    self.hot().stp_w(WZR, WZR, base_ptr, rel0);
+                                    self.hot().stp_w(WZR, WZR, base_ptr, lo_rel);
                                     k += 2;
                                     continue;
                                 }
-                                if vfp_map[vt0 as usize].is_none()
-                                    && vfp_map[vt1 as usize].is_none()
-                                    && vt1 == vt0 + 1
+                                if vfp_map[v_lo as usize].is_none()
+                                    && vfp_map[v_hi as usize].is_none()
+                                    && v_hi == v_lo + 1
                                     && !z0
                                     && !z1
-                                    && hot_vfp[0] != Some(vt0)
-                                    && hot_vfp[1] != Some(vt0)
-                                    && hot_vfp[0] != Some(vt1)
-                                    && hot_vfp[1] != Some(vt1)
+                                    && hot_vfp[0] != Some(v_lo)
+                                    && hot_vfp[1] != Some(v_lo)
+                                    && hot_vfp[0] != Some(v_hi)
+                                    && hot_vfp[1] != Some(v_hi)
                                 {
-                                    self.hot().ldp_s(0, 1, 23, (OFF_GUEST_VFP + (vt0 as u32) * 4) as i32);
-                                    self.hot().stp_s(0, 1, base_ptr, rel0);
-                                    hot_vfp[0] = Some(vt0);
-                                    hot_vfp[1] = Some(vt1);
+                                    self.hot().ldp_s(0, 1, 23, (OFF_GUEST_VFP + (v_lo as u32) * 4) as i32);
+                                    self.hot().stp_s(0, 1, base_ptr, lo_rel);
+                                    hot_vfp[0] = Some(v_lo);
+                                    hot_vfp[1] = Some(v_hi);
+                                } else if vfp_map[v_lo as usize].is_none()
+                                    && vfp_map[v_hi as usize].is_none()
+                                    && v_lo == v_hi + 1
+                                    && !z0
+                                    && !z1
+                                    && hot_vfp[0] != Some(v_lo)
+                                    && hot_vfp[1] != Some(v_lo)
+                                    && hot_vfp[0] != Some(v_hi)
+                                    && hot_vfp[1] != Some(v_hi)
+                                {
+                                    self.hot().ldp_s(1, 0, 23, (OFF_GUEST_VFP + (v_hi as u32) * 4) as i32);
+                                    self.hot().stp_s(0, 1, base_ptr, lo_rel);
+                                    hot_vfp[0] = Some(v_lo);
+                                    hot_vfp[1] = Some(v_hi);
                                 } else {
-                                    let s0 = if let Some(s) = vfp_map[vt0 as usize] {
+                                    let s0 = if let Some(s) = vfp_map[v_lo as usize] {
                                         s as u32
-                                    } else if hot_vfp[0] == Some(vt0) {
+                                    } else if hot_vfp[0] == Some(v_lo) {
                                         0
-                                    } else if hot_vfp[1] == Some(vt0) {
+                                    } else if hot_vfp[1] == Some(v_lo) {
                                         1
                                     } else {
-                                        let sc0 = if hot_vfp[0] == Some(vt1) { 1u32 } else { 0u32 };
+                                        let sc0 = if hot_vfp[0] == Some(v_hi) { 1u32 } else { 0u32 };
                                         if z0 {
                                             self.hot().fmov_s_w(sc0, WZR);
                                         } else {
-                                            self.hot().ldr_s(sc0, 23, OFF_GUEST_VFP + (vt0 as u32) * 4);
+                                            self.hot().ldr_s(sc0, 23, OFF_GUEST_VFP + (v_lo as u32) * 4);
                                         }
-                                        hot_vfp[sc0 as usize] = Some(vt0);
+                                        hot_vfp[sc0 as usize] = Some(v_lo);
                                         sc0
                                     };
-                                    let s1 = if vt1 == vt0 {
+                                    let s1 = if v_hi == v_lo {
                                         s0
-                                    } else if let Some(s) = vfp_map[vt1 as usize] {
+                                    } else if let Some(s) = vfp_map[v_hi as usize] {
                                         s as u32
-                                    } else if hot_vfp[0] == Some(vt1) {
+                                    } else if hot_vfp[0] == Some(v_hi) {
                                         0
-                                    } else if hot_vfp[1] == Some(vt1) {
+                                    } else if hot_vfp[1] == Some(v_hi) {
                                         1
                                     } else {
                                         let sc1 = if s0 == 1 { 0u32 } else { 1u32 };
                                         if z1 {
                                             self.hot().fmov_s_w(sc1, WZR);
                                         } else {
-                                            self.hot().ldr_s(sc1, 23, OFF_GUEST_VFP + (vt1 as u32) * 4);
+                                            self.hot().ldr_s(sc1, 23, OFF_GUEST_VFP + (v_hi as u32) * 4);
                                         }
-                                        hot_vfp[sc1 as usize] = Some(vt1);
+                                        hot_vfp[sc1 as usize] = Some(v_hi);
                                         sc1
                                     };
-                                    self.hot().stp_s(s0, s1, base_ptr, rel0);
+                                    self.hot().stp_s(s0, s1, base_ptr, lo_rel);
                                 }
                                 k += 2;
                                 continue;
                             }
                         }
                     }
-                    if vfp_map[vt0 as usize].is_none() && hot_vfp_zero == Some(vt0) {
+                    if vfp_map[vt0 as usize].is_none() && (hot_vfp_zero_mask & (1u32 << vt0)) != 0 {
                         if (rel0 & 3) == 0 { self.hot().str_w(WZR, base_ptr, rel0 as u32); }
                         else { self.hot().stur_w(WZR, base_ptr, rel0); }
                     } else {
@@ -5834,45 +6124,70 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let rel0 = (off0 - init_rel_base) as i32;
                     if sz0 == 4 && (rel0 & 3) == 0 && k + 1 < n_items {
                         if let InitItem::Str { sz: 4, rt: rt1, off: off1, .. } = items[k + 1] {
-                            if (off1 - init_rel_base) == rel0 + 4 {
-                                if reg_map[rt0 as usize].is_none()
-                                    && reg_map[rt1 as usize].is_none()
-                                    && rt1 == rt0 + 1
-                                    && hot_state[0] != Some(rt0)
-                                    && hot_state[1] != Some(rt0)
-                                    && hot_state[0] != Some(rt1)
-                                    && hot_state[1] != Some(rt1)
+                            let rel1 = (off1 - init_rel_base) as i32;
+                            if rel1 == rel0 + 4 || (rel0 >= 4 && rel1 == rel0 - 4) {
+                                let (lo_rel, r_lo, r_hi) = if rel1 == rel0 + 4 {
+                                    (rel0, rt0, rt1)
+                                } else {
+                                    (rel1, rt1, rt0)
+                                };
+                                let z_lo = (hot_zero_mask & (1u16 << r_lo)) != 0;
+                                let z_hi = (hot_zero_mask & (1u16 << r_hi)) != 0;
+                                if reg_map[r_lo as usize].is_none()
+                                    && reg_map[r_hi as usize].is_none()
+                                    && r_hi == r_lo + 1
+                                    && hot_w9 != Some(r_lo)
+                                    && !z_lo
+                                    && hot_w9 != Some(r_hi)
+                                    && !z_hi
                                 {
-                                    self.hot().ldp_w(9, 10, 21, (OFF_STATE_R + (rt0 as u32) * 4) as i32);
-                                    hot_state[0] = Some(rt0);
-                                    self.hot().stp_w(9, 10, base_ptr, rel0);
+                                    self.hot().ldp_w(9, 10, 21, (OFF_STATE_R + (r_lo as u32) * 4) as i32);
+                                    hot_w9 = Some(r_lo);
+                                    self.hot().stp_w(9, 10, base_ptr, lo_rel);
                                     k += 2;
                                     continue;
                                 }
-                                let s0 = if let Some(h) = reg_map[rt0 as usize] {
+                                if reg_map[r_lo as usize].is_none()
+                                    && reg_map[r_hi as usize].is_none()
+                                    && r_lo == r_hi + 1
+                                    && hot_w9 != Some(r_lo)
+                                    && !z_lo
+                                    && hot_w9 != Some(r_hi)
+                                    && !z_hi
+                                {
+                                    self.hot().ldp_w(10, 9, 21, (OFF_STATE_R + (r_hi as u32) * 4) as i32);
+                                    hot_w9 = Some(r_lo);
+                                    self.hot().stp_w(9, 10, base_ptr, lo_rel);
+                                    k += 2;
+                                    continue;
+                                }
+                                let s0 = if let Some(h) = reg_map[r_lo as usize] {
                                     h as u32
-                                } else if hot_state[0] == Some(rt0) {
+                                } else if hot_w9 == Some(r_lo) {
                                     9
-                                } else if hot_state[1] == Some(rt0) {
+                                } else if z_lo {
                                     WZR
+                                } else if r_hi != r_lo && reg_map[r_hi as usize].is_none() && hot_w9 == Some(r_hi) {
+                                    self.hot().ldr_w(10, 21, OFF_STATE_R + (r_lo as u32) * 4);
+                                    10
                                 } else {
-                                    self.hot().ldr_w(9, 21, OFF_STATE_R + (rt0 as u32) * 4);
-                                    hot_state[0] = Some(rt0);
+                                    self.hot().ldr_w(9, 21, OFF_STATE_R + (r_lo as u32) * 4);
+                                    hot_w9 = Some(r_lo);
                                     9
                                 };
-                                let s1 = if rt1 == rt0 {
+                                let s1 = if r_hi == r_lo {
                                     s0
-                                } else if let Some(h) = reg_map[rt1 as usize] {
+                                } else if let Some(h) = reg_map[r_hi as usize] {
                                     h as u32
-                                } else if hot_state[0] == Some(rt1) {
+                                } else if hot_w9 == Some(r_hi) {
                                     9
-                                } else if hot_state[1] == Some(rt1) {
+                                } else if z_hi {
                                     WZR
                                 } else {
-                                    self.hot().ldr_w(10, 21, OFF_STATE_R + (rt1 as u32) * 4);
+                                    self.hot().ldr_w(10, 21, OFF_STATE_R + (r_hi as u32) * 4);
                                     10
                                 };
-                                self.hot().stp_w(s0, s1, base_ptr, rel0);
+                                self.hot().stp_w(s0, s1, base_ptr, lo_rel);
                                 k += 2;
                                 continue;
                             }
@@ -5880,13 +6195,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     let s0 = if let Some(h) = reg_map[rt0 as usize] {
                         h as u32
-                    } else if hot_state[0] == Some(rt0) {
+                    } else if hot_w9 == Some(rt0) {
                         9
-                    } else if hot_state[1] == Some(rt0) {
+                    } else if (hot_zero_mask & (1u16 << rt0)) != 0 {
                         WZR
                     } else {
                         self.hot().ldr_w(9, 21, OFF_STATE_R + (rt0 as u32) * 4);
-                        hot_state[0] = Some(rt0);
+                        hot_w9 = Some(rt0);
                         9
                     };
                     match sz0 {
@@ -5923,33 +6238,34 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                     }
                     if d0 == 9 {
-                        hot_state[0] = Some(rt);
-                    } else if hot_state[0] == Some(rt) || hot_state[0] == Some(rt + 1) {
-                        hot_state[0] = None;
+                        hot_w9 = Some(rt);
+                    } else if hot_w9 == Some(rt) || hot_w9 == Some(rt + 1) {
+                        hot_w9 = None;
                     }
-                    if hot_state[1] == Some(rt) || hot_state[1] == Some(rt + 1) {
-                        hot_state[1] = None;
-                    }
+                    hot_zero_mask &= !((1u16 << rt) | (1u16 << (rt + 1)));
                     k += 1;
                 }
                 InitItem::Str64 { rt, off, .. } => {
                     let rel = (off - init_rel_base) as i32;
                     let s0 = if let Some(h) = reg_map[rt as usize] {
                         h as u32
-                    } else if hot_state[0] == Some(rt) {
+                    } else if hot_w9 == Some(rt) {
                         9
-                    } else if hot_state[1] == Some(rt) {
+                    } else if (hot_zero_mask & (1u16 << rt)) != 0 {
                         WZR
+                    } else if reg_map[(rt + 1) as usize].is_none() && hot_w9 == Some(rt + 1) {
+                        self.hot().ldr_w(10, 21, OFF_STATE_R + (rt as u32) * 4);
+                        10
                     } else {
                         self.hot().ldr_w(9, 21, OFF_STATE_R + (rt as u32) * 4);
-                        hot_state[0] = Some(rt);
+                        hot_w9 = Some(rt);
                         9
                     };
                     let s1 = if let Some(h) = reg_map[(rt + 1) as usize] {
                         h as u32
-                    } else if hot_state[0] == Some(rt + 1) {
+                    } else if hot_w9 == Some(rt + 1) {
                         9
-                    } else if hot_state[1] == Some(rt + 1) {
+                    } else if (hot_zero_mask & (1u16 << (rt + 1))) != 0 {
                         WZR
                     } else {
                         self.hot().ldr_w(10, 21, OFF_STATE_R + ((rt + 1) as u32) * 4);
@@ -5971,7 +6287,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.hot().ldur_x(9, base_ptr, rel);
                     }
                     self.hot().stur_x(9, 23, (OFF_GUEST_VFP + (dbl as u32) * 8) as i32);
-                    hot_state[0] = None;
+                    hot_w9 = None;
                     let lo = dbl * 2;
                     let hi = lo + 1;
                     if hot_vfp[0] == Some(lo) || hot_vfp[0] == Some(hi) {
@@ -5980,9 +6296,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if hot_vfp[1] == Some(lo) || hot_vfp[1] == Some(hi) {
                         hot_vfp[1] = None;
                     }
-                    if hot_vfp_zero == Some(lo) || hot_vfp_zero == Some(hi) {
-                        hot_vfp_zero = None;
-                    }
+                    hot_vfp_zero_mask &= !((1u32 << lo) | (1u32 << hi));
                     k += 1;
                 }
                 InitItem::Vstr64 { dbl, off, .. } => {
@@ -5993,7 +6307,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     } else {
                         self.hot().stur_x(9, base_ptr, rel);
                     }
-                    hot_state[0] = None;
+                    hot_w9 = None;
                     k += 1;
                 }
                 _ => unreachable!(),
@@ -6016,6 +6330,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             self.hot().bind(done_lbl);
         }
+        self.restore_callee_saved_recent(saved_cs);
+        let export_zero_mask = hot_zero_mask & !unstored_gpr_mask & !(if is_post_inc && rn < 15 { 1u16 << rn } else { 0 });
+        for r in 0..15u8 {
+            if (export_zero_mask & (1u16 << r)) != 0 && reg_map[r as usize].is_none() {
+                self.recent_gpr[r as usize] = 31;
+            }
+        }
         if seed_wcache {
             self.wcache = Some((rn, min_off));
             self.wcache_gen_stamped = self.in_cond_depth == 0;
@@ -6037,9 +6358,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // Cold fallback
         let fault_epi = self.fault_epilogue_label();
         self.scratch.cold.bind(slow_lbl);
-        let mut cold_state: [Option<u8>; 2] = [None, None];
+        let mut cold_w9: Option<u8> = None;
+        let mut cold_zero_mask: u16 = 0;
         let mut cold_vfp: [Option<u8>; 2] = [None, None];
-        let mut cold_vfp_zero: Option<u8> = None;
+        let mut cold_vfp_zero_mask: u32 = 0;
         for &it in &items {
             if !it.is_mem() {
                 emit_pure_alu_item(
@@ -6047,9 +6369,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     it,
                     &reg_map,
                     &vfp_map,
-                    &mut cold_state,
+                    &mut cold_w9,
+                    &mut cold_zero_mask,
                     &mut cold_vfp,
-                    &mut cold_vfp_zero,
+                    &mut cold_vfp_zero_mask,
                     false,
                     false,
                     false,
@@ -6141,9 +6464,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 InitItem::Str64 { pc: pc_k, rt: rt_k, .. } => {
                     let s0 = if let Some(h) = reg_map[rt_k as usize] {
                         h as u32
-                    } else if cold_state[0] == Some(rt_k) {
+                    } else if cold_w9 == Some(rt_k) {
                         9
-                    } else if cold_state[1] == Some(rt_k) {
+                    } else if (cold_zero_mask & (1u16 << rt_k)) != 0 {
                         WZR
                     } else {
                         self.scratch.cold.ldr_w(10, 21, OFF_STATE_R + (rt_k as u32) * 4);
@@ -6151,9 +6474,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     };
                     let s1 = if let Some(h) = reg_map[(rt_k + 1) as usize] {
                         h as u32
-                    } else if cold_state[0] == Some(rt_k + 1) {
+                    } else if cold_w9 == Some(rt_k + 1) {
                         9
-                    } else if cold_state[1] == Some(rt_k + 1) {
+                    } else if (cold_zero_mask & (1u16 << (rt_k + 1))) != 0 {
                         WZR
                     } else {
                         self.scratch.cold.ldr_w(11, 21, OFF_STATE_R + ((rt_k + 1) as u32) * 4);
@@ -6172,9 +6495,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     };
                     if let Some(h) = reg_map[rt_k as usize] {
                         self.scratch.cold.mov_w(2, h as u32);
-                    } else if cold_state[0] == Some(rt_k) {
+                    } else if cold_w9 == Some(rt_k) {
                         self.scratch.cold.mov_w(2, 9);
-                    } else if cold_state[1] == Some(rt_k) {
+                    } else if (cold_zero_mask & (1u16 << rt_k)) != 0 {
                         self.scratch.cold.mov_w(2, WZR);
                     } else {
                         self.scratch.cold.ldr_w(2, 21, OFF_STATE_R + (rt_k as u32) * 4);
@@ -6193,7 +6516,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 _ => unreachable!(),
             }
-            cold_state = [None, None];
+            cold_w9 = None;
+            cold_zero_mask = 0;
+            cold_vfp = [None, None];
+            cold_vfp_zero_mask = 0;
         }
         if seed_wcache || reuse_wcache {
             self.scratch.cold.movz_w(17, 0x2000, 0);

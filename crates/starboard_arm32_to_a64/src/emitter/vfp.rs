@@ -447,8 +447,37 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                                     }
                                 } else {
                                     let lit32 = literal as u32;
+                                    let keep_hot = self.in_cond_depth == 0
+                                        && self.vfp_recent_useful_pcs.contains(&pc);
                                     if lit32 == 0 {
-                                        self.hot().str_w(WZR, 23, lane_off);
+                                        if keep_hot {
+                                            let scratch_s = if self.recent_vfp.iter().any(|&v| v == 0)
+                                                && !self.recent_vfp.iter().any(|&v| v == 1)
+                                            {
+                                                1u32
+                                            } else {
+                                                0u32
+                                            };
+                                            self.hot().fmov_s_w(scratch_s, WZR);
+                                            self.hot().str_s(scratch_s, 23, lane_off);
+                                        } else {
+                                            self.hot().str_w(WZR, 23, lane_off);
+                                        }
+                                    } else if let Some(imm8) = encode_a64_fmov_s_imm(lit32) {
+                                        if keep_hot {
+                                            let scratch_s = if self.recent_vfp.iter().any(|&v| v == 0)
+                                                && !self.recent_vfp.iter().any(|&v| v == 1)
+                                            {
+                                                1u32
+                                            } else {
+                                                0u32
+                                            };
+                                            self.hot().fmov_s_imm(scratch_s, imm8);
+                                            self.hot().str_s(scratch_s, 23, lane_off);
+                                        } else {
+                                            self.hot().load_u32(9, lit32);
+                                            self.hot().str_w(9, 23, lane_off);
+                                        }
                                     } else {
                                         self.hot().load_u32(9, lit32);
                                         self.hot().str_w(9, 23, lane_off);
@@ -510,13 +539,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         }
                     }
                     if offset == 0 {
-                        self.reg_or_load(13, rn, pc)
+                        if load {
+                            self.reg_or_load_ro(13, rn, pc)
+                        } else {
+                            self.reg_or_load_ro_w14(13, rn, pc)
+                        }
                     } else if add_offset {
-                        let base = self.reg_or_load(9, rn, pc);
+                        let base = self.reg_or_load_ro(9, rn, pc);
                         self.hot().add_w_imm(13, base, offset);
                         13
                     } else {
-                        let base = self.reg_or_load(9, rn, pc);
+                        let base = self.reg_or_load_ro(9, rn, pc);
                         self.hot().sub_w_imm(13, base, offset);
                         13
                     }

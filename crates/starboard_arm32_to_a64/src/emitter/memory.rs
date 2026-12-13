@@ -445,7 +445,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         };
         let ok = emit_a64_ldr_imm(&mut self.hot(), rt, ptr_reg, size, delta, signed, is_fp);
         debug_assert!(ok);
+        let saved_cs = self.snapshot_callee_saved_recent();
         self.hot().bind(done_lbl);
+        self.restore_callee_saved_recent(saved_cs);
         if let Some(r_w14) = saved_w14 {
             self.recent_gpr[r_w14] = 14;
         }
@@ -675,8 +677,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().ldrb_uxtw(dst_w, ptr_reg, 10);
             }
         }
+        let saved_cs = self.snapshot_callee_saved_recent();
         self.hot().bind(done_lbl);
-        self.clear_recent();
+        self.restore_callee_saved_recent(saved_cs);
         if let Some(r_w14) = saved_w14 {
             self.recent_gpr[r_w14] = 14;
         }
@@ -839,7 +842,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
         }
+        let saved_cs = self.snapshot_callee_saved_recent();
         self.emit_wcache_hit_write_gen_update(fp_c, 1, done_lbl, true);
+        self.restore_callee_saved_recent(saved_cs);
         if let Some(r_w14) = saved_w14 {
             self.recent_gpr[r_w14] = 14;
         }
@@ -943,12 +948,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let done_lbl = self.new_label();
         let fault_epi = self.fault_epilogue_label();
 
-        // BD1: Reuse live w0/w14 (and w12 when ptr_c_opt.is_some()) directly without `mov w2`!
-        let mut src_w = if ptr_c_opt.is_some() {
-            self.reg_or_load_ro_w12(2, rd, pc)
-        } else {
-            self.reg_or_load_ro(2, rd, pc)
-        };
+        // BD1 + CW-1: Reuse live WZR/w0/w14 (and w12 when ptr_c_opt.is_some()) directly without `mov w2`!
+        let mut src_w = self.reg_or_load_store_src(2, rd, pc, true, ptr_c_opt.is_some(), true);
         if matches!(src_w, 9 | 10) || (ptr_c_opt.is_none() && src_w == 12) {
             self.hot().mov_w(2, src_w);
             src_w = 2;
@@ -1020,8 +1021,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
         }
+        let saved_cs = self.snapshot_callee_saved_recent();
         self.emit_wcache_hit_write_gen_update(fp_c, 1, done_lbl, true);
-        self.clear_recent();
+        self.restore_callee_saved_recent(saved_cs);
         if let Some(r_w14) = saved_w14 {
             self.recent_gpr[r_w14] = 14;
         }
@@ -1111,7 +1113,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     _ => self.hot().ldr_w(dst_w, 15, 0),
                 }
             }
+            let saved_cs = self.snapshot_callee_saved_recent();
             self.hot().bind(done_lbl);
+            self.restore_callee_saved_recent(saved_cs);
             self.rcache = Some(s);
         } else {
             if let Some(sr) = dst_s {
@@ -1125,7 +1129,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     _ => self.hot().ldr_w_uxtw(dst_w, 11, addr_w),
                 }
             }
+            let saved_cs = self.snapshot_callee_saved_recent();
             self.hot().bind(done_lbl);
+            self.restore_callee_saved_recent(saved_cs);
         }
         if let Some(r_w14) = saved_w14 {
             self.recent_gpr[r_w14] = 14;
@@ -1237,7 +1243,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 _ => self.hot().ldr_w_uxtw(dst_w, ptr_reg, 17),
             }
         }
+        let saved_cs = self.snapshot_callee_saved_recent();
         self.hot().bind(done_lbl);
+        self.restore_callee_saved_recent(saved_cs);
         self.wcache = Some(seed_wcache);
         self.wcache_gen_stamped = false;
         if let Some(r_w14) = saved_w14 {
@@ -1325,6 +1333,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if let Some(base_d) = base_d_opt {
             self.hot().fmov_x_d(12, base_d);
         }
+        let mut saved_cs = self.snapshot_callee_saved_recent();
+        if dst_w < 31 {
+            for slot in saved_cs.0.iter_mut() {
+                if *slot == dst_w as u8 {
+                    *slot = 0xFF;
+                }
+            }
+        }
         self.hot().bind(hot_ld_lbl);
         if size == 1 {
             self.hot().ldrb_uxtw(dst_w, gpr_base, 10);
@@ -1332,6 +1348,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.hot().ldr_w_uxtw(dst_w, gpr_base, 10);
         }
         self.hot().bind(done_lbl);
+        self.restore_callee_saved_recent(saved_cs);
 
         let fault_epi = self.fault_epilogue_label();
         self.scratch.cold.bind(reseed_lbl);
@@ -1438,6 +1455,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if let Some(base_d) = base_d_opt {
             self.hot().fmov_x_d(12, base_d);
         }
+        let saved_cs = self.snapshot_callee_saved_recent();
         self.hot().bind(hot_st_lbl);
         match size {
             1 => self.hot().strb_uxtw(src_w, gpr_base, 10),
@@ -1446,6 +1464,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             _ => unreachable!(),
         }
         self.hot().bind(done_lbl);
+        self.restore_callee_saved_recent(saved_cs);
 
         let fault_epi = self.fault_epilogue_label();
         self.scratch.cold.bind(reseed_lbl);
@@ -1581,7 +1600,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     _ => self.hot().str_w_uxtw(src_w, ptr_reg, 17),
                 }
             }
+            let saved_cs = self.snapshot_callee_saved_recent();
             self.emit_write_gen_update(fp_reg, 1, done_lbl, true);
+            self.restore_callee_saved_recent(saved_cs);
             self.wcache = Some(s);
             self.wcache_gen_stamped = self.in_cond_depth == 0;
         } else {
@@ -1604,7 +1625,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     _ => self.hot().str_w_uxtw(src_w, ptr_reg, 10),
                 }
             }
+            let saved_cs = self.snapshot_callee_saved_recent();
             self.emit_write_gen_update(fp_reg, 1, done_lbl, true);
+            self.restore_callee_saved_recent(saved_cs);
         }
         if let Some(r_w14) = saved_w14 {
             self.recent_gpr[r_w14] = 14;
@@ -1650,11 +1673,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if let Some(s) = seed {
             self.hot().add_x_uxtw(15, 11, addr_w, 0);
             self.hot().ldr_x(0, 15, 0);
+            let saved_cs = self.snapshot_callee_saved_recent();
             self.hot().bind(done_lbl);
+            self.restore_callee_saved_recent(saved_cs);
             self.rcache = Some(s);
         } else {
             self.hot().ldr_x_uxtw(0, 11, addr_w);
+            let saved_cs = self.snapshot_callee_saved_recent();
             self.hot().bind(done_lbl);
+            self.restore_callee_saved_recent(saved_cs);
         }
         let fault_epi = self.fault_epilogue_label();
         self.scratch.cold.bind(slow_lbl);
@@ -1692,12 +1719,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if let Some(s) = seed {
             self.hot().add_x_uxtw(15, 11, addr_w, 0);
             self.hot().ldp_w(dst0_w, dst1_w, 15, 0);
+            let saved_cs = self.snapshot_callee_saved_recent();
             self.hot().bind(done_lbl);
+            self.restore_callee_saved_recent(saved_cs);
             self.rcache = Some(s);
         } else {
             self.hot().add_x_uxtw(12, 11, addr_w, 0);
             self.hot().ldp_w(dst0_w, dst1_w, 12, 0);
+            let saved_cs = self.snapshot_callee_saved_recent();
             self.hot().bind(done_lbl);
+            self.restore_callee_saved_recent(saved_cs);
         }
         let fault_epi = self.fault_epilogue_label();
         self.scratch.cold.bind(slow_lbl);
@@ -1792,12 +1823,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 self.hot().str_x_uxtw(2, ptr_reg, 17);
             }
+            let saved_cs = self.snapshot_callee_saved_recent();
             self.emit_write_gen_update(fp_reg, 1, done_lbl, true);
+            self.restore_callee_saved_recent(saved_cs);
             self.wcache = Some(s);
             self.wcache_gen_stamped = self.in_cond_depth == 0;
         } else {
             self.hot().str_x_uxtw(2, ptr_reg, 10);
+            let saved_cs = self.snapshot_callee_saved_recent();
             self.emit_write_gen_update(fp_reg, 1, done_lbl, true);
+            self.restore_callee_saved_recent(saved_cs);
         }
         let fault_epi = self.fault_epilogue_label();
         self.scratch.cold.bind(slow_lbl);
@@ -2032,12 +2067,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     return;
                 }
             } else if self.can_hit_wcache(size, cache_rn, cache_off) {
-                // BD1: Reuse live w0/w14 (and w12 when wcache_ptr_reg is dedicated) without `mov w2`.
-                let src_w = if self.plan.wcache_ptr_reg.is_some() {
-                    self.reg_or_load_ro_w12(2, rd, pc)
-                } else {
-                    self.reg_or_load_ro(2, rd, pc)
-                };
+                // BD1 + CW-1: Reuse live WZR/w0/w14 (and w12 when wcache_ptr_reg is dedicated) without `mov w2`.
+                let src_w = self.reg_or_load_store_src(
+                    2,
+                    rd,
+                    pc,
+                    true,
+                    self.plan.wcache_ptr_reg.is_some(),
+                    true,
+                );
                 if self.try_emit_cached_write(size, pc, cache_rn, cache_off, src_w, None) {
                     return;
                 }
@@ -2113,7 +2151,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.emit_materialize_nzcv();
                 self.hw_nzcv_valid = false;
                 self.hw_nz_valid = false;
-                let src_w = self.reg_or_load_ro(2, rd, pc);
+                let src_w = self.reg_or_load_store_src(2, rd, pc, true, false, true);
                 self.hot().cmp_w_imm(17, 4096 - wr_sz_bytes);
                 self.emit_cold_b(CC_HI, reseed_lbl);
                 self.hot().bind(ok_lbl);
@@ -2274,11 +2312,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else if self.can_hit_wcache(size, rn, access_off) {
                     let saved_rc = self.rcache;
                     let saved_wc = self.wcache;
-                    let src_w = if self.plan.wcache_ptr_reg.is_some() {
-                        self.reg_or_load_ro_w12(2, rd, pc)
-                    } else {
-                        self.reg_or_load_ro(2, rd, pc)
-                    };
+                    let src_w = self.reg_or_load_store_src(
+                        2,
+                        rd,
+                        pc,
+                        true,
+                        self.plan.wcache_ptr_reg.is_some(),
+                        true,
+                    );
                     if self.try_emit_cached_write(size, pc, rn, access_off, src_w, None) {
                         let post_wc_stamped = self.wcache_gen_stamped;
                         if imm != 0 {
@@ -2590,16 +2631,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else {
                     addr_w
                 };
-                let src_w = self.reg_or_load_ro_w14(14, rd, pc);
+                let src_w = self.reg_or_load_store_src(14, rd, pc, false, false, true);
                 self.emit_wtlb_write(if byte_xfer { 1 } else { 4 }, pc, eff_addr_w, src_w, slot);
             } else {
-                let src_w = if addr_w != 14 && will_seed {
-                    self.reg_or_load_ro(2, rd, pc)
-                } else if addr_w != 14 {
-                    self.reg_or_load_ro_w14(2, rd, pc)
-                } else {
-                    self.reg_or_load(2, rd, pc)
-                };
+                let src_w = self.reg_or_load_store_src(
+                    2,
+                    rd,
+                    pc,
+                    addr_w != 14 && will_seed,
+                    false,
+                    addr_w != 14,
+                );
                 self.emit_fast_write(if byte_xfer { 1 } else { 4 }, pc, addr_w, src_w, None, seed_wcache);
             }
             if let Some((prn, pimm, padd)) = deferred_postinc {
@@ -2728,11 +2770,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                 }
             } else if self.can_hit_wcache(2, cache_rn, cache_off) {
-                let src_w = if self.plan.wcache_ptr_reg.is_some() {
-                    self.reg_or_load_ro_w12(2, rd, pc)
-                } else {
-                    self.reg_or_load_ro(2, rd, pc)
-                };
+                let src_w = self.reg_or_load_store_src(
+                    2,
+                    rd,
+                    pc,
+                    true,
+                    self.plan.wcache_ptr_reg.is_some(),
+                    true,
+                );
                 if self.try_emit_cached_write(2, pc, cache_rn, cache_off, src_w, None) {
                     return;
                 }
@@ -2841,11 +2886,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             false
                         }
                     } else if self.can_hit_wcache(2, rn, access_off) {
-                        let src_w = if self.plan.wcache_ptr_reg.is_some() {
-                            self.reg_or_load_ro_w12(2, rd, pc)
-                        } else {
-                            self.reg_or_load_ro(2, rd, pc)
-                        };
+                        let src_w = self.reg_or_load_store_src(
+                            2,
+                            rd,
+                            pc,
+                            true,
+                            self.plan.wcache_ptr_reg.is_some(),
+                            true,
+                        );
                         self.try_emit_cached_write(2, pc, rn, access_off, src_w, None)
                     } else {
                         false
@@ -3058,16 +3106,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else {
                     addr_w
                 };
-                let src_w = self.reg_or_load_ro_w14(14, rd, pc);
+                let src_w = self.reg_or_load_store_src(14, rd, pc, false, false, true);
                 self.emit_wtlb_write(2, pc, eff_addr_w, src_w, slot);
             } else {
-                let src_w = if addr_w != 14 && will_seed {
-                    self.reg_or_load_ro(2, rd, pc)
-                } else if addr_w != 14 {
-                    self.reg_or_load_ro_w14(2, rd, pc)
-                } else {
-                    self.reg_or_load(2, rd, pc)
-                };
+                let src_w = self.reg_or_load_store_src(
+                    2,
+                    rd,
+                    pc,
+                    addr_w != 14 && will_seed,
+                    false,
+                    addr_w != 14,
+                );
                 self.emit_fast_write(2, pc, addr_w, src_w, None, seed_wcache);
             }
         }

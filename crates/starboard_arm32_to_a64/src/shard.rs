@@ -15337,4 +15337,160 @@ mod tests {
             "CV-4: expected VMOV->VADD to reuse recent_vfp s0/s1 across emit_vfp_fpscr_mode_guard without ldr from [x23]"
         );
     }
+
+    #[test]
+    fn test_batch_cw_recent_wzr_desc_pairs_vlit_fmov() {
+        // CW-1 + CW-2:
+        // - Single STR of zeroed unpromoted r2 uses WZR directly & preserves recent_gpr[2]==31 across done_lbl.
+        // - Init-store run seeds hot_zero_mask from pre_recent, tracks multiple simultaneous zero GPRs (r2/r3/r12),
+        //   pairs descending stores ([r0,#4] then [r0,#0] -> stp wzr, wzr, [base, #0]), uses `fmov s0, #1.0`
+        //   for Vlit 1.0f while keeping s15 zero in hot_vfp_zero_mask, pairs descending Vstr ([r0,#12] then [r0,#8]),
+        //   and exports live unpromoted zero r12 to recent_gpr[12]==31 across done_lbl into the following
+        //   coalesced store run ([r1,#4],[r1,#8] -> stp wzr, wzr)!
+        // - Folded VLDR.32 1.0f before non-coalesced VADD keeps s14 hot in s0 (`fmov s0, #1.0`) with 0 [x23] reload.
+        let pc_cw = 0x002E_0800u32;
+        let lit_pc = pc_cw + 0x180;
+        let mut code = vec![0u8; 0x200];
+        code[0x180..0x184].copy_from_slice(&0x0000_0000u32.to_le_bytes()); // 0.0f
+        code[0x184..0x188].copy_from_slice(&0x3F80_0000u32.to_le_bytes()); // 1.0f
+        let lit_img = crate::ir::LiteralImage::new(pc_cw, &code);
+
+        let mut insns = Vec::new();
+        let mut push_i = |raw: u32| -> u32 {
+            let pc = pc_cw + (insns.len() as u32) * 4;
+            insns.push(IrInsn { pc, raw });
+            pc
+        };
+        // Alias d7 -> s14/s15 unpromoted; push r0, r1, r4..r11 hot -> r2, r3, r12 unpromoted.
+        push_i(0xEC45_4B17); // vmov d7, r4, r5
+        for _ in 0..4 {
+            push_i(0xE084_4005); // add r4, r4, r5
+            push_i(0xE086_6007); // add r6, r6, r7
+            push_i(0xE088_8009); // add r8, r8, r9
+            push_i(0xE08A_A00B); // add r10, r10, r11
+            push_i(0xE085_5006); // add r5, r5, r6
+            push_i(0xE087_7008); // add r7, r7, r8
+            push_i(0xE089_900A); // add r9, r9, r10
+            push_i(0xE08B_B004); // add r11, r11, r4
+        }
+        // Single STR with zeroed unpromoted r2: preserves recent_gpr[2] == 31 across done_lbl.
+        push_i(0xE3A0_2000); // mov r2, #0
+        push_i(0xE581_2000); // str r2, [r1, #0]
+        // Init-store run on [r0, #0..24]:
+        push_i(0xE580_2014); // str r2, [r0, #20] (uses pre_recent WZR -> starts init_stores!)
+        push_i(0xE3A0_3000); // mov r3, #0 (inside init_stores -> sets bit 3 in hot_zero_mask!)
+        push_i(0xE3A0_C000); // mov r12, #0 (inside init_stores -> sets bit 12 without evicting r2/r3!)
+        push_i(0xE580_2004); // str r2, [r0, #4]  (descending pair with [r0, #0] -> stp wzr, wzr!)
+        let p_last = push_i(0xE580_3000); // str r3, [r0, #0]
+        let vlit1_pc = p_last + 4;
+        let imm_1f = (((lit_pc + 4) - (vlit1_pc + 8)) >> 2) & 0xFF;
+        push_i(0xED9F_7A00 | imm_1f); // vldr s14, [pc, #lit_1f] (1.0f -> fmov s0, #1.0)
+        let vlit0_pc = vlit1_pc + 4;
+        let imm_0f = ((lit_pc - (vlit0_pc + 8)) >> 2) & 0xFF;
+        push_i(0xEDDF_7A00 | imm_0f); // vldr s15, [pc, #lit_0f] (0.0f -> hot_vfp_zero_mask)
+        push_i(0xED80_7A03); // vstr s14, [r0, #12] (descending pair with [r0, #8]!)
+        push_i(0xEDC0_7A02); // vstr s15, [r0, #8]
+        push_i(0xE580_C010); // str r12, [r0, #16]
+        // Coalesced store run on [r1, #4..12] consuming exported recent_gpr[12] == 31!
+        push_i(0xE581_C004); // str r12, [r1, #4]
+        let p_st2 = push_i(0xE581_C008); // str r12, [r1, #8]
+        // Non-coalesced folded VLDR.32 1.0f -> pure ALU -> VADD.F32 (CW-2 recent_vfp forwarding!)
+        let vlit2_pc = p_st2 + 4;
+        let imm_1f_2 = (((lit_pc + 4) - (vlit2_pc + 8)) >> 2) & 0xFF;
+        push_i(0xED9F_7A00 | imm_1f_2); // vldr s14, [pc, #lit_1f]
+        push_i(0xE080_0004); // add r0, r0, r4
+        push_i(0xEE37_7A27); // vadd.f32 s14, s14, s15 (hits recent_vfp s14 in s0!)
+        push_i(0xE080_0001); // add r0, r0, r1
+        push_i(0xE080_0005); // add r0, r0, r5
+        push_i(0xE080_0006); // add r0, r0, r6
+        push_i(0xE080_0007); // add r0, r0, r7
+        push_i(0xE080_0008); // add r0, r0, r8
+        push_i(0xE080_0009); // add r0, r0, r9
+        push_i(0xE080_000A); // add r0, r0, r10
+        push_i(0xE080_000B); // add r0, r0, r11
+        let ret_pc = push_i(0xE12F_FF1E); // bx lr
+        drop(push_i);
+        let end_pc = pc_cw + (insns.len() as u32) * 4;
+
+        let fn_cw = IrFunction {
+            name: "fn_cw_test".into(),
+            entry: pc_cw,
+            symbol: "ExecuteFunction_002E0800".into(),
+            blocks: vec![IrBlock {
+                pc: pc_cw,
+                end_pc,
+                insns,
+                successors: vec![IrEdge { kind: EdgeKind::Return, target: None, site: ret_pc, has_cond: false }],
+            }],
+            dispatch_entries: vec![pc_cw],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        let funcs = vec![fn_cw];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: Some(&lit_img),
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf, _) = compile_shard_to_elf(97, &funcs, &[0], &ctx, true, None).unwrap();
+        let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+        let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+        let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+        let mut words = Vec::new();
+        for sec in 0..shnum {
+            let off = shoff + sec * shentsize;
+            let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+            let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+            if sh_type == 1 && (sh_flags & 4) != 0 {
+                let s_off = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                let s_sz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                words.extend(
+                    elf[s_off..s_off + s_sz]
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                );
+            }
+        }
+        let ret_pos = words.iter().position(|&w| w == 0xD65F_03C0).expect("expected ret");
+        let hot = &words[..ret_pos];
+
+        // 1. Both the descending [r0,#4]+[r0,#0] pair AND the post-run coalesced [r1,#4]+[r1,#8] pair
+        //    must emit `stp wzr, wzr, [base, #off]` (`(w & 0xFFC0_7C1F) == 0x2900_7C1F`).
+        let stp_wzr_wzr = hot.iter().filter(|&&w| (w & 0xFFC0_7C1F) == 0x2900_7C1F).count();
+        assert!(
+            stp_wzr_wzr >= 2,
+            "CW-1/CW-2: expected >=2 `stp wzr, wzr` (descending multi-zero init + exported WZR coalesced store), got {stp_wzr_wzr}"
+        );
+        // 2. Zero hot reloads of unpromoted r2, r3, or r12 from [x21]!
+        for r in [2u32, 3u32, 12u32] {
+            let ldr_pat = 0xB940_02A0u32 | (((crate::abi::OFF_STATE_R / 4) + r) << 10);
+            let cnt = hot.iter().filter(|&&w| (w & 0xFFFF_FFE0) == ldr_pat).count();
+            assert_eq!(cnt, 0, "CW-1/CW-2: expected 0 hot [x21] reloads of zeroed r{r}, got {cnt}");
+        }
+        // 3. Both folded `VLDR.32 s14, #1.0f` sites (inside init_stores & before VADD) emit `fmov s0, #1.0` (`0x1E2E_1000`)
+        //    and 0 hot loads of s14 from [x23]!
+        let fmov_1f = hot.iter().filter(|&&w| (w & 0xFFFF_FFE0) == 0x1E2E_1000).count();
+        assert!(
+            fmov_1f >= 2,
+            "CW-2: expected >=2 `fmov s*, #1.0` for folded VLDR.32 1.0f, got {fmov_1f}"
+        );
+        let ldr_s14 = 0xBD40_02E0u32 | (((crate::abi::OFF_GUEST_VFP / 4) + 14) << 10);
+        let s14_loads = hot.iter().filter(|&&w| (w & 0xFFFF_FFE0) == ldr_s14).count();
+        assert_eq!(s14_loads, 0, "CW-2: expected 0 hot [x23] reloads of s14, got {s14_loads}");
+    }
 }
