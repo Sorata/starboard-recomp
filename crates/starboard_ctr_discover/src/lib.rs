@@ -190,6 +190,49 @@ mod tests {
         );
     }
 
+    /// A vtable entry for a method that an RVCT `this`-adjusting thunk falls into becomes an
+    /// entry of its own; a pointer into the middle of reached code after other instructions
+    /// still does not.
+    #[test]
+    fn vtable_method_after_this_adjust_thunk_is_an_entry() {
+        let base = 0x0010_0000u32;
+        let mut code = vec![0u8; 0x2000];
+        let mut put = |off: usize, w: u32| {
+            code[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        };
+        // 0x100000 (ctr_entry): calls reach the thunks (and 0x100050) before the vtables
+        // are read, so each method is already reached by falling through.
+        put(0x00, 0xEB00_0002); // bl 0x100010
+        put(0x04, 0xEB00_0009); // bl 0x100030
+        put(0x08, 0xEB00_0010); // bl 0x100050
+        put(0x0C, 0xE12F_FF1E); // bx lr
+        put(0x10, 0xE280_0E69); // 0x100010: add r0, r0, #0x690 (thunk)
+        put(0x14, 0xE1A0_0000); // mov r0, r0
+        put(0x18, 0xE590_1000); // 0x100018: ldr r1, [r0] (the method)
+        put(0x1C, 0xE591_3074); // ldr r3, [r1, #0x74]
+        put(0x20, 0xE12F_FF13); // bx r3
+        put(0x30, 0xE240_0008); // 0x100030: sub r0, r0, #8 (thunk)
+        put(0x34, 0xE1A0_0000); // mov r0, r0
+        put(0x38, 0xE3A0_0001); // 0x100038: mov r0, #1 (the method)
+        put(0x3C, 0xE12F_FF1E); // bx lr
+        put(0x50, 0xE3A0_1000); // 0x100050: mov r1, #0
+        put(0x54, 0xE1A0_0000); // mov r0, r0
+        put(0x58, 0xE3A0_0002); // 0x100058: mov r0, #2 (no thunk before the nop)
+        put(0x5C, 0xE12F_FF1E); // bx lr
+        // .rodata vtables at file offset 0x1000.
+        for (at, target) in [(0x1000, 0x0010_0010), (0x1004, 0x0010_0018), (0x1008, 0x0010_0030),
+                             (0x100C, 0x0010_0038), (0x1010, 0x0010_0050), (0x1014, 0x0010_0058)] {
+            put(at, target);
+        }
+        let ex = make_exheader(base, 0x60, base + 0x1000, 0x18);
+        let (prog, _) = discover_program(&code, &ex, "ctr_thunk").unwrap();
+        let entries: std::collections::BTreeSet<u32> = prog.functions.iter().map(|f| f.entry).collect();
+        for entry in [0x0010_0010, 0x0010_0018, 0x0010_0030, 0x0010_0038, 0x0010_0050] {
+            assert!(entries.contains(&entry), "missing entry {entry:#x}: {entries:x?}");
+        }
+        assert!(!entries.contains(&0x0010_0058), "0x100058 follows no thunk: {entries:x?}");
+    }
+
     #[test]
     fn thumb_interworking_report_finds_blx_and_thumb_pointers() {
         use crate::discover::{thumb_interworking_report, CodeSegments, SegmentInfo};

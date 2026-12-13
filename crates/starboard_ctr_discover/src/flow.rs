@@ -987,6 +987,16 @@ fn fixed_point_flow(
     unreachable!("the 32nd iteration returns");
 }
 
+/// RVCT's `this`-adjusting thunk, `add`/`sub r0, r0, #imm; mov r0, r0`, has no return: it
+/// falls through into the method it adjusts for. A vtable that holds the method's own
+/// address therefore points at code the walk already reached from the thunk, and the
+/// method still needs an entry of its own (Tomodachi Life calls 0x3E1724 that way).
+fn follows_this_adjust_thunk(img: &CodeImage, ts: usize) -> bool {
+    ts >= 2
+        && img.words[ts - 1] == 0xE1A0_0000
+        && matches!(img.words[ts - 2] & 0xFFFF_F000, 0xE280_0000 | 0xE240_0000)
+}
+
 fn pointer_entry_roots(
     img: &CodeImage,
     flow: &WalkResult,
@@ -1035,7 +1045,7 @@ fn pointer_entry_roots(
                     || !flow.reachable[ts - 1]
                     || img.decoded[ts - 1].ends_block()
                     || matches!(img.words[ts - 1], 0xE1A0_0000 | 0xE320_F000));
-            if !is_clean_boundary {
+            if !is_clean_boundary && !follows_this_adjust_thunk(img, ts) {
                 continue;
             }
         }
