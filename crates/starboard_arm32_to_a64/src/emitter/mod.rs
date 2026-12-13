@@ -821,6 +821,189 @@ pub(crate) fn compute_block_cache_aliases(insns: &[IrInsn]) -> HashMap<u32, (u8,
     map
 }
 
+/// CP-3: Pure per-block constant-address pre-pass (`pc -> exact 32-bit guest EA`) for unconditional
+/// non-writeback immediate loads/stores (`LDR/B/H/SB/SH/D`, `STR/B/H`, `VLDR/VSTR`) fed by literal-
+/// folded pools, `MOV/MVN/MOVW/MOVT`, `ADR`, or `ADD/SUB #imm`.
+pub(crate) fn compute_block_const_addrs(
+    insns: &[IrInsn],
+    lit_img: Option<&crate::ir::LiteralImage>,
+) -> HashMap<u32, u32> {
+    let mut map = HashMap::new();
+    let mut kconst: [Option<u32>; 15] = [None; 15];
+    for insn in insns {
+        let raw = insn.raw;
+        let pc = insn.pc;
+        if (raw >> 28) == 0xE {
+            let top = (raw >> 26) & 3;
+            if top == 1 && (raw & (1 << 25)) == 0 {
+                // Immediate LDR/LDRB/STR/STRB
+                let pre_index = (raw & (1 << 24)) != 0;
+                let add = (raw & (1 << 23)) != 0;
+                let byte = (raw & (1 << 22)) != 0;
+                let wb = (raw & (1 << 21)) != 0;
+                let load = (raw & (1 << 20)) != 0;
+                let rn = ((raw >> 16) & 0xF) as u8;
+                let rd = ((raw >> 12) & 0xF) as u8;
+                let imm = raw & 0xFFF;
+                if pre_index && !wb && rn < 15 {
+                    if let Some(base) = kconst[rn as usize] {
+                        let ea = if add { base.wrapping_add(imm) } else { base.wrapping_sub(imm) };
+                        map.insert(pc, ea);
+                    }
+                }
+                if load && pre_index && !wb && rn == 15 && rd < 15 {
+                    let ea = if add {
+                        pc.wrapping_add(8).wrapping_add(imm)
+                    } else {
+                        pc.wrapping_add(8).wrapping_sub(imm)
+                    };
+                    kconst[rd as usize] = lit_img
+                        .and_then(|img| img.word(ea, if byte { 1 } else { 4 }))
+                        .map(|v| v as u32);
+                    continue;
+                }
+            } else if top == 0 && (raw & 0x0E40_0090) == 0x0040_0090 {
+                // Immediate extra load/store: LDRH/LDRSB/LDRSH/STRH/LDRD/STRD
+                let op = (raw >> 5) & 3;
+                if op != 0 {
+                    let pre_index = (raw & (1 << 24)) != 0;
+                    let add = (raw & (1 << 23)) != 0;
+                    let wb = (raw & (1 << 21)) != 0;
+                    let load_bit = (raw & (1 << 20)) != 0;
+                    let rn = ((raw >> 16) & 0xF) as u8;
+                    let rd = ((raw >> 12) & 0xF) as u8;
+                    let imm = ((raw >> 4) & 0xF0) | (raw & 0xF);
+                    if pre_index && !wb && rn < 15 {
+                        if let Some(base) = kconst[rn as usize] {
+                            let ea = if add { base.wrapping_add(imm) } else { base.wrapping_sub(imm) };
+                            map.insert(pc, ea);
+                        }
+                    }
+                    if pre_index && !wb && rn == 15 && rd < 15 {
+                        let ea = if add {
+                            pc.wrapping_add(8).wrapping_add(imm)
+                        } else {
+                            pc.wrapping_add(8).wrapping_sub(imm)
+                        };
+                        if load_bit {
+                            let size = if op == 2 { 1 } else { 2 };
+                            let signed = op == 2 || op == 3;
+                            kconst[rd as usize] = lit_img
+                                .and_then(|img| img.word(ea, size))
+                                .map(|v| {
+                                    if signed {
+                                        if size == 1 {
+                                            (v as i8) as i32 as u32
+                                        } else {
+                                            (v as i16) as i32 as u32
+                                        }
+                                    } else {
+                                        v as u32
+                                    }
+                                });
+                            continue;
+                        } else if op == 2 && (rd & 1) == 0 && rd < 14 {
+                            if let Some(v) = lit_img.and_then(|img| img.word(ea, 8)) {
+                                kconst[rd as usize] = Some(v as u32);
+                                kconst[(rd + 1) as usize] = Some((v >> 32) as u32);
+                            } else {
+                                kconst[rd as usize] = None;
+                                kconst[(rd + 1) as usize] = None;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            } else if top == 3 && ((raw & 0x0F30_0E00) == 0x0D10_0A00 || (raw & 0x0F30_0E00) == 0x0D00_0A00) {
+                // VLDR / VSTR
+                let rn = ((raw >> 16) & 0xF) as u8;
+                let add = (raw & (1 << 23)) != 0;
+                let imm = (raw & 0xFF) << 2;
+                if rn < 15 {
+                    if let Some(base) = kconst[rn as usize] {
+                        let ea = if add { base.wrapping_add(imm) } else { base.wrapping_sub(imm) };
+                        map.insert(pc, ea);
+                    }
+                }
+                continue;
+            } else if (raw & 0x0FF0_0000) == 0x0300_0000 {
+                // MOVW rd, #imm16
+                let rd = ((raw >> 12) & 0xF) as u8;
+                if rd < 15 {
+                    let imm16 = ((raw >> 4) & 0xF000) | (raw & 0xFFF);
+                    kconst[rd as usize] = Some(imm16);
+                    continue;
+                }
+            } else if (raw & 0x0FF0_0000) == 0x0340_0000 {
+                // MOVT rd, #imm16
+                let rd = ((raw >> 12) & 0xF) as u8;
+                if rd < 15 {
+                    let hi16 = ((raw >> 4) & 0xF000) | (raw & 0xFFF);
+                    kconst[rd as usize] = kconst[rd as usize].map(|lo| (lo & 0xFFFF) | (hi16 << 16));
+                    continue;
+                }
+            } else if (raw & 0x0FEF_0000) == 0x03A0_0000 {
+                // MOV{S} rd, #imm
+                let rd = ((raw >> 12) & 0xF) as u8;
+                if rd < 15 {
+                    let rot = ((raw >> 8) & 0xF) * 2;
+                    kconst[rd as usize] = Some((raw & 0xFF).rotate_right(rot));
+                    continue;
+                }
+            } else if (raw & 0x0FEF_0000) == 0x03E0_0000 {
+                // MVN{S} rd, #imm
+                let rd = ((raw >> 12) & 0xF) as u8;
+                if rd < 15 {
+                    let rot = ((raw >> 8) & 0xF) * 2;
+                    kconst[rd as usize] = Some(!(raw & 0xFF).rotate_right(rot));
+                    continue;
+                }
+            } else if (raw & 0x0FEF_0FF0) == 0x01A0_0000 {
+                // MOV{S} rd, rm
+                let rd = ((raw >> 12) & 0xF) as u8;
+                let rm = (raw & 0xF) as u8;
+                if rd < 15 {
+                    kconst[rd as usize] = if rm < 15 { kconst[rm as usize] } else { Some(pc.wrapping_add(8)) };
+                    continue;
+                }
+            } else if (raw & 0x0FE0_0000) == 0x0280_0000 || (raw & 0x0FE0_0000) == 0x0240_0000 {
+                // ADD{S}/SUB{S} rd, rn, #imm (including ADR when rn == 15)
+                let is_add = (raw & 0x0080_0000) != 0;
+                let rn = ((raw >> 16) & 0xF) as u8;
+                let rd = ((raw >> 12) & 0xF) as u8;
+                if rd < 15 {
+                    let rot = ((raw >> 8) & 0xF) * 2;
+                    let imm = (raw & 0xFF).rotate_right(rot);
+                    let base = if rn == 15 { Some(pc.wrapping_add(8)) } else { kconst[rn as usize] };
+                    kconst[rd as usize] = base.map(|v| if is_add { v.wrapping_add(imm) } else { v.wrapping_sub(imm) });
+                    continue;
+                }
+            }
+        }
+        // Conservative invalidation for all other instructions (including conditional & 0xF space).
+        if (raw >> 28) == 0xF {
+            kconst.fill(None);
+            continue;
+        }
+        let (_, gw, _, _, may_throw) = crate::program_info::insn_gpr_vfp_rw(raw);
+        if may_throw
+            || (raw & 0x0F00_0000) == 0x0B00_0000
+            || (raw & 0x0FFF_FFF0) == 0x012F_FF30
+            || (raw & 0x0F00_0000) == 0x0F00_0000
+        {
+            kconst.fill(None);
+            continue;
+        }
+        let mut m = gw & 0x7FFF;
+        while m != 0 {
+            let r = m.trailing_zeros() as usize;
+            kconst[r] = None;
+            m &= m - 1;
+        }
+    }
+    map
+}
+
 fn decode_cache_events(
     insns: &[IrInsn],
     is_write: bool,
@@ -3579,14 +3762,18 @@ struct StreamByte0Plan {
     inline_b1: Option<(u32, u32, u32)>,
 }
 
-/// CN-2: Loop-carried 1-or-2-slot write-page TLB (`wtlb`) storage assignment.
+/// CN-2 + CP-2: Loop-carried 1-or-2-slot zero-stamp write-page TLB (`wtlb`) storage assignment.
+/// Write-generation stamping runs ONCE per 4 KiB page inside `ShardHelper::WtlbResolveStamp`,
+/// so `fp` is never held in a register and both promoted slots stay in GPRs (`x2`/`x1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WtlbSlot {
-    /// Slot 0 in `(fp = x1, page_base = x2, vpn = s0)` when `x1`/`x2` are untouched in hot loop body.
-    GprX1X2,
-    /// Slot 0 fallback in `(fp = d0, page_base = d1, vpn = s2)` when an unpromoted store could touch `w2`.
+    /// Slot 0 in `(page_base = x2, vpn = s0)` when `x1`/`x2` are untouched in hot loop body.
+    GprX2,
+    /// Slot 1 in `(page_base = x1, vpn = s1)` paired with `GprX2` (0 SIMD moves).
+    GprX1,
+    /// Slot 0 fallback in `(page_base = d0, vpn = s2)` when an unpromoted store could touch `w2`.
     Simd0,
-    /// Slot 1 in `(fp = d1, page_base = d2, vpn = s3)` paired with `GprX1X2` (uses `v0..v3` only).
+    /// Slot 1 fallback in `(page_base = d1, vpn = s3)` paired with `Simd0`.
     Simd1,
 }
 
@@ -3758,6 +3945,8 @@ pub struct FnEmitter<'a, 'b> {
     pub promoted_host_mask: u32,
     /// BR2 + BS4b: Per-block `pc -> (alias_rn, extra_off)` overrides from `MOV`/`ADD`/`SUB #imm`.
     pub cache_alias_base: HashMap<u32, (u8, i32)>,
+    /// CP-3: Per-block `pc -> const_ea` for statically known global/constant loads & stores.
+    pub block_const_addrs: HashMap<u32, u32>,
     pub nz_only_hw_pcs: HashSet<u32>,
     pub nz_ephemeral_hw_pcs: HashSet<u32>,
     pub w8_has_fpscr_bad: bool,
@@ -5466,6 +5655,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             wcache_seed_pcs: HashSet::new(),
             promoted_host_mask,
             cache_alias_base: HashMap::new(),
+            block_const_addrs: HashMap::new(),
             nz_only_hw_pcs: HashSet::new(),
             nz_ephemeral_hw_pcs: HashSet::new(),
             w8_has_fpscr_bad: false,
@@ -5538,9 +5728,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.b_lbl(done);
     }
 
-    /// BF1: Inline Case-B loop-header `wcache` pre-seed at `loop_fwd_lbl` (zero NZCV clobbers,
-    /// zero fault risk even on 0-iteration loops or read-only/NULL `rn`).
-    fn emit_fwd_wcache_preseed(&mut self, rn: u8, off: i32) {
+    /// BF1 + CQ-1: Inline Case-B loop-header `wcache` pre-seed at `loop_fwd_lbl` (zero NZCV clobbers,
+    /// zero fault risk even on 0-iteration loops or read-only/NULL `rn`). When `stamp` is true, also
+    /// stamps `mRangeGeneration` and `fp_c->write_generation` once before entering the loop so every
+    /// in-loop `wcache` write hit skips the 3-insn `add/stur/str` write-generation update.
+    fn emit_fwd_wcache_preseed(&mut self, rn: u8, off: i32, stamp: bool) {
         let Some(fp_c_u8) = self.plan.wcache_fp_reg else {
             self.scratch.body.movz_w(17, 0x2000, 0);
             return;
@@ -5579,6 +5771,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         Self::append_cold_cbz_to(&mut self.scratch.body, self.obj, self.small_function, 1, 12, cold_poison);
         if let Some(ptr_c) = ptr_c_opt {
             self.scratch.body.add_x_uxtw(ptr_c as u32, 12, 17, 0);
+        }
+        if stamp {
+            self.scratch.body.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+            self.scratch.body.add_x_imm(3, 3, 1);
+            self.scratch.body.stur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+            self.scratch.body.str_x(3, fp_c, 16);
         }
         self.scratch.body.bind(done);
 
@@ -7108,6 +7306,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         let mut taken_rc = pre_rc;
         let mut taken_wc = pre_wc;
+        let mut taken_wc_stamped = pre_wc_stamped;
         let mut taken_w8 = pre_w8;
         let mut taken_x3 = pre_x3;
         if let Some(fl) = ft_arm_lbl {
@@ -7117,6 +7316,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             // clobber or base-register writeback in `taken_insns` must invalidate outgoing caches).
             taken_rc = self.rcache;
             taken_wc = self.wcache;
+            taken_wc_stamped = self.wcache_gen_stamped;
             taken_w8 = self.w8_has_fpscr_bad;
             taken_x3 = self.x3_gen_valid;
             self.hot().b_lbl(tgt_lbl);
@@ -7142,6 +7342,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if self.wcache != taken_wc {
                     self.wcache = None;
                     self.wcache_gen_stamped = false;
+                } else {
+                    self.wcache_gen_stamped = self.wcache_gen_stamped && taken_wc_stamped;
                 }
                 self.w8_has_fpscr_bad = self.w8_has_fpscr_bad && taken_w8;
                 self.x3_gen_valid = self.x3_gen_valid && taken_x3;
@@ -7179,6 +7381,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if self.wcache != taken_wc {
             self.wcache = None;
             self.wcache_gen_stamped = false;
+        } else {
+            self.wcache_gen_stamped = self.wcache_gen_stamped && taken_wc_stamped;
         }
         self.w8_has_fpscr_bad = pre_w8 && ft_preserve_w8 && self.w8_has_fpscr_bad && taken_w8;
         self.x3_gen_valid = pre_x3 && self.x3_gen_valid && taken_x3;
@@ -9570,6 +9774,38 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             (HashSet::new(), HashMap::new())
         };
 
+        // CP-1 (v2): Reclaim unused `x15` as `wcache_ptr_reg` ONLY in `wcache`-active functions
+        // that have zero `rcache` seeds/loops, zero streaming copy/read-base uses, and zero
+        // coalesced block-copy pairs (which use `x15`/`w16` for `seed_src_rc` in PICA/matrix copies).
+        if self.plan.wcache_fp_reg.is_some()
+            && self.plan.wcache_ptr_reg.is_none()
+            && !self.plan.reg_map.iter().flatten().any(|&h| h == 15)
+            && !self.has_pc_switches
+            && (!fn_wcache_seeds.is_empty() || !verified_wc_loops.is_empty())
+            && fn_rcache_seeds.is_empty()
+            && verified_rc_loops.is_empty()
+            && self.plan.stream_read_bases[0].is_none()
+            && self.plan.stream_read_bases[1].is_none()
+            && self.stream_copy_blocks.is_empty()
+            && self.pipelined_copy_blocks.is_empty()
+            && self.swar_read_loops.is_empty()
+            && !blocks.iter().any(|b| {
+                has_block_copy_pair(&b.insns)
+                    || (0..b.insns.len().saturating_sub(1)).any(|i| {
+                        let r = b.insns[i].raw;
+                        ((r & 0xFFD0_0000) == 0xE890_0000 || (r & 0xFF90_0E00) == 0xEC90_0A00)
+                            && crate::emitter::coalesce::match_block_copy_meta(
+                                &b.insns,
+                                i,
+                                b.insns.len(),
+                            )
+                            .is_some()
+                    })
+            })
+        {
+            self.plan.wcache_ptr_reg = Some(15);
+        }
+
         // CN-2: Detect non-call, non-VFP natural loops eligible for 1-or-2-slot write-page TLB (`wtlb`),
         // eliminating per-iteration page-table walks on uncached `STR`/`STRB`/`STRH` and paired indexed
         // `LDR`/`LDRB` (e.g. `#1 0x001F9A24` and `#13 0x00377FD0`). Computed before resume-switch emission
@@ -9713,14 +9949,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if !ok || loop_stores.is_empty() {
                     continue;
                 }
-                let max_slots = if all_stores_promoted { 2usize } else { 1usize };
+                let max_slots = 2usize;
                 let mut assigned: Vec<(WtlbKey, WtlbSlot)> = Vec::new();
                 for key in reg_keys.into_iter().chain(imm_keys.into_iter()) {
                     if assigned.len() >= max_slots {
                         break;
                     }
                     let slot = if assigned.is_empty() {
-                        if all_stores_promoted { WtlbSlot::GprX1X2 } else { WtlbSlot::Simd0 }
+                        if all_stores_promoted { WtlbSlot::GprX2 } else { WtlbSlot::Simd0 }
+                    } else if all_stores_promoted {
+                        WtlbSlot::GprX1
                     } else {
                         WtlbSlot::Simd1
                     };
@@ -9732,9 +9970,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let mut mask = 0u8;
                 for &(_, slot) in &assigned {
                     match slot {
-                        WtlbSlot::GprX1X2 => mask |= 1,
-                        WtlbSlot::Simd0 => mask |= 2,
-                        WtlbSlot::Simd1 => mask |= 4,
+                        WtlbSlot::GprX2 => mask |= 1,
+                        WtlbSlot::GprX1 => mask |= 2,
+                        WtlbSlot::Simd0 => mask |= 4,
+                        WtlbSlot::Simd1 => mask |= 8,
                     }
                 }
                 for (spc, skey) in loop_stores {
@@ -9877,8 +10116,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mut active_rc_locked: HashMap<u32, (u8, i32)> = HashMap::new();
         let mut active_rc_headers: Vec<(u32, (u8, i32))> = Vec::new();
         let mut out_wcache: HashMap<u32, (u8, i32)> = HashMap::new();
+        let mut out_wcache_stamped: HashMap<u32, bool> = HashMap::new();
         let mut active_wc_locked: HashMap<u32, (u8, i32)> = HashMap::new();
+        let mut active_wc_stamped_locked: HashSet<u32> = HashSet::new();
         let mut active_wc_headers: Vec<(u32, (u8, i32))> = Vec::new();
+        let mut active_wc_stamped_headers: Vec<u32> = Vec::new();
         // AT1b: Allocate forward-entry poison labels for every Case-B loop header before emitting
         // any predecessor block so forward edges (`cur_ord < tgt_ord`) route through `fwd_lbl`.
         self.loop_fwd_labels.clear();
@@ -10146,11 +10388,40 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
         }
+        // CQ-2: When `blocks[0]` is a dual-stream byte-0 compare entry that inlines `B1` (`match_pc`)
+        // and branches straight to the SWAR loop `B2` (`b2_pc`), defer `B1` (`blocks[1]`) to the end
+        // of `emit_order` so `B0` falls straight through into `B2` with zero taken branches!
+        let mut deferred_b1_idx: Option<usize> = None;
+        if !self.ctx.cfg.block_entry_hooks
+            && self.small_function
+            && blocks.len() >= 3
+            && blocks[0].pc == fn_entry
+            && self.blim_checked_blocks.contains(&fn_entry)
+        {
+            if let Some(sb0) = self.plan_stream_byte0_cmp_entry(&blocks[0]) {
+                if let Some((_, _, b2_pc)) = sb0.inline_b1 {
+                    if blocks[1].pc == sb0.match_pc
+                        && blocks[2].pc == b2_pc
+                        && !sign_diamond_deferred_set.contains(&sb0.match_pc)
+                        && !sign_diamond_deferred_set.contains(&b2_pc)
+                        && !self.hw_ft_in_blocks.contains(&sb0.match_pc)
+                        && !self.hw_ft_in_blocks.contains(&b2_pc)
+                        && !self.loop_fwd_labels.contains_key(&sb0.match_pc)
+                        && !self.loop_fwd_labels.contains_key(&b2_pc)
+                    {
+                        deferred_b1_idx = Some(1);
+                    }
+                }
+            }
+        }
         let mut emit_order: Vec<usize> = Vec::with_capacity(n_blocks);
         for idx in 0..n_blocks {
-            if !sign_diamond_deferred_set.contains(&blocks[idx].pc) {
+            if Some(idx) != deferred_b1_idx && !sign_diamond_deferred_set.contains(&blocks[idx].pc) {
                 emit_order.push(idx);
             }
+        }
+        if let Some(b1_idx) = deferred_b1_idx {
+            emit_order.push(b1_idx);
         }
         emit_order.extend_from_slice(&sign_diamond_deferred_arms);
         debug_assert_eq!(emit_order.len(), n_blocks);
@@ -10202,10 +10473,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             };
             let mut wc_locked = false;
             let mut wc_needs_fwd_poison = false;
+            let mut wc_fwd_stamp = false;
             self.wcache_gen_stamped = false;
             self.wcache = if use_fn_wcache {
                 if let Some(&lk) = active_wc_locked.get(&bpc) {
                     wc_locked = true;
+                    self.wcache_gen_stamped = active_wc_stamped_locked.contains(&bpc);
                     Some(lk)
                 } else if let Some(&(rn, off, needs_fwd_poison)) = verified_wc_loops.get(&bpc) {
                     let expected = (rn, off);
@@ -10221,6 +10494,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         active_wc_headers.push((bpc, expected));
                         wc_locked = true;
                         wc_needs_fwd_poison = needs_fwd_poison;
+                        // CQ-1: Carry `wcache_gen_stamped` across the loop when either forward
+                        // entry pre-stamps `fp_c` (Case B) or every forward pred already stamped it (Case A).
+                        let stamp_loop = if needs_fwd_poison {
+                            bpc != fn_entry && self.loop_fwd_labels.contains_key(&bpc)
+                        } else {
+                            !lh.fwd_preds.is_empty()
+                                && lh.fwd_preds.iter().all(|p| out_wcache_stamped.get(p) == Some(&true))
+                        };
+                        if stamp_loop {
+                            for &x in &lh.body {
+                                active_wc_stamped_locked.insert(x);
+                            }
+                            active_wc_stamped_headers.push(bpc);
+                            wc_fwd_stamp = needs_fwd_poison;
+                            self.wcache_gen_stamped = true;
+                        }
                         Some(expected)
                     } else {
                         None
@@ -10229,6 +10518,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.rcache_forward_preds.get(&bpc).and_then(|preds| {
                         let first = *out_wcache.get(&preds[0])?;
                         if preds[1..].iter().all(|p| out_wcache.get(p) == Some(&first)) {
+                            self.wcache_gen_stamped = preds
+                                .iter()
+                                .all(|p| out_wcache_stamped.get(p) == Some(&true));
                             Some(first)
                         } else {
                             None
@@ -10312,6 +10604,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 HashSet::new()
             };
             self.cache_alias_base = compute_block_cache_aliases(&block.insns);
+            let cp3_lit_img = if self.ctx.cfg.fold_literals { self.ctx.literal_image } else { None };
+            self.block_const_addrs = compute_block_const_addrs(&block.insns, cp3_lit_img);
             self.nz_only_hw_pcs = if self.uses_flags && !self.ctx.cfg.block_entry_hooks {
                 // BH1a: Exact CFG+interprocedural C/V deadness from `live_after_by_pc` (passes
                 // through LDR/STR/LDM/STM/VLDR/VSTR/POP/BL transparently).
@@ -10378,7 +10672,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let sw_needs_fwd_poison = bpc != fn_entry && !wc_locked && self.stream_write_headers.contains(&bpc);
             if let Some(&fwd_lbl) = self.loop_fwd_labels.get(&bpc) {
                 self.scratch.body.bind(fwd_lbl);
-                if sc_needs_fwd_poison {
+                if let Some(pcl) = self.pipelined_copy_blocks.get(&bpc).cloned() {
+                    // CQ-3: Inline forward pre-seed of `rcache (rn, 0)` and stamped `wcache (rd, 0)`
+                    // for pipelined copy self-loops (e.g. `__aeabi_memcpy`), eliminating both `.cold`
+                    // page-table round-trips on iteration 0.
+                    self.emit_fwd_rcache_preseed(pcl.rn, 0);
+                    self.emit_fwd_wcache_preseed(pcl.rd, 0, true);
+                } else if sc_needs_fwd_poison {
                     self.scratch.body.movz_w(16, 0x2000, 0);
                     self.scratch.body.movz_w(17, 0x2000, 0);
                 } else {
@@ -10393,7 +10693,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.scratch.body.movz_w(17, 0x2000, 0);
                     } else if wc_needs_fwd_poison {
                         if let Some((wc_rn, wc_off)) = self.wcache {
-                            self.emit_fwd_wcache_preseed(wc_rn, wc_off);
+                            self.emit_fwd_wcache_preseed(wc_rn, wc_off, wc_fwd_stamp);
                         } else {
                             self.scratch.body.movz_w(17, 0x2000, 0);
                         }
@@ -10408,9 +10708,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.scratch.body.fmov_s_w(0, 9);
                     }
                     if (wtlb_mask & 2) != 0 {
-                        self.scratch.body.fmov_s_w(2, 9);
+                        self.scratch.body.fmov_s_w(1, 9);
                     }
                     if (wtlb_mask & 4) != 0 {
+                        self.scratch.body.fmov_s_w(2, 9);
+                    }
+                    if (wtlb_mask & 8) != 0 {
                         self.scratch.body.fmov_s_w(3, 9);
                     }
                 }
@@ -11479,6 +11782,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if use_fn_wcache && (bi == n_insns || rcache_terminal_preserves_cache(block)) {
                 if let Some(wc) = self.wcache {
                     out_wcache.insert(bpc, wc);
+                    if self.wcache_gen_stamped {
+                        out_wcache_stamped.insert(bpc, true);
+                    }
                 }
             }
             if can_prop_w8 {
@@ -11506,6 +11812,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     Some(expected),
                     "AS1b wcache back-edge mismatch: header=0x{hpc:08x} back_pred=0x{bp:08x} expected={expected:?} got={:?}",
                     out_wcache.get(&bp)
+                );
+            }
+        }
+        for &hpc in &active_wc_stamped_headers {
+            for &bp in &self.rcache_loop_headers[&hpc].back_preds {
+                debug_assert_eq!(
+                    out_wcache_stamped.get(&bp),
+                    Some(&true),
+                    "CQ-1 wcache_gen_stamped back-edge mismatch: header=0x{hpc:08x} back_pred=0x{bp:08x} got={:?}",
+                    out_wcache_stamped.get(&bp)
                 );
             }
         }

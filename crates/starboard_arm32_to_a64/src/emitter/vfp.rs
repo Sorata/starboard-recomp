@@ -976,7 +976,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.scratch.cold.str_w(upd_w, 21, OFF_STATE_R + (rn as u32) * 4);
                     }
                 }
-                if !load && (reuse_wcache || seed_wcache) {
+                if (!load && (reuse_wcache || seed_wcache)) || self.plan.wcache_ptr_reg == Some(15) {
                     self.scratch.cold.movz_w(17, 0x2000, 0);
                 }
                 self.scratch.cold.b_lbl(done_lbl);

@@ -1076,6 +1076,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         self.clear_recent();
         self.clear_mem_caches();
+        if self.in_cond_depth == 0 {
+            // CQ-3: Export live streaming `rcache (rn, 0)` and stamped `wcache (rd, 0)` into the
+            // post-loop tail block (slow paths poison `w16 = w17 = 0x2000`; `4096` misses cleanly).
+            if self.plan.needs_mem_reads {
+                self.rcache = Some((rn, 0));
+            }
+            if self.plan.wcache_fp_reg.is_some() {
+                self.wcache = Some((rd, 0));
+                self.wcache_gen_stamped = true;
+            }
+        }
 
         let fallthrough_pc = block.insns.last().unwrap().pc.wrapping_add(4);
         self.emit_goto_or_branch(fallthrough_pc);
@@ -1909,6 +1920,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && !src_eff_written
             && self.in_cond_depth == 0
             && self.plan.needs_mem_reads
+            && self.plan.wcache_ptr_reg != Some(15)
             && (-4095..=4095).contains(&src_alias_off)
             && Self::block_prefers_rcache_base(insns, start + n_pairs * 2, insns.len(), src_eff_rn, cur_rc_rn);
         let seed_dst_wc = !stream_copy
@@ -2499,6 +2511,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && side_op.is_none()
             && self.in_cond_depth == 0
             && self.plan.needs_mem_reads
+            && self.plan.wcache_ptr_reg != Some(15)
             && Self::block_prefers_rcache_base(insns, start + m.consumed, insns.len(), rn, None);
         let (fp_reg, src_ptr, dst_ptr) = if stream_copy {
             self.emit_materialize_nzcv();
@@ -3085,6 +3098,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && !reuse_src_wc
             && self.in_cond_depth == 0
             && self.plan.needs_mem_reads
+            && self.plan.wcache_ptr_reg != Some(15)
             && !rn_written
             && Self::block_prefers_rcache_base(insns, start + count * 2, insns.len(), rn, cur_rc_rn);
 
@@ -3846,6 +3860,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 && !cache_rn_overwritten
                 && (-4095..=4095).contains(&post_rcache_off)
                 && self.in_cond_depth == 0
+                && self.plan.wcache_ptr_reg != Some(15)
                 && run.iter().any(|&(pc_k, _, _)| self.rcache_seed_pcs.contains(&pc_k));
             let mut rc_miss_info: Option<(LabelId, LabelId, bool, bool)> = None;
             let (base_ptr, load_rel_base) = if reuse_rcache {
@@ -4137,7 +4152,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     (12u32, min_off)
                 }
             };
-            if !self.x3_gen_valid {
+            if !self.wcache_gen_stamped && !self.x3_gen_valid {
                 self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
                 self.x3_gen_valid = true;
             }
@@ -4935,7 +4950,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     (12u32, min_off)
                 }
             };
-            if !self.x3_gen_valid {
+            if !self.wcache_gen_stamped && !self.x3_gen_valid {
                 self.hot().ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
                 self.x3_gen_valid = true;
             }
@@ -5743,7 +5758,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.str_w(14, 21, OFF_STATE_R + 13 * 4);
         Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
         Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
-        if seed_wcache {
+        if seed_wcache || self.plan.wcache_ptr_reg == Some(15) {
             self.scratch.cold.movz_w(17, 0x2000, 0);
         }
         if had_w8 {
@@ -5767,7 +5782,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
         Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
-        if seed_wcache {
+        if seed_wcache || self.plan.wcache_ptr_reg == Some(15) {
             self.scratch.cold.movz_w(17, 0x2000, 0);
         }
         if had_w8 {
@@ -6138,6 +6153,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.scratch.cold.str_w(14, 21, OFF_STATE_R + 13 * 4);
         Self::emit_paired_gpr_ops(&mut self.scratch.cold, &gpr_r, true);
         Self::emit_paired_vfp_ops(&mut self.scratch.cold, &vfp_r, true);
+        if self.plan.wcache_ptr_reg == Some(15) {
+            self.scratch.cold.movz_w(17, 0x2000, 0);
+        }
         if let Some(re) = ret_epi {
             self.scratch.cold.mov_w(9, 0);
             self.scratch.cold.lsl_x_imm(0, 9, 32);

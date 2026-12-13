@@ -250,9 +250,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.scratch.cold.fmov_s_w(0, 9);
             }
             if (mask & 2) != 0 {
-                self.scratch.cold.fmov_s_w(2, 9);
+                self.scratch.cold.fmov_s_w(1, 9);
             }
             if (mask & 4) != 0 {
+                self.scratch.cold.fmov_s_w(2, 9);
+            }
+            if (mask & 8) != 0 {
                 self.scratch.cold.fmov_s_w(3, 9);
             }
         }

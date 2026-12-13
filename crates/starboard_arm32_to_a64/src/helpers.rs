@@ -51,6 +51,7 @@ pub enum ShardHelper {
     Vfp2,
     Blim,
     WtlbResolve,
+    WtlbResolveStamp,
 }
 
 impl ShardHelper {
@@ -102,6 +103,7 @@ impl ShardHelper {
             Self::Vfp2 => "vfp2",
             Self::Blim => "blim",
             Self::WtlbResolve => "wtlb",
+            Self::WtlbResolveStamp => "wtlb_st",
         }
     }
 }
@@ -255,6 +257,7 @@ impl ShardHelperTable {
                 }
                 ShardHelper::Blim => emit_blim_helper(b, lbl),
                 ShardHelper::WtlbResolve => emit_wtlb_resolve(b, lbl),
+                ShardHelper::WtlbResolveStamp => emit_wtlb_resolve_stamp(b, lbl),
             }
             b.end_sym_size(hsym);
         }
@@ -367,6 +370,32 @@ fn emit_wtlb_resolve(b: &mut A64ObjectBuilder, lbl: LabelId) {
     b.ubfx_x(11, 13, 12, 8);
     b.add_x_lsl(0, 0, 11, 5);
     b.ldr_x(12, 0, 8);
+    b.lsr_w_imm(11, 13, 12);
+    b.ret();
+    b.bind(miss);
+    b.mov_x(12, XZR);
+    b.ret();
+    b.cfi_endproc();
+}
+
+/// CP-2: Resolve writable page + stamp `mRangeGeneration` and `[fp, #0x10]` ONCE on wtlb
+/// write-reseed, eliminating per-iteration `add/stur/str` and `fp` register tracking on hot path.
+fn emit_wtlb_resolve_stamp(b: &mut A64ObjectBuilder, lbl: LabelId) {
+    let miss = b.new_label();
+    b.bind(lbl);
+    b.cfi_startproc();
+    b.lsr_w_imm(11, 13, 20);
+    b.ldr_x_reg_lsl3(0, 22, 11);
+    b.and_w_imm(10, 13, 0xFFF);
+    b.cbz_lbl(1, 0, miss);
+    b.ubfx_x(11, 13, 12, 8);
+    b.add_x_lsl(0, 0, 11, 5);
+    b.ldr_x(12, 0, 8);
+    b.cbz_lbl(1, 12, miss);
+    b.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+    b.add_x_imm(3, 3, 1);
+    b.stur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+    b.str_x(3, 0, 16);
     b.lsr_w_imm(11, 13, 12);
     b.ret();
     b.bind(miss);
