@@ -145,6 +145,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     }
 
     pub fn emit_vfp_fpscr_mode_guard(&mut self, slow_lbl: LabelId, require_fz: bool) {
+        self.emit_vfp_fpscr_mode_guard_ex(slow_lbl, require_fz, false);
+    }
+
+    pub fn emit_vfp_fpscr_mode_guard_ex(
+        &mut self,
+        slow_lbl: LabelId,
+        require_fz: bool,
+        preserve_nzcv: bool,
+    ) {
         if self.skip_vfp_fpscr_guard {
             return;
         }
@@ -164,7 +173,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let _ = require_fz;
             // AT2 + BR1: `reg == 0` in standard FZ=1/RN mode; `cbnz reg, slow_lbl` routes
             // any non-standard mode (including FZ=0) bit-exactly to `slow_lbl`.
-            self.emit_cold_cbnz(0, reg, slow_lbl);
+            if preserve_nzcv {
+                self.emit_cold_cbnz_preserve_nzcv(0, reg, slow_lbl);
+            } else {
+                self.emit_cold_cbnz(0, reg, slow_lbl);
+            }
             return;
         }
         // BR1: Uncached guard in 4 insns (require_fz) or 3 insns (!require_fz), zero NZCV clobber!
@@ -172,10 +185,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if require_fz {
             self.hot().ubfx_w(10, 13, 8, 17);
             self.hot().sub_w_imm(10, 10, 0x10000);
-            self.emit_cold_cbnz(0, 10, slow_lbl);
+            if preserve_nzcv {
+                self.emit_cold_cbnz_preserve_nzcv(0, 10, slow_lbl);
+            } else {
+                self.emit_cold_cbnz(0, 10, slow_lbl);
+            }
         } else {
             self.hot().ubfx_w(10, 13, 8, 16);
-            self.emit_cold_cbnz(0, 10, slow_lbl);
+            if preserve_nzcv {
+                self.emit_cold_cbnz_preserve_nzcv(0, 10, slow_lbl);
+            } else {
+                self.emit_cold_cbnz(0, 10, slow_lbl);
+            }
         }
     }
 
@@ -189,6 +210,55 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.scratch.cold.load_u32(1, pc);
             self.scratch.cold.bl_lbl(self.vfp_slow_raw_lbl);
         }
+    }
+
+    pub fn emit_vfp_slow_tail_preserve_nzcv(
+        &mut self,
+        slow_lbl: LabelId,
+        done_lbl: LabelId,
+        raw: u32,
+        pc: u32,
+        saved_nzcv: Option<crate::emitter::ColdNzcvSave>,
+    ) {
+        if let Some(sn) = saved_nzcv {
+            debug_assert!(self.hw_nzcv_valid);
+            self.bind_cold_done_preserve_nzcv(done_lbl, sn);
+        } else {
+            self.hot().bind(done_lbl);
+        }
+        self.scratch.cold.bind(slow_lbl);
+        self.emit_cold_nzcv_entry(saved_nzcv);
+        self.emit_vfp_slow_call(raw, pc);
+        self.emit_cold_nzcv_exit(saved_nzcv);
+        self.scratch.cold.b_lbl(done_lbl);
+    }
+
+    pub fn emit_vfp_slow_tail_recent_preserve_nzcv(
+        &mut self,
+        slow_lbl: LabelId,
+        done_lbl: LabelId,
+        raw: u32,
+        pc: u32,
+        recent_lane: Option<(usize, u32)>,
+        saved_nzcv: Option<crate::emitter::ColdNzcvSave>,
+    ) {
+        if let Some(sn) = saved_nzcv {
+            debug_assert!(self.hw_nzcv_valid);
+            self.bind_cold_done_preserve_nzcv(done_lbl, sn);
+        } else {
+            self.hot().bind(done_lbl);
+        }
+        self.scratch.cold.bind(slow_lbl);
+        self.emit_cold_nzcv_entry(saved_nzcv);
+        self.emit_vfp_slow_call(raw, pc);
+        if let Some((lane, sreg)) = recent_lane {
+            if self.in_cond_depth == 0 && self.vfp_recent_useful_pcs.contains(&pc) {
+                self.scratch.cold.ldr_s(sreg, 23, OFF_GUEST_VFP + (lane as u32) * 4);
+                self.recent_vfp[lane] = sreg as u8;
+            }
+        }
+        self.emit_cold_nzcv_exit(saved_nzcv);
+        self.scratch.cold.b_lbl(done_lbl);
     }
 
     pub fn emit_vfp_slow_tail(&mut self, slow_lbl: LabelId, done_lbl: LabelId, raw: u32, pc: u32) {
@@ -1115,16 +1185,17 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let slow_done = if !self.skip_vfp_fpscr_guard {
                     let slow_lbl = self.new_label();
                     let done_lbl = self.new_label();
-                    self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
-                    Some((slow_lbl, done_lbl))
+                    let sn = self.snapshot_nzcv_for_cold();
+                    self.emit_vfp_fpscr_mode_guard_ex(slow_lbl, false, sn.is_some());
+                    Some((slow_lbl, done_lbl, sn))
                 } else {
                     None
                 };
                 self.hot().ldur_x(9, 23, right_off);
                 self.hot().eor_x_imm(9, 9, 0x8000_0000_0000_0000);
                 self.hot().stur_x(9, 23, dst_off);
-                if let Some((slow_lbl, done_lbl)) = slow_done {
-                    self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
+                if let Some((slow_lbl, done_lbl, sn)) = slow_done {
+                    self.emit_vfp_slow_tail_preserve_nzcv(slow_lbl, done_lbl, raw, pc, sn);
                 }
                 return;
             }
@@ -1137,8 +1208,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let slow_done = if !self.skip_vfp_fpscr_guard {
                         let slow_lbl = self.new_label();
                         let done_lbl = self.new_label();
-                        self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
-                        Some((slow_lbl, done_lbl))
+                        let sn = self.snapshot_nzcv_for_cold();
+                        self.emit_vfp_fpscr_mode_guard_ex(slow_lbl, false, sn.is_some());
+                        Some((slow_lbl, done_lbl, sn))
                     } else {
                         None
                     };
@@ -1149,8 +1221,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                     self.hot().scvtf_d_w(0, 9);
                     self.hot().stur_d(0, 23, dst_off);
-                    if let Some((slow_lbl, done_lbl)) = slow_done {
-                        self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
+                    if let Some((slow_lbl, done_lbl, sn)) = slow_done {
+                        self.emit_vfp_slow_tail_preserve_nzcv(slow_lbl, done_lbl, raw, pc, sn);
                     }
                     return;
                 }
@@ -1162,8 +1234,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let slow_done = if !self.skip_vfp_fpscr_guard {
                         let slow_lbl = self.new_label();
                         let done_lbl = self.new_label();
-                        self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
-                        Some((slow_lbl, done_lbl))
+                        let sn = self.snapshot_nzcv_for_cold();
+                        self.emit_vfp_fpscr_mode_guard_ex(slow_lbl, false, sn.is_some());
+                        Some((slow_lbl, done_lbl, sn))
                     } else {
                         None
                     };
@@ -1178,8 +1251,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     } else {
                         self.hot().str_w(9, 23, OFF_GUEST_VFP + (dst_s as u32) * 4);
                     }
-                    if let Some((slow_lbl, done_lbl)) = slow_done {
-                        self.emit_vfp_slow_tail(slow_lbl, done_lbl, raw, pc);
+                    if let Some((slow_lbl, done_lbl, sn)) = slow_done {
+                        self.emit_vfp_slow_tail_preserve_nzcv(slow_lbl, done_lbl, raw, pc, sn);
                     }
                     return;
                 }
@@ -1385,7 +1458,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 } else {
                     let slow_lbl = self.new_label();
                     let done_lbl = self.new_label();
-                    self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
+                    let sn = self.snapshot_nzcv_for_cold();
+                    self.emit_vfp_fpscr_mode_guard_ex(slow_lbl, false, sn.is_some());
                     if unary == 0x0EB0_0AC0 {
                         self.hot().fabs_s(dst_s, src_s);
                     } else {
@@ -1397,7 +1471,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     } else {
                         None
                     };
-                    self.emit_vfp_slow_tail_recent(slow_lbl, done_lbl, raw, pc, recent_dst);
+                    self.emit_vfp_slow_tail_recent_preserve_nzcv(
+                        slow_lbl,
+                        done_lbl,
+                        raw,
+                        pc,
+                        recent_dst,
+                        sn,
+                    );
                 }
                 return;
             }
@@ -1407,8 +1488,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let slow_done = if !self.skip_vfp_fpscr_guard {
                         let slow_lbl = self.new_label();
                         let done_lbl = self.new_label();
-                        self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
-                        Some((slow_lbl, done_lbl))
+                        let sn = self.snapshot_nzcv_for_cold();
+                        self.emit_vfp_fpscr_mode_guard_ex(slow_lbl, false, sn.is_some());
+                        Some((slow_lbl, done_lbl, sn))
                     } else {
                         None
                     };
@@ -1426,8 +1508,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     } else {
                         None
                     };
-                    if let Some((slow_lbl, done_lbl)) = slow_done {
-                        self.emit_vfp_slow_tail_recent(slow_lbl, done_lbl, raw, pc, recent_dst);
+                    if let Some((slow_lbl, done_lbl, sn)) = slow_done {
+                        self.emit_vfp_slow_tail_recent_preserve_nzcv(
+                            slow_lbl,
+                            done_lbl,
+                            raw,
+                            pc,
+                            recent_dst,
+                            sn,
+                        );
                     } else if let Some((lane, sreg)) = recent_dst {
                         if self.in_cond_depth == 0 {
                             self.recent_vfp[lane] = sreg as u8;
@@ -2207,8 +2296,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let slow_done = if !self.skip_vfp_fpscr_guard {
                 let slow_lbl = self.new_label();
                 let done_lbl = self.new_label();
-                self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
-                Some((slow_lbl, done_lbl))
+                let sn = self.snapshot_nzcv_for_cold();
+                self.emit_vfp_fpscr_mode_guard_ex(slow_lbl, false, sn.is_some());
+                Some((slow_lbl, done_lbl, sn))
             } else {
                 None
             };
@@ -2232,18 +2322,25 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if self.plan.vfp_map[dst1].is_none() {
                 self.hot().str_s(0, 23, OFF_GUEST_VFP + (dst1 as u32) * 4);
             }
-            if let Some((slow_lbl, done_lbl)) = slow_done {
+            if let Some((slow_lbl, done_lbl, sn)) = slow_done {
                 let keep_recent = self.in_cond_depth == 0
                     && self.plan.vfp_map[dst1].is_none()
                     && self.vfp_recent_useful_pcs.contains(&pc1);
-                self.hot().bind(done_lbl);
+                if let Some(s) = sn {
+                    debug_assert!(self.hw_nzcv_valid);
+                    self.bind_cold_done_preserve_nzcv(done_lbl, s);
+                } else {
+                    self.hot().bind(done_lbl);
+                }
                 self.scratch.cold.bind(slow_lbl);
+                self.emit_cold_nzcv_entry(sn);
                 self.emit_vfp_vmov_cold(raw0);
                 self.emit_vfp_slow_call(raw1, pc1);
                 if keep_recent {
                     self.scratch.cold.ldr_s(0, 23, OFF_GUEST_VFP + (dst1 as u32) * 4);
                     self.recent_vfp[dst1] = 0;
                 }
+                self.emit_cold_nzcv_exit(sn);
                 self.scratch.cold.b_lbl(done_lbl);
             } else if self.plan.vfp_map[dst1].is_none() && self.in_cond_depth == 0 {
                 self.recent_vfp[dst1] = 0;
@@ -2255,8 +2352,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let slow_done = if !self.skip_vfp_fpscr_guard {
                 let slow_lbl = self.new_label();
                 let done_lbl = self.new_label();
-                self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
-                Some((slow_lbl, done_lbl))
+                let sn = self.snapshot_nzcv_for_cold();
+                self.emit_vfp_fpscr_mode_guard_ex(slow_lbl, false, sn.is_some());
+                Some((slow_lbl, done_lbl, sn))
             } else {
                 None
             };
@@ -2276,11 +2374,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
             self.commit_dst(dst_w, core);
-            if let Some((slow_lbl, done_lbl)) = slow_done {
-                self.hot().bind(done_lbl);
+            if let Some((slow_lbl, done_lbl, sn)) = slow_done {
+                if let Some(s) = sn {
+                    debug_assert!(self.hw_nzcv_valid);
+                    self.bind_cold_done_preserve_nzcv(done_lbl, s);
+                } else {
+                    self.hot().bind(done_lbl);
+                }
                 self.scratch.cold.bind(slow_lbl);
+                self.emit_cold_nzcv_entry(sn);
                 self.emit_vfp_slow_call(raw0, pc0);
                 self.emit_vfp_vmov_cold(raw1);
+                self.emit_cold_nzcv_exit(sn);
                 self.scratch.cold.b_lbl(done_lbl);
             }
             return 2;

@@ -2580,6 +2580,96 @@ fn loop_body_preserves_cache_hits(
 /// AT1c + AU4: Conservative verifier guaranteeing `w8_has_fpscr_bad` remains `true` across every
 /// back-edge of a natural loop body (no calls, no `emit_exec_helper`, no `VMSR`,
 /// no `inlined_bl_targets`, no `LDM`/`STM`; predicated ops allowed iff `cond_body_preserves_w8`).
+/// DA-4b: Saved hardware NZCV state across a flag-free fast-path cold branch (`cbz`/`cbnz`).
+/// Hot path emits zero `mrs x24, NZCV`; `.cold` saves `mrs x24, NZCV` (if `nzcv_in_hw_only`)
+/// on entry and restores `msr NZCV, x24` before jumping back to `done_lbl`.
+#[derive(Clone, Copy, Debug)]
+pub struct ColdNzcvSave {
+    pub nzcv_in_hw_only: bool,
+}
+
+#[inline]
+fn is_cmp_or_subs_raw(r: u32) -> bool {
+    if ((r >> 26) & 3) != 0
+        || (r & (1 << 20)) == 0
+        || ((r & (1 << 25)) == 0 && (r & 0x90) == 0x90)
+        || (r & 0x0190_0000) == 0x0100_0000
+    {
+        return false;
+    }
+    let op = (r >> 21) & 0xF;
+    let is_rrx = (r & (1 << 25)) == 0 && (r & (1 << 4)) == 0 && ((r >> 5) & 0x7F) == 0x03;
+    !is_rrx && (op == 0xA || (op == 0x2 && ((r >> 12) & 0xF) != 15))
+}
+
+#[inline]
+fn is_fusable_vcmp_uncond(ur: u32) -> Option<bool> {
+    if (ur & 0xFFBF_0F50) == 0xEEB4_0A40 {
+        Some(false) // F32
+    } else if (ur & 0xFFBF_0F50) == 0xEEB4_0B40 && (ur & ((1 << 22) | (1 << 5))) == 0 {
+        Some(true) // F64
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_nz_only_hw_eligible(ur: u32) -> bool {
+    let top = (ur >> 26) & 3;
+    let is_dp = top == 0
+        && ((ur & (1 << 25)) != 0 || (ur & 0x90) != 0x90)
+        && (ur & 0x0190_0000) != 0x0100_0000;
+    let is_rrx = is_dp
+        && (ur & (1 << 25)) == 0
+        && (ur & (1 << 4)) == 0
+        && ((ur >> 5) & 0x7F) == 0x03;
+    (is_dp
+        && !is_rrx
+        && (ur & (1 << 20)) != 0
+        && matches!((ur >> 21) & 0xF, 0x0 | 0x1 | 0x8 | 0x9 | 0xC | 0xD | 0xE | 0xF)
+        && (matches!((ur >> 21) & 0xF, 0x8 | 0x9) || ((ur >> 12) & 0xF) != 15))
+        || ((ur & 0x0FD0_00F0) == 0x0010_0090 && ((ur >> 16) & 0xF) != 15)
+}
+
+fn loop_body_preserves_x3(
+    blocks: &[IrBlock],
+    pc_to_idx: &HashMap<u32, usize>,
+    body: &HashSet<u32>,
+    x3_disallowed: &HashSet<u32>,
+    inlined_bl_targets: &HashMap<u32, u32>,
+) -> bool {
+    for &xpc in body {
+        if x3_disallowed.contains(&xpc) || inlined_bl_targets.contains_key(&xpc) {
+            return false;
+        }
+        let Some(&xi) = pc_to_idx.get(&xpc) else { return false };
+        let blk = &blocks[xi];
+        let has_succ_in_body = blk
+            .successors
+            .iter()
+            .filter_map(|e| e.target)
+            .any(|t| body.contains(&t));
+        if has_succ_in_body && !rcache_terminal_preserves_cache(blk) {
+            return false;
+        }
+        for e in &blk.successors {
+            if matches!(
+                e.kind,
+                EdgeKind::Call | EdgeKind::DirectCall | EdgeKind::IndirectCall | EdgeKind::Resume | EdgeKind::Unknown
+            ) {
+                return false;
+            }
+        }
+        for insn in &blk.insns {
+            let r = insn.raw;
+            if crate::emitter::alu::has_unpredictable_operands(r) || (r & 0x0F00_0000) == 0x0F00_0000 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn loop_body_preserves_w8(
     blocks: &[IrBlock],
     pc_to_idx: &HashMap<u32, usize>,
@@ -4445,73 +4535,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         let entry_not_reentered = !pred_non_resume.contains(&fn_entry);
 
-        // AH3: Backward fixed-point of blocks that may reach a memory store (or inlined store
-        // leaf or internal PC switch) before an unconditional call or function exit.
+        // AH3 + DA-4c: Keep `hoist_x3_gen` active so `.cold` slow paths and resume switches
+        // preserve `x3 = mRangeGeneration`, while replacing speculative backward `x3_need`
+        // reloads across calls with forward `blk_out_x3` propagation + `verified_x3_loops`
+        // (eliminates wasted `ldur x3, [x22, #-0x20]` after calls in write-free loops such
+        // as `#2 0x00338D80:15a688`). Only seed prologue `x3_need` for call-free leaf loops
+        // whose header is `fn_entry` itself (filled right after `has_pc_switches`).
         let hoist_x3_gen = plan.needs_mem_writes
             && !cfg.block_entry_hooks
             && (fast_abi || blocks.first().map_or(false, |b| b.pc == fn_entry));
         let mut x3_need: HashSet<u32> = HashSet::new();
-        if hoist_x3_gen {
-            let mut x3_succs: HashMap<u32, Vec<u32>> = HashMap::with_capacity(blocks.len());
-            for blk in blocks {
-                let bpc = blk.pc;
-                let mut writes = blk.insns.iter().any(|i| is_store_insn(i.raw));
-                if !writes {
-                    if let Some(&tgt) = plan.inlined_bl_targets.get(&bpc) {
-                        if let Some(leaf) = ctx.program_info.and_then(|p| p.inline_leaves.get(&tgt)) {
-                            writes = leaf.blocks.iter().any(|lb| {
-                                lb.insns.iter().any(|li| is_store_insn(li.raw))
-                            });
-                        }
-                    }
-                }
-                if !writes {
-                    if let Some(last) = blk.insns.last() {
-                        let r = last.raw;
-                        let is_ldr_pc = (r >> 28) != 0xF
-                            && (r & 0x0C10_0000) == 0x0410_0000
-                            && ((r >> 12) & 0xF) == 15
-                            && !is_ldr_pc_stack_pop(r);
-                        let is_add_pc_sw = (r & 0x0C00_0000) == 0
-                            && ((r >> 21) & 0xF) == 0x4
-                            && ((r >> 12) & 0xF) == 15
-                            && !blk.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall);
-                        if is_ldr_pc || is_add_pc_sw {
-                            writes = true;
-                        }
-                    }
-                }
-                if writes {
-                    x3_need.insert(bpc);
-                }
-                let is_uc = uncond_call_blocks.contains(&bpc);
-                let mut succs = Vec::new();
-                for e in &blk.successors {
-                    let Some(ti) = e.target else { continue };
-                    if !block_pcs.contains(&ti) || e.kind == EdgeKind::DirectCall {
-                        continue;
-                    }
-                    if e.kind == EdgeKind::Resume && is_uc {
-                        continue;
-                    }
-                    succs.push(ti);
-                }
-                x3_succs.insert(bpc, succs);
-            }
-            let mut changed_x3 = true;
-            while changed_x3 {
-                changed_x3 = false;
-                for blk in blocks {
-                    let bpc = blk.pc;
-                    if !x3_need.contains(&bpc)
-                        && x3_succs[&bpc].iter().any(|s| x3_need.contains(s))
-                    {
-                        x3_need.insert(bpc);
-                        changed_x3 = true;
-                    }
-                }
-            }
-        }
 
         // Dirty-flags & clean-passthrough analysis
         let mut dirty_in: HashMap<u32, bool> = HashMap::new();
@@ -4996,6 +5029,190 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         });
         let small_function = range_mode != RangeMode::Large;
         let tiny_function = range_mode == RangeMode::TinyAndSmall;
+        // AH3 + DA-4c: Backward `x3_need` pruned of write-free call-to-call paths/loops (`bad_x3`).
+        // Preserves 1-load hoisting across call-free leaves (`memcpy`) and switch functions,
+        // while eliminating wasted `ldur x3, [x22, #-0x20]` after calls in write-free loops
+        // (such as `#2 0x00338D80:15a688`). Post-loop write blocks load `x3` lazily once and
+        // forward-propagate via `blk_out_x3`, and call-free write loops hoist via `verified_x3_loops`.
+        if hoist_x3_gen {
+            let mut direct_writes: HashSet<u32> = HashSet::new();
+            let mut call_blocks: HashSet<u32> = HashSet::new();
+            let mut resume_targets: HashSet<u32> = HashSet::new();
+            let mut x3_succs: HashMap<u32, Vec<u32>> = HashMap::with_capacity(blocks.len());
+            let mut x3_rev_preds: HashMap<u32, Vec<u32>> = HashMap::with_capacity(blocks.len());
+            for blk in blocks {
+                let bpc = blk.pc;
+                let mut writes = blk.insns.iter().any(|i| is_store_insn(i.raw));
+                if !writes {
+                    if let Some(&tgt) = plan.inlined_bl_targets.get(&bpc) {
+                        if let Some(leaf) = ctx.program_info.and_then(|p| p.inline_leaves.get(&tgt)) {
+                            writes = leaf.blocks.iter().any(|lb| {
+                                lb.insns.iter().any(|li| is_store_insn(li.raw))
+                            });
+                        }
+                    }
+                }
+                if !writes {
+                    if let Some(last) = blk.insns.last() {
+                        let r = last.raw;
+                        let is_ldr_pc = (r >> 28) != 0xF
+                            && (r & 0x0C10_0000) == 0x0410_0000
+                            && ((r >> 12) & 0xF) == 15
+                            && !is_ldr_pc_stack_pop(r);
+                        let is_add_pc_sw = (r & 0x0C00_0000) == 0
+                            && ((r >> 21) & 0xF) == 0x4
+                            && ((r >> 12) & 0xF) == 15
+                            && !blk.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall);
+                        if is_ldr_pc || is_add_pc_sw {
+                            writes = true;
+                        }
+                    }
+                }
+                if writes {
+                    direct_writes.insert(bpc);
+                }
+                let is_call_blk = !plan.inlined_bl_targets.contains_key(&bpc)
+                    && (blk.successors.iter().any(|e| {
+                        matches!(
+                            e.kind,
+                            EdgeKind::Call | EdgeKind::DirectCall | EdgeKind::IndirectCall
+                        )
+                    }) || blk.insns.iter().any(|i| {
+                        crate::emitter::alu::has_unpredictable_operands(i.raw)
+                            || (i.raw & 0x0F00_0000) == 0x0F00_0000
+                    }));
+                if is_call_blk {
+                    call_blocks.insert(bpc);
+                }
+                let is_uc = uncond_call_blocks.contains(&bpc);
+                let mut succs = Vec::new();
+                for e in &blk.successors {
+                    let Some(ti) = e.target else { continue };
+                    if !block_pcs.contains(&ti) || e.kind == EdgeKind::DirectCall {
+                        continue;
+                    }
+                    if e.kind == EdgeKind::Resume {
+                        resume_targets.insert(ti);
+                        if is_uc {
+                            continue;
+                        }
+                    }
+                    succs.push(ti);
+                    x3_rev_preds.entry(ti).or_default().push(bpc);
+                }
+                x3_succs.insert(bpc, succs);
+            }
+
+            // Identify blocks sitting on write-free paths from `(fn_entry ∪ resume_targets)` to a call.
+            let mut fwd_no_write: HashSet<u32> = HashSet::new();
+            let mut q: Vec<u32> = Vec::new();
+            if !direct_writes.contains(&fn_entry) {
+                fwd_no_write.insert(fn_entry);
+                q.push(fn_entry);
+            }
+            for &rt in &resume_targets {
+                if !direct_writes.contains(&rt) && fwd_no_write.insert(rt) {
+                    q.push(rt);
+                }
+            }
+            while let Some(u) = q.pop() {
+                if let Some(ss) = x3_succs.get(&u) {
+                    for &v in ss {
+                        if !direct_writes.contains(&v) && fwd_no_write.insert(v) {
+                            q.push(v);
+                        }
+                    }
+                }
+            }
+
+            let mut bwd_to_call_no_write: HashSet<u32> = HashSet::new();
+            for &cb in &call_blocks {
+                if !direct_writes.contains(&cb) && bwd_to_call_no_write.insert(cb) {
+                    q.push(cb);
+                }
+            }
+            while let Some(u) = q.pop() {
+                if let Some(ps) = x3_rev_preds.get(&u) {
+                    for &p in ps {
+                        if !direct_writes.contains(&p) && bwd_to_call_no_write.insert(p) {
+                            q.push(p);
+                        }
+                    }
+                }
+            }
+
+            // Forward-close `forbid_x3` from `bad_x3` so `Blocks \ forbid_x3` is backward-closed
+            // under non-Resume edges (stopping only at verified call-free write-loop headers whose
+            // `loop_fwd_labels` preheader reloads `x3` on forward entry).
+            let mut x3_dis_pre: HashSet<u32> = HashSet::new();
+            for blk in blocks {
+                for e in &blk.successors {
+                    if let Some(ti) = e.target {
+                        if block_pcs.contains(&ti)
+                            && !matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough)
+                        {
+                            x3_dis_pre.insert(ti);
+                        }
+                    }
+                }
+            }
+            let mut loop_preheader_stops: HashSet<u32> = HashSet::new();
+            if !has_pc_switches {
+                for (&hpc, lh) in &rcache_loop_headers {
+                    if hpc != fn_entry
+                        && !x3_dis_pre.contains(&hpc)
+                        && !lh.fwd_preds.is_empty()
+                        && lh.body.iter().any(|x| direct_writes.contains(x))
+                        && loop_body_preserves_x3(
+                            blocks,
+                            &block_order,
+                            &lh.body,
+                            &x3_dis_pre,
+                            &plan.inlined_bl_targets,
+                        )
+                    {
+                        loop_preheader_stops.insert(hpc);
+                    }
+                }
+            }
+
+            let mut forbid_x3: HashSet<u32> = HashSet::new();
+            for &b in &fwd_no_write {
+                if bwd_to_call_no_write.contains(&b) && !loop_preheader_stops.contains(&b) {
+                    forbid_x3.insert(b);
+                    q.push(b);
+                }
+            }
+            while let Some(u) = q.pop() {
+                if let Some(ss) = x3_succs.get(&u) {
+                    for &v in ss {
+                        if !loop_preheader_stops.contains(&v) && forbid_x3.insert(v) {
+                            q.push(v);
+                        }
+                    }
+                }
+            }
+
+            for &w in &direct_writes {
+                if !forbid_x3.contains(&w) {
+                    x3_need.insert(w);
+                }
+            }
+            let mut changed_x3 = true;
+            while changed_x3 {
+                changed_x3 = false;
+                for blk in blocks {
+                    let bpc = blk.pc;
+                    if !forbid_x3.contains(&bpc)
+                        && !x3_need.contains(&bpc)
+                        && x3_succs[&bpc].iter().any(|s| x3_need.contains(s))
+                    {
+                        x3_need.insert(bpc);
+                        changed_x3 = true;
+                    }
+                }
+            }
+        }
 
         // CL-1: Compute minimal block-budget check set (function/resume entries, intra-function
         // backedge targets, and indirect-call/branch blocks). Acyclic forward-only interior blocks
@@ -7284,23 +7501,73 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return true;
         }
 
-        for &(_, ins) in &uncond_insns[..op_count - 1] {
-            if cond_run_writes_flags(ins.raw) {
-                return false;
+        // DA-4a: Scan all predicated flag-writers (including fused `VCMP(E)<pcond> + VMRS<pcond>`
+        // pairs) and optional trailing non-flag-writing `<pcond>` ops.
+        let can_fuse_vcmp = self.ctx.cfg.vfp_mode != 0 && self.uses_flags;
+        let mut fw_indices: Vec<(usize, bool, bool, bool)> = Vec::new();
+        {
+            let mut scan_i = 0usize;
+            while scan_i < op_count {
+                let (orig_j, uins) = uncond_insns[scan_i];
+                let orig_raw = insns[orig_j].raw;
+                if can_fuse_vcmp && scan_i + 1 < op_count {
+                    if let Some(is_f64) = is_fusable_vcmp_uncond(uins.raw) {
+                        if uncond_insns[scan_i + 1].1.raw == 0xEEF1_FA10 {
+                            fw_indices.push((scan_i, true, true, is_f64));
+                            scan_i += 2;
+                            continue;
+                        }
+                    }
+                }
+                if cond_run_writes_flags(orig_raw) {
+                    if (orig_raw & 0x0FFF_FFFF) == 0x0EF1_FA10 {
+                        return false;
+                    }
+                    let eff = instruction_effects_raw(uins.raw);
+                    let w_all = (eff.flag_writes & 0xF) == 0xF;
+                    let w_nz = (eff.flag_writes
+                        & (crate::liveness::FLAG_N | crate::liveness::FLAG_Z))
+                        == (crate::liveness::FLAG_N | crate::liveness::FLAG_Z);
+                    if !w_all && !w_nz {
+                        return false;
+                    }
+                    fw_indices.push((scan_i, w_all, false, false));
+                }
+                scan_i += 1;
             }
         }
-        let (last_orig_j, last_uncond) = uncond_insns[op_count - 1];
-        let last_raw = insns[last_orig_j].raw;
-        if !cond_run_writes_flags(last_raw) || (last_raw & 0x0FFF_FFFF) == 0x0EF1_FA10 {
+        if fw_indices.is_empty() {
             return false;
         }
-        let last_eff = instruction_effects_raw(last_uncond.raw);
-        let last_writes_all_nzcv = (last_eff.flag_writes & 0xF) == 0xF;
-        let last_writes_nz =
-            (last_eff.flag_writes & (crate::liveness::FLAG_N | crate::liveness::FLAG_Z))
-                == (crate::liveness::FLAG_N | crate::liveness::FLAG_Z);
-        if !last_writes_all_nzcv && !(last_writes_nz && matches!(tcond, 0 | 1 | 4 | 5)) {
+        let (last_fw_ui, last_writes_all_nzcv, last_is_vcmp, _) = *fw_indices.last().unwrap();
+        let last_fw_end = last_fw_ui + if last_is_vcmp { 2 } else { 1 };
+        let has_trailing_ops = last_fw_end < op_count;
+        let has_mid_fw = fw_indices.len() > 1;
+        if has_trailing_ops && !(pcond == tcond || pcond == invert_cond(tcond)) {
             return false;
+        }
+        for &(fui, w_all, is_vcmp, _) in &fw_indices {
+            let is_short_circuited = fui < last_fw_ui || has_trailing_ops;
+            if is_short_circuited {
+                if !w_all && !matches!(pcond, 0 | 1 | 4 | 5) {
+                    return false;
+                }
+                let implies_early = pcond == tcond
+                    || pcond == invert_cond(tcond)
+                    || (pcond == 1 && matches!(tcond, 8 | 9 | 12 | 13))
+                    || (pcond == 13 && matches!(tcond, 0 | 1))
+                    || (pcond == 9 && matches!(tcond, 0 | 1 | 2 | 3 | 8 | 9))
+                    || (!is_vcmp
+                        && is_cmp_or_subs_raw(uncond_insns[fui].1.raw)
+                        && (pcond == 1
+                            || (pcond == 2 && matches!(tcond, 0 | 1 | 8 | 9))
+                            || (pcond == 10 && matches!(tcond, 0 | 1 | 12 | 13))));
+                if !implies_early {
+                    return false;
+                }
+            } else if !w_all && !matches!(tcond, 0 | 1 | 4 | 5) {
+                return false;
+            }
         }
 
         // Fast Path 2 & General Path: Short-circuit `!pcond` directly to `early_pc`, then emit
@@ -7322,14 +7589,20 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
 
         let early_pc = if early_is_taken { target } else { ft_pc };
+        let final_pc = if early_is_taken { ft_pc } else { target };
         let early_dead = self.block_live_in.get(&early_pc).copied().unwrap_or(0xF) == 0;
+        let final_dead = self.block_live_in.get(&final_pc).copied().unwrap_or(0xF) == 0;
         let early_lbl = self.branch_target_label(early_pc);
         let live_out_cv = (self.block_live_in.get(&target).copied().unwrap_or(0xF)
             | self.block_live_in.get(&ft_pc).copied().unwrap_or(0xF))
             & (crate::liveness::FLAG_C | crate::liveness::FLAG_V);
-        let body_needs_old_cv = !last_writes_all_nzcv && live_out_cv != 0;
+        let body_needs_old_cv =
+            fw_indices.iter().any(|&(_, wa, _, _)| !wa) && live_out_cv != 0;
 
-        let is_self_loop = start == 0
+        let is_self_loop = !has_mid_fw
+            && !has_trailing_ops
+            && !last_is_vcmp
+            && start == 0
             && target == block.pc
             && tcond == pcond
             && last_writes_all_nzcv
@@ -7385,42 +7658,89 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             None
         };
 
-        // Allow unconditionalized trailing logical flag-setter (`TSTEQ`, `ANDSEQ`, etc.) to stay
-        // purely in HW NZ when C/V are dead after it (eliminates `w24` bit-twiddling!).
-        if !last_writes_all_nzcv && live_out_cv == 0 {
-            let ur = last_uncond.raw;
-            let top = (ur >> 26) & 3;
-            let is_dp = top == 0
-                && ((ur & (1 << 25)) != 0 || (ur & 0x90) != 0x90)
-                && (ur & 0x0190_0000) != 0x0100_0000;
-            let is_rrx = is_dp
-                && (ur & (1 << 25)) == 0
-                && (ur & (1 << 4)) == 0
-                && ((ur >> 5) & 0x7F) == 0x03;
-            if (is_dp
-                && !is_rrx
-                && (ur & (1 << 20)) != 0
-                && matches!((ur >> 21) & 0xF, 0x0 | 0x1 | 0x8 | 0x9 | 0xC | 0xD | 0xE | 0xF)
-                && (matches!((ur >> 21) & 0xF, 0x8 | 0x9) || ((ur >> 12) & 0xF) != 15))
-                || ((ur & 0x0FD0_00F0) == 0x0010_0090 && ((ur >> 16) & 0xF) != 15)
-            {
-                self.nz_only_hw_pcs.insert(last_uncond.pc);
+        // Allow unconditionalized logical flag-setters (`TSTEQ`, `ANDSEQ`, etc.) to stay
+        // purely in HW NZ when C/V are dead after the block (eliminates `w24` bit-twiddling!).
+        if live_out_cv == 0 {
+            for &(fui, w_all, is_vcmp, _) in &fw_indices {
+                if !w_all && !is_vcmp && is_nz_only_hw_eligible(uncond_insns[fui].1.raw) {
+                    self.nz_only_hw_pcs.insert(uncond_insns[fui].1.pc);
+                }
             }
         }
 
         let uncond_only: Vec<IrInsn> = uncond_insns.iter().map(|&(_, ins)| ins).collect();
         let mut ui = 0usize;
+        let mut fw_pos = 0usize;
         while ui < uncond_only.len() {
             let orig_j = uncond_insns[ui].0;
             while *u5_stepped_to < orig_j {
                 self.known_u5_regs = step_known_u5(self.known_u5_regs, insns[*u5_stepped_to].raw);
                 *u5_stepped_to += 1;
             }
+            if fw_pos < fw_indices.len() && fw_indices[fw_pos].0 == ui {
+                let (_, _, is_vcmp, is_f64) = fw_indices[fw_pos];
+                fw_pos += 1;
+                if is_vcmp {
+                    let orig_j2 = uncond_insns[ui + 1].0;
+                    while *u5_stepped_to < orig_j2 {
+                        self.known_u5_regs =
+                            step_known_u5(self.known_u5_regs, insns[*u5_stepped_to].raw);
+                        *u5_stepped_to += 1;
+                    }
+                    let fpscr_dead =
+                        self.fpscr_nzcv_dead_after_vmrs.contains(&uncond_only[ui + 1].pc);
+                    if is_f64 {
+                        self.emit_fused_vcmp64_vmrs(
+                            uncond_only[ui].raw,
+                            uncond_only[ui].pc,
+                            fpscr_dead,
+                        );
+                    } else {
+                        self.emit_fused_vcmp_vmrs(
+                            uncond_only[ui].raw,
+                            uncond_only[ui].pc,
+                            fpscr_dead,
+                        );
+                    }
+                    ui += 2;
+                } else {
+                    self.emit_non_control(uncond_only[ui].raw, uncond_only[ui].pc);
+                    ui += 1;
+                }
+                if fw_pos < fw_indices.len() || has_trailing_ops {
+                    let is_last_fw = fw_pos == fw_indices.len();
+                    let later_needs_old_cv = !is_last_fw
+                        && live_out_cv != 0
+                        && fw_indices[fw_pos..].iter().any(|&(_, wa, _, _)| !wa);
+                    let need_mat = !early_dead || later_needs_old_cv || (is_last_fw && !final_dead);
+                    if need_mat {
+                        self.emit_materialize_nzcv();
+                    }
+                    let br_cond = invert_cond(pcond);
+                    if self.hw_nzcv_valid || (self.hw_nz_valid && matches!(br_cond, 0 | 1 | 4 | 5)) {
+                        self.scratch.body.b_cond_lbl(br_cond, early_lbl);
+                    } else {
+                        self.emit_materialize_nzcv();
+                        self.emit_branch_w24_cond(br_cond, early_lbl, false, false);
+                    }
+                    self.nzcv_in_hw_only = false;
+                    self.hw_nzcv_valid = false;
+                    self.hw_nz_valid = false;
+                    self.hw_cond_test = None;
+                    self.clear_recent();
+                }
+                continue;
+            }
             let uraw = uncond_only[ui].raw;
-            if ui + 1 < uncond_only.len()
+            let copy_limit = if fw_pos < fw_indices.len() {
+                fw_indices[fw_pos].0
+            } else {
+                uncond_only.len()
+            };
+            if ui + 1 < copy_limit
                 && ((uraw & 0xFFD0_0000) == 0xE890_0000 || (uraw & 0xFF90_0E00) == 0xEC90_0A00)
             {
-                let consumed = self.try_emit_coalesced_block_copy(&uncond_only, ui, uncond_only.len());
+                let consumed = self.try_emit_coalesced_block_copy(&uncond_only, ui, copy_limit);
                 if consumed > 0 {
                     ui += consumed;
                     continue;
@@ -7470,7 +7790,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
-        self.emit_terminal(block);
+        if has_trailing_ops {
+            self.emit_goto_or_branch(final_pc);
+        } else {
+            self.emit_terminal(block);
+        }
         self.clear_recent();
         if !all_preserve_caches {
             self.clear_mem_caches();
@@ -7894,7 +8218,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mut op_count = 0usize;
         let mut has_non_branchless = false;
         let mut last_writes_flags = false;
-        let mut mid_cmp_orig: Option<(usize, bool)> = None;
+        let can_fuse_vcmp = self.ctx.cfg.vfp_mode != 0 && self.uses_flags;
+        // DA-4a: Chained mid-run flag-writers `(orig_j, w_all, is_vcmp_vmrs, is_f64)`.
+        let mut mid_cmps: Vec<(usize, bool, bool, bool)> = Vec::new();
+        let mut last_vcmp_f64: Option<(usize, bool)> = None;
         while end < limit {
             let r = insns[end].raw;
             if crate::emitter::alu::is_prefetch(r) || (r & 0x0FFF_FFFF) == 0x0320_F000 {
@@ -7904,6 +8231,50 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if !cond_run_op_ok(r, cond) {
                 break;
             }
+            // DA-4a: Recognize adjacent predicated `VCMP(E)<cond> + VMRS<cond> APSR_nzcv, FPSCR`
+            // (e.g. `#2 0x00338D80:15ad78`), eliminating `mrs x12`, FPSCR RMW, and `tbz/tst w24`!
+            if can_fuse_vcmp {
+                let uncond_r = (r & 0x0FFF_FFFF) | 0xE000_0000;
+                if let Some(is_f64) = is_fusable_vcmp_uncond(uncond_r) {
+                    let mut nxt = end + 1;
+                    while nxt < limit
+                        && (crate::emitter::alu::is_prefetch(insns[nxt].raw)
+                            || (insns[nxt].raw & 0x0FFF_FFFF) == 0x0320_F000)
+                    {
+                        nxt += 1;
+                    }
+                    if nxt < limit
+                        && (insns[nxt].raw >> 28) == cond
+                        && (insns[nxt].raw & 0x0FFF_FFFF) == 0x0EF1_FA10
+                    {
+                        let cur_idx = end;
+                        op_count += 2;
+                        has_non_branchless = true;
+                        end = nxt + 1;
+                        // Peek for another eligible `<cond>` op after `VMRS<cond>`.
+                        let mut after = end;
+                        while after < limit
+                            && (crate::emitter::alu::is_prefetch(insns[after].raw)
+                                || (insns[after].raw & 0x0FFF_FFFF) == 0x0320_F000)
+                        {
+                            after += 1;
+                        }
+                        if after < limit
+                            && cond_run_op_ok(insns[after].raw, cond)
+                            && !cond_run_reads_other_flags(insns[after].raw)
+                        {
+                            mid_cmps.push((cur_idx, true, true, is_f64));
+                            continue;
+                        }
+                        last_vcmp_f64 = Some((cur_idx, is_f64));
+                        last_writes_flags = true;
+                        break;
+                    }
+                }
+            }
+            if !mid_cmps.is_empty() && cond_run_reads_other_flags(r) {
+                break;
+            }
             op_count += 1;
             if !is_branchless_pred_op(r) {
                 has_non_branchless = true;
@@ -7911,10 +8282,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let cur_idx = end;
             end += 1;
             if cond_run_writes_flags(r) {
-                // BZ1b: Chained same-predicate compare + predicated body (`LDRGT; CMPGT; STRGT`,
-                // e.g. `#3 0x002224A4`): if `!cond` initially, both `CMPGT` and `STRGT` are skipped;
-                // if `cond` initially, `CMPGT` runs and short-circuits directly to the same `skip`
-                // label via HW NZCV without `mrs x24, NZCV` or `eor; orr; tbnz`!
+                // BZ1b + DA-4a: Chained same-predicate compare(s) + predicated body
+                // (`LDRGT; CMPGT; STRGT`, `LDREQ; CMPEQ; LDREQ; CMPEQ; STREQ`).
                 if !cond_run_reads_other_flags(r) && (r & 0x0FFF_FFFF) != 0x0EF1_FA10 {
                     let uncond_r = (r & 0x0FFF_FFFF) | 0xE000_0000;
                     let eff = instruction_effects_raw(uncond_r);
@@ -7923,36 +8292,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         & (crate::liveness::FLAG_N | crate::liveness::FLAG_Z))
                         == (crate::liveness::FLAG_N | crate::liveness::FLAG_Z);
                     if w_all || (w_nz && matches!(cond, 0 | 1 | 4 | 5)) {
-                        let mut p2_end = end;
-                        let mut p2_ops = 0usize;
-                        let mut p2_non_bl = false;
-                        while p2_end < limit {
-                            let r2 = insns[p2_end].raw;
-                            if crate::emitter::alu::is_prefetch(r2)
-                                || (r2 & 0x0FFF_FFFF) == 0x0320_F000
-                            {
-                                p2_end += 1;
-                                continue;
-                            }
-                            if !cond_run_op_ok(r2, cond)
-                                || cond_run_writes_flags(r2)
-                                || cond_run_reads_other_flags(r2)
-                            {
-                                break;
-                            }
-                            p2_ops += 1;
-                            if !is_branchless_pred_op(r2) {
-                                p2_non_bl = true;
-                            }
-                            p2_end += 1;
+                        let mut after = end;
+                        while after < limit
+                            && (crate::emitter::alu::is_prefetch(insns[after].raw)
+                                || (insns[after].raw & 0x0FFF_FFFF) == 0x0320_F000)
+                        {
+                            after += 1;
                         }
-                        if p2_ops >= 1 {
-                            mid_cmp_orig = Some((cur_idx, w_all));
-                            end = p2_end;
-                            op_count += p2_ops;
-                            has_non_branchless = has_non_branchless || p2_non_bl;
-                            last_writes_flags = false;
-                            break;
+                        if after < limit
+                            && cond_run_op_ok(insns[after].raw, cond)
+                            && !cond_run_reads_other_flags(insns[after].raw)
+                        {
+                            mid_cmps.push((cur_idx, w_all, false, false));
+                            continue;
                         }
                     }
                 }
@@ -8027,7 +8379,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // preserve live HW NZCV directly across `begin_cond`/`end_cond` with zero `mrs x24, NZCV`.
         let preserve_nzcv = !dead_after_run
             && all_preserve_nzcv
-            && mid_cmp_orig.is_none()
+            && mid_cmps.is_empty()
             && !last_writes_flags
             && all_no_other_flag_reads;
 
@@ -8072,80 +8424,165 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         let uncond_only: Vec<IrInsn> = uncond_insns.iter().map(|&(_, ins)| ins).collect();
         let mut ui = 0usize;
+        let mut mid_pos = 0usize;
         while ui < uncond_only.len() {
             let orig_j = uncond_insns[ui].0;
             while *u5_stepped_to < orig_j {
                 self.known_u5_regs = step_known_u5(self.known_u5_regs, insns[*u5_stepped_to].raw);
                 *u5_stepped_to += 1;
             }
+            if mid_pos < mid_cmps.len() && mid_cmps[mid_pos].0 == orig_j {
+                let (_, mid_w_all, is_vcmp, is_f64) = mid_cmps[mid_pos];
+                mid_pos += 1;
+                let cmp_pc = uncond_only[ui].pc;
+                let skip_lbl = skip.as_ref().unwrap().skip;
+                if is_vcmp {
+                    let orig_j2 = uncond_insns[ui + 1].0;
+                    while *u5_stepped_to < orig_j2 {
+                        self.known_u5_regs =
+                            step_known_u5(self.known_u5_regs, insns[*u5_stepped_to].raw);
+                        *u5_stepped_to += 1;
+                    }
+                    let fpscr_dead =
+                        self.fpscr_nzcv_dead_after_vmrs.contains(&uncond_only[ui + 1].pc);
+                    let saved_depth = self.in_cond_depth;
+                    if dead_after_end {
+                        self.in_cond_depth = 0;
+                    }
+                    if is_f64 {
+                        self.emit_fused_vcmp64_vmrs(uncond_only[ui].raw, cmp_pc, fpscr_dead);
+                    } else {
+                        self.emit_fused_vcmp_vmrs(uncond_only[ui].raw, cmp_pc, fpscr_dead);
+                    }
+                    self.in_cond_depth = saved_depth;
+                    if !dead_after_end {
+                        self.emit_materialize_nzcv();
+                    }
+                    if self.hw_nzcv_valid {
+                        Self::append_cold_b_to(
+                            &mut self.scratch.body,
+                            self.obj,
+                            self.small_function,
+                            invert_cond(cond),
+                            skip_lbl,
+                        );
+                    } else {
+                        self.emit_materialize_nzcv();
+                        self.emit_branch_w24_cond(invert_cond(cond), skip_lbl, false, false);
+                    }
+                    self.nzcv_in_hw_only = false;
+                    self.hw_nzcv_valid = false;
+                    self.hw_nz_valid = false;
+                    self.hw_cond_test = None;
+                    self.clear_recent();
+                    ui += 2;
+                    continue;
+                }
+                let uraw = uncond_only[ui].raw;
+                if dead_after_end {
+                    if !mid_w_all {
+                        self.nz_only_hw_pcs.insert(cmp_pc);
+                    }
+                    let saved_depth = self.in_cond_depth;
+                    self.in_cond_depth = 0;
+                    self.emit_non_control(uraw, cmp_pc);
+                    self.in_cond_depth = saved_depth;
+                    if self.hw_nzcv_valid || (self.hw_nz_valid && matches!(cond, 0 | 1 | 4 | 5)) {
+                        Self::append_cold_b_to(
+                            &mut self.scratch.body,
+                            self.obj,
+                            self.small_function,
+                            invert_cond(cond),
+                            skip_lbl,
+                        );
+                    } else {
+                        self.emit_materialize_nzcv();
+                        self.emit_branch_w24_cond(invert_cond(cond), skip_lbl, false, false);
+                    }
+                    self.nzcv_in_hw_only = false;
+                    self.hw_nzcv_valid = false;
+                    self.hw_nz_valid = false;
+                    self.hw_cond_test = None;
+                    self.clear_recent();
+                } else {
+                    self.emit_non_control(uraw, cmp_pc);
+                    if self.hw_nzcv_valid || (self.hw_nz_valid && matches!(cond, 0 | 1 | 4 | 5)) {
+                        Self::append_cold_b_to(
+                            &mut self.scratch.body,
+                            self.obj,
+                            self.small_function,
+                            invert_cond(cond),
+                            skip_lbl,
+                        );
+                    } else {
+                        self.emit_branch_w24_cond(invert_cond(cond), skip_lbl, false, false);
+                    }
+                    self.hw_nzcv_valid = false;
+                    self.hw_nz_valid = false;
+                    self.hw_cond_test = None;
+                    self.clear_recent();
+                }
+                ui += 1;
+                continue;
+            }
+            if let Some((lv_j, is_f64)) = last_vcmp_f64 {
+                if orig_j == lv_j {
+                    let orig_j2 = uncond_insns[ui + 1].0;
+                    while *u5_stepped_to < orig_j2 {
+                        self.known_u5_regs =
+                            step_known_u5(self.known_u5_regs, insns[*u5_stepped_to].raw);
+                        *u5_stepped_to += 1;
+                    }
+                    let fpscr_dead =
+                        self.fpscr_nzcv_dead_after_vmrs.contains(&uncond_only[ui + 1].pc);
+                    if is_f64 {
+                        self.emit_fused_vcmp64_vmrs(
+                            uncond_only[ui].raw,
+                            uncond_only[ui].pc,
+                            fpscr_dead,
+                        );
+                    } else {
+                        self.emit_fused_vcmp_vmrs(
+                            uncond_only[ui].raw,
+                            uncond_only[ui].pc,
+                            fpscr_dead,
+                        );
+                    }
+                    self.emit_materialize_nzcv();
+                    ui += 2;
+                    continue;
+                }
+            }
             let uraw = uncond_only[ui].raw;
+            let next_stop = if mid_pos < mid_cmps.len() {
+                uncond_insns[ui..]
+                    .iter()
+                    .position(|&(oj, _)| oj == mid_cmps[mid_pos].0)
+                    .map_or(uncond_only.len(), |d| ui + d)
+            } else if let Some((lv_j, _)) = last_vcmp_f64 {
+                uncond_insns[ui..]
+                    .iter()
+                    .position(|&(oj, _)| oj == lv_j)
+                    .map_or(uncond_only.len(), |d| ui + d)
+            } else {
+                uncond_only.len()
+            };
             if !preserve_nzcv
                 && self.plan.needs_mem_reads
                 && self.plan.needs_mem_writes
-                && ui + 1 < uncond_only.len()
+                && ui + 1 < next_stop
                 && ((uraw & 0xFFD0_0000) == 0xE890_0000 || (uraw & 0xFF90_0E00) == 0xEC90_0A00)
             {
-                let consumed = self.try_emit_coalesced_block_copy_in_cond(&uncond_only, ui, uncond_only.len());
+                let consumed = self.try_emit_coalesced_block_copy_in_cond(&uncond_only, ui, next_stop);
                 if consumed > 0 {
                     ui += consumed;
                     continue;
                 }
             }
-            if !preserve_nzcv && self.needs_memory_reg && ui + 1 < uncond_only.len() {
-                let consumed = self.try_emit_coalesced_mem_run(&uncond_only, ui, uncond_only.len());
+            if !preserve_nzcv && self.needs_memory_reg && ui + 1 < next_stop {
+                let consumed = self.try_emit_coalesced_mem_run(&uncond_only, ui, next_stop);
                 if consumed > 0 {
                     ui += consumed;
-                    continue;
-                }
-            }
-            if let Some((mid_j, mid_w_all)) = mid_cmp_orig {
-                if orig_j == mid_j {
-                    let cmp_pc = uncond_only[ui].pc;
-                    let skip_lbl = skip.as_ref().unwrap().skip;
-                    if dead_after_end {
-                        if !mid_w_all {
-                            self.nz_only_hw_pcs.insert(cmp_pc);
-                        }
-                        let saved_depth = self.in_cond_depth;
-                        self.in_cond_depth = 0;
-                        self.emit_non_control(uraw, cmp_pc);
-                        self.in_cond_depth = saved_depth;
-                        if self.hw_nzcv_valid || (self.hw_nz_valid && matches!(cond, 0 | 1 | 4 | 5)) {
-                            Self::append_cold_b_to(
-                                &mut self.scratch.body,
-                                self.obj,
-                                self.small_function,
-                                invert_cond(cond),
-                                skip_lbl,
-                            );
-                        } else {
-                            self.emit_materialize_nzcv();
-                            self.emit_branch_w24_cond(invert_cond(cond), skip_lbl, false, false);
-                        }
-                        self.nzcv_in_hw_only = false;
-                        self.hw_nzcv_valid = false;
-                        self.hw_nz_valid = false;
-                        self.hw_cond_test = None;
-                        self.clear_recent();
-                    } else {
-                        self.emit_non_control(uraw, cmp_pc);
-                        if self.hw_nzcv_valid || (self.hw_nz_valid && matches!(cond, 0 | 1 | 4 | 5)) {
-                            Self::append_cold_b_to(
-                                &mut self.scratch.body,
-                                self.obj,
-                                self.small_function,
-                                invert_cond(cond),
-                                skip_lbl,
-                            );
-                        } else {
-                            self.emit_branch_w24_cond(invert_cond(cond), skip_lbl, false, false);
-                        }
-                        self.hw_nzcv_valid = false;
-                        self.hw_nz_valid = false;
-                        self.hw_cond_test = None;
-                        self.clear_recent();
-                    }
-                    ui += 1;
                     continue;
                 }
             }
@@ -8169,7 +8606,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
             }
         }
-        if self.uses_flags && !self.flags_dirty_in_block && (last_writes_flags || mid_cmp_orig.is_some()) {
+        if self.uses_flags && !self.flags_dirty_in_block && (last_writes_flags || !mid_cmps.is_empty()) {
             self.flags_dirty_in_block = true;
         }
         end - start
@@ -8353,6 +8790,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // THEN arm
         emit_arm(self, &then_insns);
         let then_u5 = self.known_u5_regs;
+        let then_x3 = self.x3_gen_valid;
         self.hot().b_lbl(done_lbl);
 
         // ELSE arm (starts from exact pre-diamond cache/u5 state!)
@@ -8387,9 +8825,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.clear_mem_caches();
         }
         self.w8_has_fpscr_bad = if both_preserve_w8 { pre_w8 } else { false };
-        if !self.hoist_x3_gen {
-            self.x3_gen_valid = false;
-        }
+        self.x3_gen_valid = if self.hoist_x3_gen {
+            pre_x3 && then_x3 && self.x3_gen_valid
+        } else {
+            false
+        };
         end - start
     }
 
@@ -8724,6 +9164,61 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hw_nz_valid = false;
         self.hw_cond_test = None;
         Self::append_cold_cbnz_to(&mut self.scratch.body, self.obj, self.small_function, sf, rt, target);
+    }
+
+    /// DA-4b: Snapshot live HW NZCV state when entering a flag-free fast-path memory/VFP check.
+    /// Returns `Some` only when `uses_flags && hw_nzcv_valid` (strictly avoiding `hw_nz_valid`-only
+    /// ephemeral states where `w24` still carries older C/V).
+    #[inline]
+    pub fn snapshot_nzcv_for_cold(&self) -> Option<ColdNzcvSave> {
+        if self.uses_flags && self.hw_nzcv_valid {
+            Some(ColdNzcvSave {
+                nzcv_in_hw_only: self.nzcv_in_hw_only,
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn emit_cold_cbz_preserve_nzcv(&mut self, sf: u32, rt: u32, target: LabelId) {
+        Self::append_cold_cbz_to(&mut self.scratch.body, self.obj, self.small_function, sf, rt, target);
+    }
+
+    #[inline]
+    pub fn emit_cold_cbnz_preserve_nzcv(&mut self, sf: u32, rt: u32, target: LabelId) {
+        Self::append_cold_cbnz_to(&mut self.scratch.body, self.obj, self.small_function, sf, rt, target);
+    }
+
+    /// DA-4b: Bind `done_lbl` after a flag-free fast path without flushing HW NZCV into `w24`.
+    #[inline]
+    pub fn bind_cold_done_preserve_nzcv(&mut self, done_lbl: LabelId, saved: ColdNzcvSave) {
+        self.scratch.body.bind(done_lbl);
+        self.clear_recent();
+        self.hw_nzcv_valid = true;
+        self.hw_nz_valid = false;
+        self.nzcv_in_hw_only = saved.nzcv_in_hw_only;
+        self.hw_cond_test = None;
+    }
+
+    /// DA-4b: Save live HW NZCV into `w24` at `.cold` entry (only when `nzcv_in_hw_only`).
+    #[inline]
+    pub fn emit_cold_nzcv_entry(&mut self, saved: Option<ColdNzcvSave>) {
+        if let Some(s) = saved {
+            if s.nzcv_in_hw_only {
+                self.scratch.cold.mrs_nzcv(24);
+                self.touched_w24 = true;
+            }
+        }
+    }
+
+    /// DA-4b: Restore HW NZCV from `w24` before `.cold` returns to `done_lbl`.
+    #[inline]
+    pub fn emit_cold_nzcv_exit(&mut self, saved: Option<ColdNzcvSave>) {
+        if saved.is_some() {
+            self.scratch.cold.msr_nzcv(24);
+            self.touched_w24 = true;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -10692,6 +11187,63 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let mut blk_out_w8: HashMap<u32, bool> = HashMap::new();
         let mut active_w8_locked: HashSet<u32> = HashSet::new();
         let mut active_w8_headers: Vec<u32> = Vec::new();
+        // DA-4c: Forward `x3 = mRangeGeneration` propagation + call-free write-loop hoisting
+        // (mirrors `verified_w8_loops`, loading `x3` once on `loop_fwd_labels[hpc]` instead of
+        // speculatively reloading `x3` after every call in write-free loops).
+        let can_prop_x3 = self.hoist_x3_gen && !self.has_pc_switches;
+        let mut x3_preds: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut x3_disallowed: HashSet<u32> = HashSet::new();
+        if can_prop_x3 {
+            for blk in blocks {
+                for e in &blk.successors {
+                    if let Some(ti) = e.target {
+                        if self.block_pcs.contains(&ti) {
+                            x3_preds.entry(ti).or_default().push(blk.pc);
+                            if !matches!(e.kind, EdgeKind::Branch | EdgeKind::Fallthrough) {
+                                x3_disallowed.insert(ti);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut verified_x3_loops: HashSet<u32> = HashSet::new();
+        if can_prop_x3 {
+            for blk in blocks {
+                let hpc = blk.pc;
+                if hpc == fn_entry || x3_disallowed.contains(&hpc) {
+                    continue;
+                }
+                let Some(lh) = self.rcache_loop_headers.get(&hpc) else { continue };
+                if lh.fwd_preds.is_empty() {
+                    continue;
+                }
+                let body_has_write = self.stream_write_headers.contains(&hpc)
+                    || lh.body.iter().any(|xpc| {
+                        self.block_order.get(xpc).map_or(false, |&xi| {
+                            blocks[xi].insns.iter().any(|ins| is_store_insn(ins.raw))
+                        })
+                    });
+                if body_has_write
+                    && loop_body_preserves_x3(
+                        blocks,
+                        &self.block_order,
+                        &lh.body,
+                        &x3_disallowed,
+                        &self.plan.inlined_bl_targets,
+                    )
+                {
+                    verified_x3_loops.insert(hpc);
+                    if !self.loop_fwd_labels.contains_key(&hpc) {
+                        let lbl = self.new_label();
+                        self.loop_fwd_labels.insert(hpc, lbl);
+                    }
+                }
+            }
+        }
+        let mut blk_out_x3: HashMap<u32, bool> = HashMap::new();
+        let mut active_x3_locked: HashSet<u32> = HashSet::new();
+        let mut active_x3_headers: Vec<u32> = Vec::new();
         let known_u5_in = compute_known_u5_in(
             blocks,
             &self.block_pcs,
@@ -10740,7 +11292,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 for &bpc in &lh.body {
                     if bpc == fn_entry
                         || wc_loop_blocks.contains(&bpc)
-                        || !self.x3_need.contains(&bpc)
+                        || (!self.x3_need.contains(&bpc) && !verified_x3_loops.contains(&hpc))
                         || self.hw_ft_in_blocks.contains(&bpc)
                         || self.direct_hw_blim_blocks.contains(&bpc)
                     {
@@ -11046,7 +11598,53 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             } else {
                 false
             };
-            self.x3_gen_valid = self.hoist_x3_gen && self.x3_need.contains(&bpc);
+            let mut x3_needs_fwd_reload = false;
+            self.x3_gen_valid = if self.hoist_x3_gen {
+                if self.x3_need.contains(&bpc) {
+                    if verified_x3_loops.contains(&bpc) {
+                        let lh = &self.rcache_loop_headers[&bpc];
+                        let fwd_ok = !x3_disallowed.contains(&bpc)
+                            && lh.fwd_preds.iter().all(|p| {
+                                self.x3_need.contains(p) || blk_out_x3.get(p) == Some(&true)
+                            });
+                        if !fwd_ok {
+                            x3_needs_fwd_reload = true;
+                        }
+                        for &x in &lh.body {
+                            active_x3_locked.insert(x);
+                        }
+                        active_x3_headers.push(bpc);
+                    }
+                    true
+                } else if active_x3_locked.contains(&bpc) {
+                    true
+                } else if verified_x3_loops.contains(&bpc) {
+                    let lh = &self.rcache_loop_headers[&bpc];
+                    let fwd_ok = !x3_disallowed.contains(&bpc)
+                        && lh.fwd_preds.iter().all(|p| {
+                            self.x3_need.contains(p) || blk_out_x3.get(p) == Some(&true)
+                        });
+                    if !fwd_ok {
+                        x3_needs_fwd_reload = true;
+                    }
+                    for &x in &lh.body {
+                        active_x3_locked.insert(x);
+                    }
+                    active_x3_headers.push(bpc);
+                    true
+                } else if can_prop_x3 && !x3_disallowed.contains(&bpc) {
+                    match x3_preds.get(&bpc) {
+                        Some(ps) if !ps.is_empty() => {
+                            ps.iter().all(|p| blk_out_x3.get(p) == Some(&true))
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             self.cur_in_loop = self.plan.loop_pcs.contains(&bpc)
                 || self.rcache_loop_headers.values().any(|lh| lh.body.contains(&bpc));
             self.cur_wtlb_poison_mask = self.wtlb_body_masks.get(&bpc).copied().unwrap_or(0);
@@ -11157,6 +11755,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let sw_needs_fwd_poison = bpc != fn_entry && !wc_locked && self.stream_write_headers.contains(&bpc);
             if let Some(&fwd_lbl) = self.loop_fwd_labels.get(&bpc) {
                 self.scratch.body.bind(fwd_lbl);
+                if x3_needs_fwd_reload {
+                    self.scratch.body.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
+                }
                 if let Some(pcl) = self.pipelined_copy_blocks.get(&bpc).cloned() {
                     // CQ-3: Inline forward pre-seed of `rcache (rn, 0)` and stamped `wcache (rd, 0)`
                     // for pipelined copy self-loops (e.g. `__aeabi_memcpy`), eliminating both `.cold`
@@ -12278,6 +12879,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.w8_has_fpscr_bad && (bi == n_insns || rcache_terminal_preserves_cache(block)),
                 );
             }
+            if can_prop_x3 {
+                blk_out_x3.insert(
+                    bpc,
+                    self.x3_gen_valid && (bi == n_insns || rcache_terminal_preserves_cache(block)),
+                );
+            }
         }
         self.next_block_pc = None;
         for (hpc, expected) in &active_rc_headers {
@@ -12317,6 +12924,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     Some(&true),
                     "AT1c w8 back-edge mismatch: header=0x{hpc:08x} back_pred=0x{bp:08x} got={:?}",
                     blk_out_w8.get(&bp)
+                );
+            }
+        }
+        for hpc in &active_x3_headers {
+            for &bp in &self.rcache_loop_headers[hpc].back_preds {
+                debug_assert_eq!(
+                    blk_out_x3.get(&bp),
+                    Some(&true),
+                    "DA-4c x3 back-edge mismatch: header=0x{hpc:08x} back_pred=0x{bp:08x} got={:?}",
+                    blk_out_x3.get(&bp)
                 );
             }
         }

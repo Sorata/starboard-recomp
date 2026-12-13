@@ -4720,3 +4720,333 @@ fn translated_cz1_ldr_pc_indirect_tail_and_call() {
     }
     REGION_LEN.store(0, Ordering::Relaxed);
 }
+
+/// DA-4: Verify (a) multi-compare + trailing-op + fused predicated `VCMP+VMRS` short-circuit
+/// chains (`try_emit_short_circuit_cmp_branch` and `try_emit_cond_run`), (b) HW NZCV preservation
+/// across flag-free fast-path `LDRB`/`STRB`/`VABS.F32` on BOTH hot and cold (FZ=0) paths, and
+/// (c) write-free call loop omitting speculative post-call `ldur x3, [x22, #-0x20]`.
+#[test]
+fn translated_da4_short_circuit_cold_nzcv_and_x3() {
+    let _g = exclusive();
+
+    // 1. DA-4a: Multi-compare + TSTEQ + trailing STREQ + BNE short-circuit chain
+    //    entry: cmp r0, #0; ldreq r1, [r4, #0]; cmpeq r1, #0; ldreq r2, [r4, #4];
+    //           tsteq r2, #1; streq r3, [r4, #8]; bne early
+    //    ft:    mov r0, #11; bx lr
+    //    early: mov r0, #22; bx lr
+    let sc_pc = PROGRAM_BASE;
+    let sc_ft = sc_pc + 0x1C;
+    let sc_early = sc_pc + 0x24;
+    let f_sc = IrFunction {
+        entry: sc_pc,
+        name: "da4_sc".into(),
+        symbol: "da4_sc".into(),
+        direct_calls: vec![],
+        dispatch_entries: vec![sc_pc],
+        resume_entries: vec![],
+        can_be_indirect_target: true,
+        blocks: vec![
+            IrBlock {
+                pc: sc_pc,
+                end_pc: sc_ft,
+                insns: vec![
+                    IrInsn { pc: sc_pc + 0x00, raw: 0xE350_0000 }, // cmp r0, #0
+                    IrInsn { pc: sc_pc + 0x04, raw: 0x0594_1000 }, // ldreq r1, [r4, #0]
+                    IrInsn { pc: sc_pc + 0x08, raw: 0x0351_0000 }, // cmpeq r1, #0
+                    IrInsn { pc: sc_pc + 0x0C, raw: 0x0594_2004 }, // ldreq r2, [r4, #4]
+                    IrInsn { pc: sc_pc + 0x10, raw: 0x0312_0001 }, // tsteq r2, #1
+                    IrInsn { pc: sc_pc + 0x14, raw: 0x0584_3008 }, // streq r3, [r4, #8]
+                    IrInsn { pc: sc_pc + 0x18, raw: 0x1A00_0001 }, // bne sc_early (+8+4=+12 -> +0x24)
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::Branch, site: sc_pc + 0x18, target: Some(sc_early), has_cond: true },
+                    IrEdge { kind: EdgeKind::Fallthrough, site: sc_pc + 0x18, target: Some(sc_ft), has_cond: true },
+                ],
+            },
+            IrBlock {
+                pc: sc_ft,
+                end_pc: sc_early,
+                insns: vec![
+                    IrInsn { pc: sc_ft + 0x00, raw: 0xE3A0_000B }, // mov r0, #11
+                    IrInsn { pc: sc_ft + 0x04, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: sc_ft + 0x04, target: None, has_cond: false }],
+            },
+            IrBlock {
+                pc: sc_early,
+                end_pc: sc_early + 0x08,
+                insns: vec![
+                    IrInsn { pc: sc_early + 0x00, raw: 0xE3A0_0016 }, // mov r0, #22
+                    IrInsn { pc: sc_early + 0x04, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: sc_early + 0x04, target: None, has_cond: false }],
+            },
+        ],
+    };
+
+    // 2. DA-4a: Predicated fused `VLDREQ + VCMPEQ.F32 + VMRSEQ + BNE` (exact `#2 0x00338D80` pattern!)
+    let vc_pc = PROGRAM_BASE + 0x40;
+    let vc_ft = vc_pc + 0x18;
+    let vc_ne = vc_pc + 0x20;
+    let f_vc = IrFunction {
+        entry: vc_pc,
+        name: "da4_vcmp".into(),
+        symbol: "da4_vcmp".into(),
+        direct_calls: vec![],
+        dispatch_entries: vec![vc_pc],
+        resume_entries: vec![],
+        can_be_indirect_target: true,
+        blocks: vec![
+            IrBlock {
+                pc: vc_pc,
+                end_pc: vc_ft,
+                insns: vec![
+                    IrInsn { pc: vc_pc + 0x00, raw: 0xEEB4_0A60 }, // vcmp.f32 s0, s1
+                    IrInsn { pc: vc_pc + 0x04, raw: 0xEEF1_FA10 }, // vmrs APSR_nzcv, fpscr
+                    IrInsn { pc: vc_pc + 0x08, raw: 0x0DD4_0A00 }, // vldreq s1, [r4, #0]
+                    IrInsn { pc: vc_pc + 0x0C, raw: 0x0EB4_0A60 }, // vcmpeq.f32 s0, s1
+                    IrInsn { pc: vc_pc + 0x10, raw: 0x0EF1_FA10 }, // vmrseq APSR_nzcv, fpscr
+                    IrInsn { pc: vc_pc + 0x14, raw: 0x1A00_0001 }, // bne vc_ne
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::Branch, site: vc_pc + 0x14, target: Some(vc_ne), has_cond: true },
+                    IrEdge { kind: EdgeKind::Fallthrough, site: vc_pc + 0x14, target: Some(vc_ft), has_cond: true },
+                ],
+            },
+            IrBlock {
+                pc: vc_ft,
+                end_pc: vc_ne,
+                insns: vec![
+                    IrInsn { pc: vc_ft + 0x00, raw: 0xE3A0_0063 }, // mov r0, #99
+                    IrInsn { pc: vc_ft + 0x04, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: vc_ft + 0x04, target: None, has_cond: false }],
+            },
+            IrBlock {
+                pc: vc_ne,
+                end_pc: vc_ne + 0x08,
+                insns: vec![
+                    IrInsn { pc: vc_ne + 0x00, raw: 0xE3A0_002A }, // mov r0, #42
+                    IrInsn { pc: vc_ne + 0x04, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: vc_ne + 0x04, target: None, has_cond: false }],
+            },
+        ],
+    };
+
+    // 3. DA-4b: HW NZCV preserved across flag-free LDRB + STRB + VABS.F32 (hot AND cold FZ=0!)
+    let nz_pc = PROGRAM_BASE + 0x80;
+    let nz_ft = nz_pc + 0x14;
+    let nz_gt = nz_pc + 0x1C;
+    let f_nz = IrFunction {
+        entry: nz_pc,
+        name: "da4_nzcv".into(),
+        symbol: "da4_nzcv".into(),
+        direct_calls: vec![],
+        dispatch_entries: vec![nz_pc],
+        resume_entries: vec![],
+        can_be_indirect_target: true,
+        blocks: vec![
+            IrBlock {
+                pc: nz_pc,
+                end_pc: nz_ft,
+                insns: vec![
+                    IrInsn { pc: nz_pc + 0x00, raw: 0xE150_0001 }, // cmp r0, r1
+                    IrInsn { pc: nz_pc + 0x04, raw: 0xE5D4_2000 }, // ldrb r2, [r4, #0]
+                    IrInsn { pc: nz_pc + 0x08, raw: 0xE5C4_2001 }, // strb r2, [r4, #1]
+                    IrInsn { pc: nz_pc + 0x0C, raw: 0xEEB0_0AC0 }, // vabs.f32 s0, s0
+                    IrInsn { pc: nz_pc + 0x10, raw: 0xCA00_0001 }, // bgt nz_gt
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::Branch, site: nz_pc + 0x10, target: Some(nz_gt), has_cond: true },
+                    IrEdge { kind: EdgeKind::Fallthrough, site: nz_pc + 0x10, target: Some(nz_ft), has_cond: true },
+                ],
+            },
+            IrBlock {
+                pc: nz_ft,
+                end_pc: nz_gt,
+                insns: vec![
+                    IrInsn { pc: nz_ft + 0x00, raw: 0xE3A0_0000 }, // mov r0, #0
+                    IrInsn { pc: nz_ft + 0x04, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: nz_ft + 0x04, target: None, has_cond: false }],
+            },
+            IrBlock {
+                pc: nz_gt,
+                end_pc: nz_gt + 0x08,
+                insns: vec![
+                    IrInsn { pc: nz_gt + 0x00, raw: 0xE3A0_0001 }, // mov r0, #1
+                    IrInsn { pc: nz_gt + 0x04, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: nz_gt + 0x04, target: None, has_cond: false }],
+            },
+        ],
+    };
+
+    // 4. DA-4c: Write-free call loop + post-loop write (verifies post-loop write works accurately)
+    let lp_pc = PROGRAM_BASE + 0xC0;
+    let lp_hdr = lp_pc + 0x04;
+    let lp_res = lp_pc + 0x08;
+    let lp_exit = lp_pc + 0x10;
+    let leaf_pc = PROGRAM_BASE + 0x100;
+    let f_lp = IrFunction {
+        entry: lp_pc,
+        name: "da4_loop".into(),
+        symbol: "da4_loop".into(),
+        direct_calls: vec![(lp_hdr, leaf_pc)],
+        dispatch_entries: vec![lp_pc, lp_res],
+        resume_entries: vec![lp_res],
+        can_be_indirect_target: true,
+        blocks: vec![
+            IrBlock {
+                pc: lp_pc,
+                end_pc: lp_hdr,
+                insns: vec![IrInsn { pc: lp_pc, raw: 0xE92D_4010 }], // push {r4, lr}
+                successors: vec![IrEdge { kind: EdgeKind::Fallthrough, site: lp_pc, target: Some(lp_hdr), has_cond: false }],
+            },
+            IrBlock {
+                pc: lp_hdr,
+                end_pc: lp_res,
+                insns: vec![IrInsn { pc: lp_hdr, raw: 0xEB00_000D }], // bl leaf_pc (+0xC4 + 8 + 0x34 = +0x100)
+                successors: vec![
+                    IrEdge { kind: EdgeKind::DirectCall, site: lp_hdr, target: Some(leaf_pc), has_cond: false },
+                    IrEdge { kind: EdgeKind::Resume, site: lp_hdr, target: Some(lp_res), has_cond: false },
+                ],
+            },
+            IrBlock {
+                pc: lp_res,
+                end_pc: lp_exit,
+                insns: vec![
+                    IrInsn { pc: lp_res + 0x00, raw: 0xE251_1001 }, // subs r1, r1, #1
+                    IrInsn { pc: lp_res + 0x04, raw: 0x1AFF_FFFC }, // bne lp_hdr (+0xCC + 8 - 16 = +0xC4)
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::Branch, site: lp_res + 0x04, target: Some(lp_hdr), has_cond: true },
+                    IrEdge { kind: EdgeKind::Fallthrough, site: lp_res + 0x04, target: Some(lp_exit), has_cond: true },
+                ],
+            },
+            IrBlock {
+                pc: lp_exit,
+                end_pc: lp_exit + 0x08,
+                insns: vec![
+                    IrInsn { pc: lp_exit + 0x00, raw: 0xE584_0000 }, // str r0, [r4, #0]
+                    IrInsn { pc: lp_exit + 0x04, raw: 0xE8BD_8010 }, // pop {r4, pc}
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: lp_exit + 0x04, target: None, has_cond: false }],
+            },
+        ],
+    };
+    let f_leaf = IrFunction {
+        entry: leaf_pc,
+        name: "da4_leaf".into(),
+        symbol: "da4_leaf".into(),
+        direct_calls: vec![],
+        dispatch_entries: vec![leaf_pc],
+        resume_entries: vec![],
+        can_be_indirect_target: true,
+        blocks: vec![IrBlock {
+            pc: leaf_pc,
+            end_pc: leaf_pc + 0x08,
+            insns: vec![
+                IrInsn { pc: leaf_pc + 0x00, raw: 0xE280_0003 }, // add r0, r0, #3
+                IrInsn { pc: leaf_pc + 0x04, raw: 0xE12F_FF1E }, // bx lr
+            ],
+            successors: vec![IrEdge { kind: EdgeKind::Return, site: leaf_pc + 0x04, target: None, has_cond: false }],
+        }],
+    };
+
+    let funcs = vec![f_sc, f_vc, f_nz, f_lp, f_leaf];
+    let Some(mut m) = Machine::new_with_code(&funcs, true, Some((PROGRAM_BASE, &[]))) else { return };
+    let mut host = vec![0u8; 0x8000];
+    let mut pages = Vec::new();
+    m.map_region(FUZZ_GUEST, &mut host, &mut pages);
+    let buf = FUZZ_GUEST + 0x200;
+
+    // 1. Test DA-4a multi-compare + trailing STREQ
+    for (label, r0, w0, w1, want_r0, want_stored) in [
+        ("sc_fail1", 1u32, 0u32, 0u32, 22u32, 0xAAAA_AAAAu32),
+        ("sc_fail2", 0u32, 5u32, 0u32, 22u32, 0xAAAA_AAAAu32),
+        ("sc_fail3", 0u32, 0u32, 3u32, 22u32, 0xAAAA_AAAAu32),
+        ("sc_pass", 0u32, 0u32, 2u32, 11u32, 0x1234_5678u32),
+    ] {
+        host[0x200..0x204].copy_from_slice(&w0.to_le_bytes());
+        host[0x204..0x208].copy_from_slice(&w1.to_le_bytes());
+        host[0x208..0x20C].copy_from_slice(&0xAAAA_AAAAu32.to_le_bytes());
+        let mut start = [0u32; 16];
+        start[0] = r0;
+        start[3] = 0x1234_5678;
+        start[4] = buf;
+        start[13] = FUZZ_GUEST + 0x7F00;
+        start[14] = RETURN_PC;
+        m.set_start(&start, [false; 4], &[0u32; 32]);
+        assert!(m.run(sc_pc, FZ), "{label}: failed natively");
+        let got = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+        let stored = u32::from_le_bytes(host[0x208..0x20C].try_into().unwrap());
+        assert_eq!(got[0], want_r0, "{label}: r0 mismatch");
+        assert_eq!(stored, want_stored, "{label}: trailing STREQ mismatch");
+    }
+
+    // 2. Test DA-4a fused predicated VLDREQ + VCMPEQ + VMRSEQ + BNE
+    for (label, s0, s1, mem_f, want_r0) in [
+        ("vc_ne1", 1.0f32, 2.0f32, 1.0f32, 42u32),
+        ("vc_ne2", 1.0f32, 1.0f32, 3.0f32, 42u32),
+        ("vc_eq", 1.5f32, 1.5f32, 1.5f32, 99u32),
+    ] {
+        host[0x200..0x204].copy_from_slice(&mem_f.to_bits().to_le_bytes());
+        let mut start = [0u32; 16];
+        start[4] = buf;
+        start[13] = FUZZ_GUEST + 0x7F00;
+        start[14] = RETURN_PC;
+        let mut vfp = [0u32; 32];
+        vfp[0] = s0.to_bits();
+        vfp[1] = s1.to_bits();
+        m.set_start(&start, [false; 4], &vfp);
+        assert!(m.run(vc_pc, FZ), "{label}: failed natively");
+        let got = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+        assert_eq!(got[0], want_r0, "{label}: r0 mismatch");
+    }
+
+    // 3. Test DA-4b HW NZCV preservation on BOTH hot (FZ=1) and cold (FZ=0) VABS.F32 + LDRB + STRB
+    for fpscr_mode in [FZ, 0u32] {
+        for (label, a, b, want_r0) in [
+            ("gt_pos", 10i32 as u32, 5i32 as u32, 1u32),
+            ("eq", 5u32, 5u32, 0u32),
+            ("lt_neg", (-3i32) as u32, 2i32 as u32, 0u32),
+            ("ovf_gt", 0x7FFF_FFFFu32, 0x8000_0000u32, 1u32),
+            ("ovf_lt", 0x8000_0000u32, 0x7FFF_FFFFu32, 0u32),
+        ] {
+            host[0x200] = 0x5A;
+            host[0x201] = 0x00;
+            let mut start = [0u32; 16];
+            start[0] = a;
+            start[1] = b;
+            start[4] = buf;
+            start[13] = FUZZ_GUEST + 0x7F00;
+            start[14] = RETURN_PC;
+            let mut vfp = [0u32; 32];
+            vfp[0] = (-2.5f32).to_bits();
+            m.set_start(&start, [false; 4], &vfp);
+            assert!(m.run(nz_pc, fpscr_mode), "{label} fpscr={fpscr_mode:#x}: failed");
+            let got = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+            assert_eq!(got[0], want_r0, "{label} fpscr={fpscr_mode:#x}: BGT mismatch");
+            assert_eq!(host[0x201], 0x5A, "{label} fpscr={fpscr_mode:#x}: STRB mismatch");
+        }
+    }
+
+    // 4. Test DA-4c write-free call loop + post-loop write
+    {
+        host[0x200..0x204].copy_from_slice(&0u32.to_le_bytes());
+        let mut start = [0u32; 16];
+        start[0] = 10;
+        start[1] = 5;
+        start[4] = buf;
+        start[13] = FUZZ_GUEST + 0x7F00;
+        start[14] = RETURN_PC;
+        m.set_start(&start, [false; 4], &[0u32; 32]);
+        assert!(m.run(lp_pc, FZ), "da4_loop: failed natively");
+        let stored = u32::from_le_bytes(host[0x200..0x204].try_into().unwrap());
+        assert_eq!(stored, 25, "da4_loop: post-loop store mismatch (10 + 5*3)");
+    }
+
+    REGION_LEN.store(0, Ordering::Relaxed);
+}

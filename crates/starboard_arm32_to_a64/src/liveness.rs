@@ -2635,7 +2635,7 @@ pub fn compute_dead_fpscr_nzcv_after_vmrs(
     }
     let mut has_vmrs_apsr = false;
     for blk in &func.blocks {
-        if blk.insns.iter().any(|i| i.raw == 0xEEF1_FA10) {
+        if blk.insns.iter().any(|i| (i.raw & 0x0FFF_FFFF) == 0x0EF1_FA10 && (i.raw >> 28) != 0xF) {
             has_vmrs_apsr = true;
             break;
         }
@@ -2713,7 +2713,7 @@ pub fn compute_dead_fpscr_nzcv_after_vmrs(
         let mut dummy_k = false;
         for insn in blk.insns.iter().rev() {
             let raw = insn.raw;
-            if raw == 0xEEF1_FA10 && !uncond_live && cond_live == 0 {
+            if (raw & 0x0FFF_FFFF) == 0x0EF1_FA10 && (raw >> 28) != 0xF && !uncond_live && cond_live == 0 {
                 dead.insert(insn.pc);
             }
             fpscr_nzcv_step_rev(raw, &mut uncond_live, &mut cond_live, &mut dummy_k);

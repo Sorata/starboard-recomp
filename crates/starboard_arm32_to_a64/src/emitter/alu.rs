@@ -2115,6 +2115,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     let rd = ((raw >> 12) & 0xF) as u8;
                     let rt = (raw & 0xF) as u8;
                     self.clear_mem_caches();
+                    let pre_x3 = self.x3_gen_valid;
                     if !self.hoist_x3_gen {
                         self.x3_gen_valid = false;
                     }
@@ -2137,9 +2138,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().bind(fail_lbl);
                     self.hot().movz_w(9, 1, 0);
                     self.hot().bind(done_lbl);
-                    if !self.hoist_x3_gen {
-                        self.x3_gen_valid = false;
-                    }
+                    self.x3_gen_valid = if self.hoist_x3_gen { pre_x3 } else { false };
                     self.hot().str_w(WZR, 23, OFF_GUEST_EXCL_ADDR);
                     self.hot().str_x(XZR, 23, OFF_GUEST_EXCL_TOKEN);
                     self.hot().strh(WZR, 23, OFF_GUEST_EXCL_SIZE);
