@@ -3751,20 +3751,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let sink_wb_inplace = self.plan.reg_map[rn as usize].is_some()
                     && (reg_mask & (1 << rn)) == 0
                     && (reuse_wcache || (post_sub_sp == 0 && add_offset && !pre_index));
-                let addr_w = if reuse_wcache {
-                    if writeback && !sink_wb_inplace {
-                        let base = self.reg_or_load(14, rn, pc);
-                        if add_offset {
-                            self.hot().add_w_imm(14, base, byte_count);
-                        } else {
-                            self.hot().sub_w_imm(14, base, byte_count);
-                        }
-                    }
-                    13
-                } else {
-                    compute_addr_w(self, sink_wb_inplace)
-                };
-                let post_wcache_off = if post_sub_sp > 0 {
+                let raw_post_wcache_off = if post_sub_sp > 0 {
                     post_sub_sp as i32
                 } else if !writeback {
                     start_off
@@ -3776,7 +3763,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let seed_wcache = !reuse_wcache
                     && stm_wc_eligible
                     && post_sub_sp <= 4095
-                    && (-4095..=4095).contains(&post_wcache_off)
+                    && (-4095..=4095).contains(&raw_post_wcache_off)
                     && self.wcache_seed_pcs.contains(&pc);
                 let seed_rcache_from_stm = !reuse_wcache
                     && !seed_wcache
@@ -3786,8 +3773,32 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     && (reg_mask & (1 << 15)) == 0
                     && (!writeback || (reg_mask & (1 << rn)) == 0)
                     && post_sub_sp <= 4095
-                    && (-4095..=4095).contains(&post_wcache_off)
+                    && (-4095..=4095).contains(&raw_post_wcache_off)
                     && self.rcache_seed_pcs.contains(&pc);
+                // CX-1: Anchor `wcache`/`rcache` at `sp_final` (`offset 0`) for fused `PUSH + SUB sp`
+                // frames (`post_sub_sp <= 512`), eliminating negative-offset 3-insn checks and large-frame misses.
+                let anchor_post_sub_sp = !reuse_wcache
+                    && post_sub_sp > 0
+                    && post_sub_sp <= 512
+                    && (seed_wcache || seed_rcache_from_stm);
+                let post_wcache_off = if anchor_post_sub_sp { 0 } else { raw_post_wcache_off };
+                let addr_w = if reuse_wcache {
+                    if writeback && !sink_wb_inplace {
+                        let base = self.reg_or_load(14, rn, pc);
+                        if add_offset {
+                            self.hot().add_w_imm(14, base, byte_count);
+                        } else {
+                            self.hot().sub_w_imm(14, base, byte_count);
+                        }
+                    }
+                    13
+                } else if anchor_post_sub_sp {
+                    let base = self.reg_or_load(9, 13, pc);
+                    self.hot().sub_w_imm(14, base, byte_count + post_sub_sp);
+                    14
+                } else {
+                    compute_addr_w(self, sink_wb_inplace)
+                };
                 let (fp_reg, base_ptr, off_bias): (u32, u32, i32) = if reuse_wcache {
                     self.emit_materialize_nzcv();
                     self.hw_nzcv_valid = false;
@@ -3843,7 +3854,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     (fp_c, bp, ob)
                 } else if seed_wcache {
                     let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
-                    let (fp_r, ptr_r) = self.emit_write_page_resolve_into(addr_w, byte_count, slow_lbl, fp_c, 17);
+                    let span = if anchor_post_sub_sp { byte_count + post_sub_sp } else { byte_count };
+                    let (fp_r, ptr_r) = self.emit_write_page_resolve_into(addr_w, span, slow_lbl, fp_c, 17);
                     let bp = if let Some(ptr_c) = self.plan.wcache_ptr_reg {
                         self.hot().add_x_uxtw(ptr_c as u32, ptr_r, 17, 0);
                         ptr_c as u32
@@ -3851,11 +3863,38 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         self.hot().add_x_uxtw(12, ptr_r, 17, 0);
                         12u32
                     };
-                    (fp_r, bp, 0)
+                    if anchor_post_sub_sp {
+                        if (post_sub_sp & 3) == 0
+                            && post_sub_sp + byte_count <= 256
+                            && (!has_x_run || (post_sub_sp & 7) == 0)
+                            && (!has_q_run || (post_sub_sp & 15) == 0)
+                        {
+                            (fp_r, bp, post_sub_sp as i32)
+                        } else {
+                            self.hot().add_x_imm(12, bp, post_sub_sp);
+                            (fp_r, 12u32, 0)
+                        }
+                    } else {
+                        (fp_r, bp, 0)
+                    }
                 } else if seed_rcache_from_stm {
-                    let (fp_r, ptr_r) = self.emit_write_page_resolve_into(addr_w, byte_count, slow_lbl, 0, 16);
+                    let span = if anchor_post_sub_sp { byte_count + post_sub_sp } else { byte_count };
+                    let (fp_r, ptr_r) = self.emit_write_page_resolve_into(addr_w, span, slow_lbl, 0, 16);
                     self.hot().add_x_uxtw(15, ptr_r, 16, 0);
-                    (fp_r, 15u32, 0)
+                    if anchor_post_sub_sp {
+                        if (post_sub_sp & 3) == 0
+                            && post_sub_sp + byte_count <= 256
+                            && (!has_x_run || (post_sub_sp & 7) == 0)
+                            && (!has_q_run || (post_sub_sp & 15) == 0)
+                        {
+                            (fp_r, 15u32, post_sub_sp as i32)
+                        } else {
+                            self.hot().add_x_imm(12, 15, post_sub_sp);
+                            (fp_r, 12u32, 0)
+                        }
+                    } else {
+                        (fp_r, 15u32, 0)
+                    }
                 } else {
                     let (fp_r, ptr_r) = self.emit_write_page_resolve(addr_w, byte_count, slow_lbl, 0);
                     self.hot().add_x_uxtw(12, ptr_r, 10, 0);
@@ -3996,6 +4035,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             self.scratch.cold.sub_w_imm(1, 1, adj);
                         }
                     }
+                } else if anchor_post_sub_sp {
+                    self.scratch.cold.add_w_imm(1, 14, post_sub_sp);
                 } else {
                     self.scratch.cold.mov_w(1, addr_w);
                 }

@@ -4163,3 +4163,82 @@ fn translated_coalesced_init_dead_stores_and_postinc_wcache() {
         );
     }
 }
+
+/// CX-1 + CX-4 differential execution test: exercises anchored `PUSH + SUB sp` (`sub_sp_imm = 48`
+/// folded bias and `sub_sp_imm = 304 > 256` add-bias) across mid-page, exact 4 KiB page-boundary,
+/// and page-straddling stack pointers (testing both fast and cold slow paths), plus `WZR`
+/// forwarding into `MOVEQ` (`csel`) and `MOV` (`str wzr`).
+#[test]
+fn translated_cx_sp_anchor_and_wzr_csel() {
+    let _exclusive = exclusive();
+    // Case A: sub_sp_imm = 304 (0x130 > 256, exercises add-bias + cold slow-path SP reconstruction).
+    let code_large: [u32; 22] = [
+        0xE92D_40F0, // push {r4-r7, lr} (20 B)
+        0xE24D_DF4C, // sub sp, sp, #304 (0x130)
+        0xE58D_0000, // str r0, [sp, #0]
+        0xE58D_1008, // str r1, [sp, #8]
+        0xE58D_2120, // str r2, [sp, #288]
+        0xE084_4005, // add r4, r4, r5
+        0xE086_6007, // add r6, r6, r7
+        0xE088_8009, // add r8, r8, r9
+        0xE08A_A00B, // add r10, r10, r11
+        0xE3A0_2000, // mov r2, #0
+        0xE350_0000, // cmp r0, #0
+        0x01A0_4002, // moveq r4, r2
+        0xE1A0_3002, // mov r3, r2
+        0xE59D_5000, // ldr r5, [sp, #0]
+        0xE59D_6008, // ldr r6, [sp, #8]
+        0xE59D_7120, // ldr r7, [sp, #288]
+        0xE080_0004, // add r0, r0, r4
+        0xE080_0005, // add r0, r0, r5
+        0xE080_0006, // add r0, r0, r6
+        0xE080_0007, // add r0, r0, r7
+        0xE28D_DF4C, // add sp, sp, #304
+        0xE8BD_80F0, // pop {r4-r7, pc}
+    ];
+    // Case B: sub_sp_imm = 48 (0x30 <= 256, exercises folded `off_bias` path!).
+    let code_small: [u32; 14] = [
+        0xE92D_40F0, // push {r4-r7, lr} (20 B)
+        0xE24D_D030, // sub sp, sp, #48
+        0xE58D_0000, // str r0, [sp, #0]
+        0xE58D_1004, // str r1, [sp, #4]
+        0xE58D_202C, // str r2, [sp, #44]
+        0xE59D_4000, // ldr r4, [sp, #0]
+        0xE59D_5004, // ldr r5, [sp, #4]
+        0xE59D_602C, // ldr r6, [sp, #44]
+        0xE080_0004, // add r0, r0, r4
+        0xE080_0005, // add r0, r0, r5
+        0xE080_0006, // add r0, r0, r6
+        0xE28D_D030, // add sp, sp, #48
+        0xE8BD_80F0, // pop {r4-r7, pc}
+        0xE1A0_0000, // nop (padding)
+    ];
+    for (label, code, sp_offsets) in [
+        ("large_304", code_large.as_slice(), &[0x4000u32, 0x4008, 0x4014, 0x4130, 0x4144, 0x4148][..]),
+        ("small_48", &code_small[..13], &[0x4000u32, 0x4008, 0x4014, 0x4030, 0x4044, 0x4048][..]),
+    ] {
+        for &r0_val in &[0u32, 0x1357_9BDF] {
+            for &sp_off in sp_offsets {
+                let mut host = vec![0x5Au8; 0x8000];
+                let mut start = [0u32; 16];
+                start[0] = r0_val;
+                start[1] = 0x2468_ACE0;
+                start[2] = 0xCAFE_BABE;
+                start[3] = 0xDEAD_BEEF;
+                start[4] = 0x1111_2222;
+                start[5] = 0x3333_4444;
+                start[6] = 0x5555_6666;
+                start[7] = 0x7777_8888;
+                start[9] = FUZZ_GUEST;
+                start[13] = FUZZ_GUEST + sp_off;
+                start[14] = RETURN_PC;
+                let (got, want, mem_ok) = run_program(code, &start, [false; 4], &mut host)
+                    .unwrap_or_else(|| panic!("{label} sp_off=0x{sp_off:x}: run left native code"));
+                assert!(
+                    got == want && mem_ok,
+                    "{label} r0=0x{r0_val:x} sp_off=0x{sp_off:x}: native {got:08x?} != reference {want:08x?}, mem_ok={mem_ok}"
+                );
+            }
+        }
+    }
+}

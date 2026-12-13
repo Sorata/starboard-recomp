@@ -1555,11 +1555,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && !self.ctx.cfg.block_entry_hooks
             && self.ctx.program_info.map_or(false, |p| p.all_compiled_returns_entry_lr);
         if fast_ret_chk {
-            // CI1: Single-branch tag + non-zero + main-entry check (`x3[63:32]==0`, so
-            // `x12 = (x11>>32)^x3` has bits[63:32]==0 and `cmn x12, x11, lsl #63` sets EQ iff
-            // `tag==pc && (w11&1)==0`; `ccmp w11,#0,#4,eq` + `b.eq` combines all 3 misses into 1 branch).
-            self.hot().eor_x_sh(12, 3, 11, ShiftKind::Lsr, 32);
-            self.hot().cmn_x_sh(12, 11, ShiftKind::Lsl, 63);
+            // CX-2: Both host `Sm3dlHostRustAotFindEntry` and C++ `sm3dl_afast_find_entry` (BY4)
+            // only cache main entries with `(delta & 3) == 0 && delta != 0`, so bit 0 is always 0
+            // and tag+nonzero collapses from 3 serial insns (`eor+cmn+ccmp`) to 2 (`cmp+ccmp`).
+            self.hot().cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
             self.hot().ccmp_w_imm(11, 0, 4, CC_EQ);
             self.emit_cold_b(CC_EQ, miss_lbl);
             self.hot().mov_w(0, WZR);
@@ -1609,12 +1608,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
     }
 
-    /// BT2 + CA3: Exact `(live_gprs, live_vfp)` bitmasks at `return_pc` after a direct/indirect call.
+    /// BT2 + CA3 + CX-3: Exact `(live_gprs, live_vfp)` bitmasks at `return_pc` after a direct/indirect call.
     fn post_call_live_masks(&self, cond: u32, return_pc: u32) -> (u16, u32) {
         if cond != 0xF
             && self.fast_abi
             && !self.ctx.cfg.block_entry_hooks
-            && !self.has_pc_switches
         {
             let m = self
                 .fn_reg_live_in

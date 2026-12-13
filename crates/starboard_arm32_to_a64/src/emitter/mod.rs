@@ -1142,6 +1142,104 @@ pub(crate) fn compute_block_const_addrs(
     map
 }
 
+/// CX-1: Match fused `PUSH [+ VPUSH] + SUB sp, sp, #imm1 [+ SUB sp, sp, #imm2]` when
+/// `0 < total_sub <= 512` (the exact prologue range anchored at `sp_final` (`offset 0`)).
+fn match_anchored_push_sub_sp(
+    insns: &[IrInsn],
+    idx: usize,
+) -> Option<(u32, u32, Option<usize>, usize, Option<usize>)> {
+    let raw = insns[idx].raw;
+    if (raw & 0xFFFF_0000) != 0xE92D_0000 {
+        return None;
+    }
+    let gpr_mask = raw & 0xFFFF;
+    if gpr_mask == 0 || (gpr_mask & ((1 << 13) | (1 << 15))) != 0 {
+        return None;
+    }
+    let gpr_bytes = gpr_mask.count_ones() * 4;
+    let n = insns.len();
+    let mut k = idx + 1;
+    let k_cap = (idx + 5).min(n);
+    while k < k_cap && is_pure_prologue_hoist_ok(insns[k].raw) {
+        k += 1;
+    }
+    if k < n && (insns[k].raw & 0xFFBF_0E00) == 0xED2D_0A00 {
+        let raw1 = insns[k].raw;
+        let vfp_words = (raw1 & 0xFF) as usize;
+        let is_double = (raw1 & (1 << 8)) != 0;
+        let high_bit = (raw1 & (1 << 22)) != 0;
+        let first = (((raw1 >> 12) & 0xF) * 2
+            + if is_double { 0 } else if high_bit { 1 } else { 0 }) as usize;
+        if vfp_words == 0
+            || (is_double && (high_bit || (vfp_words & 1) != 0))
+            || first + vfp_words > 32
+        {
+            return None;
+        }
+        let total_bytes = gpr_bytes + (vfp_words as u32) * 4;
+        let mut m = k + 1;
+        let m_cap = (k + 4).min(n);
+        while m < m_cap && is_pure_prologue_hoist_ok(insns[m].raw) {
+            m += 1;
+        }
+        if m >= n || (insns[m].raw & 0xFFFF_F000) != 0xE24D_D000 {
+            return None;
+        }
+        let rm = insns[m].raw;
+        let imm1 = (rm & 0xFF).rotate_right(((rm >> 8) & 0xF) * 2);
+        if imm1 == 0 || imm1 > 0xFFF {
+            return None;
+        }
+        let mut m2 = m + 1;
+        let m2_cap = (m + 4).min(n);
+        while m2 < m2_cap && is_pure_prologue_hoist_ok(insns[m2].raw) {
+            m2 += 1;
+        }
+        let (total_sub, sub2) = if m2 < n && (insns[m2].raw & 0xFFFF_F000) == 0xE24D_D000 {
+            let rm2 = insns[m2].raw;
+            let imm2 = (rm2 & 0xFF).rotate_right(((rm2 >> 8) & 0xF) * 2);
+            if imm2 > 0 && imm1 + imm2 <= 0xFFF {
+                (imm1 + imm2, Some(m2))
+            } else {
+                (imm1, None)
+            }
+        } else {
+            (imm1, None)
+        };
+        if total_sub <= 512 && total_bytes + total_sub <= 0xFFF {
+            return Some((total_bytes, total_sub, Some(k), m, sub2));
+        }
+        return None;
+    }
+    if k < n && (insns[k].raw & 0xFFFF_F000) == 0xE24D_D000 {
+        let rk = insns[k].raw;
+        let imm1 = (rk & 0xFF).rotate_right(((rk >> 8) & 0xF) * 2);
+        if imm1 == 0 || gpr_bytes + imm1 > 0xFFF {
+            return None;
+        }
+        let mut k2 = k + 1;
+        let k2_cap = (k + 4).min(n);
+        while k2 < k2_cap && is_pure_prologue_hoist_ok(insns[k2].raw) {
+            k2 += 1;
+        }
+        let (total_sub, sub2) = if k2 < n && (insns[k2].raw & 0xFFFF_F000) == 0xE24D_D000 {
+            let rk2 = insns[k2].raw;
+            let imm2 = (rk2 & 0xFF).rotate_right(((rk2 >> 8) & 0xF) * 2);
+            if imm2 > 0 && gpr_bytes + imm1 + imm2 <= 0xFFF {
+                (imm1 + imm2, Some(k2))
+            } else {
+                (imm1, None)
+            }
+        } else {
+            (imm1, None)
+        };
+        if total_sub <= 512 && gpr_bytes + total_sub <= 0xFFF {
+            return Some((gpr_bytes, total_sub, None, k, sub2));
+        }
+    }
+    None
+}
+
 fn decode_cache_events(
     insns: &[IrInsn],
     is_write: bool,
@@ -1149,6 +1247,7 @@ fn decode_cache_events(
 ) -> Vec<CacheEvent> {
     let alias_map = compute_block_cache_aliases(insns);
     let mut out = Vec::with_capacity(insns.len());
+    let mut skip_fused_idx = [usize::MAX; 3];
     // BS4a: Recognize trailing predicated ops sharing the exact terminal `B<tcond>` predicate
     // (`same_cond` fused pred-branch, e.g. `LDREQ r0, [r4, #4]; BEQ tgt` in `#6 0x0025065C`):
     // on the fallthrough path they NEVER execute, so `rcache`/`wcache` pass through untouched!
@@ -1179,7 +1278,41 @@ fn decode_cache_events(
         insns.len()
     };
     for (idx, insn) in insns.iter().enumerate() {
+        if skip_fused_idx.contains(&idx) {
+            continue;
+        }
         let raw = insn.raw;
+        if (raw & 0xFFFF_0000) == 0xE92D_0000 {
+            if let Some((total_bytes, total_sub, vp_i, s1_i, s2_i)) =
+                match_anchored_push_sub_sp(insns, idx)
+            {
+                skip_fused_idx = [vp_i.unwrap_or(usize::MAX), s1_i, s2_i.unwrap_or(usize::MAX)];
+                let shift = -((total_bytes + total_sub) as i32);
+                out.push(CacheEvent::Clobber(1u16 << 13));
+                if is_write {
+                    out.push(CacheEvent::Access {
+                        pc: insn.pc,
+                        rn: 13,
+                        off: shift,
+                        sz: total_bytes + total_sub,
+                        post_shift: shift,
+                        clobbers: 0,
+                        allow_seed: true,
+                        is_block_op: true,
+                    });
+                } else if !wcache_claimed.map_or(false, |s| s.contains(&insn.pc)) {
+                    out.push(CacheEvent::SeedOnly {
+                        pc: insn.pc,
+                        rn: 13,
+                        post_off: 0,
+                        post_shift: shift,
+                    });
+                } else {
+                    out.push(CacheEvent::Shift { rn: 13, delta: shift });
+                }
+                continue;
+            }
+        }
         if (raw & 0x0F00_0000) == 0x0A00_0000 && (raw >> 28) != 0xF {
             continue;
         }
@@ -5139,20 +5272,55 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
         }
 
-        // BS3: Forward dataflow computing exact per-call-site dirty promoted GPR/VFP masks so
-        // calls skip flushing promoted regs that are already clean in `[x21]`/`[x23]` (e.g. `#9 0x001C5F78`).
-        // Disabled on functions with PC switches or indirect branches whose intra-function CFG edges
-        // are not fully represented in `blk.successors` (matches `use_fn_rcache`/`known_u5_in`).
-        let has_indirect_branch = has_pc_switches
-            || blocks.iter().any(|b| {
-                b.successors.iter().any(|e| {
-                    matches!(e.kind, EdgeKind::IndirectBranch | EdgeKind::Unknown)
-                })
-            });
+        // BS3 + CX-3: Forward dataflow computing exact per-call-site dirty promoted GPR/VFP masks
+        // so calls skip flushing promoted regs already clean in `[x21]`/`[x23]` (incl. switch
+        // functions like `#3 0x0010AED4`, seeding any in-function jump-table target as dirty).
+        let mut switch_jump_targets: HashSet<u32> = HashSet::new();
+        let mut has_opaque_infunc_jump = false;
+        for blk in blocks {
+            if let Some(last) = blk.insns.last() {
+                let r = last.raw;
+                if (r >> 28) != 0xF && (r & 0x0FFF_FFF0) == 0x008F_F100 && (r & 0xF) != 15 {
+                    let base_pc = last.pc.wrapping_add(8);
+                    for k in 0..512u32 {
+                        let Some(target) = base_pc.checked_add(k * 4) else { break };
+                        if !block_pcs.contains(&target) {
+                            break;
+                        }
+                        switch_jump_targets.insert(target);
+                    }
+                } else if (r >> 28) != 0xF && (r & 0x0FFF_FFF0) == 0x079F_F100 && (r & 0xF) != 15 {
+                    if cfg.fold_literals {
+                        if let Some(img) = ctx.literal_image {
+                            let table_base = last.pc.wrapping_add(8);
+                            for k in 0..512u32 {
+                                let Some(addr) = table_base.checked_add(k * 4) else { break };
+                                let Some(target) = img.read_u32(addr) else { break };
+                                if !block_pcs.contains(&target) {
+                                    break;
+                                }
+                                switch_jump_targets.insert(target);
+                            }
+                        } else {
+                            has_opaque_infunc_jump = true;
+                        }
+                    } else {
+                        has_opaque_infunc_jump = true;
+                    }
+                }
+            }
+            for e in &blk.successors {
+                if e.kind == EdgeKind::SwitchCase {
+                    if let Some(t) = e.target {
+                        switch_jump_targets.insert(t);
+                    }
+                }
+            }
+        }
         let mut call_dirty_in: HashMap<u32, (u16, u32)> = HashMap::new();
         if fast_abi
             && !cfg.block_entry_hooks
-            && !has_indirect_branch
+            && !has_opaque_infunc_jump
             && (written_promoted_gprs != 0 || written_promoted_vfp != 0)
         {
             let mut prom_gpr_mask = 0u16;
@@ -5181,6 +5349,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let mut blk_in: Vec<(u16, u32)> = vec![(0u16, 0u32); n_blks];
             if let Some(&ei) = pc_to_bi.get(&fn_entry) {
                 blk_in[ei] = (skipped_prologue_gprs, skipped_prologue_vfp);
+            }
+            for &t in &switch_jump_targets {
+                if let Some(&ti) = pc_to_bi.get(&t) {
+                    blk_in[ti] = (prom_gpr_mask, prom_vfp_mask);
+                }
             }
             let mut changed = true;
             while changed {
@@ -5557,7 +5730,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // (BS1a/BT1c) and post-call dead promoted GPR/VFP reload pruning (BT2).
         let mut fn_reg_live_in: HashMap<u32, u64> = HashMap::new();
         let mut fn_reg_live_out: HashMap<u32, u64> = HashMap::new();
-        if !cfg.block_entry_hooks && fast_abi && !has_pc_switches {
+        if !cfg.block_entry_hooks && fast_abi {
             use crate::liveness::{insn_reg_rw_kills, ALL_GPR_VFP_REGS};
             let n_blk = blocks.len();
             let mut rgens = vec![0u64; n_blk];
@@ -5575,7 +5748,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 rgens[bi] = g;
                 rnkills[bi] = ALL_GPR_VFP_REGS & !k;
-                if blk.successors.is_empty() {
+                let ends_pc_switch = blk.insns.last().map_or(false, |ins| {
+                    let r = ins.raw;
+                    ((r >> 28) != 0xF
+                        && (r & 0x0C10_0000) == 0x0410_0000
+                        && ((r >> 12) & 0xF) == 15
+                        && !is_ldr_pc_stack_pop(r))
+                        || ((r & 0x0FFF_FFF0) == 0x008F_F100 && (r & 0xF) != 15)
+                });
+                if blk.successors.is_empty() || ends_pc_switch {
                     rexits[bi] = ALL_GPR_VFP_REGS;
                 } else {
                     let has_internal_resume = blk.successors.iter().any(|e| {
@@ -12963,9 +13144,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.obj.ldp_x(11, 12, 13, 0);
                 self.obj.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
                 self.obj.csel_x(11, 11, 12, CC_EQ);
-                // CI1: Single-branch tag + non-zero + main-entry check (100% ABI v2 compatible).
-                self.obj.eor_x_sh(12, 3, 11, ShiftKind::Lsr, 32);
-                self.obj.cmn_x_sh(12, 11, ShiftKind::Lsl, 63);
+                // CX-2: Main-entry-only FastEntryCache (BY4) guarantees bit 0 == 0.
+                self.obj.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
                 self.obj.ccmp_w_imm(11, 0, 4, CC_EQ);
                 self.obj.b_cond_lbl(CC_EQ, ti_miss);
                 self.obj.mov_w(0, WZR);

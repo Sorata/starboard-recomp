@@ -2099,11 +2099,16 @@ mod tests {
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
-        // AL1b + AL4: expect negative-delta `sub w9, w17, #16` (0x5100_4229) for init_stores hitting PUSH wcache,
-        // and positive-delta `cmp w17, #4080` (0x713F_C23F) for 2nd STMIA hitting 1st STMIA wcache.
+        // AL1b + AL4 + CX-1: PUSH+SUB sp #16 now anchors wcache at sp_final (offset 0), so
+        // init_stores at [sp, #0..#12] hits wcache directly with positive-delta `cmp w17, #0xff4`
+        // (`0x713F_D23F`) and zero `sub w9, w17, #16`, while 2nd STMIA hits 1st STMIA via `cmp w17, #0xff0`.
         assert!(
-            words.iter().any(|&w| w == 0x5100_4229),
-            "AL: missing sub w9, w17, #16 for init_stores hitting PUSH+SUB sp wcache"
+            !words.iter().any(|&w| w == 0x5100_4229),
+            "AL+CX-1: anchored PUSH+SUB sp #16 must eliminate negative-delta `sub w9, w17, #16`"
+        );
+        assert!(
+            words.iter().any(|&w| (w & 0xFFC0_03FF) == 0x7100_023F && w != 0x713F_C23F),
+            "AL+CX-1: missing positive-delta `cmp w17, #...` for init_stores hitting PUSH+SUB sp wcache"
         );
         assert!(
             words.iter().any(|&w| w == 0x713F_C23F),
@@ -7238,16 +7243,16 @@ mod tests {
         // Check BM3 + BM4:
         let (elf_bm34, _) = compile_shard_to_elf(3, &funcs, &[2], &ctx, true, None).unwrap();
         let w_bm34 = to_words(&elf_bm34);
-        // BM4: `sub w13, w*, #0x1c` (total_bytes = 12 + 16 = 28 = 0x1c -> imm12 = 0x1c)
+        // BM4 + CX-1: `sub w14, w*, #0x2c` (total_bytes + sub_sp_imm = 12 + 16 + 16 = 44 = 0x2c)
         assert!(
-            w_bm34.iter().any(|&w| (w & 0xFFFF_FC1F) == 0x5100_700D),
-            "BM4: PUSH + MOV + MOV + VPUSH + SUB sp must coalesce into single `sub w13, ..., #0x1c`"
+            w_bm34.iter().any(|&w| (w & 0xFFFF_FC1F) == 0x5100_B00E),
+            "BM4+CX-1: PUSH + MOV + MOV + VPUSH + SUB sp must coalesce into single `sub w14, ..., #0x2c`"
         );
-        // BM3: coalesced load run from `[sp, #16..#20]` hits live `wcache` anchored at `(sp, +16)`
-        // directly via `cmp w17, #0xff8` (`0x713F_E23F`), skipping `flat_read` completely!
+        // BM3 + CX-1: coalesced load run from `[sp, #16..#20]` hits live `wcache` anchored at `(sp, 0)`
+        // directly via `cmp w17, #0xfe8` (`0x713F_A23F`), skipping `flat_read` completely!
         assert!(
-            w_bm34.iter().any(|&w| w == 0x713F_E23F),
-            "BM3: coalesced stack loads after PUSH+VPUSH+SUB must hit live wcache via `cmp w17, #0xff8` (w17 cmps: {:08x?})",
+            w_bm34.iter().any(|&w| w == 0x713F_A23F),
+            "BM3+CX-1: coalesced stack loads after PUSH+VPUSH+SUB must hit live wcache via `cmp w17, #0xfe8` (w17 cmps: {:08x?})",
             w_bm34.iter().copied().filter(|&w| (w & 0xFFC0_03FF) == 0x7100_023F || (w & 0xFFC0_03FF) == 0x7100_021F).collect::<Vec<_>>()
         );
 
@@ -13013,20 +13018,20 @@ mod tests {
             .expect("CI1: plugin must have .bss");
         assert_eq!(bss_sec.align, 4096, "CI1: gSm3dlAotFastEntryCache .bss must be 4096-byte aligned");
 
-        // CI1b: `f_blx` and `f_tail` emit single-branch `eor x12, x3, x11, lsr #32` (0xCA4B_806C),
-        // `cmn x12, x11, lsl #63` (0xAB0B_FD9F), `ccmp w11, #0, #4, eq` (0x7A40_0964), zero `add x10, x10, #0`.
+        // CI1b + CX-2: `f_blx` and `f_tail` emit 2-insn `cmp x3, x11, lsr #32` (0xEB4B_807F),
+        // `ccmp w11, #0, #4, eq` (0x7A40_0964), zero `eor x12` / `add x10, x10, #0`.
         let (elf_blx, _) = compile_shard_to_elf(71, &funcs, &[0], &ctx, true, None).unwrap();
         let w_blx = extract_text(&elf_blx);
-        assert!(w_blx.contains(&0xCA4B_806C), "CI1: inline BLX must emit `eor x12, x3, x11, lsr #32`");
-        assert!(w_blx.contains(&0xAB0B_FD9F), "CI1: inline BLX must emit `cmn x12, x11, lsl #63`");
-        assert!(w_blx.contains(&0x7A40_0964), "CI1: inline BLX must emit `ccmp w11, #0, #4, eq`");
+        assert!(w_blx.contains(&0xEB4B_807F), "CI1+CX-2: inline BLX must emit `cmp x3, x11, lsr #32`");
+        assert!(w_blx.contains(&0x7A40_0964), "CI1+CX-2: inline BLX must emit `ccmp w11, #0, #4, eq`");
+        assert!(!w_blx.contains(&0xCA4B_806C), "CI1+CX-2: inline BLX must drop `eor x12, x3, x11, lsr #32`");
         assert!(!w_blx.contains(&0x9100_014A), "CI1: inline BLX must drop `add x10, x10, :lo12:`");
 
         let (elf_tail, _) = compile_shard_to_elf(72, &funcs, &[1], &ctx, true, None).unwrap();
         let w_tail = extract_text(&elf_tail);
-        assert!(w_tail.contains(&0xCA4B_806C), "CI1: tail-indirect must emit `eor x12, x3, x11, lsr #32`");
-        assert!(w_tail.contains(&0xAB0B_FD9F), "CI1: tail-indirect must emit `cmn x12, x11, lsl #63`");
-        assert!(w_tail.contains(&0x7A40_0964), "CI1: tail-indirect must emit `ccmp w11, #0, #4, eq`");
+        assert!(w_tail.contains(&0xEB4B_807F), "CI1+CX-2: tail-indirect must emit `cmp x3, x11, lsr #32`");
+        assert!(w_tail.contains(&0x7A40_0964), "CI1+CX-2: tail-indirect must emit `ccmp w11, #0, #4, eq`");
+        assert!(!w_tail.contains(&0xCA4B_806C), "CI1+CX-2: tail-indirect must drop `eor x12, x3, x11, lsr #32`");
         assert!(!w_tail.contains(&0x9100_014A), "CI1: tail-indirect must drop `add x10, x10, :lo12:`");
 
         // CI2: `f_streq` fuses both budget checks into `subs w4, w4, #2` (0x7100_0884) and folds
@@ -15492,5 +15497,313 @@ mod tests {
         let ldr_s14 = 0xBD40_02E0u32 | (((crate::abi::OFF_GUEST_VFP / 4) + 14) << 10);
         let s14_loads = hot.iter().filter(|&&w| (w & 0xFFFF_FFE0) == ldr_s14).count();
         assert_eq!(s14_loads, 0, "CW-2: expected 0 hot [x23] reloads of s14, got {s14_loads}");
+    }
+
+    #[test]
+    fn test_batch_cx_sp_anchor_fast_ind_switch_dirty_wzr_csel() {
+        // CX-1 + CX-2 + CX-3 + CX-4:
+        // - fn_cx1: `PUSH {r4-r7, lr}; SUB sp, sp, #304; STR r0, [sp, #0]; STR r1, [sp, #8];
+        //            MOV r2, #0; CMP r0, #0; MOVEQ r4, r2; MOV r3, r2; ADD sp, sp, #304; POP {r4-r7, pc}`
+        //   Verifies:
+        //   1. CX-1 anchors `wcache` at `sp_final` (`offset 0`) even for `sub_sp_imm = 304 > 256`,
+        //      so `[sp, #0]` and `[sp, #8]` hit `wcache` with ZERO negative-offset `sub w9, w17, #imm`.
+        //   2. CX-4 uses `WZR` directly for `MOVEQ r4, r2` (`csel w*, wzr, w*, eq`) and `MOV r3, r2`
+        //      (`str wzr, [x21, #r3]`) with ZERO `[x21]` reloads of unpromoted `r2`.
+        // - fn_cx2: Switch function (`ADD pc, pc, r12, lsl #2`) containing a loop around `BLX r1`
+        //   that leaves `r4, r5` clean after the first call, plus a tail-indirect `BX r2`.
+        //   Verifies:
+        //   3. CX-2 uses 2-insn `cmp x3, x11, lsr #32; ccmp w11, #0, #4, eq` (`0xEB4B_807F` +
+        //      `0x7A40_0964`) with ZERO `eor x9, x3, x11, lsr #32` (`0xCA4B_8069`).
+        //   4. CX-3 enables `call_dirty_in` on switch-containing functions so the second `BLX r1`
+        //      (inside the loop where `r4`/`r5` are clean) skips flushing `r4`/`r5`!
+        let mk = |base: u32, words: &[u32]| -> Vec<IrInsn> {
+            words
+                .iter()
+                .enumerate()
+                .map(|(i, &raw)| IrInsn { pc: base + (i as u32) * 4, raw })
+                .collect()
+        };
+        let pc_cx1 = 0x002E_0900u32;
+        let cx1_words: Vec<u32> = vec![
+            0xE92D_40F0, // push {r4-r7, lr}
+            0xE24D_DF4C, // sub sp, sp, #304 (0x130)
+            0xE58D_0000, // str r0, [sp, #0]
+            0xE58D_1008, // str r1, [sp, #8]
+            0xE59D_4000, // ldr r4, [sp, #0]
+            0xE080_0004, // add r0, r0, r4
+            0xE28D_DF4C, // add sp, sp, #304
+            0xE8BD_80F0, // pop {r4-r7, pc}
+        ];
+        let end_cx1 = pc_cx1 + (cx1_words.len() as u32) * 4;
+        let fn_cx1 = IrFunction {
+            name: "fn_cx1".into(),
+            entry: pc_cx1,
+            symbol: "ExecuteFunction_002E0900".into(),
+            blocks: vec![IrBlock {
+                pc: pc_cx1,
+                end_pc: end_cx1,
+                insns: mk(pc_cx1, &cx1_words),
+                successors: vec![IrEdge {
+                    kind: EdgeKind::Return,
+                    target: None,
+                    site: end_cx1 - 4,
+                    has_cond: false,
+                }],
+            }],
+            dispatch_entries: vec![pc_cx1],
+            resume_entries: vec![],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        let pc_cx4 = 0x002E_0980u32;
+        let mut cx4_words: Vec<u32> = vec![
+            0xE92D_4FF0, // push {r4-r11, lr}
+            0xE12F_FF31, // blx r1 (non-leaf so only 8 callee-saved slots r4..r11 promote; r2/r3 stay unpromoted)
+        ];
+        // Make r4..r11 hot so all 8 promotion slots go to r4..r11, keeping r2 and r3 unpromoted.
+        for _ in 0..4 {
+            cx4_words.extend_from_slice(&[
+                0xE084_4005, // add r4, r4, r5
+                0xE086_6007, // add r6, r6, r7
+                0xE088_8009, // add r8, r8, r9
+                0xE08A_A00B, // add r10, r10, r11
+            ]);
+        }
+        cx4_words.extend_from_slice(&[
+            0xE3A0_2000, // mov r2, #0        (unpromoted -> recent_gpr[2] = WZR)
+            0xE350_0000, // cmp r0, #0
+            0x01A0_4002, // moveq r4, r2      (CX-4: csel w_r4, wzr, w_r4, eq!)
+            0xE1A0_3002, // mov r3, r2        (CX-4: str wzr, [x21, #r3]!)
+            0xE084_4006, // add r4, r4, r6
+            0xE080_0004, // add r0, r0, r4
+            0xE8BD_8FF0, // pop {r4-r11, pc}
+        ]);
+        let end_cx4 = pc_cx4 + (cx4_words.len() as u32) * 4;
+        let resume_cx4 = pc_cx4 + 8;
+        let fn_cx4 = IrFunction {
+            name: "fn_cx4".into(),
+            entry: pc_cx4,
+            symbol: "ExecuteFunction_002E0980".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_cx4,
+                    end_pc: resume_cx4,
+                    insns: mk(pc_cx4, &cx4_words[..2]),
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::IndirectCall, target: None, site: pc_cx4 + 4, has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, target: Some(resume_cx4), site: pc_cx4 + 4, has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: resume_cx4,
+                    end_pc: end_cx4,
+                    insns: mk(resume_cx4, &cx4_words[2..]),
+                    successors: vec![IrEdge {
+                        kind: EdgeKind::Return,
+                        target: None,
+                        site: end_cx4 - 4,
+                        has_cond: false,
+                    }],
+                },
+            ],
+            dispatch_entries: vec![pc_cx4],
+            resume_entries: vec![resume_cx4],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        // CX-2 + CX-3: Function with `ADD pc, pc, r12, lsl #2` switch + two back-to-back `BLX r1`
+        // calls where `r4, r5` are modified before the switch, untouched between BLX #1 and BLX #2,
+        // and read after BLX #2, ending in tail-indirect `BX r2`.
+        let pc_cx2 = 0x002E_0A00u32;
+        let b0_w = [
+            0xE92D_4030u32, // push {r4, r5, lr}
+            0xE284_4001u32, // add r4, r4, #1
+            0xE285_5002u32, // add r5, r5, #2
+            0xE08F_F10Cu32, // add pc, pc, r12, lsl #2
+        ];
+        // Jump table at pc_cx2 + 0x18 (b0_last = +0x0C, +8 = +0x14 -> put NOP at +0x10, cases at +0x14/+0x18)
+        let b0_end = pc_cx2 + 16; // +0x10
+        let c0_pc = pc_cx2 + 20;  // +0x14 (last.pc + 8)
+        let c1_pc = pc_cx2 + 24;  // +0x18
+        let work_pc = pc_cx2 + 28; // +0x1C
+        let r1_pc = work_pc + 4;   // +0x20
+        let r2_pc = r1_pc + 8;     // +0x28
+        let fn_cx2 = IrFunction {
+            name: "fn_cx2".into(),
+            entry: pc_cx2,
+            symbol: "ExecuteFunction_002E0A00".into(),
+            blocks: vec![
+                IrBlock {
+                    pc: pc_cx2,
+                    end_pc: b0_end,
+                    insns: mk(pc_cx2, &b0_w),
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::SwitchCase, target: Some(c0_pc), site: b0_end - 4, has_cond: false },
+                        IrEdge { kind: EdgeKind::SwitchCase, target: Some(c1_pc), site: b0_end - 4, has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: c0_pc,
+                    end_pc: c1_pc,
+                    insns: mk(c0_pc, &[0xEA00_0000]), // b work_pc
+                    successors: vec![IrEdge { kind: EdgeKind::Branch, target: Some(work_pc), site: c0_pc, has_cond: false }],
+                },
+                IrBlock {
+                    pc: c1_pc,
+                    end_pc: work_pc,
+                    insns: mk(c1_pc, &[0xEAFF_FFFF]), // b work_pc (dummy branch)
+                    successors: vec![IrEdge { kind: EdgeKind::Branch, target: Some(work_pc), site: c1_pc, has_cond: false }],
+                },
+                IrBlock {
+                    pc: work_pc,
+                    end_pc: r1_pc,
+                    insns: mk(work_pc, &[0xE12F_FF31]), // blx r1 (call #1: flushes dirty r4/r5)
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::IndirectCall, target: None, site: work_pc, has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, target: Some(r1_pc), site: work_pc, has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: r1_pc,
+                    end_pc: r2_pc,
+                    insns: mk(r1_pc, &[
+                        0xE280_0001, // add r0, r0, #1 (r4/r5 remain CLEAN!)
+                        0xE12F_FF31, // blx r1 (call #2: CX-3 must NOT flush clean r4/r5!)
+                    ]),
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::IndirectCall, target: None, site: r1_pc + 4, has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, target: Some(r2_pc), site: r1_pc + 4, has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: r2_pc,
+                    end_pc: r2_pc + 16,
+                    insns: mk(r2_pc, &[
+                        0xE084_0005, // add r0, r4, r5
+                        0xE8BD_4030, // pop {r4, r5, lr}
+                        0xE12F_FF12, // bx r2 (tail indirect -> CX-2)
+                    ]),
+                    successors: vec![IrEdge { kind: EdgeKind::IndirectBranch, target: None, site: r2_pc + 8, has_cond: false }],
+                },
+            ],
+            dispatch_entries: vec![pc_cx2],
+            resume_entries: vec![r1_pc, r2_pc],
+            direct_calls: vec![],
+            can_be_indirect_target: true,
+        };
+
+        let funcs = vec![fn_cx1, fn_cx2, fn_cx4];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let mut cfg = EmitConfig::default();
+        cfg.omit_cpp_wrapper = true;
+        let ctx = ShardContext {
+            cfg,
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let extract_text = |elf: &[u8]| -> Vec<u32> {
+            let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+            let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+            let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+            let mut words = Vec::new();
+            for sec in 0..shnum {
+                let off = shoff + sec * shentsize;
+                let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+                let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+                if sh_type == 1 && (sh_flags & 4) != 0 {
+                    let s_off = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+                    let s_sz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+                    words.extend(
+                        elf[s_off..s_off + s_sz]
+                            .chunks_exact(4)
+                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                    );
+                }
+            }
+            words
+        };
+
+        // 1. Check CX-1 on fn_cx1.
+        let (elf1, _) = compile_shard_to_elf(98, &funcs, &[0], &ctx, true, None).unwrap();
+        let w1 = extract_text(&elf1);
+        let ret1 = w1.iter().position(|&w| w == 0xD65F_03C0).expect("expected ret in fn_cx1");
+        let hot1 = &w1[..ret1];
+        // CX-1: Zero `sub w9, w17, #imm` negative-offset wcache checks!
+        assert!(
+            !hot1.iter().any(|&w| (w & 0xFF80_03FF) == 0x5100_0229),
+            "CX-1: anchored PUSH+SUB sp #304 must use positive-delta wcache hits with 0 `sub w9, w17, #imm`"
+        );
+        // CX-1: `str w*, [x*, #0]` / `[x*, #8]` hit wcache (`cmp w17, #4084` = 0x713F_D23F)
+        assert!(
+            hot1.iter().any(|&w| (w & 0xFFC0_03FF) == 0x7100_023F),
+            "CX-1: expected positive-delta `cmp w17, #...` wcache hit for [sp, #0/#8] after SUB sp #304"
+        );
+
+        // 1b. Check CX-4 on fn_cx4.
+        let (elf4, _) = compile_shard_to_elf(97, &funcs, &[2], &ctx, true, None).unwrap();
+        let w4 = extract_text(&elf4);
+        let ret4 = w4.iter().position(|&w| w == 0xD65F_03C0).expect("expected ret in fn_cx4");
+        let hot4 = &w4[..ret4];
+        // CX-4: Direct `csel w*, wzr, w*, eq` (`(w & 0xFFE0_FFE0) == 0x1A80_03E0`) & `str wzr, [x21, #r3]`
+        assert!(
+            hot4.iter().any(|&w| (w & 0xFFE0_FFE0) == 0x1A80_03E0),
+            "CX-4: expected `csel w*, wzr, w*, eq` for MOVEQ r4, r2 when recent_gpr[2]==WZR"
+        );
+        let str_wzr_r3 = 0xB900_02BFu32 | (((crate::abi::OFF_STATE_R / 4) + 3) << 10);
+        assert!(
+            hot4.contains(&str_wzr_r3),
+            "CX-4: expected `str wzr, [x21, #r3]` for MOV r3, r2 when recent_gpr[2]==WZR"
+        );
+        let ldr_r2 = 0xB940_02A0u32 | (((crate::abi::OFF_STATE_R / 4) + 2) << 10);
+        assert_eq!(
+            hot4.iter().filter(|&&w| (w & 0xFFFF_FFE0) == ldr_r2).count(),
+            0,
+            "CX-4: expected 0 hot [x21] reloads of zeroed r2"
+        );
+
+        // 2. Check CX-2 & CX-3 on fn_cx2.
+        let (elf2, _) = compile_shard_to_elf(99, &funcs, &[1], &ctx, true, None).unwrap();
+        let w2 = extract_text(&elf2);
+        // CX-2: 0 `eor x9, x3, x11, lsr #32` (0xCA4B_8069), >=3 `cmp x3, x11, lsr #32` (0xEB4B_807F)
+        // + >=3 `ccmp w11, #0, #4, eq` (0x7A40_0964) across 2 BLX + 1 tail-indirect BX!
+        assert!(
+            !w2.contains(&0xCA4B_8069),
+            "CX-2: expected 0 `eor x9, x3, x11, lsr #32` in inline indirect probes"
+        );
+        let ccmp_cnt = w2.iter().filter(|&&w| w == 0x7A40_0964).count();
+        assert!(
+            ccmp_cnt >= 3,
+            "CX-2: expected >=3 `ccmp w11, #0, #4, eq` across 2 BLX + 1 BX tail-indirect, got {ccmp_cnt}"
+        );
+        // CX-3: Count `stp w*, w*, [x21, #(OFF_STATE_R + 16)]` (`r4, r5` flush):
+        // Call #1 flushes dirty r4/r5, epilogue/tail flushes r4/r5, but Call #2 skips flushing clean r4/r5!
+        let stp_r4_r5_imm = ((crate::abi::OFF_STATE_R / 4) + 4) << 15;
+        let blx_sites: Vec<usize> = w2
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &w)| if w == 0xD63F_0200 { Some(i) } else { None })
+            .collect();
+        assert_eq!(blx_sites.len(), 2, "expected 2 inline `blr x16` sites in fn_cx2");
+        let between_blx = &w2[blx_sites[0] + 1..blx_sites[1]];
+        let flush_r4_r5_between = between_blx
+            .iter()
+            .filter(|&&w| (w & 0xFFFF_83E0) == (0x2900_02A0 | stp_r4_r5_imm))
+            .count();
+        assert_eq!(
+            flush_r4_r5_between, 0,
+            "CX-3: clean r4/r5 in switch function must not be flushed before Call #2 (found {flush_r4_r5_between})"
+        );
     }
 }

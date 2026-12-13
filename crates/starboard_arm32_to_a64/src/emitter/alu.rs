@@ -1038,18 +1038,22 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if let Some(wp) = self.plan.reg_map[rd as usize] {
                 let wp = wp as u32;
                 if opcode == 0xD {
-                    let wm = self.reg_or_load(10, rm, pc);
+                    let wm = self.reg_or_load_store_src(10, rm, pc, true, false, true);
                     self.hot().csel_w(wp, wm, wp, a64_cond);
                     return true;
                 }
                 if opcode == 0xF {
-                    let wm = self.reg_or_load(10, rm, pc);
+                    let wm = self.reg_or_load_store_src(10, rm, pc, true, false, true);
                     self.hot().csinv_w(wp, wp, wm, inv_cond);
                     return true;
                 }
             } else if opcode == 0xF {
-                let src_rm = self.reg_or_load(10, rm, pc);
-                let old_rd = if rm == rd { src_rm } else { self.reg_or_load(11, rd, pc) };
+                let src_rm = self.reg_or_load_store_src(10, rm, pc, true, false, true);
+                let old_rd = if rm == rd {
+                    src_rm
+                } else {
+                    self.reg_or_load_store_src(11, rd, pc, true, false, true)
+                };
                 self.hot().csinv_w(12, old_rd, src_rm, inv_cond);
                 self.hot().str_w(12, 21, OFF_STATE_R + (rd as u32) * 4);
                 return true;
@@ -1058,13 +1062,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let (old_rd_unprom, cand_dst) = if self.plan.reg_map[rd as usize].is_none() {
             if self.recent_gpr[rd as usize] == 12 {
                 (12u32, 11u32)
+            } else if self.recent_gpr[rd as usize] == 31 {
+                (WZR, 12u32)
             } else {
                 (self.reg_or_load(11, rd, pc), 12u32)
             }
         } else {
             (0u32, 12u32)
         };
-        let src_rm = self.reg_or_load(10, rm, pc);
+        let src_rm = if opcode == 0xD && unshifted {
+            self.reg_or_load_store_src(10, rm, pc, true, false, true)
+        } else {
+            self.reg_or_load(10, rm, pc)
+        };
         let sh = shift_from_u32(shift_type);
         let cand = if opcode == 0xD {
             if unshifted {
@@ -1291,6 +1301,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     if d.op == 0xD && unshifted {
                         if let Some(h) = this.plan.reg_map[rm as usize] {
                             return h as u32;
+                        }
+                        if rm < 15 && this.recent_gpr[rm as usize] == 31 {
+                            return WZR;
                         }
                         let src_rm = this.reg_or_load_ro(out_w, rm, pc);
                         if src_rm != out_w {
@@ -1663,13 +1676,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 let sh = shift_from_u32(shift_type);
                 if opcode == 0xD {
-                    let src_rm = self.reg_or_load_ro_w12(10, rm, pc);
                     if shift_type == 0 && amount == 0 {
+                        let src_rm = if !setflags {
+                            self.reg_or_load_store_src(10, rm, pc, true, true, true)
+                        } else {
+                            self.reg_or_load_ro_w12(10, rm, pc)
+                        };
                         self.emit_store_guest_reg(src_rm, rd);
                         if setflags {
                             self.emit_set_logical_flags(Some(src_rm), CarryMode::Old, 11, req_flags, false, pc);
                         }
                     } else {
+                        let src_rm = self.reg_or_load_ro_w12(10, rm, pc);
                         let dst = self.dst_reg(12, rd);
                         match shift_type {
                             0 => self.hot().lsl_w_imm(dst, src_rm, amount),

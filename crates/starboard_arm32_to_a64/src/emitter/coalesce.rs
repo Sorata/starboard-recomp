@@ -6587,14 +6587,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let fail_lbl = self.new_label();
 
         let base = self.reg_or_load(9, 13, push_insn.pc);
-        let addr_w = if sub_sp_imm > 0 {
-            self.hot().sub_w_imm(13, base, total_bytes);
-            self.hot().sub_w_imm(14, base, total_bytes + sub_sp_imm);
-            13u32
-        } else {
-            self.hot().sub_w_imm(14, base, total_bytes);
-            14u32
-        };
         let seed_wcache = self.plan.wcache_fp_reg.is_some()
             && sub_sp_imm <= 4095
             && (self.wcache_seed_pcs.contains(&push_insn.pc)
@@ -6604,9 +6596,25 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && sub_sp_imm <= 4095
             && (self.rcache_seed_pcs.contains(&push_insn.pc)
                 || self.rcache_seed_pcs.contains(&vpush_insn.pc));
-        let (fp_reg, base_ptr) = if seed_wcache {
+        // CX-1: Anchor `wcache`/`rcache` at `sp_final` (`offset 0`) for typical frames so
+        // subsequent `[sp, #off]` local accesses use 2-insn positive-delta checks and never
+        // miss `wcache` when `sub_sp_imm > 256`.
+        let anchor_final = sub_sp_imm > 0 && sub_sp_imm <= 512 && (seed_wcache || seed_rcache);
+        let addr_w = if anchor_final {
+            self.hot().sub_w_imm(14, base, total_bytes + sub_sp_imm);
+            14u32
+        } else if sub_sp_imm > 0 {
+            self.hot().sub_w_imm(13, base, total_bytes);
+            self.hot().sub_w_imm(14, base, total_bytes + sub_sp_imm);
+            13u32
+        } else {
+            self.hot().sub_w_imm(14, base, total_bytes);
+            14u32
+        };
+        let resolve_span = if anchor_final { total_bytes + sub_sp_imm } else { total_bytes };
+        let (fp_reg, mut base_ptr) = if seed_wcache {
             let fp_c = self.plan.wcache_fp_reg.unwrap() as u32;
-            let (fp_r, ptr_r) = self.emit_write_page_resolve_into(addr_w, total_bytes, slow_lbl, fp_c, 17);
+            let (fp_r, ptr_r) = self.emit_write_page_resolve_into(addr_w, resolve_span, slow_lbl, fp_c, 17);
             let bp = if let Some(ptr_c) = self.plan.wcache_ptr_reg {
                 self.hot().add_x_uxtw(ptr_c as u32, ptr_r, 17, 0);
                 ptr_c as u32
@@ -6616,13 +6624,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             };
             (fp_r, bp)
         } else if seed_rcache {
-            let (fp_r, ptr_r) = self.emit_write_page_resolve_into(addr_w, total_bytes, slow_lbl, 0, 16);
+            let (fp_r, ptr_r) = self.emit_write_page_resolve_into(addr_w, resolve_span, slow_lbl, 0, 16);
             self.hot().add_x_uxtw(15, ptr_r, 16, 0);
             (fp_r, 15u32)
         } else {
             let (fp_r, ptr_r) = self.emit_write_page_resolve(addr_w, total_bytes, slow_lbl, 0);
             self.hot().add_x_uxtw(12, ptr_r, 10, 0);
             (fp_r, 12u32)
+        };
+        let store_bias: i32 = if anchor_final {
+            if (sub_sp_imm & 15) == 0 && sub_sp_imm + total_bytes <= 256 {
+                sub_sp_imm as i32
+            } else {
+                self.hot().add_x_imm(12, base_ptr, sub_sp_imm);
+                base_ptr = 12;
+                0
+            }
+        } else {
+            0
         };
 
         let vfp_map = self.plan.vfp_map;
@@ -6642,7 +6661,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 && (0..8).all(|j| vfp_map[first + idx + j].is_none())
             {
                 self.hot().ldp_q(0, 1, 10, (idx * 4) as i32);
-                self.hot().stp_q(0, 1, base_ptr, (idx * 4) as i32);
+                self.hot().stp_q(0, 1, base_ptr, store_bias + (idx * 4) as i32);
                 idx += 8;
                 continue;
             }
@@ -6652,7 +6671,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 && (0..4).all(|j| vfp_map[first + idx + j].is_none())
             {
                 self.hot().ldr_q(0, 10, (idx * 4) as u32);
-                self.hot().str_q(0, base_ptr, (idx * 4) as u32);
+                self.hot().str_q(0, base_ptr, (store_bias + (idx * 4) as i32) as u32);
                 idx += 4;
                 continue;
             }
@@ -6660,7 +6679,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let l1 = l0 + 1;
             if vfp_map[l0].is_none() && vfp_map[l1].is_none() {
                 self.hot().ldp_s(0, 1, 23, (OFF_GUEST_VFP + (l0 as u32) * 4) as i32);
-                self.hot().stp_s(0, 1, base_ptr, (idx * 4) as i32);
+                self.hot().stp_s(0, 1, base_ptr, store_bias + (idx * 4) as i32);
             } else {
                 let s0 = if let Some(s) = vfp_map[l0] {
                     s as u32
@@ -6674,7 +6693,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.hot().ldr_s(1, 23, OFF_GUEST_VFP + (l1 as u32) * 4);
                     1
                 };
-                self.hot().stp_s(s0, s1, base_ptr, (idx * 4) as i32);
+                self.hot().stp_s(s0, s1, base_ptr, store_bias + (idx * 4) as i32);
             }
             idx += 2;
         }
@@ -6686,13 +6705,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.hot().ldr_s(0, 23, OFF_GUEST_VFP + (l0 as u32) * 4);
                 0
             };
-            self.hot().str_s(s0, base_ptr, (idx * 4) as u32);
+            self.hot().str_s(s0, base_ptr, (store_bias + (idx * 4) as i32) as u32);
         }
 
         let mut i = 0usize;
         while i < gpr_count {
             let r0 = gprs[i];
-            let off = (vfp_bytes as i32) + (i * 4) as i32;
+            let off = store_bias + (vfp_bytes as i32) + (i * 4) as i32;
             if i + 7 < gpr_count
                 && (off & 15) == 0
                 && (r0 & 3) == 0
@@ -6759,11 +6778,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         self.emit_store_guest_reg(14, 13);
         self.emit_write_gen_update(fp_reg, (gpr_count + vfp_words) as u32, done_lbl, true);
+        let post_cache_off = if anchor_final { 0 } else { sub_sp_imm as i32 };
         if seed_wcache {
-            self.wcache = Some((13, sub_sp_imm as i32));
+            self.wcache = Some((13, post_cache_off));
             self.wcache_gen_stamped = self.in_cond_depth == 0;
         } else if seed_rcache {
-            self.rcache = Some((13, sub_sp_imm as i32));
+            self.rcache = Some((13, post_cache_off));
         }
 
         // Cold slow fallback: exact sequential PUSH then VPUSH (+ optional SUB sp) replay

@@ -2011,8 +2011,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.obj.ldp_x(11, 12, 13, 0);
                     self.obj.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
                     self.obj.csel_x(11, 11, 12, CC_EQ);
-                    self.obj.eor_x_sh(12, 3, 11, ShiftKind::Lsr, 32);
-                    self.obj.cmn_x_sh(12, 11, ShiftKind::Lsl, 63);
+                    self.obj.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
                     self.obj.ccmp_w_imm(11, 0, 4, CC_EQ);
                     self.obj.b_cond_lbl(CC_EQ, ti_miss);
                     self.obj.mov_w(0, WZR);
