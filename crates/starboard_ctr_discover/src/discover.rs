@@ -540,6 +540,11 @@ fn compute_successors(
             if let Some(t) = item.branch_target(pc) {
                 edges.push(AotEdge { site: pc, kind: "direct_call", target: Some(t), condition: cond, value: None });
             }
+            // A call to an inline-argument callee resumes past the argument word.
+            if let Some(r) = lr_ret {
+                edges.push(AotEdge { site: pc, kind: "resume", target: Some(r), condition: cond, value: None });
+                return edges;
+            }
             let fallthrough_is_lit = cond.is_none()
                 && img.pc_to_slot(fallthrough).map_or(false, |s| literal_data[s]);
             if !fallthrough_is_lit {

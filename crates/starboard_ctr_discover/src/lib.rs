@@ -375,4 +375,25 @@ mod tests {
         assert_eq!(c.origin, "thumb_call");
         assert!(prog.functions.iter().any(|f| f.entry == 0x0010_0010), "F is still a function");
     }
+
+    /// A call to a function that reads the word after the call (`LDR Rt, [LR], #4`)
+    /// resumes past that word, which is not decoded as code.
+    #[test]
+    fn inline_argument_calls_resume_past_the_argument() {
+        let prog = discover_words(&[
+            0xE92D_4010, // 0x00: push {r4, lr}
+            0xEB00_0003, // 0x04: bl 0x100018
+            0x806D_B6DB, // 0x08: the argument word (decodes as nothing)
+            0xE3A0_0007, // 0x0C: mov r0, #7
+            0xE8BD_8010, // 0x10: pop {r4, pc}
+            0xE1A0_0000, // 0x14
+            0xE49E_1004, // 0x18: ldr r1, [lr], #4
+            0xE12F_FF1E, // 0x1C: bx lr
+        ]);
+        let call = prog.blocks.iter().find(|b| b.pc <= 0x0010_0004 && 0x0010_0004 < b.end_pc).expect("the call block");
+        assert!(call.successors.iter().any(|e| e.kind == "resume" && e.target == Some(0x0010_000C)), "{:?}", call.successors);
+        assert!(prog.blocks.iter().any(|b| b.pc == 0x0010_000C), "no block after the argument word");
+        assert!(!prog.blocks.iter().any(|b| b.pc <= 0x0010_0008 && 0x0010_0008 < b.end_pc), "the argument word became code");
+        assert!(prog.functions.iter().all(|f| f.unresolved_static_edges.is_empty()));
+    }
 }

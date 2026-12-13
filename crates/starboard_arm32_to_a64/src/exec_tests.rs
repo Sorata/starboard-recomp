@@ -3572,6 +3572,41 @@ fn translated_str_pc_at_a_block_end_falls_through() {
     }
 }
 
+/// A call to a helper that reads the word after its call site (`LDR Rt, [LR], #4`, the
+/// RVCT floating-point compare helpers) continues after that word: the helper returns to
+/// the call + 8, where discovery has the caller's next block.
+#[test]
+fn translated_inline_argument_call_resumes_past_the_word() {
+    let _exclusive = exclusive();
+    use starboard_ctr_discover::discover::discover_program;
+    // push {r4, lr}; bl H; .word 0x806DB6DB; mov r0, #7; pop {r4, pc}; nop
+    // H: ldr r1, [lr], #4; bx lr
+    let code: [u32; 8] = [0xE92D_4010, 0xEB00_0003, 0x806D_B6DB, 0xE3A0_0007, 0xE8BD_8010, 0xE1A0_0000, 0xE49E_1004, 0xE12F_FF1E];
+    let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut exheader = vec![0u8; 0x400];
+    exheader[0x10..0x14].copy_from_slice(&PROGRAM_BASE.to_le_bytes());
+    exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+    exheader[0x18..0x1C].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    let (program, _) = discover_program(&bytes, &exheader, "title").unwrap();
+    let funcs = crate::ir::build_ir_from_program(&program, &bytes, None, &HashSet::new());
+    let mut m = Machine::new_with_code(&funcs, true, Some((PROGRAM_BASE, &bytes))).expect("the program compiles");
+    let (mut code_page, mut code_pages) = (vec![0u8; 4096], Vec::new());
+    code_page[..bytes.len()].copy_from_slice(&bytes);
+    m.map_read_only(PROGRAM_BASE, &mut code_page, &mut code_pages);
+    let mut host = vec![0u8; 0x8000];
+    let mut pages = Vec::new();
+    m.map_region(FUZZ_GUEST, &mut host, &mut pages);
+    let mut start = [0u32; 16];
+    start[13] = FUZZ_GUEST + 0x7F00;
+    m.set_start(&start, [false; 4], &[0u32; 32]);
+    let misc_before = MISC_CALLS.load(Ordering::Relaxed);
+    m.run(PROGRAM_BASE, FZ);
+    REGION_LEN.store(0, Ordering::Relaxed);
+    let got: [u32; 15] = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 15) }.try_into().unwrap();
+    assert_eq!(MISC_CALLS.load(Ordering::Relaxed), misc_before, "the run stopped at an address without code");
+    assert_eq!((got[0], got[1]), (7, 0x806D_B6DB), "registers {got:08x?}");
+}
+
 /// Runs `code` natively only (no reference model): whether it called the runtime's misc
 /// helper (the stub, which leaves the instruction undone).
 fn asks_the_runtime(code: &[u32], start: &[u32; 16], host: &mut Vec<u8>) -> bool {

@@ -154,6 +154,17 @@ fn static_register_before(
     None
 }
 
+/// A function that starts with `LDR Rt, [LR], #4` reads the word after its call site
+/// and returns past it (the RVCT floating-point compare helpers that SM3DL, A Link
+/// Between Worlds and Luigi's Mansion call with a condition mask after the `BL`).
+pub(crate) fn inline_argument_callee(img: &CodeImage, target: u32) -> bool {
+    img.pc_to_slot(target).map_or(false, |s| {
+        let raw = img.words[s];
+        let rt = (raw >> 12) & 15;
+        (raw & 0xFFFF_0FFF) == 0xE49E_0004 && rt != 14 && rt != 15
+    })
+}
+
 struct WalkResult {
     reachable: Vec<bool>,
     unknown_stops: Vec<bool>,
@@ -297,6 +308,14 @@ fn walk_cfg(img: &CodeImage, entries: &[u32], literal_data: &[bool]) -> WalkResu
                     if let Some(t) = item.branch_target(pc) {
                         if (t & 3) == 0 {
                             try_enqueue(t, true, img, literal_data, &mut control_targets, &mut block_starts, &mut queue);
+                        }
+                        // The callee takes the word after the call as its argument and
+                        // returns past it: the call resumes at pc + 8.
+                        if item.is_always() && inline_argument_callee(img, t) {
+                            let ret = pc.wrapping_add(8);
+                            explicit_lr_returns.insert(pc, ret);
+                            try_enqueue(ret, false, img, literal_data, &mut control_targets, &mut block_starts, &mut queue);
+                            break;
                         }
                     }
                     if let Some(fs) = img.pc_to_slot(fallthrough) {
