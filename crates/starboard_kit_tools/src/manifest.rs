@@ -134,11 +134,44 @@ fn parse_segment(exheader: &[u8], off: usize, name: &str) -> Result<Seg, String>
     Ok(seg)
 }
 
+/// SMDH flags (u32 at 0x2028) bit 12: the title runs only on a New 3DS (Azahar's
+/// `AppLoader_NCCH::IsN3DSExclusive` reads the same bit).
+const SMDH_FLAG_NEW_3DS_EXCLUSIVE: u64 = 0x1000;
+
+/// Whether the title's icon (`exefs/icon`, an SMDH) marks it as running only on a New 3DS.
+/// Without an icon file the title counts as one for every 3DS.
+fn new_3ds_exclusive(exefs_dir: Option<&Path>) -> bool {
+    let Some(smdh) = exefs_dir.and_then(|dir| fs::read(dir.join("icon")).ok()) else {
+        return false;
+    };
+    smdh.len() >= 0x202C
+        && &smdh[0..4] == b"SMDH"
+        && u32_le(&smdh, 0x2028).is_ok_and(|flags| flags & SMDH_FLAG_NEW_3DS_EXCLUSIVE != 0)
+}
+
 /// The process's memory layout from the exheader's Old 3DS system mode (bits 4-7 of byte
-/// 0x20E, ARM11 flag0). Byte 0x20D holds the New 3DS system mode, which is not used: the
-/// runtime reports an Old 3DS (as Azahar does with its New 3DS setting off), and a title with a
-/// New 3DS mode also has an Old 3DS mode (Luigi's Mansion: New 3DS 1, Old 3DS 0).
-fn ctr_memory_layout(exheader: &[u8]) -> Result<(u64, u64, u64, u64), String> {
+/// 0x20E, ARM11 flag0). A title for every 3DS gets it even when byte 0x20D holds a New 3DS
+/// system mode: the runtime reports an Old 3DS (as Azahar does with its New 3DS setting off),
+/// and such a title also has an Old 3DS mode (Luigi's Mansion: New 3DS 1, Old 3DS 0).
+/// A title that runs only on a New 3DS gets its New 3DS mode: 1 (124 MB, memory mode 6).
+/// Xenoblade Chronicles 3D has Old 3DS mode 0 (64 MB) and plans its heap for 124 MB: with
+/// 64 MB its first heap allocation asks for a negative size.
+fn ctr_memory_layout(exheader: &[u8], new_3ds_only: bool) -> Result<(u64, u64, u64, u64), String> {
+    if new_3ds_only {
+        match exheader[0x20D] & 0xF {
+            0 => {}
+            1 => {
+                let (app, sys, base) = CTR_MEMORY_REGION_SIZES[6];
+                return Ok((6, app, sys, base));
+            }
+            // 178 MB does not fit below the I/O area from the linear heap base 0x14000000.
+            other => {
+                return Err(format!(
+                    "unsupported New 3DS memory mode {other} (a developer mode)"
+                ))
+            }
+        }
+    }
     let memory_mode = (exheader[0x20E] >> 4) as usize;
     if memory_mode >= CTR_MEMORY_REGION_SIZES.len() {
         return Err(format!("unsupported CTR memory mode {memory_mode}"));
@@ -231,7 +264,8 @@ pub fn build_process_manifest(
         return Err("process name in ExHeader is not ASCII".into());
     }
     let title_id = u64_le(&exheader, 0x200)?;
-    let (memory_mode, app_memory, system_memory, base_memory) = ctr_memory_layout(&exheader)?;
+    let (memory_mode, app_memory, system_memory, base_memory) =
+        ctr_memory_layout(&exheader, new_3ds_exclusive(exefs_dir))?;
     let initial_commit = text_pages + ro_pages + data_mapped_size + stack_size;
     let priority = exheader[0x20F] as u64;
 
@@ -497,21 +531,58 @@ mod tests {
         exheader
     }
 
+    fn ctr_memory_layout_o3ds(exheader: &[u8]) -> Result<(u64, u64, u64, u64), String> {
+        ctr_memory_layout(exheader, false)
+    }
+
+    #[test]
+    fn a_title_only_for_the_new_3ds_gets_its_new_3ds_memory_mode() {
+        let new_prod = Ok((6, 0x07C0_0000, 0x0640_0000, 0x0200_0000));
+        // Xenoblade Chronicles 3D: New 3DS mode 1, Old 3DS mode 0, SMDH flag 0x1000.
+        assert_eq!(ctr_memory_layout(&exheader_with_modes(1, 0x04), true), new_prod);
+        // New 3DS mode 0 (legacy): the Old 3DS mode.
+        let dev1 = Ok((2, 0x0600_0000, 0x00C0_0000, 0x0140_0000));
+        assert_eq!(ctr_memory_layout(&exheader_with_modes(0, 0x24), true), dev1);
+        assert_eq!(
+            ctr_memory_layout(&exheader_with_modes(2, 0x04), true),
+            Err("unsupported New 3DS memory mode 2 (a developer mode)".to_string())
+        );
+
+        // The flag comes from the SMDH icon in the ExeFS directory.
+        let dir = std::env::temp_dir().join(format!("sb-n3ds-flag-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(!new_3ds_exclusive(None));
+        assert!(!new_3ds_exclusive(Some(&dir)), "no icon file");
+        let mut smdh = vec![0u8; 0x36C0];
+        smdh[0..4].copy_from_slice(b"SMDH");
+        // Smash Bros., Monster Hunter 4 Ultimate, Luigi's Mansion: flags without bit 12.
+        smdh[0x2028..0x202C].copy_from_slice(&0x05C5u32.to_le_bytes());
+        fs::write(dir.join("icon"), &smdh).unwrap();
+        assert!(!new_3ds_exclusive(Some(&dir)));
+        smdh[0x2028..0x202C].copy_from_slice(&0x11C5u32.to_le_bytes());
+        fs::write(dir.join("icon"), &smdh).unwrap();
+        assert!(new_3ds_exclusive(Some(&dir)));
+        smdh[0..4].copy_from_slice(b"XXXX");
+        fs::write(dir.join("icon"), &smdh).unwrap();
+        assert!(!new_3ds_exclusive(Some(&dir)), "not an SMDH");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn memory_layout_uses_the_old_3ds_system_mode() {
         let prod = Ok((0, 0x0400_0000, 0x02C0_0000, 0x0140_0000));
         let dev1 = Ok((2, 0x0600_0000, 0x00C0_0000, 0x0140_0000));
         let dev4 = Ok((5, 0x0200_0000, 0x04C0_0000, 0x0140_0000));
         // SM3DL and A Link Between Worlds: both modes 0, affinity mask 1.
-        assert_eq!(ctr_memory_layout(&exheader_with_modes(0, 0x04)), prod);
+        assert_eq!(ctr_memory_layout_o3ds(&exheader_with_modes(0, 0x04)), prod);
         // Luigi's Mansion: New 3DS mode 1 (124 MB) next to Old 3DS mode 0.
-        assert_eq!(ctr_memory_layout(&exheader_with_modes(1, 0x04)), prod);
+        assert_eq!(ctr_memory_layout_o3ds(&exheader_with_modes(1, 0x04)), prod);
         // The low bits of flag0 (ideal processor, affinity mask) are not part of the mode.
-        assert_eq!(ctr_memory_layout(&exheader_with_modes(0, 0x2F)), dev1);
-        assert_eq!(ctr_memory_layout(&exheader_with_modes(2, 0x50)), dev4);
-        let unused = ctr_memory_layout(&exheader_with_modes(0, 0x10));
+        assert_eq!(ctr_memory_layout_o3ds(&exheader_with_modes(0, 0x2F)), dev1);
+        assert_eq!(ctr_memory_layout_o3ds(&exheader_with_modes(2, 0x50)), dev4);
+        let unused = ctr_memory_layout_o3ds(&exheader_with_modes(0, 0x10));
         assert_eq!(unused, Err("unused CTR memory mode 1".to_string()));
-        let mode8 = ctr_memory_layout(&exheader_with_modes(0, 0x80));
+        let mode8 = ctr_memory_layout_o3ds(&exheader_with_modes(0, 0x80));
         assert_eq!(mode8, Err("unsupported CTR memory mode 8".to_string()));
     }
 }
