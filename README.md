@@ -1,56 +1,47 @@
-# `rust_aot` — Zero-Dependency ARM32 → AArch64 Direct ELF64 AOT Compiler Workspace
+<p align="center">
+  <img src="docs/img/banner.svg" alt="starboard-recomp" width="100%" />
+</p>
 
-All crates in this workspace use **only the Rust standard library (`std`)** — zero `crates.io` dependencies, zero Capstone, zero Python, and zero GNU `as` — and are kept strictly game-agnostic so they can later be extracted into a shared `starboard-nx/starboard-aot` repository across future Nintendo 3DS → Switch ports (with Crate 1 reusable across Wii/GC/other Switch ports as well).
+# starboard-recomp
 
-## Workspace Crates
+Static ARM32-to-AArch64 recompiler and packaging tools for Nintendo Switch ports in [Starboard](https://github.com/starboard-nx).
 
-| Crate | Binaries | Role |
-|---|---|---|
-| `crates/starboard_a64_elf` | `starboard-a64-as` | Pure-Rust AArch64 instruction encoder, programmatic `A64ObjectBuilder`, DWARF `.eh_frame` CIE/FDE writer, ELF64 relocatable `.o` writer, and GNU `as` `.S` frontend |
-| `crates/starboard_arm32` | — | Pure-bitfield ARMv6/ARMv7/VFPv2/VFPv3 instruction decoder & SHA-256 |
-| `crates/starboard_ctr_discover` | `starboard-ctr-discover` | 3DS ExHeader + `code.bin` CFG, switch-table, literal, and function-closure recovery + exact `aot_program.json` / `functions.json` / `inventory.csv` writers |
-| `crates/starboard_arm32_to_a64` | `sm3dl-aot-gen` | Full ARM32 → AArch64 static AOT compiler emitting ELF64 `.o` shards directly in parallel (`std::thread::scope`), portable C++20 shards (`--emit-cpp`), optional `--aot-sample-profile` instrumentation, and the C++ dispatch registry & manifest |
-| `crates/starboard_kit_tools` | `starboard-kit-tools` | Pure-Rust build-kit CLI (`extract-dump`, `runtime-fingerprint`, `generated-digest`, `process-manifest`, `patch-unwind`, `ninja-progress`) |
+## Crates
 
-## Building & Testing
+| Crate | Description |
+| --- | --- |
+| `starboard_arm32` | ARMv6K / ARM32 and VFPv2 instruction decoder |
+| `starboard_ctr_discover` | 3DS ExHeader parser, CFG discovery, and jump-table recovery |
+| `starboard_arm32_to_a64` | ARM32-to-AArch64 code generator and optimizer |
+| `starboard_a64_elf` | AArch64 assembler, ELF64 object emitter, and Switch module linker |
+| `starboard_kit_tools` | Title extractor, icon/packaging helpers, and end-user setup CLI |
+
+## Building
 
 ```bash
-bash kit/build-rust-aot.sh --strip
-cargo test --manifest-path tools/sm3dl/native_a32_runtime/rust_aot/Cargo.toml
+cargo test --release
+cargo build --release
 ```
 
-Release binaries are written to `target/release/`:
-- `target/release/sm3dl-aot-gen` — one-shot discover + direct ELF64 `.o` shard compiler (also supports `--emit-cpp` for portable C++20 shards and `--program`/`--selection` JSON inputs)
-- `target/release/starboard-kit-tools` — pure-Rust build-kit helper CLI (dump extraction, SHA-256 fingerprinting, process manifest, libgcc unwind patching, ninja progress)
-- `target/release/starboard-ctr-discover` — standalone 3DS CFG/function discovery CLI
-- `target/release/starboard-a64-as` — standalone AArch64 `.S` → `.o` assembler
+To build a title-specific setup binary:
 
-## Usage
-
-### One-shot 3DS ROM → ELF64 `.o` shards
 ```bash
-target/release/sm3dl-aot-gen \
-  --code /path/to/code.bin \
-  --exheader /path/to/exheader.bin \
-  --profile title \
-  --write-program-dir /path/to/work \
-  --shards 16 \
-  --out-dir /path/to/generated
+STARBOARD_GAME_CONFIG=/path/to/starboard-game.json \
+  cargo build --release --bin sm3dl-switch-setup
 ```
 
-### Portable C++20 shards (`--emit-cpp`, for desktop/Linux or comparison builds)
-```bash
-target/release/sm3dl-aot-gen \
-  --emit-cpp \
-  --code /path/to/code.bin \
-  --exheader /path/to/exheader.bin \
-  --profile title \
-  --shards 256 \
-  --out-dir /path/to/generated-cpp
-```
+<p align="center">
+  <img src="https://raw.githubusercontent.com/starboard-nx/.github/main/assets/starboard-nx-divider.svg" alt="" width="100%" />
+</p>
 
-Game-specific defaults (external override access summaries & host-written `.text` literal exclusions) live solely in the CLI preset and can be disabled for any other 3DS title via `--no-sm3dl-defaults` (with custom exclusions passed via `--exclude-literal START:LEN`).
+> [!IMPORTANT]
+> Contains no game files, assets, firmware, keys, or decryption tools. Encrypted images are rejected.
 
-## Build Kit Integration
+Licensed under [GPL-3.0-or-later](LICENSE) (see [LICENSES/README.md](LICENSES/README.md)).
 
-`kit/build.sh` and `kit/inside.sh` compile all game code through `sm3dl-aot-gen` (either directly on native host cores when `cargo` / a host binary is available, or inside the container using `/opt/sm3dl-aot/sm3dl-aot-gen` / `$PREBUILT/bin/sm3dl-aot-gen`). `WHOLE_AOT_ASM_MODE=all` (default) emits ELF64 `.o` shards directly (`EXTERNAL_OBJECT TRUE` in `CMake/sm3dl/prebuilt_switch.cmake`, `CMake/sm3dl/native_runtime.cmake`, and `port/jitmod/link-title-plugin.sh`); `WHOLE_AOT_ASM_MODE=none` emits portable C++20 shards via `--emit-cpp`.
+> [!NOTE]
+> Developed with assistance from Claude and Gemini.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/starboard-nx/.github/main/assets/starboard-nx-footer.svg" alt="" width="100%" />
+</p>

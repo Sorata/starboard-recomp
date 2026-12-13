@@ -1,0 +1,329 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 204" role="img" aria-label="Symmetrical pixel CPU streaming data through a centered recompiler conveyor into a freestanding black Switch game cartridge">
+  <defs>
+    <clipPath id="clip"><rect x="1.5" y="1.5" width="897" height="201" rx="16"/></clipPath>
+    <!-- Belt clip centered strictly on x=150 (x=85..215, width=130) -->
+    <clipPath id="clip-items"><rect x="85" y="33" width="130" height="10"/></clipPath>
+    <clipPath id="clip-top-belt"><rect x="87" y="43" width="126" height="4"/></clipPath>
+    <clipPath id="clip-bot-belt"><rect x="87" y="48" width="126" height="3"/></clipPath>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0D1420"/>
+      <stop offset="100%" stop-color="#141F32"/>
+    </linearGradient>
+    <g id="rgb-blocks">
+      <rect x="0" y="0" width="8" height="8" fill="#991B1B"/>
+      <rect x="1" y="1" width="6" height="6" fill="#FF3B4E"/>
+      <rect x="1" y="1" width="6" height="1" fill="#FF8592"/>
+      <rect x="1" y="1" width="2" height="1" fill="#FFE4E6"/>
+      <rect x="1" y="6" width="6" height="1" fill="#C81E32"/>
+      <rect x="3" y="3" width="2" height="2" fill="#FFE4E6"/>
+      <rect x="16" y="0" width="8" height="8" fill="#14532D"/>
+      <rect x="17" y="1" width="6" height="6" fill="#22C55E"/>
+      <rect x="17" y="1" width="6" height="1" fill="#86EFAC"/>
+      <rect x="17" y="1" width="2" height="1" fill="#DCFCE7"/>
+      <rect x="17" y="6" width="6" height="1" fill="#15803D"/>
+      <rect x="19" y="3" width="2" height="2" fill="#DCFCE7"/>
+      <rect x="32" y="0" width="8" height="8" fill="#1E3A8A"/>
+      <rect x="33" y="1" width="6" height="6" fill="#3B82F6"/>
+      <rect x="33" y="1" width="6" height="1" fill="#93C5FD"/>
+      <rect x="33" y="1" width="2" height="1" fill="#DBEAFE"/>
+      <rect x="33" y="6" width="6" height="1" fill="#1D4ED8"/>
+      <rect x="35" y="3" width="2" height="2" fill="#DBEAFE"/>
+    </g>
+    <g id="top-cleats">
+      <rect x="0" y="0" width="4" height="1" fill="#94A3B8"/>
+      <rect x="0" y="1" width="4" height="2" fill="#475569"/>
+      <rect x="8" y="0" width="4" height="1" fill="#94A3B8"/>
+      <rect x="8" y="1" width="4" height="2" fill="#475569"/>
+      <rect x="16" y="0" width="4" height="1" fill="#94A3B8"/>
+      <rect x="16" y="1" width="4" height="2" fill="#475569"/>
+      <rect x="24" y="0" width="4" height="1" fill="#94A3B8"/>
+      <rect x="24" y="1" width="4" height="2" fill="#475569"/>
+      <rect x="32" y="0" width="4" height="1" fill="#94A3B8"/>
+      <rect x="32" y="1" width="4" height="2" fill="#475569"/>
+      <rect x="40" y="0" width="4" height="1" fill="#94A3B8"/>
+      <rect x="40" y="1" width="4" height="2" fill="#475569"/>
+    </g>
+    <g id="bot-cleats">
+      <rect x="0" y="0" width="4" height="2" fill="#334155"/>
+      <rect x="8" y="0" width="4" height="2" fill="#334155"/>
+      <rect x="16" y="0" width="4" height="2" fill="#334155"/>
+      <rect x="24" y="0" width="4" height="2" fill="#334155"/>
+      <rect x="32" y="0" width="4" height="2" fill="#334155"/>
+      <rect x="40" y="0" width="4" height="2" fill="#334155"/>
+    </g>
+    <g id="roller-base">
+      <rect x="-2" y="-3" width="5" height="7" fill="#334155"/>
+      <rect x="-3" y="-2" width="7" height="5" fill="#334155"/>
+      <rect x="-2" y="-2" width="5" height="5" fill="#1E293B"/>
+      <rect x="-1" y="-1" width="3" height="3" fill="#475569"/>
+      <rect x="0" y="0" width="1" height="1" fill="#CBD5E1"/>
+    </g>
+  </defs>
+  <style>
+    .belt-r{animation:mv-r 3.0s steps(48,end) infinite}
+    .belt-l{animation:mv-l 3.0s steps(48,end) infinite}
+    .sp-a{animation:sp 0.5s steps(2,end) infinite}
+    .sp-b{animation:sp 0.5s steps(2,end) -0.25s infinite}
+    .beam{animation:bm 1.0s ease-in-out infinite}
+    .led1{animation:ld 1.5s steps(3,end) 0s infinite}
+    .led2{animation:ld 1.5s steps(3,end) -1.0s infinite}
+    .led3{animation:ld 1.5s steps(3,end) -0.5s infinite}
+    .feed{animation:fd 1.0s ease-in-out infinite}
+    /* Symmetrical 11px pulse animations across both 13px open-air gaps */
+    .p-in1{animation:px 1.0s steps(11,end) 0s infinite}
+    .p-in2{animation:px 1.0s steps(11,end) -0.5s infinite}
+    .p-out1{animation:px 1.0s steps(11,end) -0.25s infinite}
+    .p-out2{animation:px 1.0s steps(11,end) -0.75s infinite}
+    @keyframes mv-r{from{transform:translateX(0px)}to{transform:translateX(48px)}}
+    @keyframes mv-l{from{transform:translateX(0px)}to{transform:translateX(-48px)}}
+    @keyframes sp{0%,49%{opacity:1}50%,100%{opacity:0}}
+    @keyframes bm{0%,100%{opacity:.55}50%{opacity:.22}}
+    @keyframes ld{0%,33%{opacity:1}34%,100%{opacity:.22}}
+    @keyframes fd{0%,100%{opacity:1}50%{opacity:.3}}
+    @keyframes px{0%{transform:translateX(0px);opacity:0}15%{opacity:1}85%{opacity:1}100%{transform:translateX(10px);opacity:0}}
+    @media(prefers-reduced-motion:reduce){.belt-r,.belt-l,.sp-a,.sp-b,.beam,.led1,.led2,.led3,.feed,.p-in1,.p-in2,.p-out1,.p-out2{animation:none!important}}
+  </style>
+  <g clip-path="url(#clip)">
+    <rect x="0" y="0" width="900" height="204" fill="url(#bg)"/>
+    <g transform="scale(3)" shape-rendering="crispEdges">
+      <!-- Grounded workshop floor with exact symmetrical panel seams (x=50,100,150,200,250) -->
+      <rect x="0" y="54" width="300" height="14" fill="#0A0F19"/>
+      <rect x="0" y="54" width="300" height="1" fill="#25344A"/>
+      <rect x="0" y="55" width="300" height="1" fill="#152033"/>
+      <path d="M50 56h1v12h-1zM100 56h1v12h-1zM150 56h1v12h-1zM200 56h1v12h-1zM250 56h1v12h-1z" fill="#111927"/>
+      <!-- Symmetrical rear-wall ceiling rails mirrored around x=150 (x=80..128 & x=172..220) -->
+      <path d="M80 11h48v1H80zM172 11h48v1h-48z" fill="#1B273B"/>
+      <path d="M79 10h2v2h-2zM128 10h2v2h-2zM170 10h2v2h-2zM219 10h2v2h-2z" fill="#2B3E5A"/>
+
+      <!-- LEFT: Symmetrical 40x40 4-Sided ARM32 CPU Microchip (x=14..54, y=14..54; outer margin=14) -->
+      <g transform="translate(14,14)">
+        <!-- Top & bottom metallic IC pins (4 evenly spaced across 32px body) -->
+        <path d="M7 0h3v4H7zM14 0h3v4h-3zM23 0h3v4h-3zM30 0h3v4h-3zM7 36h3v4H7zM14 36h3v4h-3zM23 36h3v4h-3zM30 36h3v4h-3z" fill="#94A3B8"/>
+        <path d="M7 0h1v4H7zM14 0h1v4h-1zM23 0h1v4h-1zM30 0h1v4h-1zM7 36h1v4H7zM14 36h1v4h-1zM23 36h1v4h-1zM30 36h1v4h-1z" fill="#CBD5E1"/>
+        <!-- Left metallic IC pins -->
+        <path d="M0 7h4v3H0zM0 14h4v3H0zM0 23h4v3H0zM0 30h4v3H0z" fill="#94A3B8"/>
+        <path d="M0 7h4v1H0zM0 14h4v1H0zM0 23h4v1H0zM0 30h4v1H0z" fill="#CBD5E1"/>
+        <!-- Right metallic IC pins -->
+        <path d="M36 7h4v3h-4zM36 14h4v3h-4zM36 23h4v3h-4zM36 30h4v3h-4z" fill="#94A3B8"/>
+        <path d="M36 7h4v1h-4zM36 14h4v1h-4zM36 23h4v1h-4zM36 30h4v1h-4z" fill="#CBD5E1"/>
+        <!-- Square chip silicon package body (32x32) -->
+        <rect x="4" y="4" width="32" height="32" fill="#263244"/>
+        <rect x="5" y="5" width="30" height="30" fill="#1E293B"/>
+        <rect x="4" y="4" width="32" height="1" fill="#475569"/>
+        <rect x="4" y="4" width="1" height="32" fill="#475569"/>
+        <rect x="35" y="4" width="1" height="32" fill="#0F172A"/>
+        <rect x="4" y="35" width="32" height="1" fill="#0F172A"/>
+        <!-- Pin-1 corner dimple -->
+        <rect x="7" y="7" width="2" height="2" fill="#0F172A"/>
+        <rect x="7" y="7" width="1" height="1" fill="#64748B"/>
+        <!-- Centered glowing quad-core amber/gold silicon die (20x20 inside 32x32) -->
+        <rect x="10" y="10" width="20" height="20" fill="#92400E"/>
+        <rect x="11" y="11" width="18" height="18" fill="#D97706"/>
+        <rect x="12" y="12" width="16" height="16" fill="#F59E0B"/>
+        <rect x="13" y="13" width="14" height="14" fill="#FACC15"/>
+        <rect x="14" y="14" width="5" height="5" fill="#F59E0B"/>
+        <rect x="14" y="14" width="3" height="2" fill="#FEF9C3"/>
+        <rect x="21" y="14" width="5" height="5" fill="#F59E0B"/>
+        <rect x="21" y="14" width="2" height="2" fill="#FEF08A"/>
+        <rect x="14" y="21" width="5" height="5" fill="#D97706"/>
+        <rect x="14" y="21" width="2" height="2" fill="#F59E0B"/>
+        <rect x="21" y="21" width="5" height="5" fill="#D97706"/>
+        <rect x="21" y="21" width="2" height="2" fill="#F59E0B"/>
+      </g>
+
+      <!-- GAP 1 (x=54..67 = 13px): Data pulses streaming from CPU into factory intake -->
+      <path d="M56 39h2v1h-2zM60 39h2v1h-2zM64 39h2v1h-2z" fill="#FACC15" opacity="0.28"/>
+      <path d="M56 42h2v1h-2zM60 42h2v1h-2zM64 42h2v1h-2z" fill="#38BDF8" opacity="0.28"/>
+      <g class="p-in1"><rect x="55" y="38" width="3" height="2" fill="#FACC15"/><rect x="57" y="38" width="1" height="2" fill="#FEF9C3"/></g>
+      <g class="p-in2"><rect x="55" y="42" width="3" height="1" fill="#38BDF8"/><rect x="57" y="42" width="1" height="1" fill="#E0F2FE"/></g>
+
+      <!-- === CENTER: STANDALONE RECOMPILER CONVEYOR FACTORY (x=69..231, EXACT CENTER = 150) === -->
+      <!-- Central Scanner Arch BACK pillar (x=142..158) -->
+      <rect x="142" y="25" width="16" height="29" fill="#0F172A"/>
+      <rect x="143" y="25" width="14" height="29" fill="#162033"/>
+      <rect x="145" y="28" width="10" height="15" fill="#0B1120"/>
+
+      <!-- Conveyor support legs (exact 150 +- 47: x=101..105, 148..152, 195..199) -->
+      <rect x="101" y="49" width="4" height="5" fill="#263244"/>
+      <rect x="100" y="53" width="6" height="1" fill="#334155"/>
+      <rect x="148" y="49" width="4" height="5" fill="#263244"/>
+      <rect x="147" y="53" width="6" height="1" fill="#334155"/>
+      <rect x="195" y="49" width="4" height="5" fill="#263244"/>
+      <rect x="194" y="53" width="6" height="1" fill="#334155"/>
+
+      <!-- Recessed tunnel doorways -->
+      <rect x="82" y="34" width="7" height="13" fill="#070B14"/>
+      <rect x="211" y="34" width="7" height="13" fill="#070B14"/>
+
+      <!-- Conveyor bed chassis (x=86..214, width=128, center=150) -->
+      <rect x="86" y="43" width="128" height="8" fill="#1E293B"/>
+      <rect x="86" y="43" width="128" height="1" fill="#334155"/>
+      <rect x="86" y="47" width="128" height="1" fill="#0F172A"/>
+      <rect x="86" y="50" width="128" height="1" fill="#0F172A"/>
+
+      <!-- Moving top & underside belt cleats -->
+      <g clip-path="url(#clip-top-belt)">
+        <g class="belt-r">
+          <use href="#top-cleats" x="39" y="43"/>
+          <use href="#top-cleats" x="87" y="43"/>
+          <use href="#top-cleats" x="135" y="43"/>
+          <use href="#top-cleats" x="183" y="43"/>
+        </g>
+      </g>
+      <g clip-path="url(#clip-bot-belt)">
+        <g class="belt-l">
+          <use href="#bot-cleats" x="87" y="48"/>
+          <use href="#bot-cleats" x="135" y="48"/>
+          <use href="#bot-cleats" x="183" y="48"/>
+          <use href="#bot-cleats" x="231" y="48"/>
+        </g>
+      </g>
+
+      <!-- Three animated conveyor drive rollers (mirrored against left/right hoods: x=92, 150, 207) -->
+      <g transform="translate(92,47)">
+        <use href="#roller-base"/>
+        <g class="sp-a"><rect x="0" y="-2" width="1" height="1" fill="#94A3B8"/><rect x="0" y="2" width="1" height="1" fill="#94A3B8"/><rect x="-2" y="0" width="1" height="1" fill="#94A3B8"/><rect x="2" y="0" width="1" height="1" fill="#94A3B8"/></g>
+        <g class="sp-b"><rect x="-1" y="-2" width="1" height="1" fill="#94A3B8"/><rect x="1" y="2" width="1" height="1" fill="#94A3B8"/><rect x="-2" y="1" width="1" height="1" fill="#94A3B8"/><rect x="2" y="-1" width="1" height="1" fill="#94A3B8"/></g>
+      </g>
+      <g transform="translate(150,47)">
+        <use href="#roller-base"/>
+        <g class="sp-a"><rect x="0" y="-2" width="1" height="1" fill="#94A3B8"/><rect x="0" y="2" width="1" height="1" fill="#94A3B8"/><rect x="-2" y="0" width="1" height="1" fill="#94A3B8"/><rect x="2" y="0" width="1" height="1" fill="#94A3B8"/></g>
+        <g class="sp-b"><rect x="-1" y="-2" width="1" height="1" fill="#94A3B8"/><rect x="1" y="2" width="1" height="1" fill="#94A3B8"/><rect x="-2" y="1" width="1" height="1" fill="#94A3B8"/><rect x="2" y="-1" width="1" height="1" fill="#94A3B8"/></g>
+      </g>
+      <g transform="translate(207,47)">
+        <use href="#roller-base"/>
+        <g class="sp-a"><rect x="0" y="-2" width="1" height="1" fill="#94A3B8"/><rect x="0" y="2" width="1" height="1" fill="#94A3B8"/><rect x="-2" y="0" width="1" height="1" fill="#94A3B8"/><rect x="2" y="0" width="1" height="1" fill="#94A3B8"/></g>
+        <g class="sp-b"><rect x="-1" y="-2" width="1" height="1" fill="#94A3B8"/><rect x="1" y="2" width="1" height="1" fill="#94A3B8"/><rect x="-2" y="1" width="1" height="1" fill="#94A3B8"/><rect x="2" y="-1" width="1" height="1" fill="#94A3B8"/></g>
+      </g>
+
+      <!-- Moving RGB data blocks (emerge from left hood, enter right hood) -->
+      <g clip-path="url(#clip-items)">
+        <g class="belt-r">
+          <use href="#rgb-blocks" x="37" y="35"/>
+          <use href="#rgb-blocks" x="85" y="35"/>
+          <use href="#rgb-blocks" x="133" y="35"/>
+          <use href="#rgb-blocks" x="181" y="35"/>
+        </g>
+      </g>
+
+      <!-- Scanner Arch FRONT hood + beam (exact center x=150: x=139..161) -->
+      <g class="beam">
+        <rect x="148" y="28" width="4" height="15" fill="#38BDF8" opacity="0.45"/>
+        <rect x="149" y="28" width="2" height="15" fill="#E0F2FE" opacity="0.8"/>
+      </g>
+      <rect x="139" y="13" width="22" height="14" fill="#263244"/>
+      <rect x="140" y="12" width="20" height="1" fill="#475569"/>
+      <rect x="139" y="13" width="1" height="14" fill="#475569"/>
+      <rect x="160" y="13" width="1" height="14" fill="#0F172A"/>
+      <rect x="141" y="14" width="18" height="11" fill="#1E293B"/>
+      <rect x="143" y="16" width="14" height="7" fill="#0F172A"/>
+      <rect class="led1" x="145" y="18" width="2" height="3" fill="#FF3B4E"/>
+      <rect class="led2" x="149" y="18" width="2" height="3" fill="#22C55E"/>
+      <rect class="led3" x="153" y="18" width="2" height="3" fill="#3B82F6"/>
+      <rect x="144" y="26" width="12" height="2" fill="#334155"/>
+      <rect x="147" y="27" width="6" height="1" fill="#7DD3FC"/>
+
+      <!-- Standalone Left Factory Intake Unit (x=69..89 + intake port x=67..69) -->
+      <g transform="translate(69,31)">
+        <rect x="-2" y="7" width="2" height="7" fill="#334155"/>
+        <rect x="-2" y="8" width="1" height="5" fill="#FACC15"/>
+        <rect x="0" y="0" width="16" height="21" fill="#263244"/>
+        <rect x="0" y="0" width="20" height="1" fill="#475569"/>
+        <rect x="0" y="0" width="1" height="21" fill="#475569"/>
+        <rect x="1" y="1" width="15" height="19" fill="#1E293B"/>
+        <rect x="0" y="20" width="16" height="1" fill="#0F172A"/>
+        <rect x="16" y="0" width="4" height="4" fill="#334155"/>
+        <rect x="16" y="0" width="4" height="1" fill="#64748B"/>
+        <rect x="16" y="3" width="4" height="1" fill="#0F172A"/>
+        <rect x="16" y="16" width="4" height="4" fill="#334155"/>
+        <rect x="16" y="20" width="4" height="1" fill="#0F172A"/>
+        <rect x="3" y="3" width="8" height="2" fill="#334155"/>
+        <rect class="feed" x="12" y="3" width="2" height="2" fill="#FACC15"/>
+        <rect x="4" y="21" width="6" height="2" fill="#334155"/>
+      </g>
+
+      <!-- Standalone Right Factory Output Unit (x=211..231 + output nozzle x=231..233, exact mirror!) -->
+      <g transform="translate(211,31)">
+        <rect x="4" y="0" width="16" height="21" fill="#263244"/>
+        <rect x="0" y="0" width="20" height="1" fill="#475569"/>
+        <rect x="19" y="0" width="1" height="21" fill="#0F172A"/>
+        <rect x="4" y="1" width="15" height="19" fill="#1E293B"/>
+        <rect x="4" y="20" width="16" height="1" fill="#0F172A"/>
+        <rect x="0" y="0" width="4" height="4" fill="#334155"/>
+        <rect x="0" y="0" width="4" height="1" fill="#64748B"/>
+        <rect x="0" y="3" width="4" height="1" fill="#0F172A"/>
+        <rect x="0" y="16" width="4" height="4" fill="#334155"/>
+        <rect x="0" y="20" width="4" height="1" fill="#0F172A"/>
+        <rect x="20" y="7" width="2" height="7" fill="#334155"/>
+        <rect x="21" y="8" width="1" height="5" fill="#38BDF8"/>
+        <rect x="9" y="3" width="8" height="2" fill="#334155"/>
+        <rect class="feed" x="6" y="3" width="2" height="2" fill="#22C55E"/>
+        <rect x="10" y="21" width="6" height="2" fill="#334155"/>
+      </g>
+
+      <!-- GAP 2 (x=233..246 = 13px, exact mirror of Gap 1!): Compiled data pulses beaming into game card -->
+      <path d="M234 39h2v1h-2zM238 39h2v1h-2zM242 39h2v1h-2z" fill="#38BDF8" opacity="0.28"/>
+      <path d="M234 42h2v1h-2zM238 42h2v1h-2zM242 42h2v1h-2z" fill="#22C55E" opacity="0.28"/>
+      <g class="p-out1"><rect x="234" y="38" width="3" height="2" fill="#38BDF8"/><rect x="236" y="38" width="1" height="2" fill="#E0F2FE"/></g>
+      <g class="p-out2"><rect x="234" y="42" width="3" height="1" fill="#22C55E"/><rect x="236" y="42" width="1" height="1" fill="#DCFCE7"/></g>
+
+      <!-- RIGHT: Freestanding Matte-Black Switch Game Cartridge (40x44 at x=246..286, y=10..54; outer margin=14!) -->
+      <g transform="translate(246,10)">
+        <rect x="2" y="0" width="36" height="1" fill="#475569"/>
+        <rect x="1" y="1" width="38" height="42" fill="#0B0F17"/>
+        <rect x="0" y="2" width="40" height="40" fill="#0B0F17"/>
+        <rect x="1" y="1" width="38" height="1" fill="#334155"/>
+        <rect x="0" y="2" width="1" height="40" fill="#334155"/>
+        <rect x="39" y="2" width="1" height="40" fill="#1E293B"/>
+        <rect x="1" y="42" width="38" height="1" fill="#1E293B"/>
+        <rect x="2" y="43" width="36" height="1" fill="#05070B"/>
+        <!-- Molded matte-black top grip ridges -->
+        <rect x="6" y="3" width="28" height="1" fill="#1E2533"/>
+        <rect x="6" y="4" width="28" height="1" fill="#090C12"/>
+        <rect x="6" y="5" width="28" height="1" fill="#1E2533"/>
+        <!-- Recessed sticker well -->
+        <rect x="4" y="8" width="32" height="29" fill="#06080D"/>
+        <!-- White sticker border -->
+        <rect x="5" y="9" width="30" height="27" fill="#E2E8F0"/>
+        <!-- Switch cartridge red header strip (no logo) -->
+        <rect x="6" y="10" width="28" height="5" fill="#E60012"/>
+        <rect x="6" y="10" width="28" height="1" fill="#FF3B4E"/>
+        <rect x="6" y="14" width="28" height="1" fill="#B91C1C"/>
+        <!-- Cosmic planetoid artwork (28x20) -->
+        <g transform="translate(6,15)">
+          <rect x="0" y="0" width="28" height="10" fill="#1B2A7A"/>
+          <rect x="0" y="10" width="28" height="10" fill="#243899"/>
+          <path d="M4 3h1v1H4zM13 2h1v1h-1zM4 9h1v1H4zM25 9h1v1h-1z" fill="#E0F2FE"/>
+          <!-- Radiant 4-point golden Starboard Star -->
+          <rect x="17" y="4" width="5" height="1" fill="#FACC15"/>
+          <rect x="19" y="2" width="1" height="5" fill="#FACC15"/>
+          <rect x="18" y="4" width="3" height="1" fill="#FEF08A"/>
+          <rect x="19" y="3" width="1" height="3" fill="#FEF08A"/>
+          <rect x="19" y="4" width="1" height="1" fill="#FFFFFF"/>
+          <!-- Curved lush grassy planetoid -->
+          <rect x="7" y="13" width="14" height="1" fill="#4ADE80"/>
+          <rect x="4" y="14" width="20" height="1" fill="#4ADE80"/>
+          <rect x="1" y="15" width="26" height="2" fill="#22C55E"/>
+          <rect x="0" y="17" width="28" height="3" fill="#15803D"/>
+          <rect x="5" y="16" width="18" height="2" fill="#B45309"/>
+          <rect x="3" y="18" width="22" height="2" fill="#92400E"/>
+          <!-- Pixel Astronaut -->
+          <rect x="11" y="8" width="3" height="2" fill="#F8FAFC"/>
+          <rect x="12" y="9" width="2" height="1" fill="#0F172A"/>
+          <rect x="13" y="9" width="1" height="1" fill="#38BDF8"/>
+          <rect x="10" y="10" width="1" height="2" fill="#CBD5E1"/>
+          <rect x="11" y="10" width="3" height="2" fill="#0284C7"/>
+          <rect x="12" y="10" width="1" height="1" fill="#FACC15"/>
+          <rect x="11" y="12" width="1" height="1" fill="#1E293B"/>
+          <rect x="13" y="12" width="1" height="1" fill="#1E293B"/>
+          <path d="M1 1h4v1H1zM1 2h2v1H1z" fill="#FFFFFF" opacity="0.16"/>
+        </g>
+        <!-- Molded directional triangle indent at bottom -->
+        <rect x="17" y="39" width="6" height="1" fill="#263042"/>
+        <rect x="18" y="40" width="4" height="1" fill="#263042"/>
+        <rect x="19" y="41" width="2" height="1" fill="#263042"/>
+      </g>
+    </g>
+  </g>
+  <rect x="1.5" y="1.5" width="897" height="201" rx="16" fill="none" stroke="#25344A" stroke-width="3"/>
+</svg>
