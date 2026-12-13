@@ -495,6 +495,8 @@ struct Machine {
     stats: Vec<u64>,
     memory: Vec<u64>,
     flat: Vec<u64>,
+    /// The flow the last run ended with (kind in the low byte, guest pc above bit 32).
+    last_flow: u64,
     _data: Vec<u64>,
 }
 
@@ -574,6 +576,7 @@ impl Machine {
             memory: vec![0; 11 + 4096 + 8],
             flat: vec![0; 1 << 20],
             stats: vec![0; 64],
+            last_flow: 0,
             _data: data,
         };
         let memory_ptr = m.memory.as_ptr() as u64;
@@ -661,6 +664,7 @@ impl Machine {
                 }
             }
         }
+        self.last_flow = flow;
         // Returned, or a branch to the guest lr (how a function that called the runtime
         // returns). After a stubbed runtime call (a skipped case) any flow is accepted: the
         // code may leave for the runtime to resume after it.
@@ -3933,6 +3937,45 @@ fn translated_blx_to_thumb_at_a_block_end_compiles() {
     let start = [0u32, 0, 0, 0, 0, 0, 0, 0, 0, FUZZ_GUEST, 0, 0, 0, FUZZ_GUEST + 0x7F00, RETURN_PC, 0];
     // The run itself goes to the runtime (stubbed) at the BLX: only the translation matters.
     let _ = run_program(&code, &start, [false; 4], &mut host);
+}
+
+/// BLX <imm> to Thumb code: guest lr becomes the next ARM instruction and the code leaves
+/// with a branch to the Thumb target with bit 0 set (the runtime runs Thumb code, and its
+/// return to lr resumes the caller). Both halfword positions of the target (H = 0, 1).
+#[test]
+fn translated_blx_to_thumb_sets_lr_and_branches_to_the_odd_target() {
+    use starboard_ctr_discover::discover::discover_program;
+    let _exclusive = exclusive();
+    for (blx, target) in [(0xFA00_0000u32, PROGRAM_BASE + 0xC), (0xFB00_0000, PROGRAM_BASE + 0xE)] {
+        // push {r4-r11, lr}; blx thumb; pop {r4-r11, pc}; thumb: movs r0, #1; bx lr
+        let code = [0xE92D_4FF0, blx, 0xE8BD_8FF0, 0x4770_2001, 0x4770_2001];
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut exheader = vec![0u8; 0x400];
+        exheader[0x10..0x14].copy_from_slice(&PROGRAM_BASE.to_le_bytes());
+        exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        exheader[0x18..0x1C].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        let (program, _) = discover_program(&bytes, &exheader, "title").unwrap();
+        let funcs = crate::ir::build_ir_from_program(&program, &bytes, None, &HashSet::new());
+        let Some(mut m) = Machine::new_with_code(&funcs, true, Some((PROGRAM_BASE, &bytes))) else { return };
+        let (mut code_page, mut code_pages) = (vec![0u8; 4096], Vec::new());
+        code_page[..bytes.len()].copy_from_slice(&bytes);
+        m.map_read_only(PROGRAM_BASE, &mut code_page, &mut code_pages);
+        let mut host = vec![0u8; 0x8000];
+        let mut pages = Vec::new();
+        m.map_region(FUZZ_GUEST, &mut host, &mut pages);
+        let mut start = [0u32; 16];
+        start[9] = FUZZ_GUEST;
+        start[13] = FUZZ_GUEST + 0x7F00;
+        m.set_start(&start, [false; 4], &[0u32; 32]);
+        m.run(PROGRAM_BASE, FZ);
+        REGION_LEN.store(0, Ordering::Relaxed);
+        let lr = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 64)[14] };
+        assert_eq!(m.last_flow & 0xFF, 1, "{blx:08x}: not a branch flow ({:#x})", m.last_flow);
+        assert_eq!((m.last_flow >> 32) as u32, target | 1, "{blx:08x}: Thumb target");
+        assert_eq!(lr, PROGRAM_BASE + 8, "{blx:08x}: guest lr");
+        // The pushed frame is below the stack pointer the run started with.
+        assert_eq!(u32::from_le_bytes(host[0x7F00 - 4..0x7F00].try_into().unwrap()), 0x00C0_FFEE, "{blx:08x}: pushed lr");
+    }
 }
 
 /// An UNPREDICTABLE instruction goes to the runtime only when its condition holds: in the

@@ -1401,9 +1401,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         // consumption + drop dead HW-only NZCV before falling through to `ft`!).
         let Some(ft) = block.successors.iter().find(|e| e.kind == EdgeKind::Fallthrough).and_then(|e| e.target) else {
             // No fall-through edge: a BLX to Thumb code (cond 0xF, only a resume edge; Luigi's
-            // Mansion has them) or code that runs off its function. The instruction goes the way
-            // it goes elsewhere (the runtime takes what is not translated), then the runtime
-            // resumes after it.
+            // Mansion and A Link Between Worlds have them) or code that runs off its function.
+            if (raw & 0xFE00_0000) == 0xFA00_0000 {
+                // BLX <imm>: lr = the next instruction (`sub lr, pc, #4`, pc reading this
+                // instruction's address + 8), then a branch to the Thumb target with bit 0 set,
+                // which the runtime runs in Thumb state; its return to lr resumes this function.
+                let offset = (((raw & 0x00FF_FFFF) << 8) as i32 >> 6) as u32;
+                let target = pc.wrapping_add(8).wrapping_add(offset).wrapping_add((raw >> 23) & 2);
+                self.emit_non_control(0xE24F_E004, pc);
+                self.emit_return_flow_imm(1, target | 1, 0);
+                return;
+            }
+            // Anything else goes the way it goes elsewhere (the runtime takes what is not
+            // translated), then the runtime resumes after it.
             self.emit_non_control(raw, pc);
             self.emit_return_flow_imm(5, pc.wrapping_add(4), 0);
             return;
