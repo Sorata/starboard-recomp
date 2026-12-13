@@ -204,7 +204,10 @@ pub fn thumb_interworking_report(
 /// has ten, one of them a thread entry). The walk starts at the report's Thumb entries
 /// and follows Thumb branches and Thumb `BL` calls (ARMv6K Thumb: 16-bit instructions
 /// and the BL/BLX pair); it stops at `BX`, `POP {pc}`, a write to the PC, `UDF`, `BKPT`
-/// and anything outside `.text`. Only word-aligned targets inside `.text` are returned.
+/// and anything outside `.text`. A Thumb `LDR Rd, [PC, #imm]` that loads an odd pointer
+/// to a Thumb `PUSH {..., lr}` starts a walk there too (Luigi's Mansion reaches Thumb
+/// functions only through such literals). Only word-aligned targets inside `.text` are
+/// returned.
 pub fn thumb_called_arm_functions(
     code: &[u8],
     segs: &CodeSegments,
@@ -258,6 +261,18 @@ pub fn thumb_called_arm_functions(
             if (hw & 0xF800) == 0xE000 {
                 pc = pc.wrapping_add(4).wrapping_add(sext(hw & 0x7FF, 11) << 1);
                 continue;
+            }
+            if (hw & 0xF800) == 0x4800 {
+                // LDR Rd, [PC, #imm8 * 4]: a Thumb function pointer in the literal pool.
+                let literal = (pc.wrapping_add(4) & !3).wrapping_add((hw & 0xFF) << 2);
+                if let (Some(lo), Some(hi)) =
+                    (text_halfword(code, segs, literal), text_halfword(code, segs, literal.wrapping_add(2)))
+                {
+                    let value = u32::from(lo) | (u32::from(hi) << 16);
+                    if (value & 1) != 0 && thumb_push_lr_at(code, segs, value & !1) {
+                        work.push(value & !1);
+                    }
+                }
             }
             let ends = (hw & 0xFF80) == 0x4700 // BX Rm
                 || (hw & 0xFF00) == 0xBD00 // POP {..., pc}
@@ -928,10 +943,12 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
         if report.is_empty() {
             break;
         }
+        // A target inside code already reached (a block another function falls into)
+        // still becomes a function entry: the BLX enters there.
         let new: Vec<u32> = thumb_called_arm_functions(code, &segs, &report)
             .into_iter()
             .filter(|&t| !thumb_called.contains(&t))
-            .filter(|&t| img.pc_to_slot(t).map_or(false, |s| !flow.reachable[s] && !flow.literal_data[s]))
+            .filter(|&t| img.pc_to_slot(t).map_or(false, |s| !flow.literal_data[s]))
             .collect();
         if new.is_empty() {
             break;
