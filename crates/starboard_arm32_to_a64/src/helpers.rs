@@ -1288,22 +1288,27 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
     b.switch_section(".text.sm3dl_afast_dispatch", SHF_ALLOC | SHF_EXECINSTR, 4);
 
     // 1. sm3dl_afast_indirect
-    // AZ2: Zero `x0` input; sets `w0 = 0` (main entry) or `1` (resume entry) for callee,
-    // and builds a temporary `Sm3dlWholeAotFrame{Guest = x23}` on cold stack for `ext`.
+    // AZ2 + CY-1: Zero `x0` input; only dispatches compiled main entries (`w0 = 0`).
+    // Mid-function resume targets (`(w11 & 1) != 0` or `entry->OwnerEntry != pc`) return
+    // `Branch(w3)`, and external C++ calls returning `Returned(0)` are converted to `Branch(1)`,
+    // guaranteeing that any `w0 == 0` return to a `BLX`/indirect-call site exclusively executed
+    // compiled main entries in `asm_entries ∩ returns_entry_lr`.
     {
         let dispatch = b.new_label();
         let miss_or_ext = b.new_label();
+        let branch_ret = b.new_label();
         let miss = b.new_label();
         let ext = b.new_label();
+        let ext_done = b.new_label();
         b.align(4);
         let sym = b.define_func_sym("sm3dl_afast_indirect", true);
         b.cfi_startproc();
         if let Some(s) = sp {
             emit_sp_inc(b, s.counts, 7, 9, 10);
         }
-        // AX3 + BI4a + CV-3: All callers write 32-bit `w3` (zero-extending `x3[63:32]==0`).
-        // Collapse tag-match + non-zero offset into one `ccmp + b.eq` so hot compiled hits take
-        // a single branch; `miss_or_ext` disambiguates cached externals (`w11 == 0`) from misses.
+        // AX3 + BI4a + CV-3 + CY-1: All callers write 32-bit `w3` (zero-extending `x3[63:32]==0`).
+        // Collapse tag-match + non-resume (`(w11 & 1) == 0`) + non-zero offset into one branch so
+        // hot compiled main-entry hits take a single branch and always enter with `w0 = 0`.
         b.eor_w_sh(9, 3, 3, ShiftKind::Lsr, 11);
         b.ubfx_w(9, 9, 2, 11);
         b.adrp_sym(10, sym_fcache);
@@ -1311,22 +1316,29 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.ldp_x(11, 12, 13, 0);
         b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
         b.csel_x(11, 11, 12, CC_EQ);
-        b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
+        b.eor_x_sh(9, 3, 11, ShiftKind::Lsr, 32);
+        b.adds_x_lsl(9, 9, 11, 63);
         b.ccmp_w_imm(11, 0, 4, CC_EQ);
         b.b_cond_lbl(CC_EQ, miss_or_ext);
-        b.and_w_imm(0, 11, 1);
-        b.and_w_imm(11, 11, 0xFFFF_FFFE);
+        b.mov_w(0, WZR);
         b.add_x_sxtw(16, 10, 11, 0);
         b.br(16);
         b.bind(dispatch);
         b.ldr_w(12, 11, 4);
         b.ldr_x(16, 11, 8);
         b.cmp_w(12, 3);
-        b.cset_w(0, CC_NE);
+        b.b_cond_lbl(CC_NE, branch_ret);
+        b.mov_w(0, WZR);
         b.br(16);
         b.bind(miss_or_ext);
         b.cmp_x_sh(3, 11, ShiftKind::Lsr, 32);
-        b.b_cond_lbl(CC_EQ, ext);
+        b.b_cond_lbl(CC_NE, miss);
+        b.cbz_lbl(0, 11, ext);
+        b.bind(branch_ret);
+        b.mov_w(9, 3);
+        b.movz_x(0, 1, 0);
+        b.orr_x_lsl(0, 0, 9, 32);
+        b.ret();
         b.bind(miss);
         b.cfi_remember_state();
         b.stp_x_pre(FP, LR, SP, -32);
@@ -1360,6 +1372,9 @@ pub fn emit_fast_dispatch_helpers(b: &mut A64ObjectBuilder, sample_profile: bool
         b.mov_x(3, 21);
         b.bl_sym(sym_ext);
         b.and_x_imm(0, 0, 0xFFFF_FFFF_0000_00FF);
+        b.cbnz_lbl(0, 0, ext_done);
+        b.orr_x_imm(0, 0, 1);
+        b.bind(ext_done);
         b.ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
         emit_sp_leave(b, sp, 24);
         b.ldp_x_post(FP, LR, SP, ext_fs);

@@ -12,6 +12,7 @@
 //! `rust-lld`, `-C link-self-contained=yes -C linker-flavor=ld.lld`).
 
 use super::*;
+use crate::program_info::compute_asm_program_info_with_ext;
 use crate::abi::{
     OFF_CTX_BLOCKS_REM, OFF_CTX_STATS, OFF_GUEST_EXCL_ADDR, OFF_GUEST_FPSCR, OFF_GUEST_VFP, OFF_MEM_FAST_GROUPS,
     OFF_MEM_FLAT_READ, OFF_MEM_RANGE_GEN,
@@ -534,7 +535,10 @@ impl Machine {
         let indices: Vec<usize> = (0..funcs.len()).collect();
         // Shard 0 with the fast dispatcher (`sm3dl_afast_indirect`) and its tables, as the
         // game build has them: indirect calls and branches find translated entries.
-        let dispatch = crate::registry::build_dispatch_table_data(funcs);
+        let dispatch = crate::registry::build_dispatch_table_data_with_reject(
+            funcs,
+            &pinfo.indirect_reject_entries,
+        );
         let (mut unit, _) = compile_shard_to_unit(0, funcs, &indices, &ctx, true, Some(&dispatch)).unwrap();
         for s in &mut unit.symbols {
             if s.name.starts_with("sm3dl_afast_") && s.sec_idx.is_some() {
@@ -564,7 +568,11 @@ impl Machine {
         let dispatch_entries = dispatch
             .entries
             .iter()
-            .filter_map(|&(pc, owner)| exports.get(&format!("sm3dl_afast_{owner:08x}")).map(|&e| (pc, owner, e)))
+            .filter_map(|&(pc, owner)| {
+                exports
+                    .get(&format!("sm3dl_afast_{owner:08x}"))
+                    .map(|&e| (pc, dispatch.effective_owner(pc, owner), e))
+            })
             .collect();
         let mut m = Machine {
             dispatch_entries,
@@ -656,7 +664,12 @@ impl Machine {
             match self.owners.iter().find(|&&(start, end, _)| start <= pc && pc < end) {
                 Some(&(_, _, owner)) => {
                     func = owner;
-                    resume = (pc != owner) as u64;
+                    let eff_owner = self
+                        .dispatch_entries
+                        .iter()
+                        .find(|&&(epc, _, _)| epc == pc)
+                        .map_or(owner, |&(_, eo, _)| eo);
+                    resume = (pc != eff_owner) as u64;
                 }
                 None => {
                     MISC_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -4241,4 +4254,231 @@ fn translated_cx_sp_anchor_and_wzr_csel() {
             }
         }
     }
+}
+
+/// CY-1 differential execution test: exercises indirect-call preservation (`0x2FF0 / 0xFFFF_0000`)
+/// alongside `indirect_reject_entries` (`OwnerEntry == entry ^ 1`), both for a rejected leaf
+/// (no `extra_entries`) and a rejected non-leaf with resume entries (`main_entry_resume_lbl`),
+/// invoked via both `BLX` (fast-indirect reject -> `sm3dl_afast_run_loop` `w0 = 1`) and direct `BL`.
+#[test]
+fn translated_cy1_indirect_preserved_and_rejected_callee() {
+    use crate::ir::{EdgeKind, IrBlock, IrEdge, IrFunction, IrInsn};
+    let _exclusive = exclusive();
+
+    let caller_pc = PROGRAM_BASE;
+    let good_pc = PROGRAM_BASE + 0x100;
+    let bad_leaf_pc = PROGRAM_BASE + 0x200;
+    let bad_res_pc = PROGRAM_BASE + 0x300;
+
+    let bl_off = |from: u32, to: u32| -> u32 {
+        let imm24 = ((to.wrapping_sub(from + 8)) >> 2) & 0x00FF_FFFF;
+        0xEB00_0000 | imm24
+    };
+    let b_off = |cond: u32, from: u32, to: u32| -> u32 {
+        let imm24 = ((to.wrapping_sub(from + 8)) >> 2) & 0x00FF_FFFF;
+        (cond << 28) | 0x0A00_0000 | imm24
+    };
+
+    let caller_b0 = caller_pc;
+    let caller_ind = caller_pc + 0x1C;
+    let caller_ind_res = caller_pc + 0x20;
+    let caller_dir0 = caller_pc + 0x24;
+    let caller_dir1 = caller_pc + 0x28;
+    let caller_done = caller_pc + 0x2C;
+
+    let f_caller = IrFunction {
+        entry: caller_pc,
+        name: "caller".into(),
+        symbol: "caller".into(),
+        direct_calls: vec![(caller_dir0, bad_leaf_pc), (caller_dir1, bad_res_pc)],
+        dispatch_entries: vec![caller_pc, caller_ind_res, caller_dir1, caller_done],
+        resume_entries: vec![caller_ind_res, caller_dir1, caller_done],
+        can_be_indirect_target: true,
+        blocks: vec![
+            IrBlock {
+                pc: caller_b0,
+                end_pc: caller_ind,
+                insns: vec![
+                    IrInsn { pc: caller_pc + 0x00, raw: 0xE92D_40F0 }, // push {r4-r7, lr}
+                    IrInsn { pc: caller_pc + 0x04, raw: 0xE3A0_4064 }, // mov r4, #100
+                    IrInsn { pc: caller_pc + 0x08, raw: 0xE3A0_50C8 }, // mov r5, #200
+                    IrInsn { pc: caller_pc + 0x0C, raw: 0xE3A0_6F4B }, // mov r6, #300
+                    IrInsn { pc: caller_pc + 0x10, raw: 0xE3A0_7F64 }, // mov r7, #400
+                    IrInsn { pc: caller_pc + 0x14, raw: 0xE351_0000 }, // cmp r1, #0
+                    IrInsn { pc: caller_pc + 0x18, raw: b_off(1, caller_pc + 0x18, caller_dir0) }, // bne direct_calls
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::Branch, site: caller_pc + 0x18, target: Some(caller_dir0), has_cond: true },
+                    IrEdge { kind: EdgeKind::Fallthrough, site: caller_pc + 0x18, target: Some(caller_ind), has_cond: true },
+                ],
+            },
+            IrBlock {
+                pc: caller_ind,
+                end_pc: caller_ind_res,
+                insns: vec![IrInsn { pc: caller_ind, raw: 0xE12F_FF30 }], // blx r0
+                successors: vec![
+                    IrEdge { kind: EdgeKind::IndirectCall, site: caller_ind, target: None, has_cond: false },
+                    IrEdge { kind: EdgeKind::Resume, site: caller_ind, target: Some(caller_ind_res), has_cond: false },
+                ],
+            },
+            IrBlock {
+                pc: caller_ind_res,
+                end_pc: caller_dir0,
+                insns: vec![IrInsn { pc: caller_ind_res, raw: b_off(0xE, caller_ind_res, caller_done) }],
+                successors: vec![IrEdge { kind: EdgeKind::Branch, site: caller_ind_res, target: Some(caller_done), has_cond: false }],
+            },
+            IrBlock {
+                pc: caller_dir0,
+                end_pc: caller_dir1,
+                insns: vec![IrInsn { pc: caller_dir0, raw: bl_off(caller_dir0, bad_leaf_pc) }],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::DirectCall, site: caller_dir0, target: Some(bad_leaf_pc), has_cond: false },
+                    IrEdge { kind: EdgeKind::Resume, site: caller_dir0, target: Some(caller_dir1), has_cond: false },
+                ],
+            },
+            IrBlock {
+                pc: caller_dir1,
+                end_pc: caller_done,
+                insns: vec![IrInsn { pc: caller_dir1, raw: bl_off(caller_dir1, bad_res_pc) }],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::DirectCall, site: caller_dir1, target: Some(bad_res_pc), has_cond: false },
+                    IrEdge { kind: EdgeKind::Resume, site: caller_dir1, target: Some(caller_done), has_cond: false },
+                ],
+            },
+            IrBlock {
+                pc: caller_done,
+                end_pc: caller_done + 0x10,
+                insns: vec![
+                    IrInsn { pc: caller_done + 0x00, raw: 0xE084_0005 }, // add r0, r4, r5
+                    IrInsn { pc: caller_done + 0x04, raw: 0xE080_0006 }, // add r0, r0, r6
+                    IrInsn { pc: caller_done + 0x08, raw: 0xE080_0007 }, // add r0, r0, r7
+                    IrInsn { pc: caller_done + 0x0C, raw: 0xE8BD_80F0 }, // pop {r4-r7, pc}
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: caller_done + 0x0C, target: None, has_cond: false }],
+            },
+        ],
+    };
+
+    // good_callee: push {r4, r5, lr}; mov r4, #255; mov r5, #238; pop {r4, r5, pc} (AAPCS-clean!)
+    let f_good = IrFunction {
+        entry: good_pc,
+        name: "good_callee".into(),
+        symbol: "good_callee".into(),
+        direct_calls: vec![],
+        dispatch_entries: vec![good_pc],
+        resume_entries: vec![],
+        can_be_indirect_target: true,
+        blocks: vec![IrBlock {
+            pc: good_pc,
+            end_pc: good_pc + 0x10,
+            insns: vec![
+                IrInsn { pc: good_pc + 0x00, raw: 0xE92D_4030 }, // push {r4, r5, lr}
+                IrInsn { pc: good_pc + 0x04, raw: 0xE3A0_40FF }, // mov r4, #255
+                IrInsn { pc: good_pc + 0x08, raw: 0xE3A0_50EE }, // mov r5, #238
+                IrInsn { pc: good_pc + 0x0C, raw: 0xE8BD_8030 }, // pop {r4, r5, pc}
+            ],
+            successors: vec![IrEdge { kind: EdgeKind::Return, site: good_pc + 0x0C, target: None, has_cond: false }],
+        }],
+    };
+
+    // bad_leaf: add r4, r4, #7; bx lr (clobbers r4, NO extra_entries!)
+    let f_bad_leaf = IrFunction {
+        entry: bad_leaf_pc,
+        name: "bad_leaf".into(),
+        symbol: "bad_leaf".into(),
+        direct_calls: vec![],
+        dispatch_entries: vec![bad_leaf_pc],
+        resume_entries: vec![],
+        can_be_indirect_target: true,
+        blocks: vec![IrBlock {
+            pc: bad_leaf_pc,
+            end_pc: bad_leaf_pc + 0x08,
+            insns: vec![
+                IrInsn { pc: bad_leaf_pc + 0x00, raw: 0xE284_4007 }, // add r4, r4, #7
+                IrInsn { pc: bad_leaf_pc + 0x04, raw: 0xE12F_FF1E }, // bx lr
+            ],
+            successors: vec![IrEdge { kind: EdgeKind::Return, site: bad_leaf_pc + 0x04, target: None, has_cond: false }],
+        }],
+    };
+
+    // bad_with_resume: push {lr}; bl good_callee; add r4, r4, #11; pop {pc}
+    // Has resume entry (`bad_res_pc + 8`) AND clobbers r4 -> exercises `main_entry_resume_lbl`!
+    let bad_res_b1 = bad_res_pc + 0x08;
+    let f_bad_res = IrFunction {
+        entry: bad_res_pc,
+        name: "bad_with_resume".into(),
+        symbol: "bad_with_resume".into(),
+        direct_calls: vec![(bad_res_pc + 0x04, good_pc)],
+        dispatch_entries: vec![bad_res_pc, bad_res_b1],
+        resume_entries: vec![bad_res_b1],
+        can_be_indirect_target: true,
+        blocks: vec![
+            IrBlock {
+                pc: bad_res_pc,
+                end_pc: bad_res_b1,
+                insns: vec![
+                    IrInsn { pc: bad_res_pc + 0x00, raw: 0xE92D_4000 }, // push {lr}
+                    IrInsn { pc: bad_res_pc + 0x04, raw: bl_off(bad_res_pc + 0x04, good_pc) },
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::DirectCall, site: bad_res_pc + 0x04, target: Some(good_pc), has_cond: false },
+                    IrEdge { kind: EdgeKind::Resume, site: bad_res_pc + 0x04, target: Some(bad_res_b1), has_cond: false },
+                ],
+            },
+            IrBlock {
+                pc: bad_res_b1,
+                end_pc: bad_res_b1 + 0x08,
+                insns: vec![
+                    IrInsn { pc: bad_res_b1 + 0x00, raw: 0xE284_400B }, // add r4, r4, #11
+                    IrInsn { pc: bad_res_b1 + 0x04, raw: 0xE8BD_8000 }, // pop {pc}
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: bad_res_b1 + 0x04, target: None, has_cond: false }],
+            },
+        ],
+    };
+
+    let funcs = vec![f_caller, f_good, f_bad_leaf, f_bad_res];
+    let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+    let pinfo = compute_asm_program_info_with_ext(&funcs, &HashSet::new(), &HashMap::new(), fn_entries);
+    assert_eq!(pinfo.indirect_preserved_gprs, 0x2FF0);
+    assert_eq!(pinfo.indirect_preserved_vfp, 0xFFFF_0000);
+    assert!(pinfo.indirect_reject_entries.contains(&bad_leaf_pc));
+    assert!(pinfo.indirect_reject_entries.contains(&bad_res_pc));
+    assert!(!pinfo.indirect_reject_entries.contains(&good_pc));
+    assert!(!pinfo.indirect_reject_entries.contains(&caller_pc));
+
+    let Some(mut m) = Machine::new_with_code(&funcs, true, Some((PROGRAM_BASE, &[]))) else { return };
+    let mut host = vec![0u8; 0x8000];
+    let mut pages = Vec::new();
+    m.map_region(FUZZ_GUEST, &mut host, &mut pages);
+
+    for (label, target, use_direct, want_r0) in [
+        ("blx_good", good_pc, 0u32, 1000u32),
+        ("blx_bad_leaf", bad_leaf_pc, 0u32, 1007u32),
+        ("blx_bad_resume", bad_res_pc, 0u32, 1011u32),
+        ("direct_bad_both", 0u32, 1u32, 1018u32),
+    ] {
+        let mut start = [0u32; 16];
+        start[0] = target;
+        start[1] = use_direct;
+        start[4] = 0xAAAA_AAAA;
+        start[5] = 0xBBBB_BBBB;
+        start[6] = 0xCCCC_CCCC;
+        start[7] = 0xDDDD_DDDD;
+        start[13] = FUZZ_GUEST + 0x7F00;
+        start[14] = RETURN_PC;
+        m.set_start(&start, [false; 4], &[0u32; 32]);
+        let finished = m.run(caller_pc, FZ);
+        assert!(finished, "{label}: run did not finish natively (last_flow={:#x})", m.last_flow);
+        let got = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+        assert!(matches!(m.last_flow & 0xFF, 0 | 1), "{label}: expected Returned/Branch flow, got {:#x}", m.last_flow);
+        assert_eq!((m.last_flow >> 32) as u32, RETURN_PC, "{label}: wrong return pc");
+        assert_eq!(got[0], want_r0, "{label}: r0 mismatch (got={}, want={})", got[0], want_r0);
+        assert_eq!(got[4], 0xAAAA_AAAA, "{label}: caller must restore r4");
+        assert_eq!(got[5], 0xBBBB_BBBB, "{label}: caller must restore r5");
+        assert_eq!(got[6], 0xCCCC_CCCC, "{label}: caller must restore r6");
+        assert_eq!(got[7], 0xDDDD_DDDD, "{label}: caller must restore r7");
+        assert_eq!(got[13], FUZZ_GUEST + 0x7F00, "{label}: sp unbalanced");
+    }
+    REGION_LEN.store(0, Ordering::Relaxed);
 }

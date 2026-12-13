@@ -2,7 +2,7 @@
 //! matching `whole_aot_cpp.py` 100% for both `fast_dispatch=true` (release /
 //! no-hooks / lean-stats) and `fast_dispatch=false` (hooks-enabled / C++ wrapper).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
 use starboard_a64_elf::builder::{A64ObjectBuilder, SymId};
@@ -21,10 +21,25 @@ pub const MANIFEST_NAME: &str = "whole_aot_cpp_manifest.json";
 #[derive(Debug, Clone)]
 pub struct DispatchTableData {
     pub entries: Vec<(u32, u32)>,
+    pub indirect_reject: HashSet<u32>,
     pub page_shift: u32,
     pub base_page: u32,
     pub last_page: u32,
     pub page_offsets: Vec<u32>,
+}
+
+impl DispatchTableData {
+    /// CY-1: For indirect-rejected main entries (`pc == owner`), tag `OwnerEntry` with
+    /// `owner ^ 1` so fast indirect dispatch rejects them via `FlowKind::Branch` while
+    /// `sm3dl_afast_run_loop`/`sm3dl_afast_call_one` invoke them with `w0 = 1`.
+    #[inline]
+    pub fn effective_owner(&self, pc: u32, owner: u32) -> u32 {
+        if pc == owner && self.indirect_reject.contains(&owner) {
+            owner ^ 1
+        } else {
+            owner
+        }
+    }
 }
 
 /// Compute deterministic `entry_pc -> owner_fn_entry` map matching
@@ -44,6 +59,14 @@ pub fn compute_entry_owners(functions: &[IrFunction]) -> BTreeMap<u32, u32> {
 
 /// Build the sorted dispatch table & 4 KiB page directory once per program.
 pub fn build_dispatch_table_data(functions: &[IrFunction]) -> DispatchTableData {
+    build_dispatch_table_data_with_reject(functions, &HashSet::new())
+}
+
+/// Build the sorted dispatch table & 4 KiB page directory with CY-1 indirect-rejected entries.
+pub fn build_dispatch_table_data_with_reject(
+    functions: &[IrFunction],
+    indirect_reject: &HashSet<u32>,
+) -> DispatchTableData {
     let entry_owners = compute_entry_owners(functions);
     let entries: Vec<(u32, u32)> = entry_owners.into_iter().collect();
     let page_shift: u32 = 12;
@@ -62,6 +85,7 @@ pub fn build_dispatch_table_data(functions: &[IrFunction]) -> DispatchTableData 
 
     DispatchTableData {
         entries,
+        indirect_reject: indirect_reject.clone(),
         page_shift,
         base_page,
         last_page,
@@ -106,8 +130,13 @@ pub fn emit_dispatch_tables_elf(
                 };
                 obj.intern_sym(&name)
             });
+            let eff_owner = if fast_dispatch {
+                data.effective_owner(pc, owner)
+            } else {
+                owner
+            };
             obj.emit_data_u32(pc);
-            obj.emit_data_u32(owner);
+            obj.emit_data_u32(eff_owner);
             obj.emit_abs64_sym(target_sym, 0);
         }
     }

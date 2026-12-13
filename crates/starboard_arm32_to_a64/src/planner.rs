@@ -381,20 +381,34 @@ pub fn plan_function_resources_ex(
         };
         let mut blk_has_non_inlined_call = blk.successors.iter().any(|e| e.kind == EdgeKind::IndirectCall);
         if blk_has_non_inlined_call {
+            let ind_cond_ok = blk.insns.last().map_or(false, |i| (i.raw >> 28) != 0xF);
+            let (ind_pres_g, ind_pres_v) = if fast_abi && !block_entry_hooks && ind_cond_ok {
+                program_info
+                    .filter(|pi| pi.all_compiled_returns_entry_lr)
+                    .map_or((0u16, 0u32), |pi| {
+                        (pi.indirect_preserved_gprs, pi.indirect_preserved_vfp)
+                    })
+            } else {
+                (0u16, 0u32)
+            };
             for r in 0..15 {
                 reg_call_weight[r] += w;
                 reg_cs_flush_w[r] += w;
-                reg_cs_reload_w[r] += w;
+                if (ind_pres_g & (1u16 << r)) == 0 {
+                    reg_cs_reload_w[r] += w;
+                }
             }
             for s in 0..32 {
                 vfp_call_weight[s] += w;
                 vfp_cs_flush_w[s] += w;
-                vfp_cs_reload_w[s] += w;
+                if (ind_pres_v & (1u32 << s)) == 0 {
+                    vfp_cs_reload_w[s] += w;
+                }
             }
             total_call_sites += 1;
             total_call_weight += w;
-            let ind_cond_ok = blk.insns.last().map_or(false, |i| (i.raw >> 28) == 0xE);
-            let ind_preserves_fpscr = ind_cond_ok
+            let ind_uncond = blk.insns.last().map_or(false, |i| (i.raw >> 28) == 0xE);
+            let ind_preserves_fpscr = ind_uncond
                 && !block_entry_hooks
                 && program_info.map_or(false, |pi| !pi.any_indirect_writes_fpscr);
             if !ind_preserves_fpscr {

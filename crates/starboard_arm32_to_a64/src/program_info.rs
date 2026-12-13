@@ -69,6 +69,19 @@ pub struct AsmProgramInfo {
     /// or if any external entry may touch VFP. When false, `FPSCR[31:28]` is never live across
     /// function/call boundaries and dead `FPSCR` writes in fused `VCMP+VMRS` can be elided.
     pub any_return_fpscr_nzcv_live: bool,
+    /// CY-1: Greatest fixed-point intersection of callee-saved GPRs (`0x2FF0`) and VFP lanes
+    /// (`0xFFFF_0000`) guaranteed preserved on `w0 == 0` (`FlowKind::Returned`) across EVERY
+    /// compiled fast-ABI main entry in `asm_entries ∩ returns_entry_lr \ indirect_reject_entries`.
+    /// Sound for fast-ABI `BLX` / indirect-call post-call reload elision on callee-saved host
+    /// ARM64 registers.
+    pub indirect_preserved_gprs: u16,
+    pub indirect_preserved_vfp: u32,
+    /// CY-1: Small set of compiled `returns_entry_lr` entries that violate full AAPCS
+    /// callee-saved preservation (`0x2FF0` / `0xFFFF_0000`) and therefore have their dispatch
+    /// table `OwnerEntry` tagged `entry ^ 1` so `sm3dl_afast_indirect`/`sm3dl_afast_tail_indirect`
+    /// reject them to `FlowKind::Branch` (unwinding through `sm3dl_afast_run_loop`) while direct
+    /// `BL` calls still invoke them at full speed using their exact `CalleeSummary`.
+    pub indirect_reject_entries: HashSet<u32>,
 }
 
 /// Conservative `(vfp_reads_mask, vfp_writes_mask)` over `s0..s31` for a `top == 3` insn.
@@ -1027,6 +1040,16 @@ pub fn compute_asm_program_info_with_ext(
     external_access: &HashMap<u32, ExternalAccess>,
     asm_entries: HashSet<u32>,
 ) -> AsmProgramInfo {
+    compute_asm_program_info_ex(functions, external_entries, external_access, asm_entries, true)
+}
+
+pub fn compute_asm_program_info_ex(
+    functions: &[IrFunction],
+    external_entries: &HashSet<u32>,
+    external_access: &HashMap<u32, ExternalAccess>,
+    asm_entries: HashSet<u32>,
+    fast_indirect: bool,
+) -> AsmProgramInfo {
     let n = functions.len();
     let mut entry_to_idx: HashMap<u32, usize> = HashMap::with_capacity(n);
     for (i, f) in functions.iter().enumerate() {
@@ -1051,11 +1074,9 @@ pub fn compute_asm_program_info_with_ext(
     let mut local_ext_clobber_g = vec![0u16; n];
     let mut local_ext_clobber_v = vec![0u32; n];
     let mut local_no_unknown = vec![false; n];
+    let mut local_unt_ok = vec![false; n];
     let mut all_callees: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut stack_pres_g = vec![0u16; n];
-    let mut stack_pres_v = vec![0u32; n];
     let mut stack_ret_lr = vec![false; n];
-    let mut stack_pres_tail_deps: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut stack_lr_tail_deps: Vec<Vec<usize>> = vec![Vec::new(); n];
 
     for (fi, func) in functions.iter().enumerate() {
@@ -1065,10 +1086,6 @@ pub fn compute_asm_program_info_with_ext(
         if func.effective_dispatch_entries().iter().any(|&e| e != func.entry) {
             has_resume_entries.insert(func.entry);
         }
-        let sp_info = analyze_stack_preserved_regs(func, external_entries, &entry_to_idx);
-        stack_pres_g[fi] = sp_info.gprs;
-        stack_pres_v[fi] = sp_info.vfp;
-        stack_pres_tail_deps[fi] = sp_info.tail_deps;
         let lr_info = verify_returns_entry_lr(func, external_entries, &entry_to_idx);
         stack_ret_lr[fi] = lr_info.verified;
         stack_lr_tail_deps[fi] = lr_info.tail_deps;
@@ -1078,6 +1095,7 @@ pub fn compute_asm_program_info_with_ext(
         let mut vr = 0u32;
         let mut vw = 0u32;
         let mut mt = external_entries.contains(&func.entry);
+        let mut unt_bad = mt;
         let mut wf = external_entries.contains(&func.entry)
             && external_access.get(&func.entry).map_or(true, |ext| ext.touches_vfp);
         let mut ind_xfer = false;
@@ -1119,6 +1137,7 @@ pub fn compute_asm_program_info_with_ext(
         for blk in &func.blocks {
             if blk.successors.is_empty() {
                 mt = true;
+                unt_bad = true;
                 wf = true;
                 lr_ok = false;
                 push_pop_lr_ok = false;
@@ -1131,6 +1150,7 @@ pub fn compute_asm_program_info_with_ext(
                         match e.target {
                             None => {
                                 mt = true;
+                                unt_bad = true;
                                 wf = true;
                                 lr_ok = false;
                                 push_pop_lr_ok = false;
@@ -1166,10 +1186,12 @@ pub fn compute_asm_program_info_with_ext(
                                         }
                                     } else {
                                         mt = true;
+                                        unt_bad = true;
                                         wf = true;
                                     }
                                 } else {
                                     mt = true;
+                                    unt_bad = true;
                                     wf = true;
                                 }
                                 lr_ok = false;
@@ -1206,10 +1228,12 @@ pub fn compute_asm_program_info_with_ext(
                                 }
                             } else {
                                 mt = true;
+                                unt_bad = true;
                                 wf = true;
                             }
                         } else {
                             mt = true;
+                            unt_bad = true;
                             wf = true;
                         }
                     }
@@ -1230,7 +1254,7 @@ pub fn compute_asm_program_info_with_ext(
                     }
                     EdgeKind::Svc => {
                         // CTR kernel SVCs preserve VFP FPSCR control bits (never taint `wf`)
-                        // and never modify guest r14 (nor return FlowKind::Returned).
+                        // and always exit via `FlowKind::Svc` (`w0 != 0`), never returning `w0 == 0`.
                         mt = true;
                         push_pop_lr_ok = false;
                     }
@@ -1244,11 +1268,13 @@ pub fn compute_asm_program_info_with_ext(
                         // Unsupported instructions exit immediately via `FlowKind::Unsupported`
                         // without modifying `guest.fpscr` or returning normally to callers.
                         mt = true;
+                        unt_bad = true;
                         lr_ok = false;
                         push_pop_lr_ok = false;
                     }
                     _ => {
                         mt = true;
+                        unt_bad = true;
                         wf = true;
                         lr_ok = false;
                         push_pop_lr_ok = false;
@@ -1262,13 +1288,18 @@ pub fn compute_asm_program_info_with_ext(
                 gw |= igw;
                 vr |= ivr;
                 vw |= ivw;
-                lgw |= igw;
-                lvw |= ivw;
                 let is_blx = (raw >> 28) != 0xF && (raw & 0x0FFF_FFF0) == 0x012F_FF30;
                 let is_svc = (raw >> 28) != 0xF && (raw & 0x0F00_0000) == 0x0F00_0000;
+                // CY-1: `SVC` always exits via `FlowKind::Svc` (`w0 != 0`), never returning `w0 == 0`
+                // directly to callers, so it does not clobber untouched regs on `w0 == 0` paths.
+                if !is_svc {
+                    lgw |= igw;
+                    lvw |= ivw;
+                }
                 if imt {
                     mt = true;
                     if !is_blx && !is_svc {
+                        unt_bad = true;
                         wf = true;
                     }
                 }
@@ -1324,6 +1355,7 @@ pub fn compute_asm_program_info_with_ext(
         local_ext_clobber_g[fi] = ext_cg;
         local_ext_clobber_v[fi] = ext_cv;
         local_no_unknown[fi] = !mt && !func.blocks.is_empty();
+        local_unt_ok[fi] = !unt_bad && !func.blocks.is_empty() && (fast_indirect || !ind_xfer);
         if mt {
             gr = 0x7FFF;
             gw = 0x7FFF;
@@ -1445,62 +1477,222 @@ pub fn compute_asm_program_info_with_ext(
     // (either statically proven in `returns_entry_lr`, or enforced via `force_branch_returns`).
     let all_compiled_returns_entry_lr = !asm_entries.is_empty();
 
-    // BJ3 + CB1: Greatest fixed-point for callee-saved GPR (`r4..r11, sp` = `0x2FF0`) and VFP
-    // (`s16..s31`) preservation.
-    // A register is preserved by `fi` if EITHER:
-    //   1. `fi` strictly stack-saves & restores it (`stack_pres_*[fi]`) AND all tail-callees preserve it, OR
-    //   2. `fi` has no unknown/indirect calls (`local_no_unknown[fi]`), does not write it locally or
-    //      via known external calls, AND all direct/tail callees preserve it.
+    // BJ3 + CB1 + CY-1: Greatest fixed-point for callee-saved GPR (`r4..r11, sp` = `0x2FF0`) and
+    // VFP (`s16..s31`) preservation, including sound indirect-call/tail-call preservation when
+    // `fast_indirect` enforces that every `w0 == 0` indirect return came from a compiled main
+    // entry in `asm_entries ∩ returns_entry_lr`.
+    let ind_pres_enabled = fast_indirect && !asm_entries.is_empty();
+    let mut stack_pres_g = vec![0u16; n];
+    let mut stack_pres_v = vec![0u32; n];
+    let mut stack_cdep_g = vec![0u16; n];
+    let mut stack_cdep_v = vec![0u32; n];
+    let mut stack_pres_has_ind_tail = vec![false; n];
+    let mut stack_has_ind_call_dep = vec![false; n];
+    let mut stack_pres_tail_deps: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut stack_call_deps: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (fi, func) in functions.iter().enumerate() {
+        let sp_info = analyze_stack_preserved_regs(
+            func,
+            external_entries,
+            external_access,
+            &entry_to_idx,
+            &asm_entries,
+            &returns_entry_lr,
+            ind_pres_enabled,
+        );
+        stack_pres_g[fi] = sp_info.gprs;
+        stack_pres_v[fi] = sp_info.vfp;
+        stack_cdep_g[fi] = sp_info.call_dep_gprs;
+        stack_cdep_v[fi] = sp_info.call_dep_vfp;
+        stack_pres_has_ind_tail[fi] = sp_info.has_ind_tail;
+        stack_has_ind_call_dep[fi] = sp_info.has_ind_call_dep;
+        stack_pres_tail_deps[fi] = sp_info.tail_deps;
+        stack_call_deps[fi] = sp_info.call_deps;
+    }
+
+    let ind_target_idxs: Vec<usize> = if ind_pres_enabled {
+        functions
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| asm_entries.contains(&f.entry) && returns_entry_lr.contains(&f.entry))
+            .map(|(fi, _)| fi)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut pres_g = vec![0u16; n];
     let mut pres_v = vec![0u32; n];
     for (fi, f) in functions.iter().enumerate() {
         if !external_entries.contains(&f.entry) && !f.blocks.is_empty() {
-            let unt_g = if local_no_unknown[fi] {
+            let unt_ok = if ind_pres_enabled {
+                local_unt_ok[fi]
+            } else {
+                local_no_unknown[fi]
+            };
+            let unt_g = if unt_ok {
                 0x2FF0 & !local_gpr_w[fi] & !local_ext_clobber_g[fi]
             } else {
                 0
             };
-            let unt_v = if local_no_unknown[fi] {
+            let unt_v = if unt_ok {
                 0xFFFF_0000 & !local_vfp_w[fi] & !local_ext_clobber_v[fi]
             } else {
                 0
             };
-            pres_g[fi] = stack_pres_g[fi] | unt_g;
-            pres_v[fi] = stack_pres_v[fi] | unt_v;
+            let (sg, sv) = if stack_pres_has_ind_tail[fi] && !ind_pres_enabled {
+                (0u16, 0u32)
+            } else {
+                (stack_pres_g[fi], stack_pres_v[fi])
+            };
+            let (cg, cv) = if (stack_pres_has_ind_tail[fi] || stack_has_ind_call_dep[fi]) && !ind_pres_enabled {
+                (0u16, 0u32)
+            } else {
+                (stack_cdep_g[fi], stack_cdep_v[fi])
+            };
+            pres_g[fi] = sg | cg | unt_g;
+            pres_v[fi] = sv | cv | unt_v;
         }
     }
+    let step_pres = |fi: usize, cur_g: &[u16], cur_v: &[u32], ind_g: u16, ind_v: u32| -> (u16, u32) {
+        let (mut from_stack_g, mut from_stack_v) = if stack_pres_has_ind_tail[fi] {
+            if ind_pres_enabled {
+                (stack_pres_g[fi] & ind_g, stack_pres_v[fi] & ind_v)
+            } else {
+                (0u16, 0u32)
+            }
+        } else {
+            (stack_pres_g[fi], stack_pres_v[fi])
+        };
+        for &ti in &stack_pres_tail_deps[fi] {
+            from_stack_g &= cur_g[ti];
+            from_stack_v &= cur_v[ti];
+        }
+        let (mut from_cdep_g, mut from_cdep_v) = if stack_pres_has_ind_tail[fi] || stack_has_ind_call_dep[fi] {
+            if ind_pres_enabled {
+                (stack_cdep_g[fi] & ind_g, stack_cdep_v[fi] & ind_v)
+            } else {
+                (0u16, 0u32)
+            }
+        } else {
+            (stack_cdep_g[fi], stack_cdep_v[fi])
+        };
+        if from_cdep_g != 0 || from_cdep_v != 0 {
+            for &ti in &stack_pres_tail_deps[fi] {
+                from_cdep_g &= cur_g[ti];
+                from_cdep_v &= cur_v[ti];
+            }
+            for &ci in &stack_call_deps[fi] {
+                from_cdep_g &= cur_g[ci];
+                from_cdep_v &= cur_v[ci];
+                if from_cdep_g == 0 && from_cdep_v == 0 {
+                    break;
+                }
+            }
+        }
+        let unt_ok = if ind_pres_enabled {
+            local_unt_ok[fi]
+        } else {
+            local_no_unknown[fi]
+        };
+        let (mut from_unt_g, mut from_unt_v) = if unt_ok {
+            (
+                0x2FF0 & !local_gpr_w[fi] & !local_ext_clobber_g[fi],
+                0xFFFF_0000 & !local_vfp_w[fi] & !local_ext_clobber_v[fi],
+            )
+        } else {
+            (0u16, 0u32)
+        };
+        if from_unt_g != 0 || from_unt_v != 0 {
+            if has_ind_transfer[fi] {
+                from_unt_g &= ind_g;
+                from_unt_v &= ind_v;
+            }
+            for &ci in &all_callees[fi] {
+                if ind_pres_enabled
+                    && asm_entries.contains(&functions[ci].entry)
+                    && !returns_entry_lr.contains(&functions[ci].entry)
+                {
+                    continue;
+                }
+                from_unt_g &= cur_g[ci];
+                from_unt_v &= cur_v[ci];
+                if from_unt_g == 0 && from_unt_v == 0 {
+                    break;
+                }
+            }
+        }
+        (from_stack_g | from_cdep_g | from_unt_g, from_stack_v | from_cdep_v | from_unt_v)
+    };
+
+    // CY-1: Identify the tiny set of non-AAPCS outliers (e.g. internal math sub-entries or
+    // mis-discovered switch-case labels) that violate full `(0x2FF0, 0xFFFF_0000)` preservation
+    // even under full AAPCS indirect targets. When small (`<= max(8, 10%)`), tag their dispatch
+    // `OwnerEntry` with `entry ^ 1` so `sm3dl_afast_indirect`/`sm3dl_afast_tail_indirect` reject
+    // them via `FlowKind::Branch`, keeping indirect preservation 100% full and sound.
+    let mut indirect_reject_entries: HashSet<u32> = HashSet::new();
+    if ind_pres_enabled && !ind_target_idxs.is_empty() {
+        let mut c_pres_g = pres_g.clone();
+        let mut c_pres_v = pres_v.clone();
+        let mut c_changed = true;
+        while c_changed {
+            c_changed = false;
+            for fi in 0..n {
+                if c_pres_g[fi] == 0 && c_pres_v[fi] == 0 {
+                    continue;
+                }
+                let (new_g, new_v) = step_pres(fi, &c_pres_g, &c_pres_v, 0x2FF0, 0xFFFF_0000);
+                if new_g != c_pres_g[fi] || new_v != c_pres_v[fi] {
+                    c_pres_g[fi] = new_g;
+                    c_pres_v[fi] = new_v;
+                    c_changed = true;
+                }
+            }
+        }
+        let mut cand_reject: HashSet<u32> = HashSet::new();
+        for &ti in &ind_target_idxs {
+            if c_pres_g[ti] != 0x2FF0 || c_pres_v[ti] != 0xFFFF_0000 {
+                cand_reject.insert(functions[ti].entry);
+            }
+        }
+        let max_reject = (ind_target_idxs.len() / 10).max(8);
+        if !cand_reject.is_empty()
+            && cand_reject.len() <= max_reject
+            && cand_reject.len() < ind_target_idxs.len()
+        {
+            indirect_reject_entries = cand_reject;
+        }
+    }
+    let active_ind_targets: Vec<usize> = ind_target_idxs
+        .into_iter()
+        .filter(|&ti| !indirect_reject_entries.contains(&functions[ti].entry))
+        .collect();
+
+    let mut indirect_preserved_gprs = 0u16;
+    let mut indirect_preserved_vfp = 0u32;
     let mut pres_changed = true;
     while pres_changed {
         pres_changed = false;
+        let (ind_g, ind_v) = if !active_ind_targets.is_empty() {
+            let mut ig = 0x2FF0u16;
+            let mut iv = 0xFFFF_0000u32;
+            for &ti in &active_ind_targets {
+                ig &= pres_g[ti];
+                iv &= pres_v[ti];
+                if ig == 0 && iv == 0 {
+                    break;
+                }
+            }
+            (ig, iv)
+        } else {
+            (0u16, 0u32)
+        };
+        indirect_preserved_gprs = ind_g;
+        indirect_preserved_vfp = ind_v;
         for fi in 0..n {
             if pres_g[fi] == 0 && pres_v[fi] == 0 {
                 continue;
             }
-            let mut from_stack_g = stack_pres_g[fi];
-            let mut from_stack_v = stack_pres_v[fi];
-            for &ti in &stack_pres_tail_deps[fi] {
-                from_stack_g &= pres_g[ti];
-                from_stack_v &= pres_v[ti];
-            }
-            let (mut from_unt_g, mut from_unt_v) = if local_no_unknown[fi] {
-                (
-                    0x2FF0 & !local_gpr_w[fi] & !local_ext_clobber_g[fi],
-                    0xFFFF_0000 & !local_vfp_w[fi] & !local_ext_clobber_v[fi],
-                )
-            } else {
-                (0u16, 0u32)
-            };
-            if from_unt_g != 0 || from_unt_v != 0 {
-                for &ci in &all_callees[fi] {
-                    from_unt_g &= pres_g[ci];
-                    from_unt_v &= pres_v[ci];
-                    if from_unt_g == 0 && from_unt_v == 0 {
-                        break;
-                    }
-                }
-            }
-            let new_g = from_stack_g | from_unt_g;
-            let new_v = from_stack_v | from_unt_v;
+            let (new_g, new_v) = step_pres(fi, &pres_g, &pres_v, ind_g, ind_v);
             if new_g != pres_g[fi] || new_v != pres_v[fi] {
                 pres_g[fi] = new_g;
                 pres_v[fi] = new_v;
@@ -1625,13 +1817,21 @@ pub fn compute_asm_program_info_with_ext(
         all_compiled_returns_entry_lr,
         any_indirect_writes_fpscr,
         any_return_fpscr_nzcv_live,
+        indirect_preserved_gprs,
+        indirect_preserved_vfp,
+        indirect_reject_entries,
     }
 }
 
 struct StackPreservedInfo {
     gprs: u16,
     vfp: u32,
+    call_dep_gprs: u16,
+    call_dep_vfp: u32,
     tail_deps: Vec<usize>,
+    has_ind_tail: bool,
+    call_deps: Vec<usize>,
+    has_ind_call_dep: bool,
 }
 
 /// Shared sound check for whether an `sp`-reading instruction `raw` at `sp_delta` cannot
@@ -1760,12 +1960,21 @@ fn check_sp_read_against_slot(raw: u32, sp_delta: i32, slot_off: i32) -> bool {
 fn analyze_stack_preserved_regs(
     func: &IrFunction,
     external_entries: &HashSet<u32>,
+    external_access: &HashMap<u32, ExternalAccess>,
     entry_to_idx: &HashMap<u32, usize>,
+    asm_entries: &HashSet<u32>,
+    returns_entry_lr: &HashSet<u32>,
+    ind_pres_enabled: bool,
 ) -> StackPreservedInfo {
     let empty = || StackPreservedInfo {
         gprs: 0,
         vfp: 0,
+        call_dep_gprs: 0,
+        call_dep_vfp: 0,
         tail_deps: Vec::new(),
+        has_ind_tail: false,
+        call_deps: Vec::new(),
+        has_ind_call_dep: false,
     };
     if external_entries.contains(&func.entry) || func.blocks.is_empty() {
         return empty();
@@ -1781,8 +1990,8 @@ fn analyze_stack_preserved_regs(
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum RegState {
-        InReg,
-        OnStack { off: i32, in_reg: bool },
+        InReg { dep: bool },
+        OnStack { off: i32, stack_dep: bool, in_reg: Option<bool> },
         Top,
     }
 
@@ -1794,23 +2003,46 @@ fn analyze_stack_preserved_regs(
     }
 
     #[inline]
-    fn has_in_reg(r: RegState) -> bool {
-        matches!(r, RegState::InReg | RegState::OnStack { in_reg: true, .. })
+    fn join_opt_dep(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x || y),
+            _ => None,
+        }
+    }
+    #[inline]
+    fn in_reg_dep(r: RegState) -> Option<bool> {
+        match r {
+            RegState::InReg { dep } => Some(dep),
+            RegState::OnStack { in_reg, .. } => in_reg,
+            RegState::Top => None,
+        }
     }
     #[inline]
     fn demote_slot(r: RegState) -> RegState {
         match r {
-            RegState::OnStack { in_reg: true, .. } => RegState::InReg,
-            RegState::OnStack { in_reg: false, .. } => RegState::Top,
+            RegState::OnStack { in_reg: Some(dep), .. } => RegState::InReg { dep },
+            RegState::OnStack { in_reg: None, .. } => RegState::Top,
             other => other,
         }
     }
     #[inline]
     fn kill_reg(r: RegState) -> RegState {
         match r {
-            RegState::InReg => RegState::Top,
-            RegState::OnStack { off, .. } => RegState::OnStack { off, in_reg: false },
+            RegState::InReg { .. } => RegState::Top,
+            RegState::OnStack { off, stack_dep, .. } => {
+                RegState::OnStack { off, stack_dep, in_reg: None }
+            }
             RegState::Top => RegState::Top,
+        }
+    }
+    #[inline]
+    fn mark_call_dep_reg(r: RegState) -> RegState {
+        match r {
+            RegState::InReg { .. } => RegState::InReg { dep: true },
+            RegState::OnStack { off, stack_dep, in_reg: Some(_) } => {
+                RegState::OnStack { off, stack_dep, in_reg: Some(true) }
+            }
+            other => other,
         }
     }
     #[inline]
@@ -1820,15 +2052,17 @@ fn analyze_stack_preserved_regs(
         }
         match (a, b) {
             (
-                RegState::OnStack { off: o1, in_reg: r1 },
-                RegState::OnStack { off: o2, in_reg: r2 },
-            ) if o1 == o2 => RegState::OnStack { off: o1, in_reg: r1 && r2 },
-            (RegState::InReg, RegState::OnStack { in_reg: true, .. })
-            | (RegState::OnStack { in_reg: true, .. }, RegState::InReg)
-            | (RegState::OnStack { in_reg: true, .. }, RegState::OnStack { in_reg: true, .. }) => {
-                RegState::InReg
-            }
-            _ => RegState::Top,
+                RegState::OnStack { off: o1, stack_dep: s1, in_reg: r1 },
+                RegState::OnStack { off: o2, stack_dep: s2, in_reg: r2 },
+            ) if o1 == o2 => RegState::OnStack {
+                off: o1,
+                stack_dep: s1 || s2,
+                in_reg: join_opt_dep(r1, r2),
+            },
+            _ => match (in_reg_dep(a), in_reg_dep(b)) {
+                (Some(d1), Some(d2)) => RegState::InReg { dep: d1 || d2 },
+                _ => RegState::Top,
+            },
         }
     }
     fn join_state(a: PresState, b: PresState) -> PresState {
@@ -1849,21 +2083,15 @@ fn analyze_stack_preserved_regs(
             let mut g = [RegState::Top; 8];
             let mut v = [RegState::Top; 16];
             for i in 0..8 {
-                let da = demote_slot(a.g[i]);
-                let db = demote_slot(b.g[i]);
-                g[i] = if da == RegState::InReg && db == RegState::InReg {
-                    RegState::InReg
-                } else {
-                    RegState::Top
+                g[i] = match (in_reg_dep(a.g[i]), in_reg_dep(b.g[i])) {
+                    (Some(d1), Some(d2)) => RegState::InReg { dep: d1 || d2 },
+                    _ => RegState::Top,
                 };
             }
             for i in 0..16 {
-                let da = demote_slot(a.v[i]);
-                let db = demote_slot(b.v[i]);
-                v[i] = if da == RegState::InReg && db == RegState::InReg {
-                    RegState::InReg
-                } else {
-                    RegState::Top
+                v[i] = match (in_reg_dep(a.v[i]), in_reg_dep(b.v[i])) {
+                    (Some(d1), Some(d2)) => RegState::InReg { dep: d1 || d2 },
+                    _ => RegState::Top,
                 };
             }
             PresState { sp_delta: None, g, v }
@@ -1931,6 +2159,16 @@ fn analyze_stack_preserved_regs(
         }
         st
     }
+    #[inline]
+    fn mark_call_dep_keep_stack(mut st: PresState) -> PresState {
+        for r in &mut st.g {
+            *r = mark_call_dep_reg(*r);
+        }
+        for r in &mut st.v {
+            *r = mark_call_dep_reg(*r);
+        }
+        st
+    }
 
     fn step_insn(mut st: PresState, raw: u32, is_call_or_ctrl_term: bool) -> PresState {
         let cond = (raw >> 28) & 0xF;
@@ -1963,8 +2201,14 @@ fn analyze_stack_preserved_regs(
                     let mut off = new_sp;
                     for r in 0..16usize {
                         if (rmask & (1u32 << r)) != 0 {
-                            if (4..=11).contains(&r) && st.g[r - 4] == RegState::InReg {
-                                st.g[r - 4] = RegState::OnStack { off, in_reg: true };
+                            if (4..=11).contains(&r) {
+                                if let RegState::InReg { dep } = st.g[r - 4] {
+                                    st.g[r - 4] = RegState::OnStack {
+                                        off,
+                                        stack_dep: dep,
+                                        in_reg: Some(dep),
+                                    };
+                                }
                             }
                             off += 4;
                         }
@@ -1980,8 +2224,14 @@ fn analyze_stack_preserved_regs(
                         return st;
                     };
                     st.sp_delta = Some(new_sp);
-                    if (4..=11).contains(&rt) && st.g[rt - 4] == RegState::InReg {
-                        st.g[rt - 4] = RegState::OnStack { off: new_sp, in_reg: true };
+                    if (4..=11).contains(&rt) {
+                        if let RegState::InReg { dep } = st.g[rt - 4] {
+                            st.g[rt - 4] = RegState::OnStack {
+                                off: new_sp,
+                                stack_dep: dep,
+                                in_reg: Some(dep),
+                            };
+                        }
                     }
                     return st;
                 }
@@ -1997,11 +2247,14 @@ fn analyze_stack_preserved_regs(
                             st.sp_delta = Some(new_sp);
                             for k in 0..words {
                                 let lane = first + k;
-                                if lane >= 16 && st.v[lane - 16] == RegState::InReg {
-                                    st.v[lane - 16] = RegState::OnStack {
-                                        off: new_sp + (k as i32) * 4,
-                                        in_reg: true,
-                                    };
+                                if lane >= 16 {
+                                    if let RegState::InReg { dep } = st.v[lane - 16] {
+                                        st.v[lane - 16] = RegState::OnStack {
+                                            off: new_sp + (k as i32) * 4,
+                                            stack_dep: dep,
+                                            in_reg: Some(dep),
+                                        };
+                                    }
                                 }
                             }
                             return st;
@@ -2049,8 +2302,8 @@ fn analyze_stack_preserved_regs(
                         if (rmask & (1u32 << r)) != 0 {
                             if (4..=11).contains(&r) {
                                 st.g[r - 4] = match st.g[r - 4] {
-                                    RegState::OnStack { off: s_off, .. } if s_off == off => {
-                                        RegState::OnStack { off: s_off, in_reg: true }
+                                    RegState::OnStack { off: s_off, stack_dep, .. } if s_off == off => {
+                                        RegState::OnStack { off: s_off, stack_dep, in_reg: Some(stack_dep) }
                                     }
                                     other => kill_reg(other),
                                 };
@@ -2076,8 +2329,8 @@ fn analyze_stack_preserved_regs(
                         };
                         if (4..=11).contains(&rt) {
                             st.g[rt - 4] = match st.g[rt - 4] {
-                                RegState::OnStack { off: s_off, .. } if s_off == d => {
-                                    RegState::OnStack { off: s_off, in_reg: true }
+                                RegState::OnStack { off: s_off, stack_dep, .. } if s_off == d => {
+                                    RegState::OnStack { off: s_off, stack_dep, in_reg: Some(stack_dep) }
                                 }
                                 other => kill_reg(other),
                             };
@@ -2101,8 +2354,8 @@ fn analyze_stack_preserved_regs(
                                 if lane >= 16 {
                                     let slot_addr = d + (k as i32) * 4;
                                     st.v[lane - 16] = match st.v[lane - 16] {
-                                        RegState::OnStack { off: s_off, .. } if s_off == slot_addr => {
-                                            RegState::OnStack { off: s_off, in_reg: true }
+                                        RegState::OnStack { off: s_off, stack_dep, .. } if s_off == slot_addr => {
+                                            RegState::OnStack { off: s_off, stack_dep, in_reg: Some(stack_dep) }
                                         }
                                         other => kill_reg(other),
                                     };
@@ -2123,8 +2376,14 @@ fn analyze_stack_preserved_regs(
                     let imm = (raw & 0xFFF) as i32;
                     if let Some(w_off) = d.checked_add(imm) {
                         kill_overlapping_slots(&mut st, w_off, w_off + 4);
-                        if (4..=11).contains(&rt) && st.g[rt - 4] == RegState::InReg {
-                            st.g[rt - 4] = RegState::OnStack { off: w_off, in_reg: true };
+                        if (4..=11).contains(&rt) {
+                            if let RegState::InReg { dep } = st.g[rt - 4] {
+                                st.g[rt - 4] = RegState::OnStack {
+                                    off: w_off,
+                                    stack_dep: dep,
+                                    in_reg: Some(dep),
+                                };
+                            }
                         }
                         return st;
                     }
@@ -2137,8 +2396,8 @@ fn analyze_stack_preserved_regs(
                         if (4..=11).contains(&rt) {
                             let r_off = d.checked_add(imm);
                             st.g[rt - 4] = match st.g[rt - 4] {
-                                RegState::OnStack { off: s_off, .. } if Some(s_off) == r_off => {
-                                    RegState::OnStack { off: s_off, in_reg: true }
+                                RegState::OnStack { off: s_off, stack_dep, .. } if Some(s_off) == r_off => {
+                                    RegState::OnStack { off: s_off, stack_dep, in_reg: Some(stack_dep) }
                                 }
                                 other => kill_reg(other),
                             };
@@ -2160,11 +2419,14 @@ fn analyze_stack_preserved_regs(
                             let n_lanes = if is_dbl { 2 } else { 1 };
                             for k in 0..n_lanes {
                                 let lane = lane0 + k;
-                                if lane >= 16 && st.v[lane - 16] == RegState::InReg {
-                                    st.v[lane - 16] = RegState::OnStack {
-                                        off: w_off + (k as i32) * 4,
-                                        in_reg: true,
-                                    };
+                                if lane >= 16 {
+                                    if let RegState::InReg { dep } = st.v[lane - 16] {
+                                        st.v[lane - 16] = RegState::OnStack {
+                                            off: w_off + (k as i32) * 4,
+                                            stack_dep: dep,
+                                            in_reg: Some(dep),
+                                        };
+                                    }
                                 }
                             }
                             return st;
@@ -2186,8 +2448,8 @@ fn analyze_stack_preserved_regs(
                             if lane >= 16 {
                                 let want = r_off.map(|o| o + (k as i32) * 4);
                                 st.v[lane - 16] = match st.v[lane - 16] {
-                                    RegState::OnStack { off: s_off, .. } if Some(s_off) == want => {
-                                        RegState::OnStack { off: s_off, in_reg: true }
+                                    RegState::OnStack { off: s_off, stack_dep, .. } if Some(s_off) == want => {
+                                        RegState::OnStack { off: s_off, stack_dep, in_reg: Some(stack_dep) }
                                     }
                                     other => kill_reg(other),
                                 };
@@ -2243,7 +2505,7 @@ fn analyze_stack_preserved_regs(
         st
     }
 
-    let step_block_states = |blk: &IrBlock, mut st: PresState| -> (PresState, PresState, u32) {
+    let step_block_states = |blk: &IrBlock, mut st: PresState| -> (PresState, PresState, u32, bool) {
         let n_insns = blk.insns.len();
         let has_ret = blk.successors.iter().any(|e| e.kind == EdgeKind::Return);
         let has_ind_br = blk.successors.iter().any(|e| e.kind == EdgeKind::IndirectBranch);
@@ -2285,27 +2547,101 @@ fn analyze_stack_preserved_regs(
                 fallthrough_base_st = step_insn(fallthrough_base_st, insn.raw, false);
             }
         }
-        let post_term_st = if !term_is_ctrl {
-            fallthrough_base_st
-        } else if has_call || has_svc {
-            let s0 = kill_in_reg_keep_stack(fallthrough_base_st);
-            if term_cond < 0xE {
-                join_state(s0, fallthrough_base_st)
+        let (post_term_st, propagate_resume) = if !term_is_ctrl {
+            (fallthrough_base_st, true)
+        } else if has_svc {
+            // SVC always exits via `FlowKind::Svc` (`w0 != 0`), so on a `w0 == 0` invocation
+            // an unconditional SVC never reaches its Resume block and a conditional SVC only
+            // reaches Resume/Fallthrough when skipped (preserving `fallthrough_base_st`).
+            (fallthrough_base_st, term_cond < 0xE)
+        } else if has_call {
+            let mut direct_target: Option<u32> = None;
+            let mut is_ind_call = false;
+            for e in &blk.successors {
+                match e.kind {
+                    EdgeKind::DirectCall => direct_target = e.target,
+                    EdgeKind::IndirectCall => is_ind_call = true,
+                    _ => {}
+                }
+            }
+            if !is_ind_call {
+                if let Some(t) = direct_target {
+                    if !external_entries.contains(&t) {
+                        if let Some(&_ci) = entry_to_idx.get(&t) {
+                            if ind_pres_enabled && asm_entries.contains(&t) && !returns_entry_lr.contains(&t) {
+                                // `force_branch_returns` callee never returns `w0 == 0`.
+                                (fallthrough_base_st, term_cond < 0xE)
+                            } else {
+                                let s0 = mark_call_dep_keep_stack(fallthrough_base_st);
+                                let ps = if term_cond < 0xE { join_state(s0, fallthrough_base_st) } else { s0 };
+                                (ps, true)
+                            }
+                        } else if let Some(ext) = external_access.get(&t) {
+                            let mut s0 = fallthrough_base_st;
+                            if (ext.out_gpr_mask & (1 << 13)) != 0 {
+                                demote_all_sp(&mut s0);
+                            }
+                            for r in 4..=11usize {
+                                if (ext.out_gpr_mask & (1u16 << r)) != 0 {
+                                    s0.g[r - 4] = kill_reg(s0.g[r - 4]);
+                                }
+                            }
+                            if ext.touches_vfp {
+                                for rv in &mut s0.v {
+                                    *rv = kill_reg(*rv);
+                                }
+                            }
+                            let ps = if term_cond < 0xE { join_state(s0, fallthrough_base_st) } else { s0 };
+                            (ps, true)
+                        } else {
+                            let s0 = kill_in_reg_keep_stack(fallthrough_base_st);
+                            let ps = if term_cond < 0xE { join_state(s0, fallthrough_base_st) } else { s0 };
+                            (ps, true)
+                        }
+                    } else if let Some(ext) = external_access.get(&t) {
+                        let mut s0 = fallthrough_base_st;
+                        if (ext.out_gpr_mask & (1 << 13)) != 0 {
+                            demote_all_sp(&mut s0);
+                        }
+                        for r in 4..=11usize {
+                            if (ext.out_gpr_mask & (1u16 << r)) != 0 {
+                                s0.g[r - 4] = kill_reg(s0.g[r - 4]);
+                            }
+                        }
+                        if ext.touches_vfp {
+                            for rv in &mut s0.v {
+                                *rv = kill_reg(*rv);
+                            }
+                        }
+                        let ps = if term_cond < 0xE { join_state(s0, fallthrough_base_st) } else { s0 };
+                        (ps, true)
+                    } else {
+                        let s0 = kill_in_reg_keep_stack(fallthrough_base_st);
+                        let ps = if term_cond < 0xE { join_state(s0, fallthrough_base_st) } else { s0 };
+                        (ps, true)
+                    }
+                } else {
+                    let s0 = kill_in_reg_keep_stack(fallthrough_base_st);
+                    let ps = if term_cond < 0xE { join_state(s0, fallthrough_base_st) } else { s0 };
+                    (ps, true)
+                }
             } else {
-                s0
+                let s0 = mark_call_dep_keep_stack(fallthrough_base_st);
+                let ps = if term_cond < 0xE { join_state(s0, fallthrough_base_st) } else { s0 };
+                (ps, true)
             }
         } else {
-            fallthrough_base_st
+            (fallthrough_base_st, true)
         };
-        (taken_st, post_term_st, term_raw)
+        (taken_st, post_term_st, term_raw, propagate_resume)
     };
 
     // Forward dataflow fixed-point over all blocks reachable from `entry_bi`.
     let mut in_state: Vec<Option<PresState>> = vec![None; nb];
     in_state[entry_bi] = Some(PresState {
         sp_delta: Some(0),
-        g: [RegState::InReg; 8],
-        v: [RegState::InReg; 16],
+        g: [RegState::InReg { dep: false }; 8],
+        v: [RegState::InReg { dep: false }; 16],
     });
     let mut work: Vec<usize> = vec![entry_bi];
     let mut in_work = vec![false; nb];
@@ -2318,12 +2654,15 @@ fn analyze_stack_preserved_regs(
             continue;
         }
         let st = in_state[bi].unwrap();
-        let (taken_st, post_term_st, _) = step_block_states(blk, st);
+        let (taken_st, post_term_st, _, propagate_resume) = step_block_states(blk, st);
         for e in &blk.successors {
             if matches!(
                 e.kind,
                 EdgeKind::Branch | EdgeKind::Fallthrough | EdgeKind::Resume | EdgeKind::SwitchCase
             ) {
+                if matches!(e.kind, EdgeKind::Resume | EdgeKind::Fallthrough) && !propagate_resume {
+                    continue;
+                }
                 if let Some(t) = e.target {
                     if let Some(&tbi) = pc_to_bi.get(&t) {
                         let edge_st = if matches!(e.kind, EdgeKind::Resume | EdgeKind::Fallthrough) {
@@ -2349,24 +2688,48 @@ fn analyze_stack_preserved_regs(
     }
 
     // Intersect preserved registers across every reachable normal-return / compiled-tail exit.
-    let mut g_ok: u16 = 0x0FF0; // r4..=r11
-    let mut v_ok: u32 = 0xFFFF_0000; // s16..=s31
+    let mut g_ok: u16 = 0x0FF0; // r4..=r11 (callee-independent)
+    let mut v_ok: u32 = 0xFFFF_0000; // s16..=s31 (callee-independent)
+    let mut g_dep_ok: u16 = 0x0FF0; // r4..=r11 (modulo call_deps / ind_call)
+    let mut v_dep_ok: u32 = 0xFFFF_0000; // s16..=s31 (modulo call_deps / ind_call)
     let mut sp_ok = true;
     let mut has_exit = false;
+    let mut has_ind_tail = false;
+    let mut has_ind_call_dep = false;
     let mut tail_deps: Vec<usize> = Vec::new();
+    let mut call_deps: Vec<usize> = Vec::new();
 
-    let intersect_state = |st: PresState, g_ok: &mut u16, v_ok: &mut u32, sp_ok: &mut bool| {
+    let intersect_state = |st: PresState,
+                           g_ok: &mut u16,
+                           v_ok: &mut u32,
+                           g_dep_ok: &mut u16,
+                           v_dep_ok: &mut u32,
+                           sp_ok: &mut bool| {
         if st.sp_delta != Some(0) {
             *sp_ok = false;
         }
         for r in 4..=11usize {
-            if !has_in_reg(st.g[r - 4]) {
-                *g_ok &= !(1u16 << r);
+            match in_reg_dep(st.g[r - 4]) {
+                Some(false) => {}
+                Some(true) => {
+                    *g_ok &= !(1u16 << r);
+                }
+                None => {
+                    *g_ok &= !(1u16 << r);
+                    *g_dep_ok &= !(1u16 << r);
+                }
             }
         }
         for l in 16..32usize {
-            if !has_in_reg(st.v[l - 16]) {
-                *v_ok &= !(1u32 << l);
+            match in_reg_dep(st.v[l - 16]) {
+                Some(false) => {}
+                Some(true) => {
+                    *v_ok &= !(1u32 << l);
+                }
+                None => {
+                    *v_ok &= !(1u32 << l);
+                    *v_dep_ok &= !(1u32 << l);
+                }
             }
         }
     };
@@ -2378,13 +2741,13 @@ fn analyze_stack_preserved_regs(
         if blk.insns.is_empty() || blk.successors.is_empty() {
             return empty();
         }
-        let (taken_st, post_term_st, term_raw) = step_block_states(blk, st);
+        let (taken_st, post_term_st, term_raw, propagate_resume) = step_block_states(blk, st);
         let term_cond = (term_raw >> 28) & 0xF;
         let has_call_or_svc = blk
             .successors
             .iter()
             .any(|e| matches!(e.kind, EdgeKind::DirectCall | EdgeKind::IndirectCall | EdgeKind::Svc));
-        if has_call_or_svc && !blk.successors.iter().any(|e| e.kind == EdgeKind::Resume) {
+        if has_call_or_svc && propagate_resume && !blk.successors.iter().any(|e| e.kind == EdgeKind::Resume) {
             let ret_pc = blk.insns.last().unwrap().pc.wrapping_add(4);
             if pc_to_bi.contains_key(&ret_pc) || entry_to_idx.contains_key(&ret_pc) {
                 return empty();
@@ -2398,7 +2761,14 @@ fn analyze_stack_preserved_regs(
                         return empty();
                     }
                     if matches!(term_raw & 0x0FFF_FFFF, 0x012F_FF1E | 0x01A0_F00E) {
-                        intersect_state(taken_st, &mut g_ok, &mut v_ok, &mut sp_ok);
+                        intersect_state(
+                            taken_st,
+                            &mut g_ok,
+                            &mut v_ok,
+                            &mut g_dep_ok,
+                            &mut v_dep_ok,
+                            &mut sp_ok,
+                        );
                     } else if (term_raw & 0x0FFF_A000) == 0x08BD_8000 {
                         // POP{cond} {..., pc}
                         let rmask = term_raw & 0xFFFF;
@@ -2418,26 +2788,57 @@ fn analyze_stack_preserved_regs(
                                 }
                             }
                             for r in 4..=11usize {
-                                let ok = if let Some(poff) = popped_off[r - 4] {
-                                    matches!(taken_st.g[r - 4], RegState::OnStack { off: s_off, .. } if s_off == poff)
+                                let res = if let Some(poff) = popped_off[r - 4] {
+                                    match taken_st.g[r - 4] {
+                                        RegState::OnStack { off: s_off, stack_dep, .. } if s_off == poff => {
+                                            Some(stack_dep)
+                                        }
+                                        _ => None,
+                                    }
                                 } else {
-                                    has_in_reg(taken_st.g[r - 4])
+                                    in_reg_dep(taken_st.g[r - 4])
                                 };
-                                if !ok {
-                                    g_ok &= !(1u16 << r);
+                                match res {
+                                    Some(false) => {}
+                                    Some(true) => {
+                                        g_ok &= !(1u16 << r);
+                                    }
+                                    None => {
+                                        g_ok &= !(1u16 << r);
+                                        g_dep_ok &= !(1u16 << r);
+                                    }
                                 }
                             }
                         } else {
                             sp_ok = false;
                             for r in 4..=11usize {
-                                if (rmask & (1u32 << r)) != 0 || !has_in_reg(taken_st.g[r - 4]) {
+                                if (rmask & (1u32 << r)) != 0 {
                                     g_ok &= !(1u16 << r);
+                                    g_dep_ok &= !(1u16 << r);
+                                } else {
+                                    match in_reg_dep(taken_st.g[r - 4]) {
+                                        Some(false) => {}
+                                        Some(true) => {
+                                            g_ok &= !(1u16 << r);
+                                        }
+                                        None => {
+                                            g_ok &= !(1u16 << r);
+                                            g_dep_ok &= !(1u16 << r);
+                                        }
+                                    }
                                 }
                             }
                         }
                         for l in 16..32usize {
-                            if !has_in_reg(taken_st.v[l - 16]) {
-                                v_ok &= !(1u32 << l);
+                            match in_reg_dep(taken_st.v[l - 16]) {
+                                Some(false) => {}
+                                Some(true) => {
+                                    v_ok &= !(1u32 << l);
+                                }
+                                None => {
+                                    v_ok &= !(1u32 << l);
+                                    v_dep_ok &= !(1u32 << l);
+                                }
                             }
                         }
                     } else if (term_raw & 0x0FFF_F000) == 0x049D_F000 && (term_raw & 0xFFF) >= 4 {
@@ -2445,32 +2846,85 @@ fn analyze_stack_preserved_regs(
                         let imm = (term_raw & 0xFFF) as i32;
                         let mut adj_st = taken_st;
                         adj_st.sp_delta = taken_st.sp_delta.and_then(|d| d.checked_add(imm));
-                        intersect_state(adj_st, &mut g_ok, &mut v_ok, &mut sp_ok);
+                        intersect_state(
+                            adj_st,
+                            &mut g_ok,
+                            &mut v_ok,
+                            &mut g_dep_ok,
+                            &mut v_dep_ok,
+                            &mut sp_ok,
+                        );
                     } else if (term_raw & 0x0FFF_F000) == 0x059D_F000 {
                         // LDR{cond} pc, [sp, #imm]
-                        intersect_state(taken_st, &mut g_ok, &mut v_ok, &mut sp_ok);
+                        intersect_state(
+                            taken_st,
+                            &mut g_ok,
+                            &mut v_ok,
+                            &mut g_dep_ok,
+                            &mut v_dep_ok,
+                            &mut sp_ok,
+                        );
                     } else {
                         return empty();
                     }
                 }
                 EdgeKind::IndirectBranch => {
-                    // Only stack-pop returns (`LDR{cond} pc, [sp], #imm` / `LDR{cond} pc, [sp, #imm]`)
-                    // can be verified here; arbitrary indirect tail jumps (`BX Rm` / `MOV pc, Rm`)
-                    // can jump to any compiled function and clobber arbitrary regs before returning `w0==0`.
+                    // Stack-pop returns (`LDR{cond} pc, [sp], #imm` / `LDR{cond} pc, [sp, #imm]`)
+                    // return directly; non-writeback indirect tail jumps (`BX Rm`, `MOV pc, op2`,
+                    // `LDR pc, [rn, #±imm]`) are verified against `taken_st` and intersected with
+                    // `(ind_g, ind_v)` in the outer greatest fixed-point (`has_ind_tail = true`).
+                    let is_bx = term_cond != 0xF && (term_raw & 0x0FFF_FFF0) == 0x012F_FF10;
+                    let is_mov_pc = term_cond != 0xF
+                        && (term_raw & 0x0C00_0000) == 0
+                        && ((term_raw >> 21) & 0xF) == 0xD
+                        && ((term_raw >> 12) & 0xF) == 15
+                        && (term_raw & (1 << 20)) == 0
+                        && ((term_raw & (1 << 25)) != 0 || (term_raw & 0x90) != 0x90);
+                    let is_ldr_pc_imm_nowb = term_cond != 0xF
+                        && (term_raw & 0x0D70_F000) == 0x0510_F000
+                        && ((term_raw >> 16) & 0xF) != 13;
                     if term_cond != 0xF && (term_raw & 0x0FFF_F000) == 0x049D_F000 && (term_raw & 0xFFF) >= 4 {
                         has_exit = true;
                         let imm = (term_raw & 0xFFF) as i32;
                         let mut adj_st = taken_st;
                         adj_st.sp_delta = taken_st.sp_delta.and_then(|d| d.checked_add(imm));
-                        intersect_state(adj_st, &mut g_ok, &mut v_ok, &mut sp_ok);
+                        intersect_state(
+                            adj_st,
+                            &mut g_ok,
+                            &mut v_ok,
+                            &mut g_dep_ok,
+                            &mut v_dep_ok,
+                            &mut sp_ok,
+                        );
                     } else if term_cond != 0xF && (term_raw & 0x0FFF_F000) == 0x059D_F000 {
                         has_exit = true;
-                        intersect_state(taken_st, &mut g_ok, &mut v_ok, &mut sp_ok);
+                        intersect_state(
+                            taken_st,
+                            &mut g_ok,
+                            &mut v_ok,
+                            &mut g_dep_ok,
+                            &mut v_dep_ok,
+                            &mut sp_ok,
+                        );
+                    } else if is_bx || is_mov_pc || is_ldr_pc_imm_nowb {
+                        has_exit = true;
+                        has_ind_tail = true;
+                        intersect_state(
+                            taken_st,
+                            &mut g_ok,
+                            &mut v_ok,
+                            &mut g_dep_ok,
+                            &mut v_dep_ok,
+                            &mut sp_ok,
+                        );
                     } else {
                         return empty();
                     }
                 }
                 EdgeKind::Branch | EdgeKind::Fallthrough | EdgeKind::Resume | EdgeKind::SwitchCase => {
+                    if matches!(e.kind, EdgeKind::Resume | EdgeKind::Fallthrough) && !propagate_resume {
+                        continue;
+                    }
                     let Some(t) = e.target else {
                         return empty();
                     };
@@ -2479,13 +2933,27 @@ fn analyze_stack_preserved_regs(
                             && !external_entries.contains(&t)
                         {
                             if let Some(&ti) = entry_to_idx.get(&t) {
+                                if ind_pres_enabled
+                                    && asm_entries.contains(&t)
+                                    && !returns_entry_lr.contains(&t)
+                                {
+                                    // Tail call to `force_branch_returns` callee never returns `w0 == 0`.
+                                    continue;
+                                }
                                 has_exit = true;
                                 let tail_st = if e.kind == EdgeKind::Fallthrough {
                                     post_term_st
                                 } else {
                                     taken_st
                                 };
-                                intersect_state(tail_st, &mut g_ok, &mut v_ok, &mut sp_ok);
+                                intersect_state(
+                                    tail_st,
+                                    &mut g_ok,
+                                    &mut v_ok,
+                                    &mut g_dep_ok,
+                                    &mut v_dep_ok,
+                                    &mut sp_ok,
+                                );
                                 if !tail_deps.contains(&ti) {
                                     tail_deps.push(ti);
                                 }
@@ -2495,18 +2963,54 @@ fn analyze_stack_preserved_regs(
                         return empty();
                     }
                 }
-                EdgeKind::DirectCall | EdgeKind::IndirectCall | EdgeKind::Svc | EdgeKind::Unknown => {}
+                EdgeKind::DirectCall => {
+                    if let Some(t) = e.target {
+                        if !external_entries.contains(&t) {
+                            if let Some(&ci) = entry_to_idx.get(&t) {
+                                if !(ind_pres_enabled
+                                    && asm_entries.contains(&t)
+                                    && !returns_entry_lr.contains(&t))
+                                    && !call_deps.contains(&ci)
+                                {
+                                    call_deps.push(ci);
+                                }
+                            }
+                        }
+                    }
+                }
+                EdgeKind::IndirectCall => {
+                    has_ind_call_dep = true;
+                }
+                EdgeKind::Svc | EdgeKind::Unknown => {}
                 _ => return empty(),
             }
         }
     }
     if !has_exit {
-        return empty();
+        // Every reachable path exits via non-`w0 == 0` flows (unconditional SVC,
+        // `force_branch_returns` callee, Unknown, or infinite loop), so preservation on
+        // `w0 == 0` returns holds vacuously.
+        return StackPreservedInfo {
+            gprs: 0x2FF0,
+            vfp: 0xFFFF_0000,
+            call_dep_gprs: 0x2FF0,
+            call_dep_vfp: 0xFFFF_0000,
+            tail_deps: Vec::new(),
+            has_ind_tail: false,
+            call_deps: Vec::new(),
+            has_ind_call_dep: false,
+        };
     }
+    let sp_bit = if sp_ok { 1u16 << 13 } else { 0 };
     StackPreservedInfo {
-        gprs: g_ok | if sp_ok { 1u16 << 13 } else { 0 },
+        gprs: g_ok | sp_bit,
         vfp: v_ok,
+        call_dep_gprs: g_dep_ok | sp_bit,
+        call_dep_vfp: v_dep_ok,
         tail_deps,
+        has_ind_tail,
+        call_deps,
+        has_ind_call_dep,
     }
 }
 
@@ -3406,29 +3910,132 @@ mod tests {
         ];
         let entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
         let ext = HashSet::new();
-        let pinfo = compute_asm_program_info(&funcs, &ext, entries);
+        let pinfo = compute_asm_program_info(&funcs, &ext, entries.clone());
+
+        // f_clobber_callee + f_slot_clobber + f_tail_caller violate full 0x2FF0 and are placed in
+        // `indirect_reject_entries`, unlocking full `(0x2FF0, 0xFFFF_0000)` indirect preservation
+        // while keeping exact per-callee summaries for direct `BL` callers.
+        assert_eq!(pinfo.indirect_preserved_gprs, 0x2FF0);
+        assert_eq!(pinfo.indirect_preserved_vfp, 0xFFFF_0000);
+        assert!(pinfo.indirect_reject_entries.contains(&0x0010_0400));
+        assert!(pinfo.indirect_reject_entries.contains(&0x0010_0500));
+        assert!(pinfo.indirect_reject_entries.contains(&0x0010_0600));
+        assert!(!pinfo.indirect_reject_entries.contains(&0x0010_0000));
+        assert!(!pinfo.indirect_reject_entries.contains(&0x0010_0300));
 
         let s_shrink = pinfo.callee_summaries[&0x0010_0000];
-        assert_eq!(s_shrink.preserved_gprs, (1 << 4) | (1 << 5) | (1 << 13));
-        assert_eq!(s_shrink.preserved_vfp, 0);
+        assert_eq!(s_shrink.preserved_gprs, 0x2FF0);
+        assert_eq!(s_shrink.preserved_vfp, 0xFFFF_0000);
 
         let s_condepi = pinfo.callee_summaries[&0x0010_0100];
-        assert_eq!(s_condepi.preserved_gprs, (1 << 4) | (1 << 13));
+        assert_eq!(s_condepi.preserved_gprs, 0x2FF0);
+        assert_eq!(s_condepi.preserved_vfp, 0xFFFF_0000);
 
         let s_ldr_svc = pinfo.callee_summaries[&0x0010_0200];
-        assert_eq!(s_ldr_svc.preserved_gprs, (1 << 4) | (1 << 13));
-        assert_eq!(s_ldr_svc.preserved_vfp, 1u32 << 16);
+        assert_eq!(s_ldr_svc.preserved_gprs, 0x2FF0);
+        assert_eq!(s_ldr_svc.preserved_vfp, 0xFFFF_0000);
 
         let s_bx_tail = pinfo.callee_summaries[&0x0010_0300];
-        assert_eq!(s_bx_tail.preserved_gprs, 0);
+        assert_eq!(s_bx_tail.preserved_gprs, 0x2FF0);
+        assert_eq!(s_bx_tail.preserved_vfp, 0xFFFF_0000);
 
         let s_clob = pinfo.callee_summaries[&0x0010_0400];
-        assert_eq!(s_clob.preserved_gprs, (1 << 5) | (1 << 13));
+        assert_eq!(s_clob.preserved_gprs & (1 << 4), 0, "clobbered r4 stack slot");
+        assert_eq!(s_clob.preserved_gprs, 0x2FE0);
 
         let s_tail = pinfo.callee_summaries[&0x0010_0600];
         assert_eq!(s_tail.preserved_gprs & (1 << 4), 0, "tail callee clobbers r4");
         assert_ne!(s_tail.preserved_gprs & (1 << 5), 0, "tail callee preserves r5");
         assert_ne!(s_tail.preserved_gprs & (1 << 13), 0, "tail callee preserves sp");
+
+        // When `fast_indirect == false`, indirect targets are not closed under compiled entries.
+        let pinfo_slow = compute_asm_program_info_ex(&funcs, &ext, &HashMap::new(), entries, false);
+        assert_eq!(pinfo_slow.indirect_preserved_gprs, 0);
+        assert_eq!(pinfo_slow.indirect_preserved_vfp, 0);
+        assert!(pinfo_slow.indirect_reject_entries.is_empty());
+        assert_eq!(pinfo_slow.callee_summaries[&0x0010_0300].preserved_gprs, 0);
+        assert_eq!(
+            pinfo_slow.callee_summaries[&0x0010_0000].preserved_gprs,
+            (1 << 4) | (1 << 5) | (1 << 13)
+        );
+        assert_eq!(pinfo_slow.callee_summaries[&0x0010_0000].preserved_vfp, 0);
+    }
+
+    #[test]
+    fn test_cy1_indirect_preserved_vfp_and_force_branch_exclusion() {
+        let make_fn = |entry: u32, blocks: Vec<IrBlock>| IrFunction {
+            entry,
+            name: format!("fn_{entry:08x}"),
+            symbol: format!("fn_{entry:08x}"),
+            blocks,
+            direct_calls: vec![],
+            dispatch_entries: vec![entry],
+            resume_entries: vec![],
+            can_be_indirect_target: true,
+        };
+        // 1. Clean BLX caller pushing r4, lr (touches nothing else)
+        let f_blx = make_fn(
+            0x0020_0000,
+            vec![
+                IrBlock {
+                    pc: 0x0020_0000,
+                    end_pc: 0x0020_0008,
+                    insns: vec![
+                        IrInsn { pc: 0x0020_0000, raw: 0xE92D_4010 }, // push {r4, lr}
+                        IrInsn { pc: 0x0020_0004, raw: 0xE12F_FF33 }, // blx r3
+                    ],
+                    successors: vec![
+                        IrEdge { kind: EdgeKind::IndirectCall, site: 0x0020_0004, target: None, has_cond: false },
+                        IrEdge { kind: EdgeKind::Resume, site: 0x0020_0004, target: Some(0x0020_0008), has_cond: false },
+                    ],
+                },
+                IrBlock {
+                    pc: 0x0020_0008,
+                    end_pc: 0x0020_000C,
+                    insns: vec![IrInsn { pc: 0x0020_0008, raw: 0xE8BD_8010 }], // pop {r4, pc}
+                    successors: vec![IrEdge { kind: EdgeKind::Return, site: 0x0020_0008, target: None, has_cond: false }],
+                },
+            ],
+        );
+        // 2. Clean leaf clobbering ONLY s18 (`vmov.f32 s18, s0; bx lr`)
+        let f_clob_s18 = make_fn(
+            0x0020_0100,
+            vec![IrBlock {
+                pc: 0x0020_0100,
+                end_pc: 0x0020_0108,
+                insns: vec![
+                    IrInsn { pc: 0x0020_0100, raw: 0xEEB0_9A40 }, // vmov.f32 s18, s0
+                    IrInsn { pc: 0x0020_0104, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: 0x0020_0104, target: None, has_cond: false }],
+            }],
+        );
+        // 3. Non-returns_entry_lr function (`mov r4, #1; mov lr, r0; bx lr`) -> force_branch_returns,
+        // so it never returns `w0 == 0` and must NOT taint `indirect_preserved_gprs`.
+        let f_non_lr = make_fn(
+            0x0020_0200,
+            vec![IrBlock {
+                pc: 0x0020_0200,
+                end_pc: 0x0020_020C,
+                insns: vec![
+                    IrInsn { pc: 0x0020_0200, raw: 0xE3A0_4001 }, // mov r4, #1
+                    IrInsn { pc: 0x0020_0204, raw: 0xE1A0_E000 }, // mov lr, r0
+                    IrInsn { pc: 0x0020_0208, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: 0x0020_0208, target: None, has_cond: false }],
+            }],
+        );
+        let funcs = vec![f_blx, f_clob_s18, f_non_lr];
+        let entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let pinfo = compute_asm_program_info(&funcs, &HashSet::new(), entries);
+        assert!(!pinfo.returns_entry_lr.contains(&0x0020_0200));
+        assert!(pinfo.indirect_reject_entries.contains(&0x0020_0100));
+        assert!(!pinfo.indirect_reject_entries.contains(&0x0020_0000));
+        assert_eq!(pinfo.indirect_preserved_gprs, 0x2FF0);
+        assert_eq!(pinfo.indirect_preserved_vfp, 0xFFFF_0000);
+        assert_eq!(pinfo.callee_summaries[&0x0020_0000].preserved_gprs, 0x2FF0);
+        assert_eq!(pinfo.callee_summaries[&0x0020_0000].preserved_vfp, 0xFFFF_0000);
+        assert_eq!(pinfo.callee_summaries[&0x0020_0100].preserved_vfp, 0xFFFF_0000 & !(1u32 << 18));
     }
 }
 

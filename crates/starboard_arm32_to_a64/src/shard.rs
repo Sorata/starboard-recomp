@@ -20,12 +20,16 @@ use crate::emitter::{EmitConfig, FnEmitter, ShardContext, ShardScratch};
 use crate::helpers::emit_fast_dispatch_helpers;
 use crate::ir::{IrFunction, LiteralImage};
 use crate::liveness::compute_interprocedural_flags_with_ext;
+use crate::program_info::compute_asm_program_info_ex;
+#[cfg(test)]
 use crate::program_info::compute_asm_program_info_with_ext;
 use crate::registry::{
-    build_dispatch_table_data, emit_dispatch_tables_elf, render_header, render_internal_header,
-    render_manifest_json, render_registry_source, DispatchTableData, ShardManifestRecord,
-    HEADER_NAME, INTERNAL_HEADER_NAME, MANIFEST_NAME, SOURCE_NAME,
+    build_dispatch_table_data_with_reject, emit_dispatch_tables_elf, render_header,
+    render_internal_header, render_manifest_json, render_registry_source, DispatchTableData,
+    ShardManifestRecord, HEADER_NAME, INTERNAL_HEADER_NAME, MANIFEST_NAME, SOURCE_NAME,
 };
+#[cfg(test)]
+use crate::registry::build_dispatch_table_data;
 
 /// Exact port of `whole_aot_cpp.py::_stable_shard_index`.
 #[inline]
@@ -233,7 +237,7 @@ fn build_rust_switch_plugin_unit(
                 .entry(owner)
                 .or_insert_with(|| obj.intern_sym(&fast_execute_symbol(owner)));
             obj.emit_data_u32(pc);
-            obj.emit_data_u32(owner);
+            obj.emit_data_u32(data.effective_owner(pc, owner));
             obj.emit_abs32_sym(target_sym, 0);
         }
     }
@@ -394,13 +398,72 @@ pub fn compile_program_to_switch_plugin(
             }
         }
     }
-    let program_info = compute_asm_program_info_with_ext(
+    let program_info = compute_asm_program_info_ex(
         functions,
         &external_set,
         &opts.external_access,
         function_entries.clone(),
+        true,
     );
-    let dispatch_data = build_dispatch_table_data(functions);
+    if std::env::var_os("SM3DL_AOT_DUMP_IP_STATS").is_some() {
+        let n_ret_lr = functions
+            .iter()
+            .filter(|f| program_info.returns_entry_lr.contains(&f.entry))
+            .count();
+        let n_full_g = functions
+            .iter()
+            .filter(|f| {
+                program_info.returns_entry_lr.contains(&f.entry)
+                    && program_info.callee_summaries.get(&f.entry).map_or(false, |s| s.preserved_gprs == 0x2FF0)
+            })
+            .count();
+        let n_full_v = functions
+            .iter()
+            .filter(|f| {
+                program_info.returns_entry_lr.contains(&f.entry)
+                    && program_info.callee_summaries.get(&f.entry).map_or(false, |s| s.preserved_vfp == 0xFFFF_0000)
+            })
+            .count();
+        eprintln!(
+            "[ip-stats] ret_lr={}/{} ind_pres_g=0x{:04x} ind_pres_v=0x{:08x} ind_reject={} full_g={} full_v={}",
+            n_ret_lr,
+            functions.len(),
+            program_info.indirect_preserved_gprs,
+            program_info.indirect_preserved_vfp,
+            program_info.indirect_reject_entries.len(),
+            n_full_g,
+            n_full_v,
+        );
+        let mut shown_non_lr = 0usize;
+        for f in functions {
+            if !program_info.returns_entry_lr.contains(&f.entry) {
+                if shown_non_lr < 20 {
+                    eprintln!("[ip-stats]   force_branch_ret: 0x{:08x} {}", f.entry, f.name);
+                }
+                shown_non_lr += 1;
+            }
+        }
+        let mut shown_out = 0usize;
+        for f in functions {
+            if !program_info.returns_entry_lr.contains(&f.entry) {
+                continue;
+            }
+            if let Some(s) = program_info.callee_summaries.get(&f.entry) {
+                if s.preserved_gprs != 0x2FF0 || s.preserved_vfp != 0xFFFF_0000 {
+                    if shown_out < 30 {
+                        eprintln!(
+                            "[ip-stats]   pres_outlier: 0x{:08x} {} g=0x{:04x} v=0x{:08x} mt={}",
+                            f.entry, f.name, s.preserved_gprs, s.preserved_vfp, s.may_throw
+                        );
+                    }
+                    shown_out += 1;
+                }
+            }
+        }
+        eprintln!("[ip-stats]   total force_branch_ret={} pres_outliers={}", shown_non_lr, shown_out);
+    }
+    let dispatch_data =
+        build_dispatch_table_data_with_reject(functions, &program_info.indirect_reject_entries);
 
     let shard_ctx = ShardContext {
         cfg,
@@ -545,13 +608,15 @@ pub fn compile_program_to_dir(
         &opts.external_access,
         cfg.block_entry_hooks,
     );
-    let program_info = compute_asm_program_info_with_ext(
+    let program_info = compute_asm_program_info_ex(
         functions,
         &external_set,
         &opts.external_access,
         function_entries.clone(),
+        fast_dispatch,
     );
-    let dispatch_data = build_dispatch_table_data(functions);
+    let dispatch_data =
+        build_dispatch_table_data_with_reject(functions, &program_info.indirect_reject_entries);
 
     let shard_ctx = ShardContext {
         cfg,
@@ -5831,12 +5896,15 @@ mod tests {
             "BE3: missing `stp q0, q1, [x<ptr_c>]`"
         );
 
-        // BE1c check: shard 0 `sm3dl_afast_tail_indirect` handles resume entries (`and w11, w11, #0xFFFFFFFE` = 0x121F_796B).
+        // BE1c + CY-1 check: shard 0 `sm3dl_afast_run_loop` clears bit 0 for resume entries (`0x121F_796B`),
+        // while `sm3dl_afast_indirect` and `sm3dl_afast_tail_indirect` reject bit-0 resume entries via
+        // `adds x9, x9, x11, lsl #63` (`0xAB0B_FD29`) so `w0 == 0` only returns from compiled main entries.
         let (elf0, _) = compile_shard_to_elf(0, &funcs, &[], &ctx, true, None).unwrap();
         let w0: Vec<u32> = elf0.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         assert!(
-            w0.iter().filter(|&&w| w == 0x121F_796B).count() >= 2,
-            "BE1c: both sm3dl_afast_indirect and sm3dl_afast_tail_indirect must clear bit 0 for resume entries"
+            w0.iter().filter(|&&w| w == 0x121F_796B).count() >= 1
+                && w0.iter().filter(|&&w| w == 0xAB0B_FD29).count() >= 2,
+            "BE1c+CY-1: run_loop must clear bit 0 and indirect/tail_indirect must reject bit-0 resume entries"
         );
     }
 
@@ -6437,10 +6505,9 @@ mod tests {
             "BI2b: expected cold resume `msr nzcv, x24` thunk for hw_ft_in block"
         );
 
-        // BI4a + CI1 assertion: all 3 indirect helpers use branch-free `csel x11, x11, x12, eq` (0x9A8C_016B),
-        // `sm3dl_afast_indirect` + `sm3dl_afast_run_loop` use `and w0, w11, #1` (0x1200_0160), and
-        // `sm3dl_afast_tail_indirect` uses `tbnz w11, #0, branch_ret` + `mov w0, wzr` (0x2A1F_03E0) with
-        // zero `:lo12:` add on page-aligned `gSm3dlAotFastEntryCache`.
+        // BI4a + CI1 + CY-1 assertion: all 3 indirect helpers use branch-free `csel x11, x11, x12, eq` (0x9A8C_016B);
+        // `sm3dl_afast_run_loop` uses `and w0, w11, #1` (0x1200_0160), while `sm3dl_afast_indirect` and
+        // `sm3dl_afast_tail_indirect` both reject bit-0 resume entries and pass `mov w0, wzr` (0x2A1F_03E0).
         let mut hb = starboard_a64_elf::A64ObjectBuilder::new();
         crate::helpers::emit_fast_dispatch_helpers(&mut hb, false);
         let elf_ind = hb.finish_elf64().unwrap();
@@ -6448,7 +6515,7 @@ mod tests {
         let csel_cnt = w_ind.iter().filter(|&&w| w == 0x9A8C_016B).count();
         let and_bit0_cnt = w_ind.iter().filter(|&&w| w == 0x1200_0160).count();
         assert_eq!(csel_cnt, 3, "BI4a: expected 3 branch-free `csel x11, x11, x12, eq` in indirect helpers, got {csel_cnt}");
-        assert_eq!(and_bit0_cnt, 2, "BI4a+CI1: expected 2 `and w0, w11, #1` in indirect/run_loop helpers, got {and_bit0_cnt}");
+        assert_eq!(and_bit0_cnt, 1, "BI4a+CY-1: expected 1 `and w0, w11, #1` in run_loop helper, got {and_bit0_cnt}");
     }
 
     #[test]
@@ -6669,15 +6736,24 @@ mod tests {
         let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
         let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
 
-        // BJ3 + CB1 summary assertions:
+        // BJ3 + CB1 + CY-1 summary assertions:
         let sm_ok = pinfo.callee_summaries[&pc_cal_ok];
         let sm_bad = pinfo.callee_summaries[&pc_cal_bad];
         assert!(sm_ok.may_throw, "BJ3: callee with BLX must have may_throw=true");
-        assert_eq!(sm_ok.preserved_gprs, (1 << 4) | (1 << 5) | (1 << 13), "BJ3+CB1: verified push/pop callee must preserve r4..r5 and sp");
+        assert_eq!(
+            sm_ok.preserved_gprs,
+            0x2FF0,
+            "BJ3+CB1+CY-1: verified push/pop callee preserves r4..r5+sp from stack and r6..r11 across BLX"
+        );
+        assert_eq!(
+            sm_bad.preserved_gprs & (1 << 4),
+            0,
+            "BJ3+CB1+CU1 negative: store to saved r4 slot must clear r4"
+        );
         assert_eq!(
             sm_bad.preserved_gprs,
-            (1 << 5) | (1 << 13),
-            "BJ3+CB1+CU1 negative: store to saved r4 slot must clear r4 while keeping r5 and sp"
+            0x2FE0,
+            "BJ3+CB1+CU1+CY-1: store to saved r4 slot clears r4 while preserving r5..r11 and sp"
         );
 
         // BJ1a planner assertion: all 3 VSUBs coalesce into 1 FPSCR guard -> skip fpscr_cache entirely!

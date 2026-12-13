@@ -201,6 +201,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         fn_entry: u32,
         extra_entries: &[u32],
         load_entry: bool,
+        main_entry_resume_lbl: Option<LabelId>,
     ) {
         let mut pairs: Vec<(u32, u32)> = extra_entries
             .iter()
@@ -212,6 +213,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && extra_entries.iter().any(|e| self.x3_need.contains(e));
 
         self.scratch.cold.bind(resume_lbl);
+        // CY-1: For indirect-rejected functions (`OwnerEntry == fn_entry ^ 1`), `sm3dl_afast_run_loop`
+        // and `sm3dl_afast_call_one` invoke the main entry with `w0 = 1, w3 = fn_entry`; bounce
+        // straight back to `main_lbl` before mid-function resume reloads.
+        if let Some(main_lbl) = main_entry_resume_lbl {
+            self.scratch.cold.load_u32(9, fn_entry);
+            self.scratch.cold.cmp_w(3, 9);
+            if self.small_function {
+                self.scratch.cold.b_cond_lbl(CC_EQ, main_lbl);
+            } else {
+                let not_main = self.new_label();
+                self.scratch.cold.b_cond_lbl(CC_NE, not_main);
+                self.scratch.cold.b_lbl(main_lbl);
+                self.scratch.cold.bind(not_main);
+            }
+        }
         // CL-1: If a mid-function resume/dispatch target enters with `w4 == 0`, exit cleanly via
         // BlockLimit(w3) when any extra entry is an unchecked acyclic interior block (4 B via shared tail).
         if extra_entries.iter().any(|e| !self.blim_checked_blocks.contains(e)) {
@@ -1192,7 +1208,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             if !self.fast_abi {
                 self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
             }
-            let (live_g, live_v) = self.post_call_live_masks(cond, return_pc);
+            let (mut live_g, mut live_v) = self.post_call_live_masks(cond, return_pc);
+            // CY-1: Fast-checked indirect calls returning `w0 == 0` only ran compiled main entries
+            // in `asm_entries ∩ returns_entry_lr`; skip reloading callee-saved host regs proven
+            // preserved across all compiled entries.
+            if ind_ret_checked && cond != 0xF {
+                if let Some(p) = self.ctx.program_info {
+                    let mut csgpr_mask = 0u16;
+                    for &(r, _) in &self.csgpr_items {
+                        csgpr_mask |= 1u16 << r;
+                    }
+                    let mut csvfp_mask = 0u32;
+                    for &(l, _) in &self.csvfp_items {
+                        csvfp_mask |= 1u32 << l;
+                    }
+                    live_g &= !(p.indirect_preserved_gprs & !csgpr_mask);
+                    live_v &= !(p.indirect_preserved_vfp & !csvfp_mask);
+                }
+            }
             let gpr_r = self.reload_promoted_gpr_items(live_g);
             let vfp_r = self.flush_promoted_vfp_items(live_v);
             Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_r, true);
@@ -1686,7 +1719,21 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if !self.fast_abi {
             self.hot().ldr_w(4, 20, OFF_CTX_BLOCKS_REM);
         }
-        let (live_g, live_v) = self.post_call_live_masks(cond, return_pc);
+        let (mut live_g, mut live_v) = self.post_call_live_masks(cond, return_pc);
+        if ind_ret_checked && cond != 0xF {
+            if let Some(p) = self.ctx.program_info {
+                let mut csgpr_mask = 0u16;
+                for &(r, _) in &self.csgpr_items {
+                    csgpr_mask |= 1u16 << r;
+                }
+                let mut csvfp_mask = 0u32;
+                for &(l, _) in &self.csvfp_items {
+                    csvfp_mask |= 1u32 << l;
+                }
+                live_g &= !(p.indirect_preserved_gprs & !csgpr_mask);
+                live_v &= !(p.indirect_preserved_vfp & !csvfp_mask);
+            }
+        }
         let gpr_r = self.reload_promoted_gpr_items(live_g);
         let vfp_r = self.flush_promoted_vfp_items(live_v);
         Self::emit_paired_gpr_ops(&mut self.scratch.body, &gpr_r, true);

@@ -10409,6 +10409,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
 
         if self.fast_abi {
+            let indirect_rejected = self
+                .ctx
+                .program_info
+                .map_or(false, |p| p.indirect_reject_entries.contains(&fn_entry));
+            let main_entry_resume_lbl = if indirect_rejected && !extra_entries.is_empty() {
+                Some(self.new_label())
+            } else {
+                None
+            };
             if !extra_entries.is_empty() {
                 let resume_lbl = self.new_label();
                 if self.tiny_function {
@@ -10424,7 +10433,16 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     self.scratch.body.b_lbl(resume_lbl);
                     self.scratch.body.bind(cont);
                 }
-                self.emit_cold_resume_switch(resume_lbl, fn_entry, &extra_entries, true);
+                self.emit_cold_resume_switch(
+                    resume_lbl,
+                    fn_entry,
+                    &extra_entries,
+                    true,
+                    main_entry_resume_lbl,
+                );
+            }
+            if let Some(main_lbl) = main_entry_resume_lbl {
+                self.scratch.body.bind(main_lbl);
             }
             if self.hoist_x3_gen && self.x3_need.contains(&fn_entry) {
                 self.scratch.body.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
@@ -10455,7 +10473,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 self.scratch.body.load_u32(9, fn_entry);
                 self.scratch.body.cmp_w(3, 9);
                 Self::append_cold_b_to(&mut self.scratch.body, self.obj, self.small_function, CC_NE, resume_lbl);
-                self.emit_cold_resume_switch(resume_lbl, fn_entry, &extra_entries, false);
+                self.emit_cold_resume_switch(resume_lbl, fn_entry, &extra_entries, false, None);
             }
             if self.hoist_x3_gen && self.x3_need.contains(&fn_entry) {
                 self.scratch.body.ldur_x(3, 22, OFF_MEM_REL_RANGE_GEN);
