@@ -84,7 +84,7 @@ fn main() {
             eprintln!("write {}: {e}", sp.display());
             process::exit(1);
         });
-        println!("seleção: {n_sel} funções com CFG fechado, {n_ext} externas");
+        println!("selection: {n_sel} functions with a closed CFG, {n_ext} external");
     }
 
     // Thumb code is not translated: say so before a port finds it at run time.
@@ -111,7 +111,7 @@ fn main() {
     let total_insns: usize = prog.blocks.iter().map(|b| b.instruction_count).sum();
     let unresolved: usize = prog.functions.iter().map(|f| f.unresolved_static_edges.len()).sum();
     println!(
-        "{} funções, {} instruções, {} blocos sem dono, {} arestas sem destino; {} ponteiros de código no ro/data -> {}",
+        "{} functions, {} instructions, {} blocks without an owner, {} edges without a target; {} code pointers in ro/data -> {}",
         prog.functions.len(),
         total_insns,
         prog.unclaimed_blocks.len(),
