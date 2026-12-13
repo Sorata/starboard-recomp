@@ -194,6 +194,80 @@ pub fn thumb_interworking_report(
     report
 }
 
+/// ARM functions that Thumb code calls with a `BL`/`BLX` pair whose second half
+/// switches to ARM state. ARM-only discovery never reaches them (A Link Between Worlds
+/// has ten, one of them a thread entry). The walk starts at the report's Thumb entries
+/// and follows Thumb branches and Thumb `BL` calls (ARMv6K Thumb: 16-bit instructions
+/// and the BL/BLX pair); it stops at `BX`, `POP {pc}`, a write to the PC, `UDF`, `BKPT`
+/// and anything outside `.text`. Only word-aligned targets inside `.text` are returned.
+pub fn thumb_called_arm_functions(
+    code: &[u8],
+    segs: &CodeSegments,
+    report: &ThumbInterworkingReport,
+) -> BTreeSet<u32> {
+    let text_start = segs.text.address;
+    let text_end = text_start.wrapping_add(segs.text.size as u32);
+    let sext = |value: u32, bits: u32| ((value << (32 - bits)) as i32 >> (32 - bits)) as u32;
+    let mut seen = BTreeSet::new();
+    let mut out = BTreeSet::new();
+    let mut work: Vec<u32> = report
+        .blx_immediate_sites
+        .iter()
+        .map(|&(_, target)| target & !1)
+        .chain(report.thumb_function_pointers.iter().copied())
+        .collect();
+    while let Some(start) = work.pop() {
+        let mut pc = start;
+        while seen.insert(pc) {
+            let Some(hw) = text_halfword(code, segs, pc) else { break };
+            let hw = u32::from(hw);
+            if (hw & 0xF800) == 0xF000 {
+                // BL/BLX pair: LR = PC + (imm11 << 12), then + (imm11 << 1).
+                let Some(next) = text_halfword(code, segs, pc.wrapping_add(2)) else { break };
+                let next = u32::from(next);
+                let offset = sext(((hw & 0x7FF) << 12) | ((next & 0x7FF) << 1), 23);
+                let target = pc.wrapping_add(4).wrapping_add(offset);
+                if (next & 0xF800) == 0xF800 {
+                    work.push(target);
+                } else if (next & 0xF801) == 0xE800 {
+                    let arm = target & !3;
+                    if arm >= text_start && arm < text_end {
+                        out.insert(arm);
+                    }
+                } else {
+                    break;
+                }
+                seen.insert(pc.wrapping_add(2));
+                pc = pc.wrapping_add(4);
+                continue;
+            }
+            if (hw & 0xF000) == 0xD000 {
+                match (hw >> 8) & 0xF {
+                    0xE => break, // UDF
+                    0xF => {}     // SVC
+                    _ => work.push(pc.wrapping_add(4).wrapping_add(sext(hw & 0xFF, 8) << 1)),
+                }
+                pc = pc.wrapping_add(2);
+                continue;
+            }
+            if (hw & 0xF800) == 0xE000 {
+                pc = pc.wrapping_add(4).wrapping_add(sext(hw & 0x7FF, 11) << 1);
+                continue;
+            }
+            let ends = (hw & 0xFF80) == 0x4700 // BX Rm
+                || (hw & 0xFF00) == 0xBD00 // POP {..., pc}
+                || (hw & 0xFC87) == 0x4487 // ADD/MOV pc, Rm
+                || (hw & 0xFF00) == 0xBE00 // BKPT
+                || (hw & 0xF800) == 0xE800; // a BLX suffix on its own
+            if ends {
+                break;
+            }
+            pc = pc.wrapping_add(2);
+        }
+    }
+    out
+}
+
 fn pc_relative_use(code: &[u8], offset: usize, end: usize, register: u32) -> Option<bool> {
     // Returns Some(true) for "code", Some(false) for "data", None for unknown.
     let stop = (offset + 4 * 8).min(end);
@@ -830,6 +904,32 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
         total_iters += flow.fixed_point_iterations;
     }
 
+    // ARM functions only Thumb code calls: from BLX <imm> sites in reached ARM code (and
+    // Thumb function pointers in data), walk the Thumb code and walk again with the ARM
+    // functions it calls, until nothing new is found. Code without Thumb is unchanged.
+    let mut thumb_called: BTreeSet<u32> = BTreeSet::new();
+    for _ in 0..8 {
+        let sites = (0..img.num_slots).filter(|&s| flow.reachable[s]).map(|s| (img.slot_to_pc(s), 1usize));
+        let report = thumb_interworking_report(code, &segs, sites);
+        if report.is_empty() {
+            break;
+        }
+        let new: Vec<u32> = thumb_called_arm_functions(code, &segs, &report)
+            .into_iter()
+            .filter(|&t| !thumb_called.contains(&t))
+            .filter(|&t| img.pc_to_slot(t).map_or(false, |s| !flow.reachable[s] && !flow.literal_data[s]))
+            .collect();
+        if new.is_empty() {
+            break;
+        }
+        thumb_called.extend(new);
+        let mut entries = vec![text_addr];
+        entries.extend(seed_roots.iter().copied());
+        entries.extend(thumb_called.iter().copied());
+        flow = address_aware_flow(&img, &entries);
+        total_iters += flow.fixed_point_iterations;
+    }
+
     let mut valid = vec![false; img.num_slots];
     for i in 0..img.num_slots {
         valid[i] = flow.reachable[i] || flow.unknown_stops[i];
@@ -879,6 +979,11 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
             roots.insert(p);
         }
     }
+    for &p in &thumb_called {
+        if entry_to_block.contains_key(&p) {
+            roots.insert(p);
+        }
+    }
 
     normalize_complementary_branch_chains(&img, &mut blocks, &roots);
 
@@ -895,6 +1000,8 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
             (None, format!("data_pointer_{entry:08X}"), "data_pointer")
         } else if seed_roots.contains(&entry) {
             (None, format!("pc_relative_{entry:08X}"), "pc_relative")
+        } else if thumb_called.contains(&entry) {
+            (None, format!("thumb_called_{entry:08X}"), "thumb_call")
         } else {
             (None, format!("direct_target_{entry:08X}"), "direct_target")
         };
