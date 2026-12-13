@@ -535,6 +535,32 @@ mod tests {
         assert!(prog.functions.iter().all(|f| f.entry != 0x0010_0030));
     }
 
+    /// ADRL, an ADR and a second ADD/SUB on the same register, names a function out of one
+    /// immediate's reach: Kid Icarus: Uprising builds two routine addresses so and calls one
+    /// with BLX. The ADR alone, and an ADD to another register, name no function.
+    #[test]
+    fn adrl_to_a_push_lr_prologue_is_a_root() {
+        use crate::discover::pc_relative_code_pointers;
+        let mut words: [u32; 15] = [0xE1A0_0000; 15];
+        words[0] = 0xE92D_4010; // 0x00: push {r4, lr}
+        words[1] = 0xE28F_4020; // 0x04: add r4, pc, #0x20 -> 0x10002C (a NOP)
+        words[2] = 0xE284_4008; // 0x08: add r4, r4, #8 -> 0x100034 (the function)
+        words[3] = 0xE12F_FF34; // 0x0C: blx r4
+        words[4] = 0xE8BD_8010; // 0x10: pop {r4, pc}
+        words[13] = 0xE92D_4001; // 0x34: push {r0, lr}
+        words[14] = 0xE8BD_8001; // 0x38: pop {r0, pc}
+        let code_of = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        let mut exheader = vec![0u8; 0x400];
+        exheader[0x10..0x14].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        exheader[0x18..0x1C].copy_from_slice(&((words.len() * 4) as u32).to_le_bytes());
+        let segs = parse_exheader_segments(&exheader).unwrap();
+        let roots = |words: &[u32]| pc_relative_code_pointers(&code_of(words), &segs).into_iter().collect::<Vec<u32>>();
+        assert_eq!(roots(&words), vec![0x0010_0034]);
+        words[2] = 0xE285_4008; // add r4, r5, #8: not the ADR's register
+        assert!(roots(&words).is_empty());
+    }
+
     /// A load that reads its own function's first words: marking them as literal data hides
     /// the load, which drops the marks, and so on. Discovery stops at its iteration cap with
     /// the walk that keeps the code (it panicked before).

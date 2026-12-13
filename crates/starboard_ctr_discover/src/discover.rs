@@ -444,17 +444,32 @@ pub fn pc_relative_code_pointers(code: &[u8], segs: &CodeSegments) -> BTreeSet<u
         // ADR (ADD/SUB rd, pc, #imm): a function whose address is built in a register and
         // stored, as in a handler table filled at run time (Tomodachi Life, Mario Kart 7). ADR
         // points at literal data in .text far more often, so only a target that starts with
-        // PUSH {..., lr} counts.
+        // PUSH {..., lr} counts. ADRL adds a second ADD/SUB rd, rd, #imm for a target out of
+        // one immediate's reach: Kid Icarus: Uprising picks one of two copy routines that way
+        // and calls it with BLX.
         if (word & 0xFFFF_0000) == 0xE28F_0000 || (word & 0xFFFF_0000) == 0xE24F_0000 {
             let imm = (word & 0xFF).rotate_right(((word >> 8) & 15) * 2);
             let pc = text_addr.wrapping_add((idx as u32) << 2).wrapping_add(8);
             let target = if (word & (1 << 23)) != 0 { pc.wrapping_add(imm) } else { pc.wrapping_sub(imm) };
-            if target >= text_addr && target < text_end && (target & 3) == 0 {
-                let off = (target - text_addr) as usize;
-                if off + 4 <= aligned_end {
-                    let first = u32::from_le_bytes(code[off..off + 4].try_into().unwrap());
-                    if (first & 0xFFFF_4000) == 0xE92D_4000 {
-                        pointers.insert(target);
+            let rd = (word >> 12) & 15;
+            let mut targets = vec![target];
+            let next_off = (idx + 1) << 2;
+            if next_off + 4 <= aligned_end {
+                let next = u32::from_le_bytes(code[next_off..next_off + 4].try_into().unwrap());
+                let add = (next & 0xFFF0_0000) == 0xE280_0000;
+                if (add || (next & 0xFFF0_0000) == 0xE240_0000) && (next >> 16) & 15 == rd && (next >> 12) & 15 == rd {
+                    let imm2 = (next & 0xFF).rotate_right(((next >> 8) & 15) * 2);
+                    targets.push(if add { target.wrapping_add(imm2) } else { target.wrapping_sub(imm2) });
+                }
+            }
+            for target in targets {
+                if target >= text_addr && target < text_end && (target & 3) == 0 {
+                    let off = (target - text_addr) as usize;
+                    if off + 4 <= aligned_end {
+                        let first = u32::from_le_bytes(code[off..off + 4].try_into().unwrap());
+                        if (first & 0xFFFF_4000) == 0xE92D_4000 {
+                            pointers.insert(target);
+                        }
                     }
                 }
             }
