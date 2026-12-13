@@ -147,6 +147,41 @@ sample_fn:
     }
 
     #[test]
+    fn a_branch_to_the_next_instruction_becomes_a_nop() {
+        let mut b = A64ObjectBuilder::new();
+        let text = b.switch_text();
+        let f = b.define_func_sym("f", true);
+        let next = |b: &mut A64ObjectBuilder, emit: &dyn Fn(&mut A64ObjectBuilder, LabelId)| {
+            let l = b.new_label();
+            emit(b, l);
+            b.bind(l);
+        };
+        next(&mut b, &|b, l| b.b_cond_lbl(1, l)); // 0x00 b.ne <next>
+        next(&mut b, &|b, l| b.cbnz_lbl(0, 12, l)); // 0x04 cbnz w12, <next>
+        next(&mut b, &|b, l| b.cbz_lbl(1, 3, l)); // 0x08 cbz x3, <next>
+        next(&mut b, &|b, l| b.tbz_lbl(24, 0, l)); // 0x0C tbz w24, #0, <next>
+        next(&mut b, &|b, l| b.tbnz_lbl(24, 1, l)); // 0x10 tbnz w24, #1, <next>
+        next(&mut b, &|b, l| b.b_lbl(l)); // 0x14 b <next>
+        next(&mut b, &|b, l| b.bl_lbl(l)); // 0x18 bl <next>: sets x30, stays
+        next(&mut b, &|b, l| b.adr_lbl(9, l)); // 0x1C adr x9, <next>: stays
+        let skip = b.new_label();
+        b.b_cond_lbl(0, skip); // 0x20 b.eq +8: stays
+        b.emit_u32(encode::INSN_NOP);
+        b.bind(skip);
+        b.emit_u32(encode::enc_br_blr_ret(2, 30));
+        b.end_sym_size(f);
+        let unit = b.into_compiled_unit().expect("unit");
+        let data = &unit.sections[text].data;
+        let word = |i: usize| u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap());
+        for i in 0..6 {
+            assert_eq!(word(i), encode::INSN_NOP, "word {i}");
+        }
+        assert_eq!(word(6), encode::enc_b(true, 1));
+        assert_eq!(word(7), encode::enc_adr(false, 9, 4));
+        assert_eq!(word(8), encode::enc_b_cond(0, 2));
+    }
+
+    #[test]
     fn link_et_dyn_multi_unit_plt_relocs_bss_and_eh_frame() {
         // Unit 0: hidden callee calling external host helper + referencing .bss symbol
         let mut u0 = A64ObjectBuilder::new();
