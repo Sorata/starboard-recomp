@@ -391,6 +391,39 @@ mod tests {
         assert!(thumb_called_arm_functions(&code, &segs, &report, Some(&all)).is_empty());
     }
 
+    /// A function only reached through an ADR whose result is stored (a handler table filled
+    /// at run time) is discovered; an ADR to a literal word is not a function.
+    #[test]
+    fn adr_to_a_push_lr_prologue_is_a_root() {
+        use crate::discover::{discover_program, pc_relative_code_pointers};
+        let words: [u32; 13] = [
+            0xE92D_4010, // 0x00: push {r4, lr}
+            0xE28F_0010, // 0x04: add r0, pc, #0x10 -> 0x10001C (function)
+            0xE28F_1020, // 0x08: add r1, pc, #0x20 -> 0x100030 (literal word)
+            0xE884_0003, // 0x0C: stm r4, {r0, r1}
+            0xE8BD_8010, // 0x10: pop {r4, pc}
+            0xE1A0_0000, // 0x14
+            0xE1A0_0000, // 0x18
+            0xE92D_4000, // 0x1C: push {lr} (reached only through the ADR)
+            0xE3A0_0005, // 0x20: mov r0, #5
+            0xE8BD_8000, // 0x24: pop {pc}
+            0xE1A0_0000, // 0x28
+            0xE1A0_0000, // 0x2C
+            0x1234_5678, // 0x30: a literal word
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut exheader = vec![0u8; 0x400];
+        exheader[0x10..0x14].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        exheader[0x18..0x1C].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        let segs = parse_exheader_segments(&exheader).unwrap();
+        assert_eq!(pc_relative_code_pointers(&code, &segs).into_iter().collect::<Vec<u32>>(), vec![0x0010_001C]);
+        let (prog, _) = discover_program(&code, &exheader, "ctr").unwrap();
+        let f = prog.functions.iter().find(|f| f.entry == 0x0010_001C).expect("the function the ADR names");
+        assert_eq!(f.origin, "pc_relative");
+        assert!(prog.functions.iter().all(|f| f.entry != 0x0010_0030));
+    }
+
     /// A load that reads its own function's first words: marking them as literal data hides
     /// the load, which drops the marks, and so on. Discovery stops at its iteration cap with
     /// the walk that keeps the code (it panicked before).

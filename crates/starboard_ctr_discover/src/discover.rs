@@ -441,6 +441,25 @@ pub fn pc_relative_code_pointers(code: &[u8], segs: &CodeSegments) -> BTreeSet<u
             }
             continue;
         }
+        // ADR (ADD/SUB rd, pc, #imm): a function whose address is built in a register and
+        // stored, as in a handler table filled at run time (Tomodachi Life, Mario Kart 7). ADR
+        // points at literal data in .text far more often, so only a target that starts with
+        // PUSH {..., lr} counts.
+        if (word & 0xFFFF_0000) == 0xE28F_0000 || (word & 0xFFFF_0000) == 0xE24F_0000 {
+            let imm = (word & 0xFF).rotate_right(((word >> 8) & 15) * 2);
+            let pc = text_addr.wrapping_add((idx as u32) << 2).wrapping_add(8);
+            let target = if (word & (1 << 23)) != 0 { pc.wrapping_add(imm) } else { pc.wrapping_sub(imm) };
+            if target >= text_addr && target < text_end && (target & 3) == 0 {
+                let off = (target - text_addr) as usize;
+                if off + 4 <= aligned_end {
+                    let first = u32::from_le_bytes(code[off..off + 4].try_into().unwrap());
+                    if (first & 0xFFFF_4000) == 0xE92D_4000 {
+                        pointers.insert(target);
+                    }
+                }
+            }
+            continue;
+        }
         if (word & 0x0FE0_0FF0) == 0x0080_0000 {
             let rd = ((word >> 12) & 15) as usize;
             if has_any {
