@@ -195,6 +195,15 @@ pub fn track_emitted_word(w: u32, recent_gpr: &mut [u8; 15], recent_vfp: &mut [u
         }
         return;
     }
+    // CO-1c: Exact unsigned-imm STR W on [x23, #off] (e.g. VMOV sN, rT or FPSCR write) only
+    // invalidates the single written VFP lane instead of clearing all 32 `recent_vfp` entries.
+    if hi_ldst == 0xB900_02E0 {
+        let off = ((w >> 10) & 0xFFF) * 4;
+        if off >= OFF_GUEST_VFP && off < OFF_GUEST_VFP + 128 {
+            recent_vfp[((off - OFF_GUEST_VFP) / 4) as usize] = 0xFF;
+        }
+        return;
+    }
     // 3. Exact signed-offset LDP/STP W on [x21, #off]
     if (w & 0xFFC0_03E0) == 0x2940_02A0 || (w & 0xFFC0_03E0) == 0x2900_02A0 {
         let is_load = (w & (1 << 22)) != 0;
@@ -11254,8 +11263,23 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     }
                 }
                 // Coalesced VFP run (single FPSCR check for entire run; F32 + F64 + bridging VMOVs)
-                if can_coal_vfp && bi + 1 < coal_limit && (raw & 0xFF00_0E10) == 0xEE00_0A00 {
+                if can_coal_vfp
+                    && bi + 1 < coal_limit
+                    && ((raw & 0xFF00_0E10) == 0xEE00_0A00 || (raw & 0xFFF0_0F7F) == 0xEE00_0A10)
+                {
                     let consumed = self.try_emit_coalesced_vfp_run(insns, bi, coal_limit);
+                    if consumed > 0 {
+                        bi += consumed;
+                        continue;
+                    }
+                }
+                // CO-1: Standalone fused `VMOV <-> VCVT.F32` direct GPR<->FP conversion
+                if self.ctx.cfg.vfp_mode != 0
+                    && bi + 1 < coal_limit
+                    && ((raw & 0xFFF0_0F7F) == 0xEE00_0A10
+                        || matches!(raw & 0xFFBF_0FD0, 0xEEBC_0AC0 | 0xEEBD_0AC0))
+                {
+                    let consumed = self.try_emit_fused_vmov_vcvt(insns, bi, coal_limit);
                     if consumed > 0 {
                         bi += consumed;
                         continue;

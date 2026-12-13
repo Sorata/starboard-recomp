@@ -2014,6 +2014,156 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
     }
 
+    /// CO-1: Match unconditional `VMOV sN, rT` followed by `VCVT.F32.{S32,U32} sD, sN`.
+    #[inline]
+    fn match_vmov_to_vcvt_f32(raw0: u32, raw1: u32) -> Option<(u8, usize, usize, bool)> {
+        if (raw0 >> 28) != 0xE || (raw1 >> 28) != 0xE {
+            return None;
+        }
+        if (raw0 & 0x0FF0_0F7F) != 0x0E00_0A10 {
+            return None;
+        }
+        let core = ((raw0 >> 12) & 0xF) as u8;
+        if core >= 15 {
+            return None;
+        }
+        let lane = ((((raw0 >> 16) & 0xF) * 2) + ((raw0 >> 7) & 1)) as usize;
+        let unary1 = raw1 & 0x0FBF_0FD0;
+        let is_signed = match unary1 {
+            0x0EB8_0AC0 => true,
+            0x0EB8_0A40 => false,
+            _ => return None,
+        };
+        let src1 = (((raw1 & 0xF) * 2) + ((raw1 >> 5) & 1)) as usize;
+        if src1 != lane {
+            return None;
+        }
+        let dst1 = ((((raw1 >> 12) & 0xF) * 2) + ((raw1 >> 22) & 1)) as usize;
+        Some((core, lane, dst1, is_signed))
+    }
+
+    /// CO-1: Match unconditional `VCVT.{S32,U32}.F32 sD, sM` followed by `VMOV rT, sD`.
+    #[inline]
+    fn match_vcvt_f32_to_vmov(raw0: u32, raw1: u32) -> Option<(u8, usize, u8, bool)> {
+        if (raw0 >> 28) != 0xE || (raw1 >> 28) != 0xE {
+            return None;
+        }
+        let unary0 = raw0 & 0x0FBF_0FD0;
+        let is_signed = match unary0 {
+            0x0EBD_0AC0 => true,
+            0x0EBC_0AC0 => false,
+            _ => return None,
+        };
+        if (raw1 & 0x0FF0_0F7F) != 0x0E10_0A10 {
+            return None;
+        }
+        let core = ((raw1 >> 12) & 0xF) as u8;
+        if core >= 15 {
+            return None;
+        }
+        let dst0 = ((((raw0 >> 12) & 0xF) * 2) + ((raw0 >> 22) & 1)) as usize;
+        let lane1 = ((((raw1 >> 16) & 0xF) * 2) + ((raw1 >> 7) & 1)) as usize;
+        if lane1 != dst0 {
+            return None;
+        }
+        let right0 = (((raw0 & 0xF) * 2) + ((raw0 >> 5) & 1)) as u8;
+        Some((core, dst0, right0, is_signed))
+    }
+
+    /// CO-1: Fuse `VMOV sN, rT; VCVT.F32.{S32,U32} sD, sN` -> `scvtf/ucvtf sD, wT` and
+    /// `VCVT.{S32,U32}.F32 sD, sM; VMOV rT, sD` -> `fcvtzs/fcvtzu wT, sM`, eliminating
+    /// `[x23]` int<->FP store-to-load stalls and skipping dead intermediate VFP writes.
+    pub fn try_emit_fused_vmov_vcvt(
+        &mut self,
+        insns: &[IrInsn],
+        start: usize,
+        limit: usize,
+    ) -> usize {
+        if self.ctx.cfg.vfp_mode == 0 || self.in_cond_depth != 0 || start + 1 >= limit {
+            return 0;
+        }
+        let raw0 = insns[start].raw;
+        let pc0 = insns[start].pc;
+        let raw1 = insns[start + 1].raw;
+        let pc1 = insns[start + 1].pc;
+
+        if let Some((core, lane, dst1, is_signed)) = Self::match_vmov_to_vcvt_f32(raw0, raw1) {
+            let slow_done = if !self.skip_vfp_fpscr_guard {
+                let slow_lbl = self.new_label();
+                let done_lbl = self.new_label();
+                self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
+                Some((slow_lbl, done_lbl))
+            } else {
+                None
+            };
+            let src_w = self.reg_or_load_ro(9, core, pc0);
+            if dst1 != lane {
+                let live_after = self.block_copy_live_after(insns, start + 2);
+                if (live_after & (1u64 << (16 + lane))) != 0 {
+                    if let Some(ls) = self.plan.vfp_map[lane] {
+                        self.hot().fmov_s_w(ls as u32, src_w);
+                    } else {
+                        self.hot().str_w(src_w, 23, OFF_GUEST_VFP + (lane as u32) * 4);
+                    }
+                }
+            }
+            let dst_s = self.plan.vfp_map[dst1].map_or(0u32, |s| s as u32);
+            if is_signed {
+                self.hot().scvtf_s_w(dst_s, src_w);
+            } else {
+                self.hot().ucvtf_s_w(dst_s, src_w);
+            }
+            if self.plan.vfp_map[dst1].is_none() {
+                self.hot().str_s(0, 23, OFF_GUEST_VFP + (dst1 as u32) * 4);
+            }
+            if let Some((slow_lbl, done_lbl)) = slow_done {
+                self.hot().bind(done_lbl);
+                self.scratch.cold.bind(slow_lbl);
+                self.emit_vfp_vmov_cold(raw0);
+                self.emit_vfp_slow_call(raw1, pc1);
+                self.scratch.cold.b_lbl(done_lbl);
+            }
+            return 2;
+        }
+
+        if let Some((core, dst0, right0, is_signed)) = Self::match_vcvt_f32_to_vmov(raw0, raw1) {
+            let slow_done = if !self.skip_vfp_fpscr_guard {
+                let slow_lbl = self.new_label();
+                let done_lbl = self.new_label();
+                self.emit_vfp_fpscr_mode_guard(slow_lbl, false);
+                Some((slow_lbl, done_lbl))
+            } else {
+                None
+            };
+            let src_s = self.vfp_or_load(0, right0);
+            let dst_w = self.dst_reg(9, core);
+            if is_signed {
+                self.hot().fcvtzs_w_s(dst_w, src_s);
+            } else {
+                self.hot().fcvtzu_w_s(dst_w, src_s);
+            }
+            let live_after = self.block_copy_live_after(insns, start + 2);
+            if (live_after & (1u64 << (16 + dst0))) != 0 {
+                if let Some(ds) = self.plan.vfp_map[dst0] {
+                    self.hot().fmov_s_w(ds as u32, dst_w);
+                } else {
+                    self.hot().str_w(dst_w, 23, OFF_GUEST_VFP + (dst0 as u32) * 4);
+                }
+            }
+            self.commit_dst(dst_w, core);
+            if let Some((slow_lbl, done_lbl)) = slow_done {
+                self.hot().bind(done_lbl);
+                self.scratch.cold.bind(slow_lbl);
+                self.emit_vfp_slow_call(raw0, pc0);
+                self.emit_vfp_vmov_cold(raw1);
+                self.scratch.cold.b_lbl(done_lbl);
+            }
+            return 2;
+        }
+
+        0
+    }
+
     pub fn try_emit_coalesced_vfp_run(
         &mut self,
         insns: &[IrInsn],
@@ -2024,11 +2174,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return 0;
         }
         let kind0 = vfp_coalesce_kind(insns[start].raw);
-        if kind0 != 1 && kind0 != 2 {
+        let leading_vmov_vcvt = kind0 == 3
+            && start + 1 < limit
+            && Self::match_vmov_to_vcvt_f32(insns[start].raw, insns[start + 1].raw).is_some();
+        if kind0 != 1 && kind0 != 2 && !leading_vmov_vcvt {
             return 0;
         }
         let mut req_fz = kind0 == 2;
-        let mut guarded_count = 1usize;
+        let mut guarded_count = if leading_vmov_vcvt { 0usize } else { 1usize };
         let mut last_guarded_end = start + 1;
         let mut end = start + 1;
         let cap = limit.min(start + 24);
@@ -2046,8 +2199,14 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             }
             end += 1;
         }
-        // Trim any trailing bridging VMOVs so we only absorb VMOVs strictly between guarded ops.
+        // Trim any trailing bridging VMOVs except a trailing `VMOV rT, sD` fused with `VCVT`.
         end = last_guarded_end;
+        if end < limit
+            && end > start
+            && Self::match_vcvt_f32_to_vmov(insns[end - 1].raw, insns[end].raw).is_some()
+        {
+            end += 1;
+        }
         let min_count = if self.cur_in_loop || !self.plan.use_fpscr_cache { 2 } else { 3 };
         if guarded_count < min_count {
             return 0;
@@ -2060,8 +2219,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         self.hw_nz_valid = false;
         self.emit_vfp_fpscr_mode_guard(run_slow, req_fz);
         self.skip_vfp_fpscr_guard = true;
-        for insn in &insns[start..end] {
-            self.emit_vfp(insn.raw, insn.pc);
+        let mut idx = start;
+        while idx < end {
+            let fused = self.try_emit_fused_vmov_vcvt(insns, idx, end);
+            if fused > 0 {
+                idx += fused;
+            } else {
+                self.emit_vfp(insns[idx].raw, insns[idx].pc);
+                idx += 1;
+            }
         }
         self.skip_vfp_fpscr_guard = false;
         self.hot().bind(run_done);
