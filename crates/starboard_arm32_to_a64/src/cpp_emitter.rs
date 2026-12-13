@@ -2083,12 +2083,14 @@ impl<'a> FnCppCtx<'a> {
                 if (raw & 0x0200_0000) == 0 {
                     self.emit_block_transfer(out, item)
                 } else if (raw >> 28) == 0xF {
-                    // BLX to Thumb code (not translated): the runtime takes it, as in the
-                    // AArch64 emitter.
-                    let _ = writeln!(
-                        out,
-                        "        return Sm3dlWholeAotFlow{{Sm3dlWholeAotFlowKind::Unsupported, 0x{pc:08X}U, 0x{raw:08X}U}};"
-                    );
+                    // BLX <imm> to Thumb code: lr = the next instruction, then a branch to the
+                    // target with bit 0 set, which the runtime runs in Thumb state (as in the
+                    // AArch64 emitter).
+                    let offset = (((raw & 0x00FF_FFFF) << 8) as i32 >> 6) as u32;
+                    let target = pc.wrapping_add(8).wrapping_add(offset).wrapping_add((raw >> 23) & 2);
+                    let lr = self.reg(14, None)?;
+                    let _ = writeln!(out, "        {lr} = 0x{:08X}U;", pc.wrapping_add(4));
+                    let _ = writeln!(out, "        return Sm3dlAotBranch(0x{:08X}U);", target | 1);
                     Ok(())
                 } else {
                     Err(format!("unsupported op26=2 insn 0x{raw:08X} at 0x{pc:08X}"))

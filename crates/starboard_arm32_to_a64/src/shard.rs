@@ -805,6 +805,39 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The C++ emitter's BLX <imm> to Thumb code: lr = the next instruction, then a branch
+    /// to the target with bit 0 set (the runtime's Thumb interpreter runs it).
+    #[test]
+    fn cpp_blx_to_thumb_sets_lr_and_branches_to_the_odd_target() {
+        use crate::cpp_emitter::{compile_program_to_cpp_dir, CppCompileOptions};
+        use starboard_ctr_discover::discover::discover_program;
+        let dir = std::env::temp_dir().join(format!("starboard_cpp_blx_{}", std::process::id()));
+        // push; blx (H = 1: Thumb at 0x10000E); pop; thumb
+        let code = [0xE92D_4FF0u32, 0xFB00_0000, 0xE8BD_8FF0, 0x4770_2001, 0x4770_2001];
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut exheader = vec![0u8; 0x400];
+        exheader[0x10..0x14].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        exheader[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        exheader[0x18..0x1C].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        let (disc, _) = discover_program(&bytes, &exheader, "title").unwrap();
+        let funcs = crate::ir::build_ir_from_program(&disc, &bytes, None, &HashSet::new());
+        let mut cpp = CppCompileOptions::default();
+        cpp.shard_count = 1;
+        cpp.jobs = 1;
+        compile_program_to_cpp_dir(&funcs, &[], &bytes, "p", "s", &dir, &cpp).expect("C++ output");
+        let mut text = String::new();
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().map_or(false, |e| e == "cpp") {
+                text.push_str(&fs::read_to_string(&path).unwrap());
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(text.contains("= 0x00100008U;"), "lr is not set to the next instruction");
+        assert!(text.contains("return Sm3dlAotBranch(0x0010000FU);"), "no branch to the Thumb target");
+        assert!(!text.contains("Unsupported, 0x00100004U"), "the BLX still goes to the runtime as unsupported");
+    }
+
     /// Arbitrary words in a program's code (data, Thumb interworking, coprocessor, system and
     /// media encodings this translator never met in SM3DL): discovery, IR building and both
     /// emitters must finish, with an error at most, never a panic. Luigi's Mansion stopped the
