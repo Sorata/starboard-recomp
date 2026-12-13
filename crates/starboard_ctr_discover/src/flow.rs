@@ -573,10 +573,16 @@ pub fn add_pc_branch_tables(
             continue;
         }
         let raw = img.decoded[slot].raw;
-        if (raw & 0xFFFF_FFF0) != 0xE08F_F100 || (raw & 0xF) == 15 {
+        if (raw & 0x0FFF_FFF0) != 0x008F_F100 || (raw & 0xF) == 15 {
             continue;
         }
         let pc = img.slot_to_pc(slot);
+        if (raw >> 28) != 0xE {
+            if let Some(cases) = bounded_add_pc_table(img, pc, raw) {
+                result.insert(pc, cases);
+            }
+            continue;
+        }
         let Some(nop_w) = img.word_at_pc(pc.wrapping_add(4)) else { continue };
         if nop_w != 0xE1A0_0000 && nop_w != 0xE320_F000 {
             continue;
@@ -611,6 +617,59 @@ pub fn add_pc_branch_tables(
         result.insert(pc, cases);
     }
     result
+}
+
+/// Bounded `cmp Rm, #N; addlo/addls pc, pc, Rm, lsl #2`: the word after the `add` is the
+/// default arm, and the N (lo) or N + 1 (ls) words from `pc + 8` are the arms, one
+/// instruction each: a `B` or a whole arm such as `pop {..., pc}` (Super Smash Bros.
+/// for Nintendo 3DS, guest 0x56670C: arm 0 returns, arms 1-8 branch).
+fn bounded_add_pc_table(img: &CodeImage, pc: u32, raw: u32) -> Option<Vec<u32>> {
+    let cond = raw >> 28;
+    if cond != 0x3 && cond != 0x9 {
+        return None;
+    }
+    let idx_reg = (raw & 0xF) as u8;
+    let mut bound = None;
+    for dist in 1..=64u32 {
+        let cs = img.pc_to_slot(pc.wrapping_sub(dist * 4))?;
+        let cand = img.decoded[cs];
+        if matches!(cand.kind, InsnKind::Call) {
+            break;
+        }
+        if cand.setflags {
+            if matches!(cand.kind, InsnKind::DataProcessing)
+                && matches!(cand.dp_op, DpSimpleOp::Cmp)
+                && cand.rn == idx_reg
+                && cand.has_imm
+                && cand.is_always()
+            {
+                bound = Some(cand.imm as u32);
+            }
+            break;
+        }
+        if (matches!(cand.kind, InsnKind::Branch | InsnKind::IndirectBranch) && cand.is_always())
+            || cand.writes_pc()
+            || cand.rd == idx_reg
+        {
+            break;
+        }
+    }
+    let b = bound?;
+    let count = if cond == 0x3 { b } else { b.wrapping_add(1) };
+    if !(2..=256).contains(&count) {
+        return None;
+    }
+    let base = pc.wrapping_add(8);
+    let mut cases = Vec::with_capacity(count as usize);
+    for k in 0..count {
+        let cpc = base.wrapping_add(k * 4);
+        let d = img.decoded[img.pc_to_slot(cpc)?];
+        if (d.raw >> 28) != 0xE || matches!(d.kind, InsnKind::Unknown | InsnKind::Svc) {
+            return None;
+        }
+        cases.push(cpc);
+    }
+    Some(cases)
 }
 
 pub fn constant_pc_targets(img: &CodeImage, reachable: &[bool], valid_domain: &[bool]) -> BTreeMap<u32, u32> {

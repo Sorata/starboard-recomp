@@ -395,6 +395,35 @@ mod tests {
         assert!(data_relative_thumb_pointers(&short, &segs, &img).is_empty());
     }
 
+    /// `cmp r1, #9; addlo pc, pc, r1, lsl #2`: every word of the table is an arm, also one
+    /// that is not a `B` (Super Smash Bros. for Nintendo 3DS: arm 0 is `pop {r4-r8, pc}`).
+    #[test]
+    fn a_bounded_add_pc_table_names_every_arm() {
+        let table = |cmp: u32, add: u32| {
+            let mut words = vec![cmp, add, 0xE8BD_81F0, 0xE8BD_81F0];
+            for k in 0..8u32 {
+                words.push(0xEA00_0000 | (8 - k)); // b to the returns after the table
+            }
+            words.extend([0xE12F_FF1E; 10]);
+            words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()
+        };
+        let arms = |code: &[u8]| {
+            let img = flow::CodeImage::new(code, 0x0010_0000, code.len() as u32);
+            let reachable = vec![true; img.num_slots];
+            flow::add_pc_branch_tables(&img, &reachable)
+        };
+        let expected: Vec<u32> = (0..9u32).map(|k| 0x0010_000C + k * 4).collect();
+        // cmp r1, #9; addlo: arms 0-8.
+        let lo = arms(&table(0xE351_0009, 0x308F_F101));
+        assert_eq!(lo.get(&0x0010_0004), Some(&expected));
+        // cmp r1, #8; addls: the same nine arms.
+        let ls = arms(&table(0xE351_0008, 0x908F_F101));
+        assert_eq!(ls.get(&0x0010_0004), Some(&expected));
+        // No bound (cmp of another register) and other conditions: no table.
+        assert!(arms(&table(0xE352_0009, 0x308F_F101)).is_empty());
+        assert!(arms(&table(0xE351_0009, 0xC08F_F101)).is_empty());
+    }
+
     /// A Thumb function that only follows a walked one (after its `POP {pc}` and a literal
     /// word) is walked too, so the ARM function only it calls is discovered.
     #[test]
