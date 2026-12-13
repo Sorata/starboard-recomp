@@ -69,6 +69,49 @@ pub fn data_code_pointers(code: &[u8], segs: &CodeSegments) -> BTreeSet<u32> {
     ptrs
 }
 
+/// Runs of at least 8 consecutive words in `.rodata`/`.data` that each hold an offset
+/// relative to their own address, pointing at an ARM instruction in `.text`. RVCT puts the
+/// C++ static initializer table there (`__cpp_initialize__aeabi_` adds each word to its own
+/// address and calls the result), so no word holds a function's address: A Link Between
+/// Worlds' initializers are found only this way. The target must be word-aligned and an
+/// unconditional instruction the decoder knows, as for relative tables in `.text`.
+pub fn data_relative_code_pointers(code: &[u8], segs: &CodeSegments, img: &CodeImage) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    for seg in [segs.ro, segs.data] {
+        let limit = (seg.offset + seg.size).min(code.len());
+        if limit < seg.offset + 4 {
+            continue;
+        }
+        let words = (limit - seg.offset) / 4;
+        let target_of = |i: usize| -> Option<u32> {
+            let o = seg.offset + i * 4;
+            let w = u32::from_le_bytes([code[o], code[o + 1], code[o + 2], code[o + 3]]);
+            let target = seg.address.wrapping_add((i * 4) as u32).wrapping_add(w);
+            if target & 3 != 0 {
+                return None;
+            }
+            let slot = img.pc_to_slot(target)?;
+            let d = img.decoded[slot];
+            ((d.raw >> 28) == 0xE && !matches!(d.kind, InsnKind::Unknown)).then_some(target)
+        };
+        let mut i = 0;
+        while i < words {
+            if target_of(i).is_none() {
+                i += 1;
+                continue;
+            }
+            let lo = i;
+            while i < words && target_of(i).is_some() {
+                i += 1;
+            }
+            if i - lo >= 8 {
+                out.extend((lo..i).filter_map(target_of));
+            }
+        }
+    }
+    out
+}
+
 /// Signs that an executable mixes in Thumb code, which the ARM32 -> AArch64
 /// translator does not decode (its Thumb targets are never translated and a
 /// call into one stops the program at run time):
@@ -751,7 +794,7 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
     }
 
     let extra_roots = data_code_pointers(code, &segs);
-    let raw_seed_roots = pc_relative_code_pointers(code, &segs);
+    let mut raw_seed_roots = pc_relative_code_pointers(code, &segs);
 
     // Match seed CSV & empty audit CSV hashes from discover_functions.py exactly.
     let seed_csv = format!(
@@ -763,6 +806,7 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
     let audit_csv = "entry,size,name,boundary_kind,body_status,abi_status,classification,evidence,notes\r\n";
 
     let img = CodeImage::new(code, text_addr, text_size);
+    raw_seed_roots.extend(data_relative_code_pointers(code, &segs, &img));
     let mut flow = address_aware_flow(&img, &[text_addr]);
 
     let seed_roots: BTreeSet<u32> = raw_seed_roots

@@ -233,6 +233,48 @@ mod tests {
         assert!(thumb_interworking_report(&arm_only, &segs, [(0x0010_0038u32, 64usize)]).is_empty());
     }
 
+    /// RVCT's C++ initializer table in .rodata: words holding offsets relative to their own
+    /// address. Eight or more in a row that land on unconditional instructions in .text seed
+    /// discovery; seven do not, and a conditional or misaligned target breaks a run.
+    #[test]
+    fn relative_tables_in_rodata_seed_their_targets() {
+        use crate::discover::{data_relative_code_pointers, CodeSegments, SegmentInfo};
+        use crate::flow::CodeImage;
+        let put32 = |code: &mut Vec<u8>, at: usize, v: u32| code[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        // .text 0x100000: fifteen `mov r0, #1` and a `moveq` at 0x10003C; .rodata at 0x200000.
+        let mut code = vec![0u8; 0x80];
+        for i in 0..15 {
+            put32(&mut code, i * 4, 0xE3A0_0001);
+        }
+        put32(&mut code, 0x3C, 0x03A0_0001);
+        let ro = 0x0020_0000u32;
+        let entry = |k: u32, at: u32, target: u32| (0x40 + at as usize + k as usize * 4, target.wrapping_sub(ro + at + k * 4));
+        for k in 0..8u32 {
+            let (at, v) = entry(k, 0, 0x0010_0000 + k * 4); // eight: a table
+            put32(&mut code, at, v);
+        }
+        for k in 0..7u32 {
+            let (at, v) = entry(k, 0x24, 0x0010_0020 + k * 4); // seven after a zero: too short
+            put32(&mut code, at, v);
+        }
+        let segs = CodeSegments {
+            text: SegmentInfo { address: 0x0010_0000, offset: 0, size: 0x40 },
+            ro: SegmentInfo { address: ro, offset: 0x40, size: 0x40 },
+            data: SegmentInfo { address: 0x0030_0000, offset: 0x80, size: 0 },
+        };
+        let found = |code: &Vec<u8>| -> Vec<u32> {
+            let img = CodeImage::new(code, 0x0010_0000, 0x40);
+            data_relative_code_pointers(code, &segs, &img).into_iter().collect()
+        };
+        assert_eq!(found(&code), (0..8).map(|k| 0x0010_0000 + k * 4).collect::<Vec<u32>>());
+        for (what, target) in [("conditional", 0x0010_003Cu32), ("misaligned", 0x0010_000E)] {
+            let mut broken = code.clone();
+            let (at, v) = entry(3, 0, target);
+            put32(&mut broken, at, v);
+            assert!(found(&broken).is_empty(), "a {what} target must break the run into 3 + 4");
+        }
+    }
+
     /// A load that reads its own function's first words: marking them as literal data hides
     /// the load, which drops the marks, and so on. Discovery stops at its iteration cap with
     /// the walk that keeps the code (it panicked before).
