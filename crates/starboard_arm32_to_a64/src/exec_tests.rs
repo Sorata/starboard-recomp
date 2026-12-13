@@ -5246,3 +5246,371 @@ fn translated_da5_flag_free_bounds_and_vcmp_sc() {
         }
     }
 }
+
+/// DA-7: Verify (a) parallelized 2-way `gSm3dlAotFastEntryCache` tag probe across way-0 hit,
+/// way-1 hit (same hash bucket), 3rd-way miss/eviction, and indirect tail-jump, (b) `#1 streq`
+/// deferred post-inc on byte-0 mismatch + stream seeding + SWAR + page-boundary cold paths, and
+/// (c) predicated single GPR/extra/VFP loads & stores preserving HW NZCV across `begin_cond`/`end_cond`.
+#[test]
+fn translated_da7_indirect_probe_streq_and_pred_mem_nzcv() {
+    let _g = exclusive();
+
+    // 1. DA-7a: Indirect call + tail-jump with 3 targets hashing to the exact same 2-way bucket!
+    // Bucket hash = ((pc ^ (pc >> 11)) >> 2) & 0x7FF; +0x2004 preserves bucket index identically.
+    let call_pc = PROGRAM_BASE + 0x0040;
+    let call_res = call_pc + 0x10;
+    let tail_pc = PROGRAM_BASE + 0x0080;
+    let tgt0_pc = PROGRAM_BASE + 0x0100;
+    let tgt1_pc = PROGRAM_BASE + 0x2104;
+    let tgt2_pc = PROGRAM_BASE + 0x4108;
+    assert_eq!(
+        ((tgt0_pc ^ (tgt0_pc >> 11)) >> 2) & 0x7FF,
+        ((tgt1_pc ^ (tgt1_pc >> 11)) >> 2) & 0x7FF
+    );
+    assert_eq!(
+        ((tgt0_pc ^ (tgt0_pc >> 11)) >> 2) & 0x7FF,
+        ((tgt2_pc ^ (tgt2_pc >> 11)) >> 2) & 0x7FF
+    );
+
+    let f_call = IrFunction {
+        entry: call_pc,
+        name: "da7_ind_call".into(),
+        symbol: "da7_ind_call".into(),
+        direct_calls: vec![],
+        dispatch_entries: vec![call_pc, call_res],
+        resume_entries: vec![call_res],
+        can_be_indirect_target: true,
+        blocks: vec![
+            IrBlock {
+                pc: call_pc,
+                end_pc: call_res,
+                insns: vec![
+                    IrInsn { pc: call_pc + 0x00, raw: 0xE92D_4010 }, // push {r4, lr}
+                    IrInsn { pc: call_pc + 0x04, raw: 0xE1A0_4002 }, // mov r4, r2
+                    IrInsn { pc: call_pc + 0x08, raw: 0xE1A0_E00F }, // mov lr, pc
+                    IrInsn { pc: call_pc + 0x0C, raw: 0xE1A0_F001 }, // mov pc, r1 (indirect call)
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::IndirectCall, site: call_pc + 0x0C, target: None, has_cond: false },
+                    IrEdge { kind: EdgeKind::Resume, site: call_pc + 0x0C, target: Some(call_res), has_cond: false },
+                ],
+            },
+            IrBlock {
+                pc: call_res,
+                end_pc: call_res + 0x08,
+                insns: vec![
+                    IrInsn { pc: call_res + 0x00, raw: 0xE080_0004 }, // add r0, r0, r4
+                    IrInsn { pc: call_res + 0x04, raw: 0xE8BD_8010 }, // pop {r4, pc}
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: call_res + 0x04, target: None, has_cond: false }],
+            },
+        ],
+    };
+    let f_tail = IrFunction {
+        entry: tail_pc,
+        name: "da7_ind_tail".into(),
+        symbol: "da7_ind_tail".into(),
+        direct_calls: vec![],
+        dispatch_entries: vec![tail_pc],
+        resume_entries: vec![],
+        can_be_indirect_target: true,
+        blocks: vec![IrBlock {
+            pc: tail_pc,
+            end_pc: tail_pc + 0x08,
+            insns: vec![
+                IrInsn { pc: tail_pc + 0x00, raw: 0xE280_000A }, // add r0, r0, #10
+                IrInsn { pc: tail_pc + 0x04, raw: 0xE12F_FF11 }, // bx r1 (indirect tail)
+            ],
+            successors: vec![IrEdge { kind: EdgeKind::IndirectBranch, site: tail_pc + 0x04, target: None, has_cond: false }],
+        }],
+    };
+    let mk_leaf = |entry: u32, name: &str, imm: u32| IrFunction {
+        entry,
+        name: name.into(),
+        symbol: name.into(),
+        direct_calls: vec![],
+        dispatch_entries: vec![entry],
+        resume_entries: vec![],
+        can_be_indirect_target: true,
+        blocks: vec![IrBlock {
+            pc: entry,
+            end_pc: entry + 0x08,
+            insns: vec![
+                IrInsn { pc: entry + 0x00, raw: 0xE280_0000 | imm }, // add r0, r0, #imm
+                IrInsn { pc: entry + 0x04, raw: 0xE12F_FF1E },       // bx lr
+            ],
+            successors: vec![IrEdge { kind: EdgeKind::Return, site: entry + 0x04, target: None, has_cond: false }],
+        }],
+    };
+
+    // 2. DA-7b: Exact SM3DL `#1 0x00292308` (`streq`) CFG with deferred post-inc on `r0`.
+    let sq_pc = PROGRAM_BASE + 0x0200;
+    let sq_b1 = sq_pc + 0x10;
+    let sq_b2 = sq_pc + 0x18;
+    let sq_mm = sq_pc + 0x28;
+    let sq_eq = sq_pc + 0x30;
+    let f_streq = IrFunction {
+        entry: sq_pc,
+        name: "da7_streq".into(),
+        symbol: "da7_streq".into(),
+        direct_calls: vec![],
+        dispatch_entries: vec![sq_pc, sq_b1, sq_b2, sq_mm, sq_eq],
+        resume_entries: vec![sq_b1, sq_b2, sq_mm, sq_eq],
+        can_be_indirect_target: true,
+        blocks: vec![
+            IrBlock {
+                pc: sq_pc,
+                end_pc: sq_b1,
+                insns: vec![
+                    IrInsn { pc: sq_pc + 0x00, raw: 0xE4D1_3001 }, // ldrsb r3, [r1], #1 (actually unsigned ldrb? use ldrsb: 0xE0D1_30D1)
+                    IrInsn { pc: sq_pc + 0x04, raw: 0xE4D0_2001 }, // ldrb r2, [r0], #1
+                    IrInsn { pc: sq_pc + 0x08, raw: 0xE152_0003 }, // cmp r2, r3
+                    IrInsn { pc: sq_pc + 0x0C, raw: 0x1A00_0005 }, // bne sq_mm (+20)
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::Branch, site: sq_pc + 0x0C, target: Some(sq_mm), has_cond: true },
+                    IrEdge { kind: EdgeKind::Fallthrough, site: sq_pc + 0x0C, target: Some(sq_b1), has_cond: true },
+                ],
+            },
+            IrBlock {
+                pc: sq_b1,
+                end_pc: sq_b2,
+                insns: vec![
+                    IrInsn { pc: sq_b1 + 0x00, raw: 0xE352_0000 }, // cmp r2, #0
+                    IrInsn { pc: sq_b1 + 0x04, raw: 0x0A00_0005 }, // beq sq_eq (+20 -> sq_b1+4+8+20 = sq_eq)
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::Branch, site: sq_b1 + 0x04, target: Some(sq_eq), has_cond: true },
+                    IrEdge { kind: EdgeKind::Fallthrough, site: sq_b1 + 0x04, target: Some(sq_b2), has_cond: true },
+                ],
+            },
+            IrBlock {
+                pc: sq_b2,
+                end_pc: sq_mm,
+                insns: vec![
+                    IrInsn { pc: sq_b2 + 0x00, raw: 0xE4D0_2001 }, // ldrb r2, [r0], #1
+                    IrInsn { pc: sq_b2 + 0x04, raw: 0xE4D1_3001 }, // ldrb r3, [r1], #1
+                    IrInsn { pc: sq_b2 + 0x08, raw: 0xE152_0003 }, // cmp r2, r3
+                    IrInsn { pc: sq_b2 + 0x0C, raw: 0x0AFF_FFF9 }, // beq sq_b1 (sq_b2+0x0C+8-28 = sq_b1)
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::Branch, site: sq_b2 + 0x0C, target: Some(sq_b1), has_cond: true },
+                    IrEdge { kind: EdgeKind::Fallthrough, site: sq_b2 + 0x0C, target: Some(sq_mm), has_cond: true },
+                ],
+            },
+            IrBlock {
+                pc: sq_mm,
+                end_pc: sq_eq,
+                insns: vec![
+                    IrInsn { pc: sq_mm + 0x00, raw: 0xE3A0_0000 }, // mov r0, #0
+                    IrInsn { pc: sq_mm + 0x04, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: sq_mm + 0x04, target: None, has_cond: false }],
+            },
+            IrBlock {
+                pc: sq_eq,
+                end_pc: sq_eq + 0x08,
+                insns: vec![
+                    IrInsn { pc: sq_eq + 0x00, raw: 0xE3A0_0001 }, // mov r0, #1
+                    IrInsn { pc: sq_eq + 0x04, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: sq_eq + 0x04, target: None, has_cond: false }],
+            },
+        ],
+    };
+
+    // 3. DA-7c: Predicated LDRGT (rcache hit + miss), STRGT, LDRHGT, VLDRGT preserving HW NZCV across `BLE`.
+    let pm_pc = PROGRAM_BASE + 0x0300;
+    let pm_gt = pm_pc + 0x20;
+    let pm_le = pm_pc + 0x28;
+    let f_pred_mem = IrFunction {
+        entry: pm_pc,
+        name: "da7_pred_mem".into(),
+        symbol: "da7_pred_mem".into(),
+        direct_calls: vec![],
+        dispatch_entries: vec![pm_pc],
+        resume_entries: vec![],
+        can_be_indirect_target: true,
+        blocks: vec![
+            IrBlock {
+                pc: pm_pc,
+                end_pc: pm_gt,
+                insns: vec![
+                    IrInsn { pc: pm_pc + 0x00, raw: 0xE596_C034 }, // ldr r12, [r6, #52] (seeds rcache)
+                    IrInsn { pc: pm_pc + 0x04, raw: 0xE35C_0000 }, // cmp r12, #0
+                    IrInsn { pc: pm_pc + 0x08, raw: 0xC596_3028 }, // ldrgt r3, [r6, #40] (rcache delta=-12)
+                    IrInsn { pc: pm_pc + 0x0C, raw: 0xC585_3004 }, // strgt r3, [r5, #4]  (fast_write)
+                    IrInsn { pc: pm_pc + 0x10, raw: 0xC1D6_22BC }, // ldrhgt r2, [r6, #44] (rcache extra)
+                    IrInsn { pc: pm_pc + 0x14, raw: 0xCD96_0A0C }, // vldrgt s0, [r6, #48] (vfp load)
+                    IrInsn { pc: pm_pc + 0x18, raw: 0xE1A0_0009 }, // mov r0, r9
+                    IrInsn { pc: pm_pc + 0x1C, raw: 0xDA00_0001 }, // ble pm_le (+4 -> pm_pc+0x1C+8+4 = pm_le)
+                ],
+                successors: vec![
+                    IrEdge { kind: EdgeKind::Branch, site: pm_pc + 0x1C, target: Some(pm_le), has_cond: true },
+                    IrEdge { kind: EdgeKind::Fallthrough, site: pm_pc + 0x1C, target: Some(pm_gt), has_cond: true },
+                ],
+            },
+            IrBlock {
+                pc: pm_gt,
+                end_pc: pm_le,
+                insns: vec![
+                    IrInsn { pc: pm_gt + 0x00, raw: 0xE080_0003 }, // add r0, r0, r3
+                    IrInsn { pc: pm_gt + 0x04, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: pm_gt + 0x04, target: None, has_cond: false }],
+            },
+            IrBlock {
+                pc: pm_le,
+                end_pc: pm_le + 0x08,
+                insns: vec![
+                    IrInsn { pc: pm_le + 0x00, raw: 0xE280_0063 }, // add r0, r0, #99
+                    IrInsn { pc: pm_le + 0x04, raw: 0xE12F_FF1E }, // bx lr
+                ],
+                successors: vec![IrEdge { kind: EdgeKind::Return, site: pm_le + 0x04, target: None, has_cond: false }],
+            },
+        ],
+    };
+
+    // Compile f_pred_mem alone and assert ZERO `eor w9, w24, w24, lsl #3` (`0x4A18_0F09`) w24 GT/LE unpacks!
+    {
+        let funcs = vec![f_pred_mem.clone()];
+        let fn_syms: HashMap<u32, String> = funcs.iter().map(|f| (f.entry, f.symbol.clone())).collect();
+        let fn_entries: HashSet<u32> = funcs.iter().map(|f| f.entry).collect();
+        let ext_set = HashSet::new();
+        let ext_access = HashMap::new();
+        let cf = compute_interprocedural_flags_with_ext(&funcs, &ext_set, &ext_access, false);
+        let pinfo = compute_asm_program_info_with_ext(&funcs, &ext_set, &ext_access, fn_entries.clone());
+        let ctx = ShardContext {
+            cfg: EmitConfig::default(),
+            function_symbols: &fn_syms,
+            function_entries: &fn_entries,
+            external_entries: &ext_set,
+            external_access: &ext_access,
+            literal_image: None,
+            callee_flags: Some(&cf),
+            program_info: Some(&pinfo),
+        };
+        let (elf, _) = compile_shard_to_elf(0, &funcs, &[0], &ctx, true, None).unwrap();
+        let words: Vec<u32> = elf
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let eor_w24 = words.iter().filter(|&&w| w == 0x4A18_0F09).count();
+        assert_eq!(eor_w24, 0, "DA-7c: expected 0 packed-w24 LE/GT unpacks in f_pred_mem, got {eor_w24}");
+    }
+
+    let funcs = vec![
+        f_call,
+        f_tail,
+        mk_leaf(tgt0_pc, "da7_t0", 11),
+        mk_leaf(tgt1_pc, "da7_t1", 22),
+        mk_leaf(tgt2_pc, "da7_t2", 33),
+        f_streq,
+    ];
+    let Some(mut m) = Machine::new_with_code(&funcs, true, Some((PROGRAM_BASE, &[]))) else { return };
+    let mut host = vec![0u8; 0x8000];
+    let mut pages = Vec::new();
+    m.map_region(FUZZ_GUEST, &mut host, &mut pages);
+
+    // Run DA-7a: populate way-0 (tgt0), then way-1 (tgt1) in same bucket, hit BOTH warm ways
+    // via both indirect call and indirect tail, then miss/evict with tgt2 and re-hit!
+    for &(label, entry, tgt, r0, r2, want_r0) in &[
+        ("call_t0_cold", call_pc, tgt0_pc, 100u32, 5u32, 116u32),
+        ("call_t0_way0", call_pc, tgt0_pc, 200, 7, 218),
+        ("call_t1_cold", call_pc, tgt1_pc, 100, 5, 127),
+        ("call_t1_way1", call_pc, tgt1_pc, 200, 7, 229),
+        ("call_t0_way0_still", call_pc, tgt0_pc, 300, 9, 320),
+        ("tail_t0_way0", tail_pc, tgt0_pc, 50, 0, 71),
+        ("tail_t1_way1", tail_pc, tgt1_pc, 50, 0, 82),
+        ("call_t2_evict", call_pc, tgt2_pc, 100, 5, 138),
+        ("tail_t2_warm", tail_pc, tgt2_pc, 50, 0, 93),
+    ] {
+        let mut start = [0u32; 16];
+        start[0] = r0;
+        start[1] = tgt;
+        start[2] = r2;
+        start[13] = FUZZ_GUEST + 0x7F00;
+        start[14] = RETURN_PC;
+        m.set_start(&start, [false; 4], &[0u32; 32]);
+        assert!(m.run(entry, FZ), "da7a {label}: left native");
+        let got = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+        assert_eq!(got[0], want_r0, "da7a {label}: r0 mismatch");
+    }
+
+    // Run DA-7b: streq across mismatch, empty, short match, long SWAR match, and 4 KiB page crosses!
+    for &(label, off0, s0, off1, s1, want_r0) in &[
+        ("b0_mm", 0x0100usize, b"alpha\0".as_slice(), 0x0200usize, b"beta\0".as_slice(), 0u32),
+        ("b0_nul", 0x0100, b"\0", 0x0200, b"\0", 1),
+        ("short_mm", 0x0100, b"ab\0", 0x0200, b"ac\0", 0),
+        ("short_eq", 0x0100, b"hello\0", 0x0200, b"hello\0", 1),
+        ("swar_eq", 0x0100, b"starboard_3ds_switch_aot_verify_0123456\0", 0x0200, b"starboard_3ds_switch_aot_verify_0123456\0", 1),
+        ("swar_mm", 0x0100, b"starboard_3ds_switch_aot_verify_0123456\0", 0x0200, b"starboard_3ds_switch_aot_verify_0123457\0", 0),
+        ("page_cross_b0_eq", 0x0FFF, b"abcdefghij\0", 0x1FFF, b"abcdefghij\0", 1),
+        ("page_cross_b0_mm", 0x0FFF, b"xbcd\0", 0x1FFF, b"ybcd\0", 0),
+        ("page_cross_swar", 0x0FF9, b"0123456789abcdef\0", 0x1FFB, b"0123456789abcdef\0", 1),
+    ] {
+        host[off0..off0 + s0.len()].copy_from_slice(s0);
+        host[off1..off1 + s1.len()].copy_from_slice(s1);
+        let mut start = [0u32; 16];
+        start[0] = FUZZ_GUEST + off0 as u32;
+        start[1] = FUZZ_GUEST + off1 as u32;
+        start[13] = FUZZ_GUEST + 0x7F00;
+        start[14] = RETURN_PC;
+        m.set_start(&start, [false; 4], &[0u32; 32]);
+        assert!(m.run(sq_pc, FZ), "da7b {label}: left native");
+        let got = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+        assert_eq!(got[0], want_r0, "da7b {label}: r0 mismatch");
+    }
+    REGION_LEN.store(0, Ordering::Relaxed);
+    drop(m);
+
+    // Run DA-7c in a standalone Machine (all regs return-live) across mid-page & cross-page cold stubs!
+    let Some(mut m) = Machine::new_with_code(&[f_pred_mem], true, Some((PROGRAM_BASE, &[]))) else { return };
+    let mut pages = Vec::new();
+    m.map_region(FUZZ_GUEST, &mut host, &mut pages);
+    for &(label, r6_off, r5_off, r12_val, want_gt) in &[
+        ("mid_pos", 0x0300usize, 0x0500usize, 5i32 as u32, true),
+        ("mid_zero", 0x0300, 0x0500, 0u32, false),
+        ("mid_neg", 0x0300, 0x0500, (-7i32) as u32, false),
+        ("mid_imax", 0x0300, 0x0500, i32::MAX as u32, true),
+        ("mid_imin", 0x0300, 0x0500, i32::MIN as u32, false),
+        // Cross-page: [r6+40]=0x0FF8, [r6+44]=0x0FFC, [r6+48]=0x1000, [r6+52]=0x1004 (rcache misses into .cold!)
+        // and [r5+4]=0x1FFE (cross-page store into .cold!)
+        ("cross_pos", 0x0FD0, 0x1FFA, 42u32, true),
+        ("cross_neg", 0x0FD0, 0x1FFA, (-1i32) as u32, false),
+    ] {
+        host[r6_off + 40..r6_off + 44].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        host[r6_off + 44..r6_off + 46].copy_from_slice(&0x5566u16.to_le_bytes());
+        host[r6_off + 48..r6_off + 52].copy_from_slice(&3.5f32.to_bits().to_le_bytes());
+        host[r6_off + 52..r6_off + 56].copy_from_slice(&r12_val.to_le_bytes());
+        host[r5_off + 4..r5_off + 8].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        let mut start = [0u32; 16];
+        start[2] = 0xAAAA;
+        start[3] = 0xBBBB;
+        start[5] = FUZZ_GUEST + r5_off as u32;
+        start[6] = FUZZ_GUEST + r6_off as u32;
+        start[9] = 1000;
+        start[13] = FUZZ_GUEST + 0x7F00;
+        start[14] = RETURN_PC;
+        let mut vfp = [0u32; 32];
+        vfp[0] = 9.0f32.to_bits();
+        m.set_start(&start, [false; 4], &vfp);
+        assert!(m.run(pm_pc, FZ), "da7c {label}: left native");
+        let got = unsafe { std::slice::from_raw_parts(m.state.as_ptr() as *const u32, 16) };
+        let stored = u32::from_le_bytes(host[r5_off + 4..r5_off + 8].try_into().unwrap());
+        if want_gt {
+            assert_eq!(got[0], 1000u32.wrapping_add(0x1122_3344), "da7c {label}: r0");
+            assert_eq!(got[2], 0x5566, "da7c {label}: r2");
+            assert_eq!(got[3], 0x1122_3344, "da7c {label}: r3");
+            assert_eq!(stored, 0x1122_3344, "da7c {label}: [r5+4]");
+            assert_eq!(m.s(0), 3.5f32.to_bits(), "da7c {label}: s0");
+        } else {
+            assert_eq!(got[0], 1099, "da7c {label}: r0");
+            assert_eq!(got[2], 0xAAAA, "da7c {label}: r2");
+            assert_eq!(got[3], 0xBBBB, "da7c {label}: r3");
+            assert_eq!(stored, 0xDEAD_BEEF, "da7c {label}: [r5+4]");
+            assert_eq!(m.s(0), 9.0f32.to_bits(), "da7c {label}: s0");
+        }
+    }
+    REGION_LEN.store(0, Ordering::Relaxed);
+}

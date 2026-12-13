@@ -485,6 +485,127 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
     }
 
+    /// DA-7c: True when a predicated single GPR/extra/VFP load or store is guaranteed to
+    /// preserve live HW-only NZCV across `begin_cond`/`end_cond` via DA-5's flag-free fast
+    /// paths and `.cold` `mrs`/`msr NZCV` save/restore (eliminating `mrs x24, NZCV` + `w24`
+    /// unpacks on patterns like `CMP r12, #0; LDRGT r3, [r6, #40]; MOV r0, r9; BLE`).
+    pub fn cond_mem_preserves_nzcv(&self, raw: u32, pc: u32) -> bool {
+        if !self.uses_flags
+            || !self.hw_nzcv_valid
+            || !self.nzcv_in_hw_only
+            || !self.needs_memory_reg
+            || has_unpredictable_operands(raw)
+        {
+            return false;
+        }
+        let cache_delta_ok = |size: u32, is_load: bool, rn: u8, off: i32| -> bool {
+            let (cache_rn, cache_off) = self
+                .cache_alias_base
+                .get(&pc)
+                .copied()
+                .filter(|&(_, d)| (-4095..=4095).contains(&(off + d)))
+                .map_or((rn, off), |(ar, d)| (ar, off + d));
+            if is_load {
+                if let Some((rc_rn, rc_off)) = self.rcache {
+                    if rc_rn == cache_rn {
+                        let delta = cache_off - rc_off;
+                        if crate::emitter::rcache_delta_ok(size, delta)
+                            && delta < 0
+                            && ((-delta) as u32) < size - 1
+                        {
+                            return false;
+                        }
+                    }
+                }
+            } else if self.can_hit_wcache(size, cache_rn, cache_off) {
+                let delta = cache_off - self.wcache.unwrap().1;
+                if delta < 0 && ((-delta) as u32) < size - 1 {
+                    return false;
+                }
+            }
+            true
+        };
+        let op26 = (raw >> 26) & 3;
+        if op26 == 1 {
+            let reg_offset = (raw & (1 << 25)) != 0;
+            let pre_index = (raw & (1 << 24)) != 0;
+            let add_offset = (raw & (1 << 23)) != 0;
+            let byte_xfer = (raw & (1 << 22)) != 0;
+            let writeback = (raw & (1 << 21)) != 0 || !pre_index;
+            let load = (raw & (1 << 20)) != 0;
+            let rn = ((raw >> 16) & 0xF) as u8;
+            let rd = ((raw >> 12) & 0xF) as u8;
+            if rd == 15 || (!pre_index && (raw & (1 << 21)) != 0) {
+                return false;
+            }
+            if reg_offset {
+                let shift_type = (raw >> 5) & 0x3;
+                let amount = (raw >> 7) & 0x1F;
+                if (raw & (1 << 4)) != 0
+                    || !(shift_type == 0 || ((shift_type == 1 || shift_type == 2) && amount != 0))
+                {
+                    return false;
+                }
+                return true;
+            }
+            if pre_index && !writeback && rn != 15 && !byte_xfer {
+                let imm = (raw & 0xFFF) as i32;
+                let off = if add_offset { imm } else { -imm };
+                return cache_delta_ok(4, load, rn, off);
+            }
+            return true;
+        }
+        if op26 == 0
+            && (raw & 0x0200_0000) == 0
+            && (raw & 0x0E00_0090) == 0x0000_0090
+            && (raw & 0x0000_0060) != 0
+        {
+            let op8 = (raw >> 20) & 0xFF;
+            if (0x18..=0x1F).contains(&op8) && (raw & 0x0000_0FF0) == 0x0000_0F90 {
+                return false;
+            }
+            let op = (raw >> 5) & 0x3;
+            let encoded_load = (raw & (1 << 20)) != 0;
+            let immediate = (raw & (1 << 22)) != 0;
+            let pre_index = (raw & (1 << 24)) != 0;
+            let add_offset = (raw & (1 << 23)) != 0;
+            let writeback = (raw & (1 << 21)) != 0 || !pre_index;
+            let rn = ((raw >> 16) & 0xF) as u8;
+            let rd = ((raw >> 12) & 0xF) as u8;
+            let dbl = matches!(op, 2 | 3) && !encoded_load;
+            let load = encoded_load || (op == 2 && dbl);
+            if rd == 15 || (dbl && (rd >= 14 || (rd & 1) != 0)) {
+                return false;
+            }
+            if immediate && pre_index && !writeback && rn != 15 && load {
+                let imm = (((raw >> 4) & 0xF0) | (raw & 0xF)) as i32;
+                let off = if add_offset { imm } else { -imm };
+                let size = if dbl { 8 } else if op == 2 { 1 } else { 2 };
+                return cache_delta_ok(size, true, rn, off);
+            }
+            return true;
+        }
+        if op26 == 3
+            && self.plan.needs_guest
+            && matches!(raw & 0x0F30_0E00, 0x0D00_0A00 | 0x0D10_0A00)
+        {
+            let load = (raw & (1 << 20)) != 0;
+            let add_offset = (raw & (1 << 23)) != 0;
+            let is_double = (raw & (1 << 8)) != 0;
+            let rn = ((raw >> 16) & 0xF) as u8;
+            if (is_double && (raw & (1 << 22)) != 0) || (!load && rn == 15) {
+                return false;
+            }
+            if rn != 15 {
+                let offset = ((raw & 0xFF) * 4) as i32;
+                let signed_off = if add_offset { offset } else { -offset };
+                return cache_delta_ok(if is_double { 8 } else { 4 }, load, rn, signed_off);
+            }
+            return true;
+        }
+        false
+    }
+
     pub fn begin_cond(&mut self, raw: u32, allow_preserve: bool) -> Option<CondToken> {
         let cond = (raw >> 28) & 0xF;
         if cond == 0xE {
@@ -2037,7 +2158,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         let skip = if cond == 0xE {
             None
         } else {
-            self.begin_cond(raw, cond_body_preserves_nzcv(raw) || self.is_folded_literal_load(raw, pc))
+            self.begin_cond(
+                raw,
+                cond_body_preserves_nzcv(raw)
+                    || self.is_folded_literal_load(raw, pc)
+                    || self.cond_mem_preserves_nzcv(raw, pc),
+            )
         };
 
         if has_unpredictable_operands(raw) {
