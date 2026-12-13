@@ -112,6 +112,56 @@ pub fn data_relative_code_pointers(code: &[u8], segs: &CodeSegments, img: &CodeI
     out
 }
 
+/// The Thumb entries of the same relative tables: odd targets in `.text`, in runs of at
+/// least 8 words that are each an ARM entry (as above) or a Thumb one. Tomodachi Life's
+/// initializer table ends with three Thumb initializers. Thumb code runs in the
+/// interpreter, but the ARM functions it calls must be translated, so these start Thumb
+/// walks. The ARM entries stay those of `data_relative_code_pointers` (a Thumb entry still
+/// ends an ARM run there).
+pub fn data_relative_thumb_pointers(code: &[u8], segs: &CodeSegments, img: &CodeImage) -> BTreeSet<u32> {
+    let text_start = segs.text.address;
+    let text_end = text_start.wrapping_add(segs.text.size as u32);
+    let mut out = BTreeSet::new();
+    for seg in [segs.ro, segs.data] {
+        let limit = (seg.offset + seg.size).min(code.len());
+        if limit < seg.offset + 4 {
+            continue;
+        }
+        let words = (limit - seg.offset) / 4;
+        // (true, target): a Thumb entry; (false, target): an ARM entry; None: neither.
+        let entry_of = |i: usize| -> Option<(bool, u32)> {
+            let o = seg.offset + i * 4;
+            let w = u32::from_le_bytes([code[o], code[o + 1], code[o + 2], code[o + 3]]);
+            let target = seg.address.wrapping_add((i * 4) as u32).wrapping_add(w);
+            if target & 1 != 0 {
+                let thumb = target & !1;
+                return (thumb >= text_start && thumb < text_end).then_some((true, thumb));
+            }
+            if target & 3 != 0 {
+                return None;
+            }
+            let slot = img.pc_to_slot(target)?;
+            let d = img.decoded[slot];
+            ((d.raw >> 28) == 0xE && !matches!(d.kind, InsnKind::Unknown)).then_some((false, target))
+        };
+        let mut i = 0;
+        while i < words {
+            if entry_of(i).is_none() {
+                i += 1;
+                continue;
+            }
+            let lo = i;
+            while i < words && entry_of(i).is_some() {
+                i += 1;
+            }
+            if i - lo >= 8 {
+                out.extend((lo..i).filter_map(entry_of).filter(|&(thumb, _)| thumb).map(|(_, t)| t));
+            }
+        }
+    }
+    out
+}
+
 /// Signs that an executable mixes in Thumb code, which the ARM32 -> AArch64
 /// translator does not decode (its Thumb targets are never translated and a
 /// call into one stops the program at run time):
@@ -933,9 +983,12 @@ pub fn discover_program(code: &[u8], exheader: &[u8], profile: &str) -> Result<(
     // Thumb function pointers in data), walk the Thumb code and walk again with the ARM
     // functions it calls, until nothing new is found. Code without Thumb is unchanged.
     let mut thumb_called: BTreeSet<u32> = BTreeSet::new();
+    let thumb_initializers = data_relative_thumb_pointers(code, &segs, &img);
     for _ in 0..8 {
         let sites = (0..img.num_slots).filter(|&s| flow.reachable[s]).map(|s| (img.slot_to_pc(s), 1usize));
         let mut report = thumb_interworking_report(code, &segs, sites);
+        // Thumb entries of relative initializer tables in .rodata/.data.
+        report.thumb_function_pointers.extend(thumb_initializers.iter().copied());
         // Thumb function pointers in literal pools of .text too (the report looks in
         // .rodata/.data): A Link Between Worlds names a Thumb function that calls seven
         // ARM-only functions this way.

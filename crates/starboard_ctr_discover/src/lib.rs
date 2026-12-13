@@ -303,6 +303,55 @@ mod tests {
         assert!(!prog.functions.iter().any(|f| f.entry == 0x0010_0014), "Thumb code is not an ARM function");
     }
 
+    /// A Thumb entry in a relative initializer table (Tomodachi Life's table ends with three)
+    /// starts a Thumb walk: the ARM function that only this Thumb initializer calls is
+    /// discovered.
+    #[test]
+    fn thumb_entries_of_relative_initializer_tables_start_thumb_walks() {
+        use crate::discover::{data_relative_thumb_pointers, discover_program, parse_exheader_segments};
+        use crate::flow::CodeImage;
+        let text: [u32; 10] = [
+            0xE12F_FF1E, // 0x00: entry: bx lr
+            0xE3A0_0001, // 0x04: (initializer) mov r0, #1
+            0xE12F_FF1E, // 0x08: bx lr
+            0,           // 0x0C
+            0xF000_B500, // 0x10: (Thumb initializer) push {lr}; 0x12: bl/blx prefix
+            0xBD00_E806, // 0x14: blx suffix -> (0x100016 + 0xC) & ~3 = 0x100020 (ARM); 0x16: pop {pc}
+            0,           // 0x18
+            0,           // 0x1C
+            0xE3A0_0005, // 0x20: (ARM, called only from the Thumb initializer) mov r0, #5
+            0xE12F_FF1E, // 0x24: bx lr
+        ];
+        let ro = 0x0020_0000u32;
+        let build = |thumb_entry: bool| -> Vec<u8> {
+            let mut code = vec![0u8; 0x1020];
+            for (i, w) in text.iter().enumerate() {
+                code[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            for k in 0..8u32 {
+                let target: u32 = if thumb_entry && k == 7 { 0x0010_0011 } else { 0x0010_0004 };
+                let at = 0x1000 + k as usize * 4;
+                code[at..at + 4].copy_from_slice(&target.wrapping_sub(ro + k * 4).to_le_bytes());
+            }
+            code
+        };
+        let ex = make_exheader(0x0010_0000, 0x28, ro, 0x20);
+        let segs = parse_exheader_segments(&ex).unwrap();
+        let code = build(true);
+        let img = CodeImage::new(&code, 0x0010_0000, 0x28);
+        assert_eq!(data_relative_thumb_pointers(&code, &segs, &img).into_iter().collect::<Vec<u32>>(), vec![0x0010_0010]);
+        let (prog, _) = discover_program(&code, &ex, "ctr").unwrap();
+        let f = prog.functions.iter().find(|f| f.entry == 0x0010_0020).expect("the ARM function the Thumb initializer calls");
+        assert_eq!(f.origin, "thumb_call");
+        let (without, _) = discover_program(&build(false), &ex, "ctr").unwrap();
+        assert!(!without.functions.iter().any(|f| f.entry == 0x0010_0020), "only the Thumb entry reaches it");
+        // Seven entries are not a table.
+        let mut short = code.clone();
+        short[0x1000..0x1004].copy_from_slice(&0u32.to_le_bytes());
+        let img = CodeImage::new(&short, 0x0010_0000, 0x28);
+        assert!(data_relative_thumb_pointers(&short, &segs, &img).is_empty());
+    }
+
     /// A load that reads its own function's first words: marking them as literal data hides
     /// the load, which drops the marks, and so on. Discovery stops at its iteration cap with
     /// the walk that keeps the code (it panicked before).
