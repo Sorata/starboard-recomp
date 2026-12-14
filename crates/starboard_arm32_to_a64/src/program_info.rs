@@ -2173,7 +2173,7 @@ fn analyze_stack_preserved_regs(
     fn step_insn(mut st: PresState, raw: u32, is_call_or_ctrl_term: bool) -> PresState {
         let cond = (raw >> 28) & 0xF;
         if cond == 0xF {
-            if (raw & 0xFD70_F000) == 0xF550_F000
+            if is_prefetch(raw)
                 || raw == 0xF57F_F01F
                 || (raw & 0xFFFF_FFF0) == 0xF57F_F040
                 || (raw & 0xFFFF_FFF0) == 0xF57F_F050
@@ -3093,8 +3093,8 @@ fn verify_returns_entry_lr(
         }
         let cond = (raw >> 28) & 0xF;
         if cond == 0xF {
-            // Unconditional space: PLD/PLI/CLREX/DMB/DSB/ISB do not modify SP or LR or stack.
-            if (raw & 0xFD70_F000) == 0xF550_F000
+            // Unconditional space: PLD/PLDW/PLI/CLREX/DMB/DSB/ISB do not modify SP or LR or stack.
+            if is_prefetch(raw)
                 || raw == 0xF57F_F01F
                 || (raw & 0xFFFF_FFF0) == 0xF57F_F040
                 || (raw & 0xFFFF_FFF0) == 0xF57F_F050

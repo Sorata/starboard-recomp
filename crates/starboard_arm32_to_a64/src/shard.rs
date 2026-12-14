@@ -10658,7 +10658,7 @@ mod tests {
         // Verify x24 is saved in prologue (`stp`/`str` with rt=24 or rt2=24) because it holds a promoted GPR.
         let uses_x24_save = w_w24.iter().any(|&w| {
             ((w & 0xFFC0_03E0) == 0xF900_03E0 && (w & 31) == 24)
-                || ((w & 0xFE40_03E0) == 0xA900_03E0 && ((w & 31) == 24 || ((w >> 10) & 31) == 24))
+                || ((w & 0xFFC0_03E0) == 0xA900_03E0 && ((w & 31) == 24 || ((w >> 10) & 31) == 24))
                 || ((w & 0xFFC0_03E0) == 0xA980_03E0 && ((w & 31) == 24 || ((w >> 10) & 31) == 24))
         });
         assert!(uses_x24_save, "BZ3: expected prologue to save borrowed callee-saved x24");

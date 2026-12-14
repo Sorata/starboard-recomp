@@ -313,6 +313,12 @@ const fn base_insn(raw: u32, cond: u8, kind: InsnKind, semantic: SemanticCat) ->
 /// Decode one 32-bit ARM instruction word cleanly without Capstone.
 pub fn decode_arm_word(raw: u32) -> DecodedArm {
     let cond = ((raw >> 28) & 0xF) as u8;
+    // Unconditional `cond == 0xF` space (BLX <imm>, PLD/PLDW/PLI, barriers, CPS/SETEND)
+    // must be dispatched before the conditional fast-paths so e.g. PLDW (`0xF590Fxxx`)
+    // is never misdecoded as `LDR pc, [rn, #imm]` with `stops_linear = true`.
+    if cond == 0xF {
+        return decode_arm_unconditional(raw);
+    }
     let bits27_26 = (raw >> 26) & 3;
 
     // 1. Native fast decoders matching `arm_decode.py` lines 574-666 (takes priority!).
@@ -407,12 +413,7 @@ pub fn decode_arm_word(raw: u32) -> DecodedArm {
         return d;
     }
 
-    // 2. Unconditional `cond == 0xF` space.
-    if cond == 0xF {
-        return decode_arm_unconditional(raw);
-    }
-
-    // 3. Conditional full ARMv7/VFPv3 structural decoder (matching `_decode_arm_structural_fast` + Capstone fallback).
+    // 2. Conditional full ARMv7/VFPv3 structural decoder (matching `_decode_arm_structural_fast` + Capstone fallback).
     match bits27_26 {
         0 => decode_top0(raw, cond),
         1 => decode_top1(raw, cond),
@@ -433,10 +434,10 @@ fn decode_arm_unconditional(raw: u32) -> DecodedArm {
     // PLD / PLDW / PLI immediate or register:
     //   imm: 0xF510F000 / 0xF550F000 / 0xF590F000 / 0xF5D0F000 / 0xF450F000 / 0xF4D0F000
     //   reg: 0xF710F000 / 0xF750F000 / 0xF790F000 / 0xF7D0F000 / 0xF650F000 / 0xF6D0F000 (bit 4 == 0)
-    if (raw & 0xFD30_F000) == 0xF510_F000 || ((raw & 0xFD30_F010) == 0xF710_F000) {
+    if (raw & 0xFF30_F000) == 0xF510_F000 || ((raw & 0xFF30_F010) == 0xF710_F000) {
         return base_insn(raw, 15, InsnKind::MemoryExtended, SemanticCat::CoreMemory);
     }
-    if (raw & 0xFD70_F000) == 0xF450_F000 || ((raw & 0xFD70_F010) == 0xF650_F000) {
+    if (raw & 0xFF70_F000) == 0xF450_F000 || ((raw & 0xFF70_F010) == 0xF650_F000) {
         return base_insn(raw, 15, InsnKind::MemoryExtended, SemanticCat::CoreMemory);
     }
     // BLX <label>: 0xFAxxxxxx / 0xFBxxxxxx
@@ -885,4 +886,31 @@ fn decode_top3(raw: u32, cond: u8) -> DecodedArm {
     }
 
     base_insn(raw, cond, InsnKind::Unknown, SemanticCat::Unknown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_pld_pldw_pli_imm_and_reg_rejects_bit4_set() {
+        for raw in [
+            0xF5D0_F000u32, // PLD [r0, #0]
+            0xF590_F040,    // PLDW [r0, #64]
+            0xF7D0_F001,    // PLD [r0, r1]
+            0xF790_F001,    // PLDW [r0, r1]
+            0xF4D0_F000,    // PLI [r0, #0]
+            0xF6D0_F001,    // PLI [r0, r1]
+        ] {
+            let d = decode_arm_word(raw);
+            assert_eq!(d.kind, InsnKind::MemoryExtended, "expected preload for {raw:#010x}");
+        }
+        for bad in [
+            0xF7D0_F011u32, // register PLD with bit 4 == 1 (undefined)
+            0xF6D0_F011,    // register PLI with bit 4 == 1 (undefined)
+        ] {
+            let d = decode_arm_word(bad);
+            assert_eq!(d.kind, InsnKind::Unknown, "bit 4 == 1 must not match preload for {bad:#010x}");
+        }
+    }
 }

@@ -451,9 +451,18 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     let theme = Theme::for_stdout();
     let game_cfg = resolve_game_config(opts.game_config_path.as_deref())?;
 
-    // Validate NRO upfront before touching output directory if provided.
+    let mut sm3dl_dir = opts.out_sd_root.clone();
+    for seg in game_cfg.sd_dir.split('/') {
+        sm3dl_dir.push(seg);
+    }
+
+    // Validate NRO upfront before touching output directory if provided (or if
+    // already installed at <sd_dir>/<nro_name> on an existing Switch SD card).
+    let dest_nro = sm3dl_dir.join(&game_cfg.nro_name);
     let nro_version = if let Some(ref nro) = opts.nro_path {
         inspect_nro_file(nro)?
+    } else if dest_nro.is_file() {
+        inspect_nro_file(&dest_nro).ok().flatten()
     } else {
         None
     };
@@ -463,10 +472,6 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         "Nintendo Switch SD card setup",
     );
 
-    let mut sm3dl_dir = opts.out_sd_root.clone();
-    for seg in game_cfg.sd_dir.split('/') {
-        sm3dl_dir.push(seg);
-    }
     let game_dir = sm3dl_dir.join("game");
     let config_dir = sm3dl_dir.join("config");
     let logs_dir = sm3dl_dir.join("logs");
@@ -614,13 +619,13 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
 
     let mut nro_copied = false;
     let mut icon_patched = false;
+    let icon_path = game_dir.join("icon.jpg");
     if let Some(ref nro) = opts.nro_path {
         let dest = sm3dl_dir.join(&game_cfg.nro_name);
         if fs::canonicalize(nro).ok() != fs::canonicalize(&dest).ok() {
             // Splice the locally extracted 3DS game icon (game/icon.jpg) in a
             // single write pass (no redundant 21 MB copy+rewrite, no macOS xattrs,
             // and leaves the distributed source NRO untouched and dump-free).
-            let icon_path = game_dir.join("icon.jpg");
             let mut wrote_patched = false;
             if icon_path.is_file() {
                 if let (Ok(nro_bytes), Ok(icon_jpg)) = (fs::read(nro), fs::read(&icon_path)) {
@@ -646,6 +651,25 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
             if !wrote_patched {
                 copy_file_contents(nro, &dest)
                     .map_err(|e| format!("copy {}: {e}", game_cfg.nro_name))?;
+            }
+        } else if icon_path.is_file() {
+            match patch_nro_aset_icon_file(&dest, &icon_path) {
+                Ok(patched) => icon_patched = patched,
+                Err(err) => {
+                    eprintln!("warning: keeping default icon in {} ({err})", dest.display());
+                }
+            }
+        }
+        nro_copied = true;
+    } else if dest_nro.is_file() {
+        // Re-running setup directly against a Switch SD card that already has
+        // <sd_dir>/<nro_name>: keep it in place and embed the extracted 3DS icon.
+        if icon_path.is_file() {
+            match patch_nro_aset_icon_file(&dest_nro, &icon_path) {
+                Ok(patched) => icon_patched = patched,
+                Err(err) => {
+                    eprintln!("warning: keeping default icon in {} ({err})", dest_nro.display());
+                }
             }
         }
         nro_copied = true;
