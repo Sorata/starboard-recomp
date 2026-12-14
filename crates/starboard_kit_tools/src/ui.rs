@@ -13,7 +13,49 @@
 //! `CLICOLOR_FORCE`.
 
 use std::env;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(windows)]
+static WINDOWS_VT_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Enables ANSI truecolor escape sequences and UTF-8 output on classic Windows
+/// console windows (`conhost.exe`) when launched by double-click or drag-and-drop.
+pub fn init_terminal() {
+    #[cfg(windows)]
+    {
+        const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+        const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+        const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+        const CP_UTF8: u32 = 65001;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetStdHandle(nStdHandle: u32) -> isize;
+            fn GetConsoleMode(hConsoleHandle: isize, lpMode: *mut u32) -> i32;
+            fn SetConsoleMode(hConsoleHandle: isize, dwMode: u32) -> i32;
+            fn SetConsoleOutputCP(wCodePageID: u32) -> i32;
+        }
+        unsafe {
+            let mut ok = false;
+            for handle_id in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                let h = GetStdHandle(handle_id);
+                if h != 0 && h != -1 {
+                    let mut mode: u32 = 0;
+                    if GetConsoleMode(h, &mut mode) != 0 {
+                        if SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 {
+                            ok = true;
+                        }
+                    }
+                }
+            }
+            if ok {
+                let _ = SetConsoleOutputCP(CP_UTF8);
+                WINDOWS_VT_ENABLED.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorMode {
@@ -88,7 +130,8 @@ fn detect_color_for_tty(is_tty: bool) -> ColorMode {
     #[cfg(windows)]
     {
         let con_emu = env::var("ConEmuANSI").map(|v| v == "ON").unwrap_or(false);
-        if env::var_os("WT_SESSION").is_none() && env::var_os("TERM").is_none() && !con_emu {
+        let vt_ready = WINDOWS_VT_ENABLED.load(Ordering::Relaxed);
+        if !vt_ready && env::var_os("WT_SESSION").is_none() && env::var_os("TERM").is_none() && !con_emu {
             return ColorMode::Plain;
         }
     }
@@ -103,7 +146,8 @@ fn detect_color_for_tty(is_tty: bool) -> ColorMode {
 fn detect_unicode() -> bool {
     #[cfg(windows)]
     {
-        env::var_os("WT_SESSION").is_some()
+        WINDOWS_VT_ENABLED.load(Ordering::Relaxed)
+            || env::var_os("WT_SESSION").is_some()
             || env::var_os("TERM_PROGRAM").is_some()
             || env::var("TERM")
                 .map(|t| t.contains("xterm"))
@@ -260,6 +304,102 @@ impl Theme {
         )
     }
 
+    /// Tricolor Starboard horizon progress bar (Port Red -> Sail White -> Starboard Cyan).
+    pub fn format_progress_bar(&self, pct: u8, width: usize) -> String {
+        let clamped = pct.min(100) as usize;
+        let width = width.max(6);
+        let filled = (width * clamped + 50) / 100;
+        let fill_ch = if self.unicode { '█' } else { '#' };
+        let empty_ch = if self.unicode { '░' } else { '-' };
+        let third = width / 3;
+        let two_thirds = (width * 2) / 3;
+
+        let mut bar = String::with_capacity(width * 16 + 32);
+        let mut active_color: Option<&str> = None;
+        for i in 0..width {
+            let (col, ch) = if i < filled {
+                let c = if i < third {
+                    self.red()
+                } else if i < two_thirds {
+                    self.white()
+                } else {
+                    self.cyan()
+                };
+                (c, fill_ch)
+            } else {
+                (self.slate(), empty_ch)
+            };
+            if active_color != Some(col) {
+                bar.push_str(col);
+                active_color = Some(col);
+            }
+            bar.push(ch);
+        }
+        bar.push_str(self.reset());
+        format!(
+            "{bar} {b}{w}{clamped:>3}%{z}",
+            b = self.bold(),
+            w = self.white(),
+            z = self.reset(),
+        )
+    }
+
+    /// In-progress step line with Starboard progress bar (for interactive TTY redraw).
+    pub fn format_step_progress(&self, step: usize, total: usize, text: &str, pct: u8) -> String {
+        let mark = if self.unicode { "✦" } else { "*" };
+        format!(
+            "  {g}{mark}{z} {s}[{z}{b}{c}{step}/{total}{z}{s}]{z} {b}{text:<34}{z} {}",
+            self.format_progress_bar(pct, 24),
+            g = self.gold(),
+            s = self.slate(),
+            b = self.bold(),
+            c = self.cyan(),
+            z = self.reset(),
+        )
+    }
+
+    /// Completed step line with mint checkmark and step elapsed duration.
+    pub fn format_step_done(
+        &self,
+        step: usize,
+        total: usize,
+        text: &str,
+        elapsed_secs: f64,
+    ) -> String {
+        let check = if self.unicode { "✓" } else { "+" };
+        format!(
+            "  {m}{check}{z} {s}[{z}{c}{step}/{total}{z}{s}]{z} {text:<48} {s}{elapsed_secs:>5.2}s{z}",
+            m = self.mint(),
+            s = self.slate(),
+            c = self.cyan(),
+            z = self.reset(),
+        )
+    }
+
+    /// True when stdout is a colored interactive terminal that supports `\r` line redraw.
+    pub fn supports_live_progress(&self) -> bool {
+        self.color != ColorMode::Plain && io::stdout().is_terminal()
+    }
+
+    /// Draws an in-place progress line on interactive terminals, or prints a normal step line otherwise.
+    pub fn print_step_progress(&self, step: usize, total: usize, text: &str, pct: u8) {
+        if self.supports_live_progress() {
+            print!("\r\x1b[2K{}", self.format_step_progress(step, total, text, pct));
+            let _ = io::stdout().flush();
+        } else {
+            self.print_step(step, total, text);
+        }
+    }
+
+    /// Replaces the current progress line with a completed checkmark + timing on interactive TTYs.
+    pub fn print_step_done(&self, step: usize, total: usize, text: &str, elapsed_secs: f64) {
+        if self.supports_live_progress() {
+            println!("\r\x1b[2K{}", self.format_step_done(step, total, text, elapsed_secs));
+        } else {
+            println!("{}", self.format_step_done(step, total, text, elapsed_secs));
+        }
+    }
+
     /// Indented muted detail line under a step.
     pub fn format_detail(&self, text: &str) -> String {
         format!("        {s}{text}{z}", s = self.slate(), z = self.reset())
@@ -389,6 +529,18 @@ mod tests {
 
         let err = t.format_err("sm3dl-switch-setup error", "missing dump");
         assert_eq!(err, "sm3dl-switch-setup error: missing dump");
+
+        let bar = t.format_progress_bar(50, 24);
+        assert!(!bar.contains('\x1b'));
+        assert!(bar.is_ascii());
+        assert!(bar.contains("############------------"));
+        assert!(bar.contains("50%"));
+
+        let done = t.format_step_done(2, 4, "Compiled Switch AOT plugin", 0.42);
+        assert!(!done.contains('\x1b'));
+        assert!(done.is_ascii());
+        assert!(done.contains("[2/4]"));
+        assert!(done.contains("0.42s"));
     }
 
     #[test]
@@ -402,6 +554,13 @@ mod tests {
         assert!(banner.contains("\x1b[38;2;56;189;248m"));
         assert!(banner.contains('✦'));
         assert!(banner.contains('━'));
+
+        let bar = t.format_progress_bar(100, 24);
+        assert!(bar.contains("\x1b[38;2;255;59;78m"));
+        assert!(bar.contains("\x1b[38;2;248;250;252m"));
+        assert!(bar.contains("\x1b[38;2;0;195;227m"));
+        assert!(bar.contains('█'));
+        assert!(bar.contains("100%"));
     }
 
     #[test]

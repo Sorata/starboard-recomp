@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -27,7 +28,7 @@ use starboard_arm32_to_a64::shard::{compile_program_to_switch_plugin, CompileOpt
 use starboard_ctr_discover::{discover_program, parse_exheader_segments};
 
 use crate::ctr_extract::{
-    extract_dump_with_versions, load_supported_versions, SupportedVersion,
+    extract_dump_with_versions_info, load_supported_versions, SupportedVersion,
 };
 use crate::manifest::build_process_manifest;
 use crate::ui::Theme;
@@ -63,6 +64,7 @@ pub struct SwitchSetupSummary {
     pub plugin_path: PathBuf,
     pub plugin_bytes: usize,
     pub nro_copied: bool,
+    pub icon_patched: bool,
     pub total_functions: usize,
     pub elapsed_secs: f64,
 }
@@ -154,6 +156,171 @@ pub fn inspect_nro_file(path: &Path) -> Result<Option<String>, String> {
         }
     }
     Ok(None)
+}
+
+const NRO_ASET_HEADER_SIZE: usize = 0x38;
+const MIN_ICON_JPEG_BYTES: usize = 128;
+const MAX_ICON_JPEG_BYTES: usize = 128 * 1024;
+
+fn validate_icon_jpeg(icon_jpg: &[u8]) -> Result<(), String> {
+    if icon_jpg.len() < MIN_ICON_JPEG_BYTES || icon_jpg.len() > MAX_ICON_JPEG_BYTES {
+        return Err(format!(
+            "icon JPEG size {} is outside allowed bounds ({MIN_ICON_JPEG_BYTES}..={MAX_ICON_JPEG_BYTES} bytes)",
+            icon_jpg.len()
+        ));
+    }
+    if icon_jpg[0] != 0xFF
+        || icon_jpg[1] != 0xD8
+        || icon_jpg[icon_jpg.len() - 2] != 0xFF
+        || icon_jpg[icon_jpg.len() - 1] != 0xD9
+    {
+        return Err("icon file is not a valid JPEG (missing SOI/EOI markers)".into());
+    }
+    Ok(())
+}
+
+/// Replace the Homebrew Menu JPEG icon inside a Switch NRO's trailing `ASET`
+/// section while keeping the NRO0 executable image byte-identical and
+/// preserving the existing `NACP` and `RomFS` payloads.
+pub fn patch_nro_aset_icon(nro: &[u8], icon_jpg: &[u8]) -> Result<Vec<u8>, String> {
+    validate_icon_jpeg(icon_jpg)?;
+
+    if nro.len() < 0x80 || &nro[0x10..0x14] != b"NRO0" {
+        return Err("input is not a valid Switch NRO (missing NRO0 magic)".into());
+    }
+    let nro_size = u32::from_le_bytes(nro[0x18..0x1C].try_into().unwrap()) as usize;
+    if nro_size < 0x80 || nro_size > nro.len() {
+        return Err(format!(
+            "invalid NRO0 size {nro_size} (file size {})",
+            nro.len()
+        ));
+    }
+    let aset_end = nro_size
+        .checked_add(NRO_ASET_HEADER_SIZE)
+        .ok_or_else(|| "NRO size overflow".to_string())?;
+    if aset_end > nro.len() || &nro[nro_size..nro_size + 4] != b"ASET" {
+        return Err("NRO does not contain a trailing ASET header".into());
+    }
+
+    let aset = &nro[nro_size..];
+    let version = u32::from_le_bytes(aset[0x04..0x08].try_into().unwrap());
+    let nacp_off = u64::from_le_bytes(aset[0x18..0x20].try_into().unwrap());
+    let nacp_sz = u64::from_le_bytes(aset[0x20..0x28].try_into().unwrap());
+    let romfs_off = u64::from_le_bytes(aset[0x28..0x30].try_into().unwrap());
+    let romfs_sz = u64::from_le_bytes(aset[0x30..0x38].try_into().unwrap());
+
+    let extract_section = |name: &str, off: u64, sz: u64| -> Result<&[u8], String> {
+        if sz == 0 {
+            return Ok(&[]);
+        }
+        let off_usize = usize::try_from(off).map_err(|_| format!("ASET {name} offset overflow"))?;
+        let sz_usize = usize::try_from(sz).map_err(|_| format!("ASET {name} size overflow"))?;
+        let end = off_usize
+            .checked_add(sz_usize)
+            .ok_or_else(|| format!("ASET {name} range overflow"))?;
+        if off_usize < NRO_ASET_HEADER_SIZE || end > aset.len() {
+            return Err(format!("ASET {name} section exceeds NRO bounds"));
+        }
+        Ok(&aset[off_usize..end])
+    };
+
+    let nacp = extract_section("NACP", nacp_off, nacp_sz)?;
+    let romfs = extract_section("RomFS", romfs_off, romfs_sz)?;
+
+    let new_icon_off: u64 = NRO_ASET_HEADER_SIZE as u64;
+    let new_icon_sz: u64 = icon_jpg.len() as u64;
+    let mut cursor = new_icon_off
+        .checked_add(new_icon_sz)
+        .ok_or_else(|| "ASET icon size overflow".to_string())?;
+    let new_nacp_off: u64 = if !nacp.is_empty() {
+        let off = cursor;
+        cursor = cursor
+            .checked_add(nacp.len() as u64)
+            .ok_or_else(|| "ASET NACP size overflow".to_string())?;
+        off
+    } else {
+        0
+    };
+    let new_romfs_off: u64 = if !romfs.is_empty() {
+        let off = cursor;
+        cursor = cursor
+            .checked_add(romfs.len() as u64)
+            .ok_or_else(|| "ASET RomFS size overflow".to_string())?;
+        off
+    } else {
+        0
+    };
+
+    let total_len = nro_size
+        .checked_add(usize::try_from(cursor).map_err(|_| "NRO output size overflow".to_string())?)
+        .ok_or_else(|| "NRO output size overflow".to_string())?;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&nro[..nro_size]);
+    out.extend_from_slice(b"ASET");
+    out.extend_from_slice(&version.to_le_bytes());
+    out.extend_from_slice(&new_icon_off.to_le_bytes());
+    out.extend_from_slice(&new_icon_sz.to_le_bytes());
+    out.extend_from_slice(&new_nacp_off.to_le_bytes());
+    out.extend_from_slice(&(nacp.len() as u64).to_le_bytes());
+    out.extend_from_slice(&new_romfs_off.to_le_bytes());
+    out.extend_from_slice(&(romfs.len() as u64).to_le_bytes());
+    out.extend_from_slice(icon_jpg);
+    out.extend_from_slice(nacp);
+    out.extend_from_slice(romfs);
+    Ok(out)
+}
+
+/// Patch `nro_path` in place with the local JPEG at `icon_path`. Returns
+/// `Ok(false)` when `icon_path` does not exist, or `Ok(true)` once atomically
+/// replaced with rollback protection.
+pub fn patch_nro_aset_icon_file(nro_path: &Path, icon_path: &Path) -> Result<bool, String> {
+    if !icon_path.is_file() {
+        return Ok(false);
+    }
+    let icon_jpg =
+        fs::read(icon_path).map_err(|e| format!("read icon {}: {e}", icon_path.display()))?;
+    let nro = fs::read(nro_path).map_err(|e| format!("read NRO {}: {e}", nro_path.display()))?;
+    let patched = patch_nro_aset_icon(&nro, &icon_jpg)?;
+
+    let mut tmp_name = nro_path.as_os_str().to_os_string();
+    tmp_name.push(".icon.tmp");
+    let tmp_path = PathBuf::from(tmp_name);
+    {
+        let mut f = fs::File::create(&tmp_path)
+            .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+        f.write_all(&patched)
+            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp_path.display()))?;
+    }
+
+    #[cfg(windows)]
+    {
+        let mut bak_name = nro_path.as_os_str().to_os_string();
+        bak_name.push(".icon.bak");
+        let bak_path = PathBuf::from(bak_name);
+        let _ = fs::remove_file(&bak_path);
+        fs::rename(nro_path, &bak_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("backup {}: {e}", nro_path.display())
+        })?;
+        if let Err(e) = fs::rename(&tmp_path, nro_path) {
+            let _ = fs::rename(&bak_path, nro_path);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("replace {}: {e}", nro_path.display()));
+        }
+        let _ = fs::remove_file(&bak_path);
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = fs::rename(&tmp_path, nro_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("replace {}: {e}", nro_path.display()));
+        }
+    }
+
+    Ok(true)
 }
 
 /// Auto-detect a single decrypted 3DS dump file (`.3ds`/`.cci`/`.cia`/`.cxi`) in `dir`.
@@ -307,7 +474,8 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     let shadercache_dir = sm3dl_dir.join("shadercache");
 
     // 1. Extract & verify the user's decrypted 3DS dump into <sd_dir>/game/.
-    theme.print_step(1, 4, "Verifying and extracting game dump...");
+    let s1 = Instant::now();
+    theme.print_step_progress(1, 4, "Verifying and extracting dump...", 10);
     let supported = if opts.allow_any {
         None
     } else if let Some(ref sp) = opts.supported_path {
@@ -329,10 +497,17 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
     };
     fs::create_dir_all(&sm3dl_dir)
         .map_err(|e| format!("create {}: {e}", sm3dl_dir.display()))?;
-    extract_dump_with_versions(&opts.dump_path, &game_dir, supported.as_deref())?;
+    let dump_info = extract_dump_with_versions_info(&opts.dump_path, &game_dir, supported.as_deref())?;
+    theme.print_step_done(1, 4, "Verified and extracted game dump", s1.elapsed().as_secs_f64());
+    theme.print_detail(&if dump_info.reused {
+        format!("{} (reused)", dump_info.version_name)
+    } else {
+        dump_info.version_name
+    });
 
     // 2. Write game/<process_manifest_name> (relative paths).
-    theme.print_step(2, 4, "Writing process manifest...");
+    let s2 = Instant::now();
+    theme.print_step_progress(2, 4, "Writing process manifest...", 30);
     let code_path = game_dir.join("code.bin");
     let exheader_path = game_dir.join("exheader.bin");
     let romfs_path = game_dir.join("romfs.bin");
@@ -353,13 +528,11 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         manifest_built.json.as_bytes(),
     )
     .map_err(|e| format!("write {}: {e}", game_cfg.process_manifest_name))?;
+    theme.print_step_done(2, 4, "Wrote process manifest", s2.elapsed().as_secs_f64());
 
     // 3. Discover functions and compile+link pure-Rust AArch64 ET_DYN Switch title plugin.
-    theme.print_step(
-        3,
-        4,
-        &format!("Compiling Switch AOT plugin ({})...", game_cfg.plugin_name),
-    );
+    let s3 = Instant::now();
+    theme.print_step_progress(3, 4, "Compiling Switch AOT plugin...", 55);
     let code_bytes = fs::read(&code_path)
         .map_err(|e| format!("read {}: {e}", code_path.display()))?;
     let ex_bytes = fs::read(&exheader_path)
@@ -410,9 +583,20 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         &plugin_path,
         &compile_opts,
     )?;
+    theme.print_step_done(
+        3,
+        4,
+        &format!(
+            "Compiled {} ({} functions)",
+            game_cfg.plugin_name,
+            crate::ui::format_count(plugin_out.total_functions),
+        ),
+        s3.elapsed().as_secs_f64(),
+    );
 
     // 4. Finalize SD card tree: resources.o2r, <nro_name>, config defaults, dirs.
-    theme.print_step(4, 4, "Writing Switch SD card files...");
+    let s4 = Instant::now();
+    theme.print_step_progress(4, 4, "Writing Switch SD card files...", 88);
     for dir in [&config_dir, &logs_dir, &savedata_dir, &shadercache_dir] {
         fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     }
@@ -429,10 +613,40 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         .map_err(|e| format!("write resources.o2r: {e}"))?;
 
     let mut nro_copied = false;
+    let mut icon_patched = false;
     if let Some(ref nro) = opts.nro_path {
         let dest = sm3dl_dir.join(&game_cfg.nro_name);
         if fs::canonicalize(nro).ok() != fs::canonicalize(&dest).ok() {
-            copy_file_contents(nro, &dest).map_err(|e| format!("copy {}: {e}", game_cfg.nro_name))?;
+            // Splice the locally extracted 3DS game icon (game/icon.jpg) in a
+            // single write pass (no redundant 21 MB copy+rewrite, no macOS xattrs,
+            // and leaves the distributed source NRO untouched and dump-free).
+            let icon_path = game_dir.join("icon.jpg");
+            let mut wrote_patched = false;
+            if icon_path.is_file() {
+                if let (Ok(nro_bytes), Ok(icon_jpg)) = (fs::read(nro), fs::read(&icon_path)) {
+                    match patch_nro_aset_icon(&nro_bytes, &icon_jpg) {
+                        Ok(patched) => {
+                            let mut writer = fs::File::create(&dest)
+                                .map_err(|e| format!("create {}: {e}", dest.display()))?;
+                            writer
+                                .write_all(&patched)
+                                .map_err(|e| format!("write {}: {e}", dest.display()))?;
+                            writer
+                                .sync_all()
+                                .map_err(|e| format!("sync {}: {e}", dest.display()))?;
+                            wrote_patched = true;
+                            icon_patched = true;
+                        }
+                        Err(err) => {
+                            eprintln!("warning: keeping default icon in {} ({err})", dest.display());
+                        }
+                    }
+                }
+            }
+            if !wrote_patched {
+                copy_file_contents(nro, &dest)
+                    .map_err(|e| format!("copy {}: {e}", game_cfg.nro_name))?;
+            }
         }
         nro_copied = true;
     }
@@ -468,6 +682,16 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
                 .map_err(|e| format!("write config/{name}: {e}"))?;
         }
     }
+    theme.print_step_done(
+        4,
+        4,
+        if icon_patched {
+            "Prepared SD card files and 3DS icon"
+        } else {
+            "Prepared SD card files"
+        },
+        s4.elapsed().as_secs_f64(),
+    );
 
     let elapsed = t0.elapsed().as_secs_f64();
     Ok(SwitchSetupSummary {
@@ -478,6 +702,7 @@ pub fn run_switch_setup(opts: &SwitchSetupOptions) -> Result<SwitchSetupSummary,
         plugin_path,
         plugin_bytes: plugin_out.elf_stats.total_bytes,
         nro_copied,
+        icon_patched,
         total_functions: plugin_out.total_functions,
         elapsed_secs: elapsed,
     })
@@ -606,5 +831,125 @@ mod tests {
             cfg.excluded_literal_ranges,
             sm3dl_default_excluded_literal_ranges()
         );
+    }
+
+    fn make_synthetic_jpeg(len: usize, fill: u8) -> Vec<u8> {
+        let mut v = vec![fill; len];
+        v[0] = 0xFF;
+        v[1] = 0xD8;
+        v[2] = 0xFF;
+        v[3] = 0xE0;
+        v[len - 2] = 0xFF;
+        v[len - 1] = 0xD9;
+        v
+    }
+
+    fn make_synthetic_nro_with_aset(
+        nro_size: usize,
+        icon: &[u8],
+        nacp_version: Option<&str>,
+        romfs: &[u8],
+    ) -> Vec<u8> {
+        let mut nro = vec![0x5Au8; nro_size];
+        nro[0x10..0x14].copy_from_slice(b"NRO0");
+        nro[0x18..0x1C].copy_from_slice(&(nro_size as u32).to_le_bytes());
+
+        let mut nacp = Vec::new();
+        if let Some(ver) = nacp_version {
+            nacp.resize(0x4000, 0);
+            let vb = ver.as_bytes();
+            nacp[0x3060..0x3060 + vb.len()].copy_from_slice(vb);
+        }
+
+        let icon_off: u64 = if !icon.is_empty() { NRO_ASET_HEADER_SIZE as u64 } else { 0 };
+        let mut cursor: u64 = NRO_ASET_HEADER_SIZE as u64 + icon.len() as u64;
+        let nacp_off: u64 = if !nacp.is_empty() {
+            let off = cursor;
+            cursor += nacp.len() as u64;
+            off
+        } else {
+            0
+        };
+        let romfs_off: u64 = if !romfs.is_empty() {
+            let off = cursor;
+            off
+        } else {
+            0
+        };
+
+        nro.extend_from_slice(b"ASET");
+        nro.extend_from_slice(&0u32.to_le_bytes());
+        nro.extend_from_slice(&icon_off.to_le_bytes());
+        nro.extend_from_slice(&(icon.len() as u64).to_le_bytes());
+        nro.extend_from_slice(&nacp_off.to_le_bytes());
+        nro.extend_from_slice(&(nacp.len() as u64).to_le_bytes());
+        nro.extend_from_slice(&romfs_off.to_le_bytes());
+        nro.extend_from_slice(&(romfs.len() as u64).to_le_bytes());
+        nro.extend_from_slice(icon);
+        nro.extend_from_slice(&nacp);
+        nro.extend_from_slice(romfs);
+        nro
+    }
+
+    #[test]
+    fn patch_nro_aset_icon_preserves_image_nacp_and_romfs() {
+        let old_icon = make_synthetic_jpeg(256, 0x11);
+        let new_icon = make_synthetic_jpeg(512, 0x77);
+        let romfs = b"ROMFS_PAYLOAD_SAMPLE_12345678";
+        let orig = make_synthetic_nro_with_aset(0x200, &old_icon, Some("0.1.0"), romfs);
+
+        let patched = patch_nro_aset_icon(&orig, &new_icon).expect("patch ASET icon");
+        assert_eq!(&patched[..0x200], &orig[..0x200], "NRO0 body must stay byte-identical");
+
+        let aset = &patched[0x200..];
+        assert_eq!(&aset[0..4], b"ASET");
+        let ico_off = u64::from_le_bytes(aset[0x08..0x10].try_into().unwrap()) as usize;
+        let ico_sz = u64::from_le_bytes(aset[0x10..0x18].try_into().unwrap()) as usize;
+        let nacp_off = u64::from_le_bytes(aset[0x18..0x20].try_into().unwrap()) as usize;
+        let nacp_sz = u64::from_le_bytes(aset[0x20..0x28].try_into().unwrap()) as usize;
+        let rom_off = u64::from_le_bytes(aset[0x28..0x30].try_into().unwrap()) as usize;
+        let rom_sz = u64::from_le_bytes(aset[0x30..0x38].try_into().unwrap()) as usize;
+
+        assert_eq!(ico_off, NRO_ASET_HEADER_SIZE);
+        assert_eq!(ico_sz, new_icon.len());
+        assert_eq!(&aset[ico_off..ico_off + ico_sz], new_icon.as_slice());
+        assert_eq!(nacp_off, ico_off + ico_sz);
+        assert_eq!(nacp_sz, 0x4000);
+        assert_eq!(&aset[nacp_off + 0x3060..nacp_off + 0x3065], b"0.1.0");
+        assert_eq!(rom_off, nacp_off + nacp_sz);
+        assert_eq!(rom_sz, romfs.len());
+        assert_eq!(&aset[rom_off..rom_off + rom_sz], romfs);
+
+        // Verify inspect_nro_file still parses version cleanly after patching on disk.
+        let root = std::env::temp_dir().join(format!("sm3dl-aset-patch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let nro_path = root.join("sm3dl.nro");
+        let icon_path = root.join("icon.jpg");
+        fs::write(&nro_path, &orig).unwrap();
+        fs::write(&icon_path, &new_icon).unwrap();
+
+        assert_eq!(patch_nro_aset_icon_file(&nro_path, &root.join("missing.jpg")).unwrap(), false);
+        assert_eq!(patch_nro_aset_icon_file(&nro_path, &icon_path).unwrap(), true);
+        assert_eq!(inspect_nro_file(&nro_path).unwrap(), Some("0.1.0".to_string()));
+        assert_eq!(fs::read(&nro_path).unwrap(), patched);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn patch_nro_aset_icon_rejects_invalid_inputs() {
+        let valid_icon = make_synthetic_jpeg(256, 0x22);
+        let valid_nro = make_synthetic_nro_with_aset(0x200, &valid_icon, Some("0.1.0"), &[]);
+
+        // Non-JPEG, too small, too large.
+        assert!(patch_nro_aset_icon(&valid_nro, &vec![0x00; 256]).is_err());
+        assert!(patch_nro_aset_icon(&valid_nro, &make_synthetic_jpeg(64, 0x22)).is_err());
+        assert!(patch_nro_aset_icon(&valid_nro, &make_synthetic_jpeg(MAX_ICON_JPEG_BYTES + 1, 0x22)).is_err());
+
+        // Missing ASET header or bad NRO0 magic.
+        assert!(patch_nro_aset_icon(&valid_nro[..0x200], &valid_icon).is_err());
+        let mut bad_magic = valid_nro.clone();
+        bad_magic[0x10] = b'X';
+        assert!(patch_nro_aset_icon(&bad_magic, &valid_icon).is_err());
     }
 }

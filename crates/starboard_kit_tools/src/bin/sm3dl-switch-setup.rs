@@ -16,7 +16,7 @@ use starboard_kit_tools::switch_setup::{
     default_out_sd_root, find_default_nro_named, locate_dump, no_dump_found_message,
     resolve_game_config, run_switch_setup, wait_before_console_closes, SwitchSetupOptions,
 };
-use starboard_kit_tools::ui::{format_count, Theme};
+use starboard_kit_tools::ui::{format_count, init_terminal, Theme};
 
 fn print_usage() {
     let theme = Theme::for_stderr();
@@ -156,7 +156,15 @@ fn run(raw_args: Vec<OsString>, started_by_file_manager: bool) -> Result<(), Str
     if summary.nro_copied {
         theme.print_kv(
             "Runtime",
-            &format!("{} (included)", summary.sm3dl_dir.join(&summary.nro_name).display()),
+            &format!(
+                "{} ({})",
+                summary.sm3dl_dir.join(&summary.nro_name).display(),
+                if summary.icon_patched {
+                    "3DS icon embedded"
+                } else {
+                    "included"
+                },
+            ),
         );
         theme.print_kv_accent(
             "Next step",
@@ -208,6 +216,7 @@ fn wait_for_enter() {
 }
 
 fn main() {
+    init_terminal();
     let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
     let console_processes = console_process_count();
     let wait = cfg!(windows) && wait_before_console_closes(console_processes, raw_args.is_empty());

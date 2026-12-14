@@ -984,11 +984,32 @@ pub fn extract_dump_opt(
     extract_dump_with_versions(dump, out, supported.as_deref())
 }
 
+#[derive(Debug, Clone)]
+pub struct ExtractedDumpInfo {
+    pub version_name: String,
+    pub title: String,
+    pub reused: bool,
+}
+
 pub fn extract_dump_with_versions(
     dump: &Path,
     out: &Path,
     supported: Option<&[SupportedVersion]>,
 ) -> Result<(), String> {
+    let info = extract_dump_with_versions_info(dump, out, supported)?;
+    if info.reused {
+        println!("dump: {}, title '{}' (reused)", info.version_name, info.title);
+    } else {
+        println!("dump: {}, title '{}'", info.version_name, info.title);
+    }
+    Ok(())
+}
+
+pub fn extract_dump_with_versions_info(
+    dump: &Path,
+    out: &Path,
+    supported: Option<&[SupportedVersion]>,
+) -> Result<ExtractedDumpInfo, String> {
     if !dump.exists() {
         return Err(format!("no such file or folder: {}", dump.display()));
     }
@@ -1009,8 +1030,11 @@ pub fn extract_dump_with_versions(
 
     let fp = dump_fingerprint_token(dump)?;
     if let Some((name, title)) = try_reuse_extraction(out, &fp, supported) {
-        println!("dump: {name}, title '{title}' (reused)");
-        return Ok(());
+        return Ok(ExtractedDumpInfo {
+            version_name: name,
+            title,
+            reused: true,
+        });
     }
 
     if out.exists() {
@@ -1110,8 +1134,11 @@ pub fn extract_dump_with_versions(
     };
     let stamp = format!("{fp}\n{code_hash}\n{exheader_hash}\n");
     let _ = fs::write(out.join(".extract-stamp.rust"), stamp.as_bytes());
-    println!("dump: {name}, title '{title}'");
-    Ok(())
+    Ok(ExtractedDumpInfo {
+        version_name: name,
+        title,
+        reused: false,
+    })
 }
 
 #[cfg(test)]
