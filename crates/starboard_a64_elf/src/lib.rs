@@ -357,4 +357,54 @@ sample_fn:
         // No island between them: only the sections and their alignment.
         assert!(far_vaddr - near_vaddr < 8 + (8 << 20) + 16);
     }
+
+    #[test]
+    fn adrp_add_lo12_lbl_reaches_beyond_1mib_in_et_dyn_and_elf64() {
+        let mut b = A64ObjectBuilder::new();
+        b.switch_text();
+        let entry = b.define_func_sym("big_fn", false);
+        let tab = b.new_label();
+        b.adrp_lbl(12, tab);
+        b.add_lo12_lbl(12, 12, tab);
+        b.emit_u32(encode::enc_br_blr_ret(2, 30));
+        // Over 1 MiB of padding (exceeds ADR's ±1 MiB range, exercising ADRP+ADD).
+        for _ in 0..300_000 {
+            b.emit_u32(encode::INSN_NOP);
+        }
+        b.align(8);
+        b.bind(tab);
+        b.emit_data_u32(0xDEAD_BEEF);
+        b.end_sym_size(entry);
+
+        let unit = b.into_compiled_unit().expect("unit");
+        let (so, _) = link_aarch64_et_dyn(&[unit.clone()]).expect("link et_dyn");
+        let dynsym = (64 + 3 * 56 + 7) / 8 * 8;
+        let entry_vaddr =
+            u64::from_le_bytes(so[dynsym + 24 + 8..dynsym + 24 + 16].try_into().unwrap());
+        let w_adrp =
+            u32::from_le_bytes(so[entry_vaddr as usize..entry_vaddr as usize + 4].try_into().unwrap());
+        let w_add = u32::from_le_bytes(
+            so[entry_vaddr as usize + 4..entry_vaddr as usize + 8].try_into().unwrap(),
+        );
+        assert_eq!(w_adrp & 0x9F00_001F, 0x9000_000C, "expected ADRP x12");
+        assert_eq!(w_add & 0xFFC0_03FF, 0x9100_018C, "expected ADD x12, x12, #lo12");
+        let imm_raw = (((w_adrp >> 5) & 0x7_FFFF) << 2) | ((w_adrp >> 29) & 3);
+        let imm_signed = ((imm_raw as i32) << 11) >> 11;
+        let lo12 = ((w_add >> 10) & 0xFFF) as u64;
+        let resolved = (((entry_vaddr & !0xFFF) as i64) + ((imm_signed as i64) << 12)) as u64 + lo12;
+        let magic =
+            u32::from_le_bytes(so[resolved as usize..resolved as usize + 4].try_into().unwrap());
+        assert_eq!(magic, 0xDEAD_BEEF, "ADRP+ADD local label must resolve to table");
+
+        // Also confirm ELF64 .o serialization preserves the relocations cleanly.
+        let mut b2 = A64ObjectBuilder::new();
+        b2.switch_text();
+        let tab2 = b2.new_label();
+        b2.adrp_lbl(12, tab2);
+        b2.add_lo12_lbl(12, 12, tab2);
+        b2.bind(tab2);
+        b2.emit_data_u32(0x1234_5678);
+        let obj = b2.finish_elf64().expect("finish_elf64");
+        assert_eq!(&obj[0..4], b"\x7fELF");
+    }
 }

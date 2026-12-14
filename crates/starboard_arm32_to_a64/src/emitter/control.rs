@@ -145,7 +145,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let loop_lbl = self.new_label();
             let hit_lbl = self.new_label();
             let miss_lbl = self.new_label();
-            self.hot().adr_lbl(12, tab_lbl);
+            if self.small_function {
+                self.hot().adr_lbl(12, tab_lbl);
+            } else {
+                self.hot().adrp_lbl(12, tab_lbl);
+                self.hot().add_lo12_lbl(12, 12, tab_lbl);
+            }
             self.hot().mov_w(9, WZR);
             self.hot().load_u32(11, targets.len() as u32);
             self.hot().bind(loop_lbl);
@@ -284,7 +289,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             let tab_lbl = self.new_label();
             let loop_lbl = self.new_label();
             let hit_lbl = self.new_label();
-            self.scratch.cold.adr_lbl(12, tab_lbl);
+            if self.small_function {
+                self.scratch.cold.adr_lbl(12, tab_lbl);
+            } else {
+                self.scratch.cold.adrp_lbl(12, tab_lbl);
+                self.scratch.cold.add_lo12_lbl(12, 12, tab_lbl);
+            }
             self.scratch.cold.mov_w(10, WZR);
             self.scratch.cold.load_u32(11, pairs.len() as u32);
             self.scratch.cold.bind(loop_lbl);

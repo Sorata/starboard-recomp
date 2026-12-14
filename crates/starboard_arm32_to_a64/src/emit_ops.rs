@@ -83,6 +83,8 @@ pub trait EmitA64 {
     fn tbz_lbl(&mut self, rt: u32, bit: u32, lbl: LabelId);
     fn tbnz_lbl(&mut self, rt: u32, bit: u32, lbl: LabelId);
     fn adr_lbl(&mut self, rd: u32, lbl: LabelId);
+    fn adrp_lbl(&mut self, rd: u32, lbl: LabelId);
+    fn add_lo12_lbl(&mut self, rd: u32, rn: u32, lbl: LabelId);
     fn word_label_diff(&mut self, target: LabelId, base: LabelId);
     fn b_sym(&mut self, sym: SymId);
     fn bl_sym(&mut self, sym: SymId);
@@ -107,6 +109,8 @@ impl EmitA64 for A64ObjectBuilder {
     #[inline] fn tbz_lbl(&mut self, rt: u32, bit: u32, lbl: LabelId) { A64ObjectBuilder::tbz_lbl(self, rt, bit, lbl); }
     #[inline] fn tbnz_lbl(&mut self, rt: u32, bit: u32, lbl: LabelId) { A64ObjectBuilder::tbnz_lbl(self, rt, bit, lbl); }
     #[inline] fn adr_lbl(&mut self, rd: u32, lbl: LabelId) { A64ObjectBuilder::adr_lbl(self, rd, lbl); }
+    #[inline] fn adrp_lbl(&mut self, rd: u32, lbl: LabelId) { A64ObjectBuilder::adrp_lbl(self, rd, lbl); }
+    #[inline] fn add_lo12_lbl(&mut self, rd: u32, rn: u32, lbl: LabelId) { A64ObjectBuilder::add_lo12_lbl(self, rd, rn, lbl); }
     #[inline] fn word_label_diff(&mut self, target: LabelId, base: LabelId) { self.emit_word_label_diff(target, base); }
     #[inline] fn b_sym(&mut self, sym: SymId) { A64ObjectBuilder::b_sym(self, sym); }
     #[inline] fn bl_sym(&mut self, sym: SymId) { A64ObjectBuilder::bl_sym(self, sym); }
@@ -133,6 +137,8 @@ pub enum ColdOp {
     TbzLbl(u32, u32, LabelId),
     TbnzLbl(u32, u32, LabelId),
     AdrLbl(u32, LabelId),
+    AdrpLbl(u32, LabelId),
+    AddLo12Lbl(u32, u32, LabelId),
     WordLabelDiff(LabelId, LabelId),
     BSym(SymId),
     BlSym(SymId),
@@ -194,6 +200,8 @@ impl ColdBuf {
                 ColdOp::TbzLbl(r, b, l) => dst.tbz_lbl(r, b, l),
                 ColdOp::TbnzLbl(r, b, l) => dst.tbnz_lbl(r, b, l),
                 ColdOp::AdrLbl(r, l) => dst.adr_lbl(r, l),
+                ColdOp::AdrpLbl(r, l) => dst.adrp_lbl(r, l),
+                ColdOp::AddLo12Lbl(d, n, l) => dst.add_lo12_lbl(d, n, l),
                 ColdOp::WordLabelDiff(t, b) => dst.emit_word_label_diff(t, b),
                 ColdOp::BSym(s) => dst.b_sym(s),
                 ColdOp::BlSym(s) => dst.bl_sym(s),
@@ -246,6 +254,8 @@ impl ColdBuf {
                 ColdOp::TbzLbl(r, b, l) => dst.tbz_lbl(r, b, l),
                 ColdOp::TbnzLbl(r, b, l) => dst.tbnz_lbl(r, b, l),
                 ColdOp::AdrLbl(r, l) => dst.adr_lbl(r, l),
+                ColdOp::AdrpLbl(r, l) => dst.adrp_lbl(r, l),
+                ColdOp::AddLo12Lbl(d, n, l) => dst.add_lo12_lbl(d, n, l),
                 ColdOp::WordLabelDiff(t, b) => dst.emit_word_label_diff(t, b),
                 ColdOp::BSym(s) => dst.b_sym(s),
                 ColdOp::AdrpSym(r, s) => dst.adrp_sym(r, s),
@@ -276,6 +286,8 @@ impl EmitA64 for ColdBuf {
     #[inline] fn tbz_lbl(&mut self, rt: u32, bit: u32, lbl: LabelId) { self.ops.push(ColdOp::TbzLbl(rt, bit, lbl)); }
     #[inline] fn tbnz_lbl(&mut self, rt: u32, bit: u32, lbl: LabelId) { self.ops.push(ColdOp::TbnzLbl(rt, bit, lbl)); }
     #[inline] fn adr_lbl(&mut self, rd: u32, lbl: LabelId) { self.ops.push(ColdOp::AdrLbl(rd, lbl)); }
+    #[inline] fn adrp_lbl(&mut self, rd: u32, lbl: LabelId) { self.ops.push(ColdOp::AdrpLbl(rd, lbl)); }
+    #[inline] fn add_lo12_lbl(&mut self, rd: u32, rn: u32, lbl: LabelId) { self.ops.push(ColdOp::AddLo12Lbl(rd, rn, lbl)); }
     #[inline] fn word_label_diff(&mut self, target: LabelId, base: LabelId) { self.ops.push(ColdOp::WordLabelDiff(target, base)); }
     #[inline] fn b_sym(&mut self, sym: SymId) { self.ops.push(ColdOp::BSym(sym)); }
     #[inline] fn bl_sym(&mut self, sym: SymId) { self.ops.push(ColdOp::BlSym(sym)); }

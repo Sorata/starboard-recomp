@@ -396,6 +396,8 @@ impl<'a> EmitA64 for HotStream<'a> {
     #[inline] fn tbz_lbl(&mut self, rt: u32, bit: u32, lbl: LabelId) { self.flush_nzcv_for_branch(); self.body.tbz_lbl(rt, bit, lbl); }
     #[inline] fn tbnz_lbl(&mut self, rt: u32, bit: u32, lbl: LabelId) { self.flush_nzcv_for_branch(); self.body.tbnz_lbl(rt, bit, lbl); }
     #[inline] fn adr_lbl(&mut self, rd: u32, lbl: LabelId) { inv_gpr(self.recent_gpr, rd); self.body.adr_lbl(rd, lbl); }
+    #[inline] fn adrp_lbl(&mut self, rd: u32, lbl: LabelId) { inv_gpr(self.recent_gpr, rd); self.body.adrp_lbl(rd, lbl); }
+    #[inline] fn add_lo12_lbl(&mut self, rd: u32, rn: u32, lbl: LabelId) { inv_gpr(self.recent_gpr, rd); self.body.add_lo12_lbl(rd, rn, lbl); }
     #[inline] fn data_word(&mut self, w: u32) { self.body.data_word(w); }
     #[inline] fn word_label_diff(&mut self, t: LabelId, b: LabelId) { self.body.word_label_diff(t, b); }
     #[inline] fn b_sym(&mut self, sym: SymId) { self.flush_nzcv_for_branch(); self.body.b_sym(sym); }
@@ -4013,8 +4015,8 @@ fn ops_have_calls_or_sp(ops: &[ColdOp]) -> bool {
     ops.iter().any(|&op| match op {
         ColdOp::BlLbl(_) | ColdOp::BlSym(_) => true,
         ColdOp::Word(w) => insn_references_sp(w),
-        ColdOp::AddLo12Sym(d, n, _) => d == 31 || n == 31,
-        ColdOp::AdrLbl(d, _) | ColdOp::AdrpSym(d, _) => d == 31,
+        ColdOp::AddLo12Sym(d, n, _) | ColdOp::AddLo12Lbl(d, n, _) => d == 31 || n == 31,
+        ColdOp::AdrLbl(d, _) | ColdOp::AdrpLbl(d, _) | ColdOp::AdrpSym(d, _) => d == 31,
         _ => false,
     })
 }
@@ -4022,8 +4024,8 @@ fn ops_have_calls_or_sp(ops: &[ColdOp]) -> bool {
 fn ops_use_sp(ops: &[ColdOp]) -> bool {
     ops.iter().any(|&op| match op {
         ColdOp::Word(w) => insn_references_sp(w),
-        ColdOp::AddLo12Sym(d, n, _) => d == 31 || n == 31,
-        ColdOp::AdrLbl(d, _) | ColdOp::AdrpSym(d, _) => d == 31,
+        ColdOp::AddLo12Sym(d, n, _) | ColdOp::AddLo12Lbl(d, n, _) => d == 31 || n == 31,
+        ColdOp::AdrLbl(d, _) | ColdOp::AdrpLbl(d, _) | ColdOp::AdrpSym(d, _) => d == 31,
         _ => false,
     })
 }

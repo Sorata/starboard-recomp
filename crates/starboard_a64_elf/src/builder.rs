@@ -41,6 +41,8 @@ pub enum LocalFixupKind {
     CondBr19,
     TstBr14,
     Adr21,
+    Adrp21,
+    AddLo12,
     /// Write `(label_off - base_label_off) as u32` at `pos`.
     WordDiff { base: LabelId },
 }
@@ -531,6 +533,30 @@ impl A64ObjectBuilder {
     }
 
     #[inline]
+    pub fn adrp_lbl(&mut self, rd: u32, lbl: LabelId) {
+        let off = self.cur_offset();
+        self.emit_u32(enc_adr(true, rd, 0));
+        self.local_fixups.push(LocalFixup {
+            sec_idx: self.cur_sec,
+            offset: off,
+            target: lbl,
+            kind: LocalFixupKind::Adrp21,
+        });
+    }
+
+    #[inline]
+    pub fn add_lo12_lbl(&mut self, rd: u32, rn: u32, lbl: LabelId) {
+        let off = self.cur_offset();
+        self.emit_u32(enc_add_sub_imm(1, 0, 0, rd, rn, 0, false).unwrap());
+        self.local_fixups.push(LocalFixup {
+            sec_idx: self.cur_sec,
+            offset: off,
+            target: lbl,
+            kind: LocalFixupKind::AddLo12,
+        });
+    }
+
+    #[inline]
     pub fn emit_word_label_diff(&mut self, target: LabelId, base: LabelId) {
         self.mark_mapping(false);
         let off = self.cur_offset();
@@ -634,13 +660,17 @@ impl A64ObjectBuilder {
                     .copy_from_slice(&diff.to_le_bytes());
                 continue;
             }
-            if tdef.sec_idx != fx.sec_idx {
+            if matches!(fx.kind, LocalFixupKind::Adrp21 | LocalFixupKind::AddLo12)
+                || tdef.sec_idx != fx.sec_idx
+            {
                 let r_type = match fx.kind {
                     LocalFixupKind::Branch26 { is_bl: false } => R_AARCH64_JUMP26,
                     LocalFixupKind::Branch26 { is_bl: true } => R_AARCH64_CALL26,
                     LocalFixupKind::CondBr19 => R_AARCH64_CONDBR19,
                     LocalFixupKind::TstBr14 => R_AARCH64_TSTBR14,
                     LocalFixupKind::Adr21 => R_AARCH64_ADR_PREL_LO21,
+                    LocalFixupKind::Adrp21 => R_AARCH64_ADR_PREL_PG_HI21,
+                    LocalFixupKind::AddLo12 => R_AARCH64_ADD_ABS_LO12_NC,
                     LocalFixupKind::WordDiff { .. } => unreachable!(),
                 };
                 self.sections[fx.sec_idx].relocs.push(ElfReloc {
@@ -698,7 +728,9 @@ impl A64ObjectBuilder {
                     let u = delta as u32;
                     (cur & 0x9F00_001F) | ((u & 3) << 29) | (((u >> 2) & 0x7_FFFF) << 5)
                 }
-                LocalFixupKind::WordDiff { .. } => unreachable!(),
+                LocalFixupKind::Adrp21
+                | LocalFixupKind::AddLo12
+                | LocalFixupKind::WordDiff { .. } => unreachable!(),
             };
             data[fx.offset..fx.offset + 4].copy_from_slice(&patched.to_le_bytes());
         }
